@@ -83,7 +83,7 @@ built, and `import flash_rt` later would fail with a missing
 
 ```bash
 cmake -B build -S .                  # auto-detects GPU arch via nvidia-smi
-# Or override: cmake -B build -S . -DGPU_ARCH=121   (121=Spark, 120=5090, 110=Thor, 89=4090, 80=A100)
+# Or override: cmake -B build -S . -DGPU_ARCH=121   (121=Spark, 120=5090, 110=Thor, 90=H100, 89=4090, 80=A100)
 cmake --build build -j$(nproc)       # equivalent to: ninja -C build, or make -C build
 ```
 
@@ -102,6 +102,7 @@ Per-arch produced shared libraries:
 | Hopper (SM100) | ✅ | ✅ | — | ✅ |
 | DGX Spark / GB10 (SM121) | ✅ | ✅ | ✅ (in-SO FA2) | — |
 | RTX 5090 (SM120) | ✅ | ✅ | ✅ (in-SO FA2) | — |
+| H100 (SM90) | ✅ | — | ✅ (in-SO FA2) | — |
 | RTX 4090 (SM89) | ✅ | — | ✅ (in-SO FA2) | — |
 
 ### 6.1 Building on CUDA < 12.8

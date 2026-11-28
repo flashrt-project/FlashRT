@@ -132,6 +132,8 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 | RTX 5090 | FP8, 2-view | **13.10 ms** | **76 Hz** | [Blackwell VLA](examples/blackwell/README.md#vla-latency-rtx-5090) |
 | RTX 5090 | FP4, 2-view | **8.75 ms** | **114 Hz** | [Pi0.5 NVFP4](docs/pi05_prefix_nvfp4.md#latest-verified-modes-2026-10-16) |
 | AMD Instinct MI350X | FP8, CDNA4 | **16.4 ms** | **61 Hz** | [AMD Pi0.5](docs/deployment_amd_pi05.md) |
+| NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **27.2 ms** | **37 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
+| NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **22.2 ms** | **45 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
 
 The Thor rows use OpenPI `pi05_libero`, two cameras and 10 denoising steps.
 These are steady-state medians from the public Thor image after 200 warmups and
@@ -740,8 +742,9 @@ time and routes to the best-matching backend automatically:
 | SM110 (11.0) | Jetson AGX Thor | `flash_rt.hardware.thor.*` |
 | SM120 (12.0) | RTX 5090 Blackwell | `flash_rt.hardware.rtx.*`, falling back to Thor for models without a 5090-native class (Pi0-FAST uses Thor's in-file SM120 runtime fork) |
 | SM89  (8.9)  | RTX 4090 Ada | `flash_rt.hardware.rtx.*` |
+| SM90  (9.0)  | H100 Hopper | `flash_rt.hardware.rtx.*` (Pi0.5 torch, BF16 only; see [Pi0.5 on SM90](docs/pi05_sm90.md)) |
 
-Override with `hardware="thor"` / `"rtx_sm120"` / `"rtx_sm89"` for
+Override with `hardware="thor"` / `"rtx_sm120"` / `"rtx_sm89"` / `"rtx_sm90"` for
 cross-hardware debugging — `"auto"` (default) is what you almost
 always want. Unsupported SM levels raise a clear `RuntimeError` at
 `load_model` time rather than falling back silently, because a wrong
@@ -986,17 +989,17 @@ arch. Override for cross-compilation or when auto-detect fails:
 cmake -B build -S . -DGPU_ARCH=110   # Jetson AGX Thor   (FA2 opt-in, CUTLASS SM100 path ON)
 cmake -B build -S . -DGPU_ARCH=121   # DGX Spark / GB10   (FA2 sm_121 AOT, NVFP4 ON)
 cmake -B build -S . -DGPU_ARCH=120   # RTX 5090           (FA2 sm_120 AOT, NVFP4 ON)
+cmake -B build -S . -DGPU_ARCH=90    # H100               (FA2 sm_90a AOT)
 cmake -B build -S . -DGPU_ARCH=89    # RTX 4090           (FA2 sm_80 AOT natively runs on Ada)
 cmake -B build -S . -DGPU_ARCH=86    # RTX 3090 / A10     (FA2 sm_80 AOT)
 cmake -B build -S . -DGPU_ARCH=80    # A100               (FA2 sm_80 AOT)
 ```
 
-FA2 is enabled by CMake when `GPU_ARCH ∈ {80, 86, 89, 120, 121}`, and on
-Thor SM110 when `-DFLASHRT_ENABLE_THOR_FA2=ON` is passed. Other arches
-(notably SM90 Hopper, and Thor without that flag) route attention
-through the cuBLAS-decomposed `fvk.attention_qkv_fp16` path instead of
-FA2 — `flash_rt_fa2.so` simply isn't built, and no runtime error
-results.
+FA2 is enabled by CMake when `GPU_ARCH ∈ {80, 86, 87, 89, 90, 120, 121}`,
+and on Thor SM110 when `-DFLASHRT_ENABLE_THOR_FA2=ON` is passed. Other
+arches (SM100, and Thor without that flag) route attention through the
+cuBLAS-decomposed `fvk.attention_qkv_fp16` path instead of FA2 —
+`flash_rt_fa2.so` simply isn't built, and no runtime error results.
 
 ### Verify
 
@@ -1017,7 +1020,7 @@ and the expected results. Build times, FA2 slim-build flags and ccache are in
 
 ## Supported Models
 
-- **Pi0.5** (`config="pi05"`) — [quickstart](#quick-start), [API reference](USAGE.md#api-reference), [NVFP4 notes](USAGE.md#nvfp4-pi05-only), [Thor example](examples/thor/README.md), [RTX 5090 example](examples/blackwell/README.md)
+- **Pi0.5** (`config="pi05"`) — [quickstart](#quick-start), [API reference](USAGE.md#api-reference), [NVFP4 notes](USAGE.md#nvfp4-pi05-only), [Thor example](examples/thor/README.md), [RTX 5090 example](examples/blackwell/README.md), [H100 (SM90) BF16](docs/pi05_sm90.md)
 - **Pi0** (`config="pi0"`) — [API snippets](#api-snippets), [usage guide](USAGE.md#api-reference)
 - **GROOT N1.6** (`config="groot"`) — [API snippets](#api-snippets), [GROOT embodiment slots](#groot-n16-embodiment-slots)
 - **GROOT N1.7** (`config="groot_n17"`) — [Thor guide](docs/thor/groot-n17.md), [usage guide](USAGE.md#groot-n17-rtx), [API snippet](#groot-n17-rtx), [RTX NVFP4 tier](docs/groot_n17_rtx_nvfp4.md), [AMD](docs/deployment_amd_groot_n17.md), [Ascend](docs/deployment_npu_groot_n17.md)
@@ -1062,6 +1065,7 @@ have been built and tested, and the dispatch map that selects them.
 | Ascend 910B4 | Ascend NPU | Supported | Pi0.5 and GR00T N1.7 backend with native AscendC kernels and NPU graphs. See [π0.5 deployment](docs/deployment_npu.md) and [GR00T N1.7 deployment](docs/deployment_npu_groot_n17.md). |
 | Apple Silicon | Metal / PyTorch MPS | Experimental | Pi0.5 BF16 eager execution using the shared torch pipeline. No CUDA build required; checkpoint accuracy and production latency remain unqualified. See [Apple setup with uv](docs/deployment_apple.md). Flint MLX int4 on the native Metal plan (M4 Pro / M4 Max), bit-identical prefill to rec; see [Flint on Apple Silicon](docs/flint_apple_usage.md). Qwen3.6-35B-A3B MLX int4 on the same plan, one-token decode steps bit-identical to mlx-lm; see [Qwen3.6-35B-A3B on Apple Silicon](docs/qwen36_moe_apple_usage.md). Inkling 2 Mini (NVFP4 / MXFP8) with DSpark or DFlash 2 speculative decoding; see [Inkling 2 Mini on Apple Silicon](docs/inkling2_apple_usage.md). |
 | RTX 4090 | SM89 | Validated / supported target | RTX VLA build path and deployment recipe; Higgs BF16 path compiles/configures. See [deployment_rtx4090.md](docs/deployment_rtx4090.md). |
+| NVIDIA H100 | SM90 | Validated target (Pi0.5 BF16) | Pi0.5 torch on the RTX frontend's BF16 pipeline, checked against the OpenPI PyTorch reference on the same GPU; other configs and precision tiers are refused. See [Pi0.5 on SM90](docs/pi05_sm90.md). |
 | RTX 5060 Ti | SM120 | Community validated | Pi0.5 FP8 and LIBERO Spatial submission, Hy-Embodied-0.5-VLA (`config="hyvla"`, SM120 FP8 / NVFP4 ViT+prefill), LaWAM (`config="lawam"`, 18.85 ms E2E), MolmoAct2 (`config="molmoact2"`, 51.0 ms graph replay, 7.87x), and VLA-JEPA (`config="vla_jepa"`, 8.12 ms p50, 8.58x over LeRobot eager); see [Community benchmarks](#community-hardware-benchmarks), [HyVLA RTX notes](docs/hyvla05_rtx_sm120.md), [LaWAM RTX notes](docs/lawam_rtx.md), [MolmoAct2 usage](docs/molmoact2_usage.md), and [VLA-JEPA usage](docs/vla_jepa_rtx.md). |
 | RTX 4060 Ti | SM89 | Validated build/run target | Included in current tested hardware list; run local benchmarks before making model-specific latency claims. |
 | NVIDIA L40 | SM89 | Community validated | Pi0.5 FP8 submission; see [Community benchmarks](#community-hardware-benchmarks). |

@@ -42,7 +42,7 @@ def load_model(
     decode_cuda_graph: bool = False,
     decode_graph_steps: int = 80,
     max_decode_steps: int = 256,
-    hardware: str = "auto",         # "auto" | "thor" | "rtx_sm120" | "rtx_sm89" | "rtx_sm87" | "amd_cdna4" | "amd_rdna3" | "amd_rdna35" | "amd_rdna4" | "apple_mps"
+    hardware: str = "auto",         # "auto" | "thor" | "rtx_sm120" | "rtx_sm89" | "rtx_sm87" | "rtx_sm90" | "amd_cdna4" | "amd_rdna3" | "amd_rdna35" | "amd_rdna4" | "apple_mps"
     # GROOT-specific:
     embodiment_tag: str | None = None,
     action_horizon: int | None = None,
@@ -294,6 +294,15 @@ a text-only prompt, and returns a `10 × 7` action chunk. Build with
 `-DFLASHRT_ENABLE_PI05_THOR_BF16=ON` and pass `precision="bf16"`, `num_views=1`,
 and `use_fp8=False`. See the [single-view Thor guide](pi05_thor_bf16.md).
 
+### Pi0.5 SM90 (H100)
+
+`config="pi05", framework="torch"` resolves on H100 (`hardware="rtx_sm90"`,
+compute capability 9.0) to `Pi05TorchFrontendRtxSm90`, the RTX frontend bound
+to its BF16 pipeline. BF16 is the only tier: `load_model` turns `use_fp8`
+(its default) off with a warning and raises on the FP4, FP16 and FA4
+options; every other config raises at resolution. See
+[Pi0.5 on SM90](pi05_sm90.md).
+
 ### Pi0.5 optimized Thor decoder
 
 For the optimized torch/Thor full NVFP4 path, build with
@@ -442,9 +451,11 @@ from flash_rt.hardware import detect_arch, resolve_pipeline_class
 
 ### `detect_arch() -> str`
 
-Returns `"thor"`, `"rtx_sm120"`, `"rtx_sm89"`, or `"rtx_sm87"` based on
-the current CUDA device's compute capability. SM87 is currently supported
-only for `config="pi05", framework="torch"`.
+Returns `"thor"`, `"rtx_sm120"`, `"rtx_sm89"`, `"rtx_sm87"`, or
+`"rtx_sm90"` based on the current CUDA device's compute capability. SM87
+is currently supported only for `config="pi05", framework="torch"`. SM90
+(H100) resolves `config="pi05", framework="torch"` alone, on BF16; see
+`docs/pi05_sm90.md`.
 
 ### `resolve_pipeline_class(config, framework, arch)`
 
@@ -643,10 +654,11 @@ chunk from index zero. See `docs/vlash.md`.
 
 ### `flash_rt.flash_rt_fa2`
 
-Vendored Flash-Attention 2 v2.7.4.post1 (forward only, fp16 + bf16,
-SM80-family SASS). Binary name pattern:
+Vendored Flash-Attention 2 v2.7.4.post1 (forward only, fp16 + bf16, the
+SM80-family source instantiations). Binary name pattern:
 `flash_rt_fa2.cpython-<abi>.so`, ~135 MB. Only built when
-`GPU_ARCH ∈ {80, 86, 87, 89, 120}`. Exposes:
+`GPU_ARCH ∈ {80, 86, 87, 89, 90, 120, 121}`, and on 110 with
+`-DFLASHRT_ENABLE_THOR_FA2=ON`. Exposes:
 
 ```python
 flash_rt_fa2.fwd_fp16(
