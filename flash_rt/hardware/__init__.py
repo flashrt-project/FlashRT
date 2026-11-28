@@ -38,6 +38,7 @@ def detect_arch() -> str:
         ``"rtx_sm120"`` — RTX 5090 / DGX Spark GB10 Blackwell, SM120/SM121
         ``"rtx_sm89"``  — RTX 4090 / Ada, SM89 (cc 8.9)
         ``"rtx_sm87"``  — Jetson Orin via RTX consumer backend, SM87 (cc 8.7)
+        ``"rtx_sm90"``  — H100 (Hopper), SM90 (cc 9.0); Pi0.5 torch, BF16
         ``"amd_cdna3"`` — AMD Instinct MI300 series, ROCm (gfx942)
         ``"amd_cdna4"`` — AMD Instinct MI350 series, ROCm (gfx950)
         ``"amd_rdna3"``  — AMD RDNA 3 (gfx1100 / Radeon Pro W7900D)
@@ -114,10 +115,13 @@ def detect_arch() -> str:
         return "rtx_sm87"
     if (major, minor) == (8, 9):
         return "rtx_sm89"
+    if (major, minor) == (9, 0):
+        return "rtx_sm90"
     raise RuntimeError(
         f"FlashRT: unsupported GPU SM {major}.{minor}. "
         f"Supported architectures: SM110 (Thor), SM120/SM121 (Blackwell), "
-        f"SM89 (RTX 4090), SM87 (Jetson Orin experimental)."
+        f"SM89 (RTX 4090), SM87 (Jetson Orin experimental), "
+        f"SM90 (H100, Pi0.5 BF16)."
     )
 
 
@@ -190,6 +194,11 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
         ("flash_rt.frontends.torch.pi05_rtx", "Pi05TorchFrontendRtx"),
     ("pi05", "torch", "rtx_sm87"):
         ("flash_rt.frontends.torch.pi05_rtx", "Pi05TorchFrontendRtx"),
+    # H100 (SM90, Hopper): the RTX frontend bound to its BF16 pipeline. The
+    # binding class refuses the FP8 / NVFP4 / INT8 tiers, none of which is
+    # validated on SM90. See docs/pi05_sm90.md.
+    ("pi05", "torch", "rtx_sm90"):
+        ("flash_rt.frontends.torch.pi05_rtx_sm90", "Pi05TorchFrontendRtxSm90"),
     ("pi05", "torch", "amd_cdna4"):
         ("flash_rt.amd.frontends.torch.pi05", "Pi05TorchFrontendAmd"),
     ("pi05", "torch", "amd_cdna3"):
@@ -435,6 +444,15 @@ _SM87_ALLOWED = {
     ("groot_n17", "torch", "rtx_sm87"),
 }
 
+# (config, framework, "rtx_sm90") keys supported on H100. Hopper reports
+# compute capability 9.0, which every "SM >= 89" FP8 probe accepts, so a
+# frontend written for Ada or Blackwell would start here and fail (or run
+# unvalidated kernels) at its first FP8 launch. Only frontends with a
+# pipeline validated on SM90 resolve.
+_SM90_ALLOWED = {
+    ("pi05", "torch", "rtx_sm90"),
+}
+
 
 def resolve_pipeline_class(config: str, framework: str, arch: str):
     """Resolve (config, framework, arch) to a pipeline class object.
@@ -447,6 +465,13 @@ def resolve_pipeline_class(config: str, framework: str, arch: str):
         supported = sorted({c for (c, f, _) in _SM87_ALLOWED if f == framework})
         raise RuntimeError(
             "FlashRT: Jetson Orin SM87 supports the following configs with "
+            f"framework={framework!r}: {supported}. "
+            f"config={config!r} is not supported yet."
+        )
+    if arch == "rtx_sm90" and key not in _SM90_ALLOWED:
+        supported = sorted({c for (c, f, _) in _SM90_ALLOWED if f == framework})
+        raise RuntimeError(
+            "FlashRT: SM90 (H100) supports the following configs with "
             f"framework={framework!r}: {supported}. "
             f"config={config!r} is not supported yet."
         )

@@ -424,6 +424,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
               SM87  (Jetson Orin)  → ``flash_rt.hardware.rtx.*`` (experimental,
                                      Pi0.5 torch only; BF16 default, INT8
                                      via Orin env flags)
+              SM90  (H100)         → ``flash_rt.hardware.rtx.*`` (Pi0.5 torch,
+                                     BF16 only)
               gfx942 (MI300 series) → ``flash_rt.amd.*`` (CDNA3)
               gfx950 (MI350 series) → ``flash_rt.amd.*`` (CDNA4)
               gfx1100 (Radeon Pro W7900D) → ``flash_rt.amd.*`` (RDNA 3 BF16)
@@ -431,7 +433,7 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
               gfx1201 (Radeon AI PRO R9700) → ``flash_rt.amd.*`` (RDNA 4 BF16)
               Apple Silicon        → ``flash_rt.hardware.mps.*`` (experimental Pi0.5 BF16)
             Pass ``"thor"`` / ``"rtx_sm120"`` / ``"rtx_sm89"`` /
-            ``"rtx_sm87"`` / ``"amd_cdna3"`` / ``"amd_cdna4"`` /
+            ``"rtx_sm87"`` / ``"rtx_sm90"`` / ``"amd_cdna3"`` / ``"amd_cdna4"`` /
             ``"amd_rdna3"`` / ``"amd_rdna35"`` / ``"amd_rdna4"`` /
             ``"apple_mps"`` explicitly to
             force a backend (useful for cross-hardware debugging).
@@ -517,7 +519,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             NVFP4 W4A4.
         use_fp8: Enable FP8 execution where the selected frontend supports
             an FP8/BF16 switch. Defaults to True to preserve existing
-            performance-oriented behavior.
+            performance-oriented behavior. On SM90 (H100) only BF16 is
+            validated, so the option is turned off there with a warning.
         use_fp16: Opt-in non-quantized full-FP16 path for Pi0.5 on Thor/RTX
             SM120/SM89, GROOT N1.6 on Thor/RTX SM120, and GROOT N1.7 on
             Thor/RTX SM120/SM89. Only valid with ``use_fp8=False``; an A/B
@@ -915,6 +918,26 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         from flash_rt.frontends.torch.pi05_thor_bf16 import Pi05TorchFrontendThorBf16
 
         return VLAModel(Pi05TorchFrontendThorBf16(checkpoint), framework)
+    if arch == "rtx_sm90":
+        # H100: the BF16 Pi0.5 pipeline is the one tier validated on SM90.
+        # An unsupported config is refused first, by the resolver's own
+        # message. FP4, FP16 and FA4 are options somebody passed, so they
+        # raise. use_fp8=True is load_model's default on every target and
+        # cannot be told from a request, so it is turned off with a warning
+        # rather than routed to FP8 kernels never validated there.
+        from flash_rt.hardware import _SM90_ALLOWED
+        if (config, framework, arch) not in _SM90_ALLOWED:
+            resolve_pipeline_class(config, framework, arch)
+        if (use_fp4 or use_fp16 or use_fa4 or use_fp4_decoder
+                or use_fp4_encoder_attn or use_fp4_siglip_ffn):
+            raise ValueError(
+                "SM90 (H100) supports BF16 only; FP4, FP16 and FA4 options "
+                "are unavailable")
+        if use_fp8:
+            use_fp8 = False
+            logger.warning(
+                "SM90 (H100) runs the BF16 pipeline only; turning use_fp8 "
+                "(load_model's default) off")
     if precision != "auto" and arch != "npu":
         raise ValueError(
             f"precision={precision!r} is unavailable for config={config!r}, "
