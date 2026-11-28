@@ -92,6 +92,14 @@ message(STATUS "Using gencode flag: ${GPU_GENCODE}")
 # incompatible cubin. SM120 (5090) uses PTX JIT from
 # compute_80.
 #
+# Hopper (sm_90, H100) runs the same source instantiations: they are
+# mma.sync + cp.async kernels with no Ampere-only instruction, and nothing
+# else under csrc/attention/ targets sm_90 (the CUTLASS FMHA libraries and
+# FA4 are SM100+, the remaining sources are sm_120). The RTX frontends take
+# their attention from flash_rt_fa2, so without it they have no attention
+# path on an sm_90 build. It is compiled with this build's own gencode (see
+# "gencode selection" below).
+#
 # Thor SM110 was excluded on the grounds that it has its own attention path
 # (fvk.attention_qkv_fp16, cuBLAS decomposed) and that FA2 would cost ~10 MB
 # of .so for nothing. That trade does not survive a long prefill: the
@@ -114,6 +122,7 @@ endif()
 if(GPU_ARCH STREQUAL "80"  OR GPU_ARCH STREQUAL "86" OR
    GPU_ARCH STREQUAL "87"  OR
    GPU_ARCH STREQUAL "89"  OR
+   GPU_ARCH STREQUAL "90"  OR
    (GPU_ARCH STREQUAL "110" AND FLASHRT_ENABLE_THOR_FA2) OR
    GPU_ARCH STREQUAL "120" OR
    GPU_ARCH STREQUAL "121")
@@ -1450,6 +1459,12 @@ if(ENABLE_FA2 AND
         >
       )
       message(STATUS "FA2 vendor arch: sm_${GPU_ARCH} AOT only (FA2_ARCH_NATIVE_ONLY=ON)")
+    elseif(GPU_ARCH STREQUAL "90")
+      # Hopper: native SASS through the gencode the rest of this build uses.
+      target_compile_options(fa2_vendor_obj PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${GPU_GENCODE}>
+      )
+      message(STATUS "FA2 vendor arch: sm_90a AOT only (FA2_ARCH_NATIVE_ONLY=ON)")
     elseif(GPU_ARCH STREQUAL "110")
       # Native SASS via the same gencode the rest of this build uses, not
       # compute_80 PTX. The 5090 learned that lesson: routing it through
@@ -1488,6 +1503,15 @@ if(ENABLE_FA2 AND
         $<$<COMPILE_LANGUAGE:CUDA>:${GPU_GENCODE}>
       )
       message(STATUS "FA2 vendor arch: sm_110a AOT (Thor)")
+    elseif(GPU_ARCH STREQUAL "90")
+      # sm_90 is a datacenter target outside the consumer family as well. Its
+      # FA2 objects are native Hopper SASS, like every other object of an
+      # sm_90 build, rather than the sm_80 cubin plus four Blackwell passes
+      # that could never run there.
+      target_compile_options(fa2_vendor_obj PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${GPU_GENCODE}>
+      )
+      message(STATUS "FA2 vendor arch: sm_90a AOT (Hopper)")
     else()
       target_compile_options(fa2_vendor_obj PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:

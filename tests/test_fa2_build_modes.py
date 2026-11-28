@@ -79,7 +79,7 @@ def _link_manifest(target: str) -> str | None:
 def _fa2_supported() -> bool:
     return (_cache_value("GPU_ARCH") == "110" and
             _cache_bool("FLASHRT_ENABLE_THOR_FA2")) or (_cache_value("GPU_ARCH") or "") in {
-        "80", "86", "87", "89", "120", "121",
+        "80", "86", "87", "89", "90", "120", "121",
     }
 
 
