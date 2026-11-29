@@ -132,8 +132,8 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 | RTX 5090 | FP8, 2-view | **13.10 ms** | **76 Hz** | [Blackwell VLA](examples/blackwell/README.md#vla-latency-rtx-5090) |
 | RTX 5090 | FP4, 2-view | **8.75 ms** | **114 Hz** | [Pi0.5 NVFP4](docs/pi05_prefix_nvfp4.md#latest-verified-modes-2026-10-16) |
 | AMD Instinct MI350X | FP8, CDNA4 | **16.4 ms** | **61 Hz** | [AMD Pi0.5](docs/deployment_amd_pi05.md) |
-| NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **27.2 ms** | **37 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
-| NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **22.2 ms** | **45 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
+| NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **25.1 ms** | **40 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
+| NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **20.1 ms** | **50 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
 
 The Thor rows use OpenPI `pi05_libero`, two cameras and 10 denoising steps.
 These are steady-state medians from the public Thor image after 200 warmups and
