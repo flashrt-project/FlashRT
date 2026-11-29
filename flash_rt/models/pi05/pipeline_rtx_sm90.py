@@ -1,8 +1,9 @@
 """FlashRT -- Pi0.5 RTX pipeline bound to Hopper (SM90).
 
 The semantic pipeline is :class:`~flash_rt.models.pi05.pipeline_rtx.Pi05Pipeline`
-on its BF16 path; nothing about the model is redefined here. Two things
-are bound for the target.
+on its BF16 path; nothing about the model is redefined here. The stages
+run in the shared pipeline's order on fewer launches, and the GEMM
+algorithms are fixed.
 
 GEMM algorithms. The shared pipeline times the library's candidate
 algorithms for every GEMM shape at graph capture and keeps the fastest, a
@@ -10,8 +11,16 @@ per-process choice that moves the summation order between processes. Here
 the library's default algorithms are kept, so a process reproduces another
 bit for bit; ``FLASHRT_PI05_SM90_GEMM_TIMING=1`` restores the timing.
 
-The action expert's denoising loop, lowered onto fewer launches when the
-build has the fused BF16 passes (``-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON``):
+Bit-identical lowerings, each taken when its kernels are in the build:
+
+  * SigLIP layers on the shared module's fused bias kernels, and QKV bias
+    + split as one chunked pass;
+  * prefix layers with the residual add and the RMS norm that follows it
+    as one kernel, and GeGLU and the QKV split + RoPE over 16-byte chunks
+    (``-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON``).
+
+The action expert's denoising loop, with the fused BF16 passes of that
+build flag:
 
   * the gated residual and the adaptive norm that follow a projection run
     as one kernel, bit-identical to the two kernels it replaces;
@@ -19,39 +28,80 @@ build has the fused BF16 passes (``-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON``):
     merged GeGLU kernel;
   * the action input projection with its bias and first norm, and the
     output projection with its bias and the Euler update, are one kernel
-    each.
+    each;
+  * with ``-DFLASHRT_ENABLE_PI05_SM90=ON``, the action rows' attention over
+    the cached prefix is one launch that reads the QKV projection (RoPE
+    included), in place of the split kernel and the backend's two.
 
-The GEMMs stay the library's BF16 GEMMs and attention stays the backend's.
-The lowering is taken when the frontend supplies the merged gate/up weights
-(``weights["dec_gate_up"]``) and refused by name when the build cannot
-serve it; without them the action expert is the shared pipeline's.
+The GEMMs stay the library's BF16 GEMMs; SigLIP and prefix attention stay
+the backend's. The action-expert lowering is taken when the frontend
+supplies the merged gate/up weights (``weights["dec_gate_up"]``) and
+refused by name when the build cannot serve it; without them the action
+expert is the shared pipeline's.
 """
 
 from __future__ import annotations
 
+import math
 import os
+
+import numpy as np
+
+from flash_rt.core.cuda_buffer import CudaBuffer
 
 from flash_rt.models.pi05.pipeline_rtx import (
     ACTION_DIM, DEC_D, DEC_H, DEC_HD, DEC_L, DEC_NH, DEC_NKV,
+    ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH, ENC_NKV,
+    VIS_D, VIS_H, VIS_SEQ_PER_VIEW,
     Pi05Pipeline,
 )
 
 
 class Pi05PipelineSm90(Pi05Pipeline):
-    """Pi05Pipeline with the action expert's elementwise stages fused."""
+    """Pi05Pipeline on fewer launches: the lowerings of the module docstring."""
 
     DECODER_KERNELS = (
         "pi05_dec_fused_residual_ada_norm",
         "pi05_dec_fused_action_in_norm",
         "pi05_dec_fused_action_out_residual",
     )
+    # The action rows' attention over the cached prefix as one launch that
+    # reads the QKV projection and applies RoPE itself
+    # (-DFLASHRT_ENABLE_PI05_SM90=ON); qkv_split_rope and the backend's
+    # attention when the build does not have it.
+    ATTENTION_KERNELS = ("pi05_dec_attn_cluster_qkv", "pi05_dec_attn_cluster_scratch_floats")
+    # SigLIP layers on the shared module's fused BF16 kernels (bias + residual
+    # + LayerNorm, bias + GELU), which are bit-identical to the pairs the
+    # shared pipeline launches there, the sign of a zero aside: the pair adds
+    # the bias to x + 0, so a -0 activation with a -0 bias gives +0 there.
+    VISION_KERNELS = ("bias_residual_layer_norm_bf16", "bias_gelu_bf16_strict")
+    # Prefix layers (-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON): residual add + RMS
+    # norm as one kernel, and GeGLU and the QKV split + RoPE over 16-byte
+    # chunks; each bit-identical to the shared kernels it stands for.
+    PREFIX_PASSES = ("pi05_fused_residual_rms_norm", "pi05_fused_geglu", "pi05_fused_qkv_split_rope")
+    # SigLIP's QKV bias and split as one pass over 16-byte chunks, bit-identical
+    # to add_bias_bf16 + qkv_split (same build flag).
+    VISION_PASSES = ("pi05_fused_bias_qkv_split",)
     GEMM_TIMING_ENV = "FLASHRT_PI05_SM90_GEMM_TIMING"
+    # What a chunked pass returns when it launched nothing (unaligned operand).
+    REFUSED = -1
 
     def __init__(self, gemm, fvk, attn_backend, weights, **kwargs):
         super().__init__(gemm, fvk, attn_backend, weights, **kwargs)
         self._dec_fused = self._init_decoder_fused()
+        self._vision_fused = (
+            not (self.use_fp8 or self.use_int8_vision or self.use_int8_vision_static
+                 or self.use_int8_decoder or self._strict_visual_fusion)
+            and all(hasattr(fvk, name) for name in self.VISION_KERNELS))
+        self._vision_split = self._vision_fused and all(
+            hasattr(fvk, name) for name in self.VISION_PASSES)
+        self._prefix_fused = (
+            not (self.use_fp8 or self.use_int8_encoder or self._strict_visual_fusion)
+            and ENC_NKV == 1
+            and all(hasattr(fvk, name) for name in self.PREFIX_PASSES))
 
     def _init_decoder_fused(self) -> bool:
+        self._dec_attn_scratch = None
         if not self.weights.get("dec_gate_up"):
             return False
         if self.use_fp8 or self.use_fp8_decoder or self.use_int8_decoder:
@@ -62,6 +112,14 @@ class Pi05PipelineSm90(Pi05Pipeline):
                 "the fused BF16 action-expert passes are not in this build "
                 f"(missing {missing[0]}); rebuild with "
                 "-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON")
+        # Scratch of the one-launch attention, when the build has it and it
+        # serves this many keys.
+        floats = 0
+        if (all(hasattr(self.fvk, name) for name in self.ATTENTION_KERNELS)
+                and self._attn_ptrs.get("dec_O", 0)):      # the backend's own output buffer
+            floats = self.fvk.pi05_dec_attn_cluster_scratch_floats(
+                self.chunk_size, DEC_NH, self.encoder_seq_len + self.chunk_size)
+        self._dec_attn_scratch = CudaBuffer.device_zeros(floats, np.float32) if floats else None
         return True
 
     def autotune_gemms(self) -> None:
@@ -77,6 +135,106 @@ class Pi05PipelineSm90(Pi05Pipeline):
             self.gemm.autotune_bf16_nn(
                 B["x_normed_buf"].ptr.value, self.weights["dec_gate_up"][0],
                 B["decoder_gate_merged"].ptr.value, self.chunk_size, 2 * DEC_H, DEC_D)
+
+    def _vision_layer(self, i: int, seq: int, use_fp8: bool, stream: int,
+                      is_last: bool = False) -> None:
+        """One SigLIP layer of the BF16 path with its bias stages fused.
+
+        The stages and their order are the shared pipeline's; nine launches
+        instead of thirteen, bit-identical. Enters with ``vision_x_norm``
+        holding this layer's pre-attention LayerNorm, as there.
+        """
+        if not self._vision_fused or use_fp8:
+            super()._vision_layer(i, seq, use_fp8, stream, is_last=is_last)
+            return
+        fvk, gemm, W, B, ptrs = self.fvk, self.gemm, self.weights, self.bufs, self._attn_ptrs
+        x = B["vision_x"].ptr.value
+        x_norm = B["vision_x_norm"].ptr.value
+        qkv = B["vision_QKV"].ptr.value
+        hidden = B["vision_hidden"].ptr.value
+        gemm.bf16_nn(x_norm, W["vision_attn_qkv_w"][i], qkv, seq, 3 * VIS_D, VIS_D, stream=stream)
+        # bias, then Q | K | V. The chunked pass refuses unaligned operands
+        # before it launches; the shared pair serves them.
+        if not (self._vision_split and self._ran(fvk.pi05_fused_bias_qkv_split(
+                qkv, W["vision_attn_qkv_b"][i], ptrs["vis_Q"], ptrs["vis_K"], ptrs["vis_V"],
+                seq, VIS_D, stream), "SigLIP QKV split")):
+            fvk.add_bias_bf16(qkv, W["vision_attn_qkv_b"][i], seq, 3 * VIS_D, stream=stream)
+            fvk.qkv_split(qkv, ptrs["vis_Q"], ptrs["vis_K"], ptrs["vis_V"],
+                          seq, VIS_D, VIS_D, VIS_D, stream=stream)
+        attn_out = self.attn.run("siglip", i, q_seq=VIS_SEQ_PER_VIEW, stream=stream)
+        gemm.bf16_nn(attn_out, W["vision_attn_o_w"][i], x_norm, seq, VIS_D, VIS_D, stream=stream)
+        # bias + residual, then the pre-FFN LayerNorm.
+        fvk.bias_residual_layer_norm_bf16(
+            x, x_norm, W["vision_attn_o_b"][i],
+            W["vision_pre_ffn_norm_w"][i], W["vision_pre_ffn_norm_b"][i],
+            x_norm, seq, VIS_D, 1e-5, stream=stream)
+        gemm.bf16_nn(x_norm, W["vision_ffn_up_w"][i], hidden, seq, VIS_H, VIS_D, stream=stream)
+        fvk.bias_gelu_bf16_strict(hidden, W["vision_ffn_up_b"][i], seq, VIS_H, stream=stream)
+        gemm.bf16_nn(hidden, W["vision_ffn_down_w"][i], x_norm, seq, VIS_D, VIS_H, stream=stream)
+        if is_last:
+            fvk.bias_residual(x, x_norm, W["vision_ffn_down_b"][i], seq, VIS_D, stream=stream)
+        else:
+            # bias + residual, then the next layer's pre-attention LayerNorm.
+            fvk.bias_residual_layer_norm_bf16(
+                x, x_norm, W["vision_ffn_down_b"][i],
+                W["vision_pre_attn_norm_w"][i + 1], W["vision_pre_attn_norm_b"][i + 1],
+                x_norm, seq, VIS_D, 1e-5, stream=stream)
+
+    def _encoder_layer(self, i: int, seq: int, fuse_b1: bool, stream: int) -> None:
+        """One Gemma-2B prefix layer of the BF16 path on fewer launches.
+
+        The stages, their order and their arithmetic are the shared
+        pipeline's; the result is bit-identical. A residual add and the
+        RMS norm that follows it run as one kernel, and the norm that
+        opens layer ``i + 1`` is the one that closes layer ``i``, so
+        layers run in order, as :meth:`transformer_encoder` runs them.
+        GeGLU and the QKV split + RoPE run over 16-byte chunks.
+        """
+        if not self._prefix_fused:
+            super()._encoder_layer(i, seq, fuse_b1, stream)
+            return
+        fvk, gemm, W, B = self.fvk, self.gemm, self.weights, self.bufs
+        ones = self._rms_ones_enc.ptr.value
+        x = B["encoder_x"].ptr.value
+        x_norm = B["encoder_x_norm"].ptr.value
+        qkv = B["encoder_QKV"].ptr.value
+        gate = B["encoder_gate_merged"].ptr.value
+        hidden = B["encoder_hidden"].ptr.value
+        if i == 0:
+            fvk.rms_norm(x, ones, x_norm, seq, ENC_D, 1e-6, stream=stream)
+        gemm.bf16_nn(x_norm, W["encoder_attn_qkv_w"][i], qkv,
+                     seq, (ENC_NH + 2 * ENC_NKV) * ENC_HD, ENC_D, stream=stream)
+        # Q with RoPE; K (RoPE) and V into this layer's cache slice. The
+        # chunked passes refuse unaligned operands before they launch; the
+        # shared kernels serve those.
+        k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+        rope = B["encoder_rope_weights"].ptr.value
+        if not self._ran(fvk.pi05_fused_qkv_split_rope(
+                qkv, rope, self._attn_ptrs["enc_Q"], k_ptr, v_ptr, seq, ENC_NH, ENC_HD, stream),
+                "prefix QKV split"):
+            fvk.qkv_split_rope(qkv, rope, self._attn_ptrs["enc_Q"], k_ptr, v_ptr,
+                               seq, ENC_NH * ENC_HD, ENC_NKV * ENC_HD, ENC_NKV * ENC_HD, ENC_HD,
+                               stream=stream)
+        if i == ENC_L - 1 and not self.prefix_export:
+            # The last layer's output is its K/V, already in the cache.
+            return
+        attn_out = self.attn.run("encoder", i, q_seq=seq, stream=stream)
+        gemm.bf16_nn(attn_out, W["encoder_attn_o_w"][i], x_norm, seq, ENC_D, ENC_D, stream=stream)
+        # residual += attention; FFN norm.
+        self._check(fvk.pi05_fused_residual_rms_norm(
+            x_norm, x, ones, x_norm, seq, ENC_D, 1e-6, stream), "prefix FFN norm")
+        gemm.bf16_nn(x_norm, W["encoder_ffn_gate_w"][i], gate, seq, ENC_H, ENC_D, stream=stream)
+        gemm.bf16_nn(x_norm, W["encoder_ffn_up_w"][i], hidden, seq, ENC_H, ENC_D, stream=stream)
+        if not self._ran(fvk.pi05_fused_geglu(gate, hidden, hidden, seq * ENC_H, stream),
+                         "prefix GeGLU"):
+            fvk.gate_geglu(gate, hidden, hidden, seq * ENC_H, stream=stream)
+        gemm.bf16_nn(hidden, W["encoder_ffn_down_w"][i], x_norm, seq, ENC_D, ENC_H, stream=stream)
+        if i < ENC_L - 1:
+            # residual += FFN; the next layer's attention norm.
+            self._check(fvk.pi05_fused_residual_rms_norm(
+                x_norm, x, ones, x_norm, seq, ENC_D, 1e-6, stream), "prefix attention norm")
+        else:
+            fvk.residual_add(x, x_norm, seq * ENC_D, stream=stream)
 
     def transformer_decoder(self, stream: int = 0, rtc_prefix_len: int = 0) -> None:
         if not self._dec_fused:
@@ -100,22 +258,34 @@ class Pi05PipelineSm90(Pi05Pipeline):
                 x, ones, self._style_slice_ptr("decoder_style_attn", step, 0),
                 x_normed, gate, ds, 1e-6, stream), "action_in")
             for i in range(DEC_L):
-                # QKV projection -> RoPE + K/V cache append.
+                # QKV projection.
                 gemm.bf16_nn(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
                              ds, (DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D, stream=stream)
-                if self._fixed_shape:
+                if self._dec_attn_scratch is not None:
+                    # Queries, and the action rows as keys, straight from the
+                    # projection; the prefix keys from the layer's cache.
                     k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
-                    fvk.qkv_split_rope_devpos(
+                    dec_o = self._attn_ptrs["dec_O"]
+                    self._check(fvk.pi05_dec_attn_cluster_qkv(
                         B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
-                        self._attn_ptrs["dec_Q"], k_base, v_base, self.attn.dec_devpos.data_ptr(),
-                        ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
+                        k_base, v_base, dec_o, ds, DEC_NH, DEC_HD, enc_seq + ds,
+                        self.attn.dec_devpos.data_ptr() if self._fixed_shape else 0, enc_seq,
+                        1.0 / math.sqrt(DEC_HD), self._dec_attn_scratch.ptr.value, stream), "attention")
                 else:
-                    k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
-                    fvk.qkv_split_rope(
-                        B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
-                        self._attn_ptrs["dec_Q"], k_ptr, v_ptr,
-                        ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
-                dec_o = self.attn.run("decoder", i, q_seq=ds, kv_seq=enc_seq + ds, stream=stream)
+                    # RoPE + K/V cache append, then the backend's attention.
+                    if self._fixed_shape:
+                        k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+                        fvk.qkv_split_rope_devpos(
+                            B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                            self._attn_ptrs["dec_Q"], k_base, v_base, self.attn.dec_devpos.data_ptr(),
+                            ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
+                    else:
+                        k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
+                        fvk.qkv_split_rope(
+                            B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                            self._attn_ptrs["dec_Q"], k_ptr, v_ptr,
+                            ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
+                    dec_o = self.attn.run("decoder", i, q_seq=ds, kv_seq=enc_seq + ds, stream=stream)
                 # Output projection -> gated residual + FFN norm.
                 gemm.bf16_nn(dec_o, W["decoder_attn_o_w"][i], x_normed,
                              ds, DEC_D, DEC_NH * DEC_HD, stream=stream)
@@ -159,7 +329,15 @@ class Pi05PipelineSm90(Pi05Pipeline):
                     trace_x, trace_delta, ds, stream), "action_out")
             self._copy_rtc_prefix(rtc_prefix_len, stream)
 
+    def _ran(self, rc: int, what: str) -> bool:
+        """Whether a chunked pass ran: False when it refused its operands
+        before launching anything, an error for any other failure."""
+        if rc == self.REFUSED:
+            return False
+        self._check(rc, what)
+        return True
+
     @staticmethod
     def _check(rc: int, what: str) -> None:
         if rc != 0:
-            raise RuntimeError(f"SM90 action-expert {what} failed: cudaError {rc}")
+            raise RuntimeError(f"SM90 Pi0.5 lowering: {what} failed with status {rc}")

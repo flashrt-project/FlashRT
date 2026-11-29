@@ -25,6 +25,7 @@ No GPU, checkpoint or kernel build is needed.
 
 from __future__ import annotations
 
+import collections
 import inspect
 import logging
 import re
@@ -327,7 +328,7 @@ def test_cublaslt_keeps_the_shared_kernels():
                     environ={"FLASHRT_PI05_DECODER_KERNEL": "cublaslt"}) is True
 
 
-def test_sm90_pipeline_is_the_shared_pipeline_with_one_stage_lowered():
+def test_sm90_pipeline_is_the_shared_pipeline_with_its_layers_lowered():
     module = _binding()
     from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
 
@@ -338,7 +339,8 @@ def test_sm90_pipeline_is_the_shared_pipeline_with_one_stage_lowered():
                   if (callable(value) and not isinstance(value, type))
                   or isinstance(value, (property, staticmethod, classmethod))}
     assert overridden == {"__init__", "_init_decoder_fused", "autotune_gemms",
-                          "transformer_decoder", "_check"}
+                          "_vision_layer", "_encoder_layer", "transformer_decoder",
+                          "_ran", "_check"}
 
 
 def test_other_rtx_targets_keep_the_shared_pipeline_class():
@@ -347,6 +349,29 @@ def test_other_rtx_targets_keep_the_shared_pipeline_class():
     from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
 
     assert Pi05TorchFrontendRtx._pipeline_cls is Pi05Pipeline
+
+
+def _guards_at(text: str, needle: str) -> tuple:
+    """The preprocessor conditions enclosing the first line that holds ``needle``."""
+    stack = []
+    for line in text.splitlines():
+        if needle in line:
+            return tuple(stack)
+        stripped = line.strip()
+        if stripped.startswith(("#if ", "#ifdef ", "#ifndef ")):
+            stack.append(stripped)
+        elif stripped.startswith("#endif"):
+            stack.pop()
+    raise AssertionError(f"missing {needle}")
+
+
+def test_fused_vision_kernels_are_bound_in_every_build():
+    """The vision lowering uses shared kernels; they must not sit behind a
+    model or architecture gate that an sm_90 build does not set."""
+    module = _binding()
+    bindings = (ROOT / "csrc/bindings.cpp").read_text()
+    for name in module.Pi05PipelineSm90.VISION_KERNELS:
+        assert _guards_at(bindings, f'm.def("{name}"') == ()
 
 
 def test_gemm_timing_is_off_unless_asked_for(monkeypatch):
@@ -375,13 +400,312 @@ def test_action_expert_bindings_share_the_build_gate():
     bindings = (ROOT / "csrc/bindings.cpp").read_text()
     start = bindings.index("#ifdef FLASHRT_PI05_DECODER_FUSED_BF16\n    //")
     block = bindings[start:bindings.index("#endif  // FLASHRT_PI05_DECODER_FUSED_BF16")]
-    for name in module.Pi05PipelineSm90.DECODER_KERNELS:
+    cls = module.Pi05PipelineSm90
+    for name in cls.DECODER_KERNELS + cls.PREFIX_PASSES + cls.VISION_PASSES:
         assert f'm.def("{name}"' in block
         assert bindings.count(f'm.def("{name}"') == 1
     cmake = (ROOT / "CMakeLists.txt").read_text()
     assert 'option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 passes" OFF)' in cmake
     assert "FLASHRT_PI05_DECODER_FUSED_BF16=1" in cmake
     assert "csrc/kernels/pi05/pi05_decoder_fused_bf16.cu" in cmake
+
+
+def test_cluster_attention_has_its_own_build_gate():
+    """The one-launch attention uses thread-block clusters: bound under a
+    gate that is off by default and refused for any other architecture."""
+    module = _binding()
+    cls = module.Pi05PipelineSm90
+    bindings = (ROOT / "csrc/bindings.cpp").read_text()
+    start = bindings.index("#ifdef FLASHRT_PI05_SM90\n    //")
+    block = bindings[start:bindings.index("#endif  // FLASHRT_PI05_SM90")]
+    for name in cls.ATTENTION_KERNELS:
+        assert f'm.def("{name}"' in block
+        assert bindings.count(f'm.def("{name}"') == 1
+    cmake = (ROOT / "CMakeLists.txt").read_text()
+    assert ('option(FLASHRT_ENABLE_PI05_SM90 '
+            '"Build the SM90 Pi0.5 action-row attention" OFF)') in cmake
+    gate = cmake[cmake.index("if(FLASHRT_ENABLE_PI05_SM90)"):]
+    gate = gate[:gate.index("\nelse()")]
+    assert 'if(NOT GPU_ARCH STREQUAL "90")\n    message(FATAL_ERROR' in gate
+    assert "csrc/kernels/pi05/pi05_decoder_attn_cluster_bf16.cu" in gate
+    assert "FLASHRT_PI05_SM90=1" in cmake
+
+
+def _bare_pipeline(module, kernels, attn_ptrs=None):
+    pipeline = object.__new__(module.Pi05PipelineSm90)
+    pipeline.fvk = kernels
+    pipeline._attn_ptrs = {"dec_O": 0x1000} if attn_ptrs is None else attn_ptrs
+    pipeline.weights = {"dec_gate_up": [1]}
+    pipeline.use_fp8 = pipeline.use_fp8_decoder = pipeline.use_int8_decoder = False
+    pipeline.chunk_size, pipeline.encoder_seq_len = 50, 781
+    return pipeline
+
+
+def test_attention_stays_on_the_backend_without_the_sm90_kernels():
+    module = _binding()
+    pipeline = _bare_pipeline(module, _kernels())
+    assert pipeline._init_decoder_fused() is True
+    assert pipeline._dec_attn_scratch is None
+
+
+def test_attention_stays_on_the_backend_past_the_kernel_s_key_count():
+    module = _binding()
+    kernels = _kernels()
+    asked = []
+    for name in module.Pi05PipelineSm90.ATTENTION_KERNELS:
+        setattr(kernels, name, lambda *a, **k: 0)
+    kernels.pi05_dec_attn_cluster_scratch_floats = lambda rows, heads, kv: asked.append((rows, heads, kv)) or 0
+    pipeline = _bare_pipeline(module, kernels)
+    assert pipeline._init_decoder_fused() is True
+    assert asked == [(50, 8, 831)]
+    assert pipeline._dec_attn_scratch is None
+
+
+def test_attention_stays_on_the_backend_without_its_output_buffer():
+    """The kernel writes the backend's decoder output buffer; a backend
+    without one keeps its own attention."""
+    module = _binding()
+    kernels = _kernels()
+    for name in module.Pi05PipelineSm90.ATTENTION_KERNELS:
+        setattr(kernels, name, lambda *a, **k: 1 << 20)
+    pipeline = _bare_pipeline(module, kernels, attn_ptrs={})
+    assert pipeline._init_decoder_fused() is True
+    assert pipeline._dec_attn_scratch is None
+
+
+@pytest.mark.parametrize("method, flag, arguments", [
+    ("_encoder_layer", "_prefix_fused", (3, 788, False, 0)),
+    ("_vision_layer", "_vision_fused", (3, 768, False, 0)),
+])
+def test_unlowered_layers_are_the_shared_pipeline_s(monkeypatch, method, flag, arguments):
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+
+    calls = []
+    monkeypatch.setattr(Pi05Pipeline, method, lambda self, *a, **k: calls.append(a))
+    pipeline = object.__new__(module.Pi05PipelineSm90)
+    setattr(pipeline, flag, False)
+    getattr(pipeline, method)(*arguments)
+    assert calls == [arguments]
+
+
+class _Launches:
+    """Stands in for the kernel module, the GEMM runner and the attention
+    backend: records what a layer launches, in order, with its arguments."""
+
+    def __init__(self, refused=(), failing=()):
+        self.calls = []
+        self.refused = set(refused)       # chunked passes that launch nothing
+        self.failing = set(failing)       # kernels that report a CUDA error
+
+    def __getattr__(self, name):
+        def launch(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+            if name in self.refused:
+                return -1
+            return 700 if name in self.failing else 0
+        return launch
+
+    @property
+    def names(self):
+        return [name for name, _, _ in self.calls]
+
+    def arguments(self, name, index=0):
+        return [args for called, args, _ in self.calls if called == name][index]
+
+
+class _Named(dict):
+    """Buffers, weights and pointers by name: each lookup is a distinct,
+    recognizable value."""
+
+    def __init__(self, make):
+        super().__init__()
+        self._make = make
+
+    def __missing__(self, key):
+        self[key] = self._make(key)
+        return self[key]
+
+
+def _buffer(name):
+    return types.SimpleNamespace(ptr=types.SimpleNamespace(value=f"buf:{name}"))
+
+
+def _layer_pipeline(module, launches):
+    pipeline = object.__new__(module.Pi05PipelineSm90)
+    pipeline.fvk = pipeline.gemm = launches
+    pipeline.attn = types.SimpleNamespace(
+        run=launches.run,
+        dec_devpos=types.SimpleNamespace(data_ptr=lambda: "ptr:devpos"),
+        dec_seqused=types.SimpleNamespace(data_ptr=lambda: "ptr:seqused"))
+    pipeline.bufs = _Named(_buffer)
+    pipeline.weights = _Named(lambda name: [f"w:{name}:{i}" for i in range(32)])
+    pipeline._attn_ptrs = _Named(lambda name: f"attn:{name}")
+    pipeline._rms_ones_enc = _buffer("ones_enc")
+    pipeline._rms_ones_dec = _buffer("ones_dec")
+    pipeline._enc_kv_layer_ptrs = lambda i, offset_tokens=0: (f"K:{i}:{offset_tokens}", f"V:{i}:{offset_tokens}")
+    pipeline.prefix_export = False
+    pipeline._prefix_fused = pipeline._vision_fused = pipeline._vision_split = True
+    return pipeline
+
+
+_PREFIX_BODY = ["bf16_nn", "pi05_fused_qkv_split_rope", "run", "bf16_nn",
+                "pi05_fused_residual_rms_norm", "bf16_nn", "bf16_nn", "pi05_fused_geglu", "bf16_nn"]
+
+
+def test_prefix_layer_launches():
+    """Layer 0 opens with its own norm; every other layer's attention norm is
+    the kernel that closed the layer before it; the last layer stops at its
+    K/V."""
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH
+
+    def run(i, **state):
+        launches = _Launches()
+        pipeline = _layer_pipeline(module, launches)
+        for name, value in state.items():
+            setattr(pipeline, name, value)
+        pipeline._encoder_layer(i, 781, False, 7)
+        return launches
+
+    assert run(0).names == ["rms_norm"] + _PREFIX_BODY + ["pi05_fused_residual_rms_norm"]
+    assert run(ENC_L - 1).names == ["bf16_nn", "pi05_fused_qkv_split_rope"]
+    # With the hidden state exported the last layer runs to its residual.
+    assert run(ENC_L - 1, prefix_export=True).names == _PREFIX_BODY + ["residual_add"]
+
+    launches = run(5)
+    assert launches.names == _PREFIX_BODY + ["pi05_fused_residual_rms_norm"]
+    x, x_norm, ones = "buf:encoder_x", "buf:encoder_x_norm", "buf:ones_enc"
+    gate, hidden, qkv = "buf:encoder_gate_merged", "buf:encoder_hidden", "buf:encoder_QKV"
+    # x_norm holds the addend and receives the norm; the residual stream is x.
+    for index in (0, 1):
+        assert launches.arguments("pi05_fused_residual_rms_norm", index) == (
+            x_norm, x, ones, x_norm, 781, ENC_D, 1e-6, 7)
+    assert launches.arguments("pi05_fused_geglu") == (gate, hidden, hidden, 781 * ENC_H, 7)
+    assert launches.arguments("pi05_fused_qkv_split_rope") == (
+        qkv, "buf:encoder_rope_weights", "attn:enc_Q", "K:5:0", "V:5:0", 781, ENC_NH, ENC_HD, 7)
+    # qkv, o, gate, up, down: sources, weights and destinations.
+    assert [args[:3] for name, args, _ in launches.calls if name == "bf16_nn"] == [
+        (x_norm, "w:encoder_attn_qkv_w:5", qkv),
+        (0, "w:encoder_attn_o_w:5", x_norm),            # the stub's attention output
+        (x_norm, "w:encoder_ffn_gate_w:5", gate),
+        (x_norm, "w:encoder_ffn_up_w:5", hidden),
+        (hidden, "w:encoder_ffn_down_w:5", x_norm),
+    ]
+
+
+def test_chunked_passes_fall_back_to_the_shared_kernels_when_refused():
+    module = _binding()
+    launches = _Launches(refused={"pi05_fused_qkv_split_rope", "pi05_fused_geglu"})
+    _layer_pipeline(module, launches)._encoder_layer(5, 781, False, 0)
+    names = launches.names
+    assert names[1:3] == ["pi05_fused_qkv_split_rope", "qkv_split_rope"]
+    assert names[names.index("pi05_fused_geglu") + 1] == "gate_geglu"
+    assert names.count("gate_geglu") == 1
+
+    launches = _Launches(refused={"pi05_fused_bias_qkv_split"})
+    _layer_pipeline(module, launches)._vision_layer(3, 768, False, 0)
+    assert launches.names[1:4] == ["pi05_fused_bias_qkv_split", "add_bias_bf16", "qkv_split"]
+
+
+@pytest.mark.parametrize("kernel, what", [
+    ("pi05_fused_residual_rms_norm", "prefix FFN norm"),
+    ("pi05_fused_geglu", "prefix GeGLU"),              # launched and failed: no second GeGLU in place
+    ("pi05_fused_qkv_split_rope", "prefix QKV split"),
+])
+def test_a_failed_launch_is_an_error_not_a_fallback(kernel, what):
+    module = _binding()
+    launches = _Launches(failing={kernel})
+    with pytest.raises(RuntimeError, match=what):
+        _layer_pipeline(module, launches)._encoder_layer(5, 781, False, 0)
+    assert launches.names[-1] == kernel
+
+
+def test_vision_layer_launches():
+    module = _binding()
+
+    def run(is_last, **state):
+        launches = _Launches()
+        pipeline = _layer_pipeline(module, launches)
+        for name, value in state.items():
+            setattr(pipeline, name, value)
+        pipeline._vision_layer(3, 768, False, 0, is_last=is_last)
+        return launches.names
+
+    body = ["run", "bf16_nn", "bias_residual_layer_norm_bf16", "bf16_nn", "bias_gelu_bf16_strict", "bf16_nn"]
+    assert run(False) == ["bf16_nn", "pi05_fused_bias_qkv_split"] + body + ["bias_residual_layer_norm_bf16"]
+    assert run(True) == ["bf16_nn", "pi05_fused_bias_qkv_split"] + body + ["bias_residual"]
+    # Without the fused-pass build the shared bias and split are launched.
+    assert run(False, _vision_split=False)[:3] == ["bf16_nn", "add_bias_bf16", "qkv_split"]
+
+
+def test_unlowered_vision_layer_keeps_its_last_layer_flag(monkeypatch):
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+
+    seen = []
+    monkeypatch.setattr(Pi05Pipeline, "_vision_layer", lambda self, *a, **k: seen.append((a, k)))
+    pipeline = object.__new__(module.Pi05PipelineSm90)
+    pipeline._vision_fused = False
+    pipeline._vision_layer(26, 768, False, 0, is_last=True)
+    assert seen == [((26, 768, False, 0), {"is_last": True})]
+
+
+def _decoder_pipeline(module, launches, *, scratch=True, fixed_shape=True):
+    pipeline = _layer_pipeline(module, launches)
+    pipeline._dec_fused = True
+    pipeline._dec_attn_scratch = _buffer("attn_scratch") if scratch else None
+    pipeline._fixed_shape = fixed_shape
+    pipeline.encoder_seq_len, pipeline.chunk_size, pipeline.num_steps = 781, 50, 1
+    pipeline.sde = pipeline.denoise_trace = False
+    pipeline._copy_rtc_prefix = lambda *a: None
+    pipeline._style_slice_ptr = lambda *a: "style:" + ":".join(str(x) for x in a)
+    return pipeline
+
+
+_EXPERT_TAIL = ["bf16_nn", "pi05_dec_fused_residual_ada_norm", "bf16_nn", "gate_geglu_merged",
+                "bf16_nn", "pi05_dec_fused_residual_ada_norm"]
+
+
+def test_action_attention_reads_the_projection_in_one_launch():
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import DEC_HD, DEC_L, DEC_NH
+
+    launches = _Launches()
+    _decoder_pipeline(module, launches).transformer_decoder(stream=7)
+    names = launches.names
+    layer = ["bf16_nn", "pi05_dec_attn_cluster_qkv"] + _EXPERT_TAIL
+    assert names == ["pi05_dec_fused_action_in_norm"] + layer * DEC_L + ["pi05_dec_fused_action_out_residual"]
+    # projection, RoPE table, the layer's K/V cache from its first row, the
+    # backend's output buffer; the valid prefix by device pointer in a
+    # fixed-shape graph, with the captured prefix length as the bound.
+    assert launches.arguments("pi05_dec_attn_cluster_qkv", 3) == (
+        "buf:decoder_QKV", "buf:decoder_rope_weights", "K:3:0", "V:3:0", "attn:dec_O",
+        50, DEC_NH, DEC_HD, 831, "ptr:devpos", 781, 1.0 / 16.0, "buf:attn_scratch", 7)
+    # The output projection reads what the attention wrote.
+    o_projection = [args for name, args, _ in launches.calls if name == "bf16_nn"][1]
+    assert o_projection[:3] == ("attn:dec_O", "w:decoder_attn_o_w:0", "buf:x_normed_buf")
+
+    launches = _Launches()
+    _decoder_pipeline(module, launches, fixed_shape=False).transformer_decoder(stream=7)
+    assert launches.arguments("pi05_dec_attn_cluster_qkv")[9:11] == (0, 781)
+
+
+def test_action_attention_on_the_backend_without_the_kernel():
+    module = _binding()
+    launches = _Launches()
+    _decoder_pipeline(module, launches, scratch=False).transformer_decoder(stream=7)
+    assert launches.names[1:4] == ["bf16_nn", "qkv_split_rope_devpos", "run"]
+    name, args, kwargs = launches.calls[3]
+    assert args == ("decoder", 0) and kwargs == {"q_seq": 50, "kv_seq": 831, "stream": 7}
+    # the split appends K and V after the valid prefix, given by device pointer
+    assert launches.arguments("qkv_split_rope_devpos")[2:6] == ("attn:dec_Q", "K:0:0", "V:0:0", "ptr:devpos")
+
+    launches = _Launches()
+    _decoder_pipeline(module, launches, scratch=False, fixed_shape=False).transformer_decoder(stream=7)
+    assert launches.names[1:4] == ["bf16_nn", "qkv_split_rope", "run"]
+    # Not a fixed-shape graph: K and V go after the prefix's rows.
+    assert launches.arguments("qkv_split_rope")[2:5] == ("attn:dec_Q", "K:0:781", "V:0:781")
 
 
 # ── load_model ───────────────────────────────────────────────────────
