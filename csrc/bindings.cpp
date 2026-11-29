@@ -10656,6 +10656,22 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
     }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
        py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
        py::arg("q_group"), py::arg("kv_group"), py::arg("pairs") = false, py::arg("stream") = 0);
+    m.def("shared_attention_view", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
+                                      int count, float scale, int groups, int minor, int rows, int head_dim,
+                                      long long q_group, long long kv_group, bool pairs, uintptr_t w, uintptr_t l,
+                                      uintptr_t t, uintptr_t m, uintptr_t l_seg, uintptr_t a_seg, int w_pitch,
+                                      int seg_pitch, int spread, int block_rows, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::attention_view(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<int>(counts), count, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs,
+            typed_ptr<uint16_t>(w), typed_ptr<float>(l), typed_ptr<float>(t), typed_ptr<float>(m),
+            typed_ptr<float>(l_seg), typed_ptr<float>(a_seg), w_pitch, seg_pitch, spread, block_rows,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
+       py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
+       py::arg("q_group"), py::arg("kv_group"), py::arg("pairs"), py::arg("w"), py::arg("l"), py::arg("t"),
+       py::arg("m"), py::arg("l_seg"), py::arg("a_seg"), py::arg("w_pitch"), py::arg("seg_pitch"),
+       py::arg("spread") = 0, py::arg("block_rows") = 0, py::arg("stream") = 0);
     m.def("shared_vision_attention", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t row_m,
                                         uintptr_t row_l, float scale, int batch, int tokens, int heads,
                                         int head_dim, uintptr_t stream) {
