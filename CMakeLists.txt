@@ -861,6 +861,41 @@ else()
   message(STATUS "Pi0.5 fused BF16 passes: DISABLED")
 endif()
 
+# ── Pi0.5 attention of the action rows for SM90 ──
+# The action rows' attention over the cached prefix as one launch: a
+# thread-block cluster per 16 queries, read straight from the QKV
+# projection. Thread-block clusters are a Hopper facility: GPU_ARCH=90
+# builds only. Off by default; the SM90 Pi0.5 binding takes it when it is
+# built (docs/pi05_sm90.md).
+option(FLASHRT_ENABLE_PI05_SM90 "Build the SM90 Pi0.5 action-row attention" OFF)
+if(FLASHRT_ENABLE_PI05_SM90)
+  if(NOT GPU_ARCH STREQUAL "90")
+    message(FATAL_ERROR
+      "FLASHRT_ENABLE_PI05_SM90 requires GPU_ARCH=90 (current: ${GPU_ARCH})")
+  endif()
+  message(STATUS "Pi0.5 SM90 action-row attention: ENABLED")
+  add_library(pi05_sm90_obj OBJECT
+    csrc/kernels/pi05/pi05_decoder_attn_cluster_bf16.cu)
+  set_target_properties(pi05_sm90_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(pi05_sm90_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/pi05
+  )
+  # The math flags of flash_rt_kernels: RoPE has to compile as
+  # qkv_split_rope does.
+  target_compile_options(pi05_sm90_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "Pi0.5 SM90 action-row attention: DISABLED")
+endif()
+
 # ── CUTLASS SM120a NVFP4 W4A16 GEMM (Qwen3.6 NVFP4 ckpt) ──
 # Block-scaled FP4 e2m1 weights × FP4 e2m1 act (post quant) × FP8 ue4m3
 # group scales × BF16 output. Ported from NVIDIA unit test
@@ -2686,6 +2721,12 @@ if(FLASHRT_ENABLE_PI05_FUSED_BF16)
     $<TARGET_OBJECTS:pi05_decoder_fused_bf16_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_PI05_DECODER_FUSED_BF16=1)
+endif()
+if(FLASHRT_ENABLE_PI05_SM90)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_sm90_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_PI05_SM90=1)
 endif()
 
 # Dedicated M=1 decode GEMV (FP8 + BF16); linked + macro defined wherever the
