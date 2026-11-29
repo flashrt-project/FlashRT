@@ -107,6 +107,47 @@ residual_rms_norm_kernel(const __nv_bfloat16* x_, __nv_bfloat16* __restrict__ re
     }
 }
 
+// The RMS norm with the norm's weight as an FP32 vector: x * rms * w, w read as
+// stored (a model's 1 + g kept in FP32). With HAS_X, residual += x first, as
+// residual_rms_norm; without, the row is `residual` as it is and nothing is
+// written back. The sum of squares and its reduction are residual_rms_norm's.
+template <int DIM, bool HAS_X>
+__global__ void __launch_bounds__(256)
+rms_norm_f32w_kernel(const __nv_bfloat16* x_, __nv_bfloat16* residual, const float* __restrict__ weight,
+                     __nv_bfloat16* out, float eps) {
+    constexpr int PPT = DIM / 512;
+    __shared__ float warp_partial[8];
+    const size_t base = static_cast<size_t>(blockIdx.x) * DIM;
+    const float2* w2 = reinterpret_cast<const float2*>(weight);
+    __nv_bfloat162* res2 = reinterpret_cast<__nv_bfloat162*>(residual + base);
+    __nv_bfloat162 kept[PPT];
+    float2 wv2[PPT];
+    float sq = 0.f;
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        wv2[p] = w2[i];
+        if (HAS_X) {
+            const float2 x = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(x_ + base)[i]);
+            const float2 rv = __bfloat1622float2(res2[i]);
+            kept[p] = __floats2bfloat162_rn(rv.x + x.x, rv.y + x.y);
+            res2[i] = kept[p];
+        } else {
+            kept[p] = res2[i];
+        }
+        const float2 q = __bfloat1622float2(kept[p]);
+        sq += q.x * q.x + q.y * q.y;
+    }
+    const float rms = rsqrtf(block_reduce_sum(sq, warp_partial) / DIM + eps);
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        const float2 rv = __bfloat1622float2(kept[p]);
+        reinterpret_cast<__nv_bfloat162*>(out + base)[i] =
+            __floats2bfloat162_rn(rv.x * rms * wv2[p].x, rv.y * rms * wv2[p].y);
+    }
+}
+
 // ── passes over 16-byte chunks ──
 // The shared kernels below take one element per thread; these take a
 // 16-byte chunk (eight elements) per load and store with the same
@@ -300,6 +341,22 @@ int residual_rms_norm(const __nv_bfloat16* x, __nv_bfloat16* residual, const __n
                       __nv_bfloat16* out, int rows, int dim, float eps, cudaStream_t stream) {
     if (dim != 2048 || rows < 1) return static_cast<int>(cudaErrorInvalidValue);
     residual_rms_norm_kernel<2048><<<rows, 256, 0, stream>>>(x, residual, weight, out, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int residual_rms_norm_f32w(const __nv_bfloat16* x, __nv_bfloat16* residual, const float* weight,
+                           __nv_bfloat16* out, int rows, int dim, float eps, cudaStream_t stream) {
+    if (dim != 2048 || rows < 1 || (reinterpret_cast<uintptr_t>(weight) & 7)) return static_cast<int>(cudaErrorInvalidValue);
+    rms_norm_f32w_kernel<2048, true><<<rows, 256, 0, stream>>>(x, residual, weight, out, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int rms_norm_f32w(const __nv_bfloat16* x, const float* weight, __nv_bfloat16* out, int rows, int dim,
+                  float eps, cudaStream_t stream) {
+    if (dim != 2048 || rows < 1 || x == out || (reinterpret_cast<uintptr_t>(weight) & 7))
+        return static_cast<int>(cudaErrorInvalidValue);
+    rms_norm_f32w_kernel<2048, false><<<rows, 256, 0, stream>>>(
+        nullptr, const_cast<__nv_bfloat16*>(x), weight, out, eps);
     return static_cast<int>(cudaGetLastError());
 }
 

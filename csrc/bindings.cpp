@@ -10522,6 +10522,21 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             typed_ptr<__nv_bfloat16>(out), rows, dim, eps, to_stream(stream));
     }, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("out"), py::arg("rows"),
        py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_residual_rms_norm_f32w", [](uintptr_t x, uintptr_t residual, uintptr_t weight,
+                                                  uintptr_t out, int rows, int dim, float eps,
+                                                  uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_rms_norm_f32w(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<float>(weight),
+            typed_ptr<__nv_bfloat16>(out), rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("out"), py::arg("rows"),
+       py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_rms_norm_f32w", [](uintptr_t x, uintptr_t weight, uintptr_t out, int rows, int dim,
+                                         float eps, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::rms_norm_f32w(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<float>(weight), typed_ptr<__nv_bfloat16>(out),
+            rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("weight"), py::arg("out"), py::arg("rows"), py::arg("dim"),
+       py::arg("eps") = 1e-6f, py::arg("stream") = 0);
     m.def("pi05_fused_geglu", [](uintptr_t gate, uintptr_t up, uintptr_t out, long long n,
                                  uintptr_t stream) {
         return flash_rt::pi05_dec_fused_bf16::geglu(

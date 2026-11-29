@@ -55,6 +55,15 @@ int residual_rms_norm(const __nv_bfloat16* x, __nv_bfloat16* residual,
                       const __nv_bfloat16* weight, __nv_bfloat16* out,
                       int rows, int dim, float eps, cudaStream_t stream);
 
+// The same with the norm's weight as an FP32 vector [dim] (x * rms * w, w as
+// stored), and the norm alone of a row that is not updated (x is read, not
+// written; x and out must be different buffers). dim = 2048; the weight
+// 8-byte aligned.
+int residual_rms_norm_f32w(const __nv_bfloat16* x, __nv_bfloat16* residual, const float* weight,
+                           __nv_bfloat16* out, int rows, int dim, float eps, cudaStream_t stream);
+int rms_norm_f32w(const __nv_bfloat16* x, const float* weight, __nv_bfloat16* out, int rows, int dim,
+                  float eps, cudaStream_t stream);
+
 // out = gelu(gate) * up over n elements (n a multiple of 8), gate_geglu's
 // arithmetic. out may be gate or up.
 int geglu(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
