@@ -31,6 +31,8 @@ import numpy as np
 import torch
 
 from flash_rt.frontends.torch.pi05_rtx import (
+    _interleave_qk,
+    _StateReader,
     CHUNK_SIZE,
     IMG_HW,
     MAX_PROMPT_LEN_DEFAULT,
@@ -40,6 +42,11 @@ from flash_rt.frontends.torch.pi05_rtx import (
 from flash_rt.models.pi05.pipeline_rtx_sm90 import Pi05PipelineSm90
 
 HARDWARE = "rtx_sm90"
+
+# The arithmetic a binding instance computes: "deploy" (the default) or
+# "train_isomorphic", the definitions a trainer can compute
+# (flash_rt/models/pi05/pipeline_rtx_sm90.py).
+ARITHMETIC_MODES = Pi05PipelineSm90.ARITHMETIC_MODES
 
 # Jetson Orin (SM87) switches of the shared frontend and pipeline: the INT8
 # tier and the visual fusion that requires it. "1" turns each on; the
@@ -63,6 +70,7 @@ def check_sm90_options(*,
                        prefix_precision: Optional[str] = None,
                        decoder_precision: Optional[str] = None,
                        decoder_kernel: Optional[str] = None,
+                       arithmetic: str = "deploy",
                        environ: Optional[Mapping[str, str]] = None) -> None:
     """Refuse every option that selects another tier or kernel family.
 
@@ -73,6 +81,20 @@ def check_sm90_options(*,
     first.
     """
     env = os.environ if environ is None else environ
+    if arithmetic not in ARITHMETIC_MODES:
+        raise ValueError(
+            f"arithmetic must be one of {ARITHMETIC_MODES}, got {arithmetic!r}")
+    if arithmetic == "train_isomorphic":
+        kernel = (decoder_kernel or env.get("FLASHRT_PI05_DECODER_KERNEL") or "auto").lower()
+        if kernel == "cublaslt":
+            raise ValueError(
+                "arithmetic='train_isomorphic' runs the fused BF16 passes; "
+                "decoder_kernel='cublaslt' (or FLASHRT_PI05_DECODER_KERNEL) selects the "
+                "shared kernels. Leave it unset.")
+        if env.get(Pi05PipelineSm90.GEMM_TIMING_ENV, "0") == "1":
+            raise ValueError(
+                f"{Pi05PipelineSm90.GEMM_TIMING_ENV}=1 picks GEMM algorithms by timing; "
+                "arithmetic='train_isomorphic' keeps the library's algorithms. Unset it.")
     if hardware not in (None, HARDWARE):
         raise ValueError(
             f"Pi05TorchFrontendRtxSm90 is the {HARDWARE!r} binding; got "
@@ -193,13 +215,24 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
                  decoder_kernel: Optional[str] = None,
                  prefix_precision: Optional[str] = None,
                  sde: bool = False,
-                 decoder_precision: Optional[str] = None):
+                 decoder_precision: Optional[str] = None,
+                 arithmetic: str = "deploy"):
         check_sm90_options(
             use_fp8=use_fp8, hardware=hardware,
             prefix_precision=prefix_precision,
             decoder_precision=decoder_precision,
-            decoder_kernel=decoder_kernel)
+            decoder_kernel=decoder_kernel,
+            arithmetic=arithmetic)
         use_passes = decoder_passes_selected(decoder_kernel)
+        self.arithmetic = arithmetic
+        self._isomorphic = arithmetic == "train_isomorphic"
+        if self._isomorphic and not use_passes:
+            raise RuntimeError(
+                "arithmetic='train_isomorphic' needs the fused BF16 passes: rebuild with "
+                "-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON")
+        # train-isomorphic: the prefix norms' FP32 weight vectors 1 + g, [layers, 2048] each
+        self._enc_norm_attn_f32: Optional[torch.Tensor] = None
+        self._enc_norm_ffn_f32: Optional[torch.Tensor] = None
         self._dec_gate_up: Optional[torch.Tensor] = None
         super().__init__(
             checkpoint_dir,
@@ -226,6 +259,8 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         self._frame_table: Optional[torch.Tensor] = None
         if use_passes:
             self._dec_gate_up = self._merged_gate_up()
+        if self._isomorphic:
+            self._unfold_prefix(self._checkpoint_path)
 
     # The fused passes read gate and up as one projection: the two decoder
     # FFN weights stacked along N, [L, K, 2H], kept alive here and refreshed
@@ -237,14 +272,81 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         with torch.no_grad():
             return torch.cat([W["decoder_ffn_gate_w"], W["decoder_ffn_up_w"]], dim=2).contiguous()
 
+    # Train-isomorphic arithmetic: the prefix projections are the checkpoint's
+    # (the shared conversion folds each RMS norm's 1 + g into the weights that
+    # read the norm) and the norms multiply by 1 + g themselves, an FP32
+    # vector per norm. The weight tensors are rewritten in place, so the
+    # pointers the pipelines hold stay valid.
+
+    def _unfold_prefix(self, source) -> None:
+        from flash_rt.executors.torch_weights import _autodetect_strip_prefix
+        if isinstance(source, (str, pathlib.Path)) and pathlib.Path(source).is_dir():
+            source = pathlib.Path(source) / "model.safetensors"
+        reader = _StateReader(source)
+        strip = _autodetect_strip_prefix(set(reader.keys()))
+        layers = "paligemma_with_expert.paligemma.model.language_model.layers"
+        W = self._ckpt_bf16
+        count = W["encoder_attn_qkv_w"].shape[0]
+        device = W["encoder_attn_qkv_w"].device
+        bf16 = torch.bfloat16
+
+        def raw(key: str) -> torch.Tensor:
+            return reader.get_tensor((strip + key) if strip else key).to(device).float()
+
+        attn, ffn = [], []
+        with torch.no_grad():
+            for i in range(count):
+                q = _interleave_qk(raw(f"{layers}.{i}.self_attn.q_proj.weight"), 8)
+                k = _interleave_qk(raw(f"{layers}.{i}.self_attn.k_proj.weight"), 1)
+                v = raw(f"{layers}.{i}.self_attn.v_proj.weight")
+                W["encoder_attn_qkv_w"][i].copy_(torch.cat([q, k, v], dim=0).t().to(bf16))
+                W["encoder_ffn_gate_w"][i].copy_(raw(f"{layers}.{i}.mlp.gate_proj.weight").t().to(bf16))
+                W["encoder_ffn_up_w"][i].copy_(raw(f"{layers}.{i}.mlp.up_proj.weight").t().to(bf16))
+                attn.append(1.0 + raw(f"{layers}.{i}.input_layernorm.weight"))
+                ffn.append(1.0 + raw(f"{layers}.{i}.post_attention_layernorm.weight"))
+            attn, ffn = torch.stack(attn).contiguous(), torch.stack(ffn).contiguous()
+            if self._enc_norm_attn_f32 is None:
+                self._enc_norm_attn_f32, self._enc_norm_ffn_f32 = attn, ffn
+            else:
+                self._enc_norm_attn_f32.copy_(attn)
+                self._enc_norm_ffn_f32.copy_(ffn)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+    def _pipeline_precision_kwargs(self) -> dict:
+        kwargs = super()._pipeline_precision_kwargs()
+        if self._isomorphic:
+            kwargs["arithmetic"] = self.arithmetic
+        return kwargs
+
+    def set_batched_mode(self, *args, **kwargs):
+        if self._isomorphic:
+            raise NotImplementedError(
+                "arithmetic='train_isomorphic' is the single-sample SM90 pipeline; "
+                "batched inference runs the shared pipeline's arithmetic")
+        return super().set_batched_mode(*args, **kwargs)
+
+    def set_rl_mode(self, *args, **kwargs):
+        if self._isomorphic:
+            raise NotImplementedError(
+                "arithmetic='train_isomorphic' is the single-sample SM90 pipeline; "
+                "RL / guidance mode runs the shared pipeline's arithmetic")
+        return super().set_rl_mode(*args, **kwargs)
+
     def _build_pipeline_weights(self) -> dict:
         weights = super()._build_pipeline_weights()
+        if self._isomorphic:
+            for key, vectors in (("enc_norm_attn_f32", self._enc_norm_attn_f32),
+                                 ("enc_norm_ffn_f32", self._enc_norm_ffn_f32)):
+                weights[key] = [vectors[i].data_ptr() for i in range(vectors.shape[0])]
         if self._dec_gate_up is not None:
             merged = self._dec_gate_up
             weights["dec_gate_up"] = [merged[i].data_ptr() for i in range(merged.shape[0])]
         return weights
 
     def _refresh_derived_weights(self, source) -> None:
+        if self._isomorphic:
+            self._unfold_prefix(source)
         if self._dec_gate_up is not None:
             with torch.no_grad():
                 self._dec_gate_up.copy_(self._merged_gate_up())

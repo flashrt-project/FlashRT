@@ -18,7 +18,13 @@ What this file protects:
   * the target's lowerings: device frame staging through the table of the
     host arithmetic, library-default GEMM algorithms unless the timing is
     asked for, and the action-expert passes, taken only when the build has
-    them.
+    them;
+  * the arithmetic mode: ``deploy`` is the default and launches what it
+    launched before the mode existed; ``train_isomorphic`` launches the
+    prefix norms with their FP32 weight vectors, the action expert's down
+    projection on the unsplit GEMM entry and SigLIP's norms with the model's
+    epsilon, and raises where a piece of it is missing or an option selects
+    another arithmetic.
 
 No GPU, checkpoint or kernel build is needed.
 """
@@ -167,7 +173,10 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                   if (callable(value) and not isinstance(value, type))
                   or isinstance(value, (property, staticmethod, classmethod))}
     assert overridden == {"__init__", "_fill_img_buf", "_merged_gate_up",
-                          "_build_pipeline_weights", "_refresh_derived_weights"}
+                          "_build_pipeline_weights", "_refresh_derived_weights",
+                          # the arithmetic mode
+                          "_unfold_prefix", "_pipeline_precision_kwargs",
+                          "set_batched_mode", "set_rl_mode"}
 
 
 def test_sm90_pipeline_lowers_the_shared_decoder_loop():
@@ -202,7 +211,8 @@ def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path
                  denoise_trace=True, prefix_features=True, decoder_kernel="cublaslt",
                  prefix_precision="fp8", sde=True, decoder_precision="fp8")
     Pi05TorchFrontendRtxSm90(tmp_path, **given)
-    names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters)
+    # (the arithmetic mode is the binding's own option)
+    names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters) - {"arithmetic"}
     assert set(seen) == names
     assert seen == dict(given, checkpoint_dir=tmp_path, use_fp8=False, hardware="rtx_sm90")
 
@@ -229,7 +239,9 @@ def test_binding_signature_tracks_the_shared_frontend():
 
     base = inspect.signature(Pi05TorchFrontendRtx).parameters
     bound = inspect.signature(Pi05TorchFrontendRtxSm90).parameters
-    assert list(bound) == list(base)
+    # The binding's one option of its own comes last and defaults to deploy.
+    assert list(bound) == list(base) + ["arithmetic"]
+    assert bound["arithmetic"].default == "deploy"
     for name, parameter in base.items():
         if name == "use_fp8":
             assert parameter.default is True and bound[name].default is False
@@ -355,7 +367,8 @@ def test_sm90_pipeline_is_the_shared_pipeline_with_its_layers_lowered():
                   or isinstance(value, (property, staticmethod, classmethod))}
     assert overridden == {"__init__", "_init_decoder_fused", "autotune_gemms",
                           "_vision_layer", "_encoder_layer", "_decoder_step_in",
-                          "_decoder_layer", "_decoder_step_out", "_ran", "_check"}
+                          "_decoder_layer", "_decoder_step_out", "_ran", "_check",
+                          "_check_isomorphic"}
 
 
 def test_other_rtx_targets_keep_the_shared_pipeline_class():
@@ -416,9 +429,11 @@ def test_action_expert_bindings_share_the_build_gate():
     start = bindings.index("#ifdef FLASHRT_PI05_DECODER_FUSED_BF16\n    //")
     block = bindings[start:bindings.index("#endif  // FLASHRT_PI05_DECODER_FUSED_BF16")]
     cls = module.Pi05PipelineSm90
-    for name in cls.DECODER_KERNELS + cls.PREFIX_PASSES + cls.VISION_PASSES:
+    for name in cls.DECODER_KERNELS + cls.PREFIX_PASSES + cls.VISION_PASSES + cls.ISOMORPHIC_PASSES:
         assert f'm.def("{name}"' in block
         assert bindings.count(f'm.def("{name}"') == 1
+    # The unsplit GEMM entry is the runner's, in every build.
+    assert _guards_at(bindings, '.def("bf16_nn_unsplit"') == _guards_at(bindings, '.def("bf16_nn"')
     cmake = (ROOT / "CMakeLists.txt").read_text()
     assert 'option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 passes" OFF)' in cmake
     assert "FLASHRT_PI05_DECODER_FUSED_BF16=1" in cmake
@@ -721,6 +736,288 @@ def test_action_attention_on_the_backend_without_the_kernel():
     assert launches.names[1:4] == ["bf16_nn", "qkv_split_rope", "run"]
     # Not a fixed-shape graph: K and V go after the prefix's rows.
     assert launches.arguments("qkv_split_rope")[2:5] == ("attn:dec_Q", "K:0:781", "V:0:781")
+
+
+# ── the arithmetic mode ──────────────────────────────────────────────
+
+
+def test_arithmetic_modes_and_their_refusals():
+    module = _binding()
+    check_sm90_options = module.check_sm90_options
+
+    assert module.ARITHMETIC_MODES == ("deploy", "train_isomorphic")
+    check_sm90_options(arithmetic="deploy", environ={})
+    check_sm90_options(arithmetic="train_isomorphic", environ={})
+    check_sm90_options(arithmetic="train_isomorphic", decoder_kernel="auto",
+                       environ={"FLASHRT_PI05_DECODER_KERNEL": "cublaslt"})
+    with pytest.raises(ValueError, match="arithmetic must be one of"):
+        check_sm90_options(arithmetic="exact", environ={})
+    # The shared kernels and a per-process GEMM choice are other arithmetics.
+    with pytest.raises(ValueError, match="decoder_kernel='cublaslt'"):
+        check_sm90_options(arithmetic="train_isomorphic", decoder_kernel="cublaslt", environ={})
+    with pytest.raises(ValueError, match="decoder_kernel='cublaslt'"):
+        check_sm90_options(arithmetic="train_isomorphic",
+                           environ={"FLASHRT_PI05_DECODER_KERNEL": "cublaslt"})
+    with pytest.raises(ValueError, match="FLASHRT_PI05_SM90_GEMM_TIMING=1"):
+        check_sm90_options(arithmetic="train_isomorphic",
+                           environ={"FLASHRT_PI05_SM90_GEMM_TIMING": "1"})
+    # Deploy takes both, as before.
+    check_sm90_options(decoder_kernel="cublaslt", environ={"FLASHRT_PI05_SM90_GEMM_TIMING": "1"})
+
+
+def test_constructor_refuses_an_unknown_arithmetic_before_the_checkpoint(tmp_path):
+    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+
+    with pytest.raises(ValueError, match="arithmetic must be one of"):
+        Pi05TorchFrontendRtxSm90(tmp_path / "no-such-checkpoint", arithmetic="isomorphic")
+
+
+def test_train_isomorphic_needs_the_fused_build(monkeypatch, tmp_path):
+    """No fused passes in the build: the mode raises, it does not run the
+    shared kernels' arithmetic under its name."""
+    module = _binding()
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    opened = []
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "__init__", lambda self, *a, **k: opened.append(a))
+    monkeypatch.setattr(module, "decoder_passes_selected", lambda *a, **k: False)
+    with pytest.raises(RuntimeError, match="FLASHRT_ENABLE_PI05_FUSED_BF16=ON"):
+        module.Pi05TorchFrontendRtxSm90(tmp_path, arithmetic="train_isomorphic")
+    assert opened == []
+    # Deploy on the same build is the shared kernels, as before.
+    module.Pi05TorchFrontendRtxSm90(tmp_path)
+    assert len(opened) == 1
+
+
+def _isomorphic_pipeline(module, kernels=None, gemm=None, weights=None, fused=(True, True, True)):
+    from flash_rt.models.pi05.pipeline_rtx import ENC_L
+
+    cls = module.Pi05PipelineSm90
+    pipeline = object.__new__(cls)
+    passes = types.SimpleNamespace(**{name: (lambda *a, **k: 0) for name in cls.ISOMORPHIC_PASSES})
+    pipeline.fvk = passes if kernels is None else kernels
+    pipeline.gemm = types.SimpleNamespace(bf16_nn_unsplit=lambda *a, **k: None) if gemm is None else gemm
+    vectors = {key: list(range(ENC_L)) for key in ("enc_norm_attn_f32", "enc_norm_ffn_f32")}
+    pipeline.weights = vectors if weights is None else weights
+    pipeline._dec_fused, pipeline._vision_fused, pipeline._prefix_fused = fused
+    return pipeline
+
+
+def test_train_isomorphic_names_what_is_missing():
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import ENC_L
+
+    _isomorphic_pipeline(module)._check_isomorphic()
+
+    def refused(**state):
+        with pytest.raises(RuntimeError, match="arithmetic='train_isomorphic' is not available") as excinfo:
+            _isomorphic_pipeline(module, **state)._check_isomorphic()
+        return str(excinfo.value)
+
+    one_pass = types.SimpleNamespace(pi05_fused_rms_norm_f32w=lambda *a, **k: 0)
+    assert "pi05_fused_residual_rms_norm_f32w" in refused(kernels=one_pass)
+    assert "GemmRunner.bf16_nn_unsplit" in refused(gemm=types.SimpleNamespace())
+    for fused in ((False, True, True), (True, False, True), (True, True, False)):
+        assert "FLASHRT_ENABLE_PI05_FUSED_BF16=ON" in refused(fused=fused)
+    assert "weights['enc_norm_ffn_f32']" in refused(weights={"enc_norm_attn_f32": list(range(ENC_L))})
+    assert "weights['enc_norm_attn_f32']" in refused(
+        weights={"enc_norm_attn_f32": [0], "enc_norm_ffn_f32": list(range(ENC_L))})
+
+
+def test_pipeline_refuses_an_unknown_arithmetic_before_it_builds():
+    module = _binding()
+
+    with pytest.raises(ValueError, match="arithmetic must be one of"):
+        module.Pi05PipelineSm90(None, None, None, {}, arithmetic="fold")
+
+
+def test_train_isomorphic_prefix_layer_launches():
+    """The deploy sequence with each norm on its FP32 weight vector: the
+    attention norm's for the kernel that opens a layer (or closed the one
+    before it), the FFN norm's in the middle."""
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import ENC_D, ENC_L
+
+    def run(i, **state):
+        launches = _Launches()
+        pipeline = _layer_pipeline(module, launches)
+        pipeline._isomorphic = True
+        for name, value in state.items():
+            setattr(pipeline, name, value)
+        pipeline._encoder_layer(i, 781, False, 7)
+        return launches
+
+    body = [name + "_f32w" if name == "pi05_fused_residual_rms_norm" else name for name in _PREFIX_BODY]
+    assert body != _PREFIX_BODY
+    assert run(0).names == ["pi05_fused_rms_norm_f32w"] + body + ["pi05_fused_residual_rms_norm_f32w"]
+    assert run(ENC_L - 1).names == ["bf16_nn", "pi05_fused_qkv_split_rope"]
+    assert run(ENC_L - 1, prefix_export=True).names == body + ["residual_add"]
+
+    launches = run(5)
+    assert launches.names == body + ["pi05_fused_residual_rms_norm_f32w"]
+    x, x_norm = "buf:encoder_x", "buf:encoder_x_norm"
+    assert launches.arguments("pi05_fused_residual_rms_norm_f32w", 0) == (
+        x_norm, x, "w:enc_norm_ffn_f32:5", x_norm, 781, ENC_D, 1e-6, 7)
+    assert launches.arguments("pi05_fused_residual_rms_norm_f32w", 1) == (
+        x_norm, x, "w:enc_norm_attn_f32:6", x_norm, 781, ENC_D, 1e-6, 7)
+    assert run(0).arguments("pi05_fused_rms_norm_f32w") == (
+        x, "w:enc_norm_attn_f32:0", x_norm, 781, ENC_D, 1e-6, 7)
+    # The projections read the same weight slots; what the frontend puts
+    # there is the unfolded weight.
+    assert [args[1] for name, args, _ in launches.calls if name == "bf16_nn"] == [
+        f"w:{key}:5" for key in ("encoder_attn_qkv_w", "encoder_attn_o_w", "encoder_ffn_gate_w",
+                                 "encoder_ffn_up_w", "encoder_ffn_down_w")]
+
+
+@pytest.mark.parametrize("kernel, layer, what", [
+    ("pi05_fused_rms_norm_f32w", 0, "prefix attention norm"),
+    ("pi05_fused_residual_rms_norm_f32w", 5, "prefix FFN norm"),
+])
+def test_a_failed_train_isomorphic_norm_is_an_error(kernel, layer, what):
+    module = _binding()
+    launches = _Launches(failing={kernel})
+    pipeline = _layer_pipeline(module, launches)
+    pipeline._isomorphic = True
+    with pytest.raises(RuntimeError, match=what):
+        pipeline._encoder_layer(layer, 781, False, 0)
+    assert launches.names[-1] == kernel
+
+
+def test_train_isomorphic_expert_down_projection_is_unsplit():
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import DEC_D, DEC_H, DEC_L
+
+    def run(isomorphic):
+        launches = _Launches()
+        pipeline = _decoder_pipeline(module, launches)
+        pipeline._isomorphic = isomorphic
+        pipeline.transformer_decoder(stream=7)
+        return launches
+
+    deploy, isomorphic = run(False), run(True)
+    assert "bf16_nn_unsplit" not in deploy.names
+    # One launch for one: the down projection moves to the unsplit entry
+    # with the arguments it had.
+    assert len(deploy.calls) == len(isomorphic.calls)
+    moved = [(a, b) for a, b in zip(deploy.calls, isomorphic.calls) if a != b]
+    assert len(moved) == DEC_L
+    for index, (before, after) in enumerate(moved):
+        assert (before[0], after[0]) == ("bf16_nn", "bf16_nn_unsplit")
+        assert before[1:] == after[1:]
+        assert after[1] == ("buf:decoder_hidden", f"w:decoder_ffn_down_w:{index}", "buf:x_normed_buf",
+                            50, DEC_D, DEC_H)
+        assert after[2] == {"stream": 7}
+
+
+def test_siglip_norms_take_the_mode_s_epsilon():
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+
+    def epsilons(**state):
+        launches = _Launches()
+        pipeline = _layer_pipeline(module, launches)
+        for name, value in state.items():
+            setattr(pipeline, name, value)
+        pipeline._vision_layer(3, 768, False, 0)
+        return [args[-1] for name, args, _ in launches.calls if name == "bias_residual_layer_norm_bf16"]
+
+    assert Pi05Pipeline._siglip_ln_eps == 1e-5
+    assert epsilons() == [1e-5, 1e-5]
+    assert epsilons(_siglip_ln_eps=1e-6) == [1e-6, 1e-6]
+
+
+def test_train_isomorphic_keeps_the_library_s_gemm_algorithms(monkeypatch):
+    module = _binding()
+    pipeline = object.__new__(module.Pi05PipelineSm90)
+    pipeline._isomorphic, pipeline._gemms_autotuned = True, False
+    pipeline.autotune_gemms()
+    assert pipeline._gemms_autotuned is True
+    monkeypatch.setenv("FLASHRT_PI05_SM90_GEMM_TIMING", "1")
+    with pytest.raises(ValueError, match="keeps the library's algorithms"):
+        pipeline.autotune_gemms()
+
+
+def test_train_isomorphic_is_the_single_sample_pipeline():
+    """Batched and RL modes build shared pipelines, which compute deploy's
+    arithmetic: asked for under this mode they raise."""
+    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+    frontend = object.__new__(Pi05TorchFrontendRtxSm90)
+    frontend._isomorphic = True
+    with pytest.raises(NotImplementedError, match="batched inference"):
+        frontend.set_batched_mode(enable=True, batch_size=4)
+    with pytest.raises(NotImplementedError, match="RL / guidance mode"):
+        frontend.set_rl_mode(cfg_enable=True)
+
+
+def test_the_mode_reaches_the_pipeline_only_when_it_is_not_deploy(monkeypatch):
+    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "_pipeline_precision_kwargs", lambda self: {"use_fp8": False})
+    frontend = object.__new__(Pi05TorchFrontendRtxSm90)
+    frontend.arithmetic, frontend._isomorphic = "deploy", False
+    assert frontend._pipeline_precision_kwargs() == {"use_fp8": False}
+    frontend.arithmetic, frontend._isomorphic = "train_isomorphic", True
+    assert frontend._pipeline_precision_kwargs() == {"use_fp8": False, "arithmetic": "train_isomorphic"}
+
+
+def test_unfolded_prefix_weights_are_the_checkpoint_s():
+    """The projections become the checkpoint's own (transposed, Q/K in the
+    interleaved order), in the tensors the pipelines already point at, and
+    each norm's weight an FP32 vector 1 + g."""
+    torch = pytest.importorskip("torch")
+    module = _binding()
+    from flash_rt.frontends.torch.pi05_rtx import _interleave_qk
+
+    layers, dim, hidden, heads, head_dim = 2, 16, 24, 8, 4
+    prefix = "paligemma_with_expert.paligemma.model.language_model.layers"
+    generator = torch.Generator().manual_seed(5)
+
+    def state_dict():
+        state = {}
+        for i in range(layers):
+            shapes = {"self_attn.q_proj": (heads * head_dim, dim), "self_attn.k_proj": (head_dim, dim),
+                      "self_attn.v_proj": (head_dim, dim), "mlp.gate_proj": (hidden, dim),
+                      "mlp.up_proj": (hidden, dim)}
+            for name, shape in shapes.items():
+                state[f"{prefix}.{i}.{name}.weight"] = torch.randn(*shape, generator=generator)
+            for name in ("input_layernorm", "post_attention_layernorm"):
+                state[f"{prefix}.{i}.{name}.weight"] = torch.randn(dim, generator=generator) * 0.3
+        return state
+
+    frontend = object.__new__(module.Pi05TorchFrontendRtxSm90)
+    frontend._enc_norm_attn_f32 = frontend._enc_norm_ffn_f32 = None
+    frontend._ckpt_bf16 = {
+        "encoder_attn_qkv_w": torch.zeros(layers, dim, (heads + 2) * head_dim, dtype=torch.bfloat16),
+        "encoder_ffn_gate_w": torch.zeros(layers, dim, hidden, dtype=torch.bfloat16),
+        "encoder_ffn_up_w": torch.zeros(layers, dim, hidden, dtype=torch.bfloat16),
+    }
+    held = {key: tensor.data_ptr() for key, tensor in frontend._ckpt_bf16.items()}
+
+    def check(state):
+        W = frontend._ckpt_bf16
+        assert {key: tensor.data_ptr() for key, tensor in W.items()} == held
+        for i in range(layers):
+            get = lambda name: state[f"{prefix}.{i}.{name}.weight"]
+            qkv = torch.cat([_interleave_qk(get("self_attn.q_proj"), heads),
+                             _interleave_qk(get("self_attn.k_proj"), 1), get("self_attn.v_proj")], dim=0)
+            assert torch.equal(W["encoder_attn_qkv_w"][i], qkv.t().to(torch.bfloat16))
+            assert torch.equal(W["encoder_ffn_gate_w"][i], get("mlp.gate_proj").t().to(torch.bfloat16))
+            assert torch.equal(W["encoder_ffn_up_w"][i], get("mlp.up_proj").t().to(torch.bfloat16))
+            assert torch.equal(frontend._enc_norm_attn_f32[i], 1.0 + get("input_layernorm"))
+            assert torch.equal(frontend._enc_norm_ffn_f32[i], 1.0 + get("post_attention_layernorm"))
+        assert frontend._enc_norm_attn_f32.dtype == torch.float32
+        assert tuple(frontend._enc_norm_attn_f32.shape) == (layers, dim)
+
+    first = state_dict()
+    frontend._unfold_prefix(first)
+    check(first)
+    vectors = (frontend._enc_norm_attn_f32.data_ptr(), frontend._enc_norm_ffn_f32.data_ptr())
+    # A reload writes the same storage: the pointers the pipelines hold stay valid.
+    second = {"model." + key: value for key, value in state_dict().items()}
+    frontend._unfold_prefix(second)
+    check({key[len("model."):]: value for key, value in second.items()})
+    assert (frontend._enc_norm_attn_f32.data_ptr(), frontend._enc_norm_ffn_f32.data_ptr()) == vectors
 
 
 # ── load_model ───────────────────────────────────────────────────────

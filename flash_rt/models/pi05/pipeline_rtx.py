@@ -175,6 +175,9 @@ class Pi05Pipeline:
             language_embeds_ptr   — pointer to bf16 (max_prompt_len, 2048) buffer
     """
 
+    # Epsilon of the BF16 path's SigLIP layer norms.
+    _siglip_ln_eps = 1e-5
+
     def __init__(self, gemm, fvk, attn_backend, weights, *,
                  num_views: int, max_prompt_len: int,
                  chunk_size: int = NUM_STEPS_DEFAULT,
@@ -1632,7 +1635,7 @@ class Pi05Pipeline:
                 B["vision_x"].ptr.value,
                 W["vision_pre_attn_norm_w"][0], W["vision_pre_attn_norm_b"][0],
                 B["vision_x_norm"].ptr.value,
-                seq, VIS_D, 1e-5, stream=stream)
+                seq, VIS_D, self._siglip_ln_eps, stream=stream)
 
         last = self.vision_num_layers - 1
         for i in range(self.vision_num_layers):
@@ -1914,7 +1917,7 @@ class Pi05Pipeline:
             B["vision_x_pooled"].ptr.value,
             W["vision_final_norm_w"], W["vision_final_norm_b"],
             B["vision_x_norm"].ptr.value,
-            vs_enc, VIS_D, 1e-5, stream=stream)
+            vs_enc, VIS_D, self._siglip_ln_eps, stream=stream)
 
         if use_fp8 and "vision_projector_w" in self.weights.get("fp8", {}):
             self._fp8_gemm(
