@@ -299,7 +299,7 @@ def _pairwise(parts):
     return parts[0]
 
 
-def _attention_view(fvk, q, k, v, counts, *, spread=0, block_rows=0, view=True, host_count=0):
+def _attention_view(fvk, q, k, v, counts, *, spread=0, block_rows=0, view=True, host_count=0, pairs=False):
     """q [groups, rows, 256], k and v [groups, keys, 256]; the kernel's out and, with view, w, l, t, M, l_j, A_j."""
     groups, rows, hd = q.shape
     keys = k.shape[1]
@@ -313,7 +313,7 @@ def _attention_view(fvk, q, k, v, counts, *, spread=0, block_rows=0, view=True, 
     l_seg, a_seg = torch.zeros(groups, rows, seg_pitch, **f32), torch.zeros(groups, rows, seg_pitch, hd, **f32)
     ptr = (lambda x: x.data_ptr()) if view else (lambda x: 0)
     rc = fvk.shared_attention_view(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), 0 if host_count else d.data_ptr(),
-                                   host_count, hd ** -0.5, groups, 1, rows, hd, rows * hd, keys * hd, False,
+                                   host_count, hd ** -0.5, groups, 1, rows, hd, rows * hd, keys * hd, pairs,
                                    ptr(w), ptr(l), ptr(t), ptr(m), ptr(l_seg), ptr(a_seg), w_pitch, seg_pitch, spread, block_rows, 0)
     torch.cuda.synchronize()
     assert rc == 0
@@ -328,13 +328,14 @@ ATTENTION_CASES = [(1, 400, 866, [866]), (3, 70, 1100, [1, 1025, 600]), (4, 40, 
                    (3, 33, 260, [128, 129, 255])]
 
 
-@pytest.mark.parametrize("groups, rows, keys, counts", ATTENTION_CASES)
-def test_attention_is_the_stated_definition(fvk, groups, rows, keys, counts):
+@pytest.mark.parametrize("groups, rows, keys, counts, spread, block_rows", [c + (0, 0) for c in ATTENTION_CASES] + [
+    (2, 200, 1100, [1025, 700], 1, 64)])   # the walk of one block a tile: scores kept (700 keys) and taken again (1025)
+def test_attention_is_the_stated_definition(fvk, groups, rows, keys, counts, spread, block_rows):
     """From the kernel's own t: M, w, the l_j and l bit for bit; from its A_j: out bit for bit; t and the A_j
     within their accumulations' bounds; controls (no segments, segments of 64, the segments pairwise, the weights
     divided first) that are other bits."""
     q, k, v = _bf16(groups, rows, 256, seed=11), _bf16(groups, keys, 256, seed=12), _bf16(groups, keys, 256, seed=13)
-    got = _attention_view(fvk, q, k, v, counts)
+    got = _attention_view(fvk, q, k, v, counts, spread=spread, block_rows=block_rows)
     c = np.float32(np.float64(np.float32(256 ** -0.5)) * 1.4426950408889634)
     other = dict(chain=0, seg64=0, pairwise=0, normalized=0, out_pairwise=0)
     for g, count in enumerate(counts):
@@ -374,16 +375,22 @@ def test_attention_is_the_stated_definition(fvk, groups, rows, keys, counts):
     assert other["normalized"] > 0, other
 
 
-@pytest.mark.parametrize("groups, rows, keys, counts", ATTENTION_CASES[:2])
+@pytest.mark.parametrize("groups, rows, keys, counts", ATTENTION_CASES[:2] + [(2, 900, 866, [866, 801])])
 def test_attention_launch_choices_do_not_change_a_bit(fvk, groups, rows, keys, counts):
     """The blocks a row tile's segments are spread over (1: one block walks them; fewer than the segments: passes),
-    the rows a block, the view's outputs, a host count: the same output bits; a group alone is the group in a batch."""
+    the rows a block, q and k stored with their rotary pairs adjacent, the view's outputs, a host count: the same
+    output bits; a group alone is the group in a batch."""
     q, k, v = _bf16(groups, rows, 256, seed=21), _bf16(groups, keys, 256, seed=22), _bf16(groups, keys, 256, seed=23)
+    def paired(x):
+        return torch.stack([x[..., :128], x[..., 128:]], dim=-1).reshape(x.shape).contiguous()
+    qp, kp = paired(q), paired(k)
     bits = _attention_view(fvk, q, k, v, counts, view=False)["out"]
     assert (_attention_view(fvk, q, k, v, counts)["out"] == bits).all()
-    for spread in (1, 2, 3, 8):
+    for spread in (0, 1, 2, 3, 8):
         for block_rows in (0, 32, 64):
             assert (_attention_view(fvk, q, k, v, counts, spread=spread, block_rows=block_rows, view=False)["out"] == bits).all(), (spread, block_rows)
+            assert (_attention_view(fvk, qp, kp, v, counts, spread=spread, block_rows=block_rows, view=False, pairs=True)["out"] == bits).all(), \
+                ("pairs", spread, block_rows)
     last = groups - 1
     alone = _attention_view(fvk, q[last:].contiguous(), k[last:].contiguous(), v[last:].contiguous(), counts[last:],
                             view=False, host_count=counts[last])["out"]
