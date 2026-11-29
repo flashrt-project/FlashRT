@@ -11,7 +11,14 @@ its graph and reports:
                  across two processes;
   reference      with ``--reference``, the actions against independent
                  OpenPI fixtures (benchmarks/pi05_openpi_reference.py) on
-                 the robot's action dimensions, with the same initial noise.
+                 the robot's action dimensions, with the same initial noise;
+  sampler        with ``--sampler-check`` (``--arithmetic train_isomorphic``),
+                 the mode's stochastic sampler and trace (``sde=True``,
+                 ``denoise_trace=True``) in a second frontend: on the
+                 deterministic schedule with zero noise it gives the
+                 deterministic sampler's actions (a zero's sign aside), and
+                 on a stochastic schedule its trace recomposes every step and
+                 the actions on the host, bit for bit, and repeats.
 
     python benchmarks/pi05_sm90_validate.py \
         --checkpoint <checkpoint-dir> --observations <observations.npz> \
@@ -105,6 +112,58 @@ def reference_fixtures(path) -> list[pathlib.Path]:
     return fixtures
 
 
+def sampler_check(frontend_cls, args, prompt, observations, noise, deterministic) -> dict:
+    """The mode's stochastic sampler and trace in a second frontend (see the
+    module's docstring); ``deterministic`` are the first frontend's actions of
+    ``observations``."""
+    steps, horizon = args.steps, args.horizon
+    sampler = frontend_cls(args.checkpoint, num_views=args.num_views, chunk_size=horizon, num_steps=steps,
+                           decoder_kernel=args.decoder_kernel, arithmetic="train_isomorphic",
+                           sde=True, denoise_trace=True)
+    sampler.set_prompt(prompt)
+    sampler.calibrate([observations[0]])
+    times = np.empty(steps, dtype=np.float32)
+    dt, t = np.float32(-1.0) / np.float32(steps), np.float32(1.0)
+    for step in range(steps):
+        times[step], t = t, np.float32(t + dt)
+    ones, dts, zeros = np.ones(steps, np.float32), np.full(steps, dt, np.float32), np.zeros(steps, np.float32)
+    # the deterministic schedule with zero noise: x <- (1 x + dt v) + 0 * 0
+    sampler.set_sampler_schedule(times, ones, dts, zeros)
+    eps0 = np.zeros((steps, horizon, 32), dtype=np.float32)
+    same_values, signed_zeros = True, 0
+    for observation, expected in zip(observations, deterministic):
+        sampler.infer(observation, noise=noise, step_noise=eps0)
+        raw = sampler.raw_actions()
+        same_values = same_values and bool(np.array_equal(raw, expected))
+        differ = raw.view(np.uint32) != expected.view(np.uint32)
+        signed_zeros += int(differ.sum())
+        same_values = same_values and bool((raw[differ] == 0).all())
+    # a stochastic schedule: the trace recomposes every step on the host in FP32
+    rng = np.random.default_rng(args.noise_seed + 1)
+    a = (1.0 - 0.02 * rng.random(steps)).astype(np.float32)
+    b = (dt * (1.0 + 0.1 * rng.random(steps))).astype(np.float32)
+    sigma = (0.1 * rng.random(steps)).astype(np.float32)
+    eps = rng.standard_normal((steps, horizon, 32)).astype(np.float32)
+    sampler.set_sampler_schedule(times, a, b, sigma)
+    first = sampler.infer(observations[0], noise=noise, step_noise=eps)
+    x, v = first["denoise_trace"]["x"], first["denoise_trace"]["v"]
+    raw = sampler.raw_actions()
+    recomposed = np.empty_like(x)
+    recomposed[0] = noise
+    for step in range(steps - 1):
+        recomposed[step + 1] = (a[step] * x[step] + b[step] * v[step]) + sigma[step] * eps[step]
+    final = (a[-1] * x[-1] + b[-1] * v[-1]) + sigma[-1] * eps[-1]
+    again = sampler.infer(observations[0], noise=noise, step_noise=eps)
+    return {
+        "deterministic_schedule_values_equal": same_values,
+        "deterministic_schedule_bit_differences": signed_zeros,
+        "trace_recomposes": bool(recomposed.tobytes() == x.tobytes()),
+        "actions_recompose": bool(final.tobytes() == raw.tobytes() == first["raw_actions"].tobytes()),
+        "repeat_bit_equal": bool(np.array_equal(again["denoise_trace"]["x"], x) and np.array_equal(sampler.raw_actions(), raw)),
+        "timesteps": first["denoise_trace"]["timesteps"] == [float(t) for t in times],
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -135,6 +194,9 @@ def main() -> None:
                     help="deploy: the binding's default arithmetic; "
                          "train_isomorphic: the definitions a trainer can "
                          "compute (docs/pi05_sm90.md)")
+    ap.add_argument("--sampler-check", action="store_true",
+                    help="train_isomorphic: check the mode's stochastic sampler and trace "
+                         "against the deterministic sampler and the host")
     ap.add_argument("--torch-threads", type=int, default=4,
                     help="PyTorch CPU threads for the host-side staging; the "
                          "default thread count is the machine's core count, "
@@ -144,6 +206,8 @@ def main() -> None:
     args = ap.parse_args()
     if min(args.warmup, args.iterations, args.repeats) < 1:
         ap.error("warmup, iterations and repeats must be positive")
+    if args.sampler_check and args.arithmetic != "train_isomorphic":
+        ap.error("--sampler-check is the train_isomorphic sampler's")
 
     import torch
 
@@ -303,6 +367,9 @@ def main() -> None:
             "replay of the captured graph with images and noise already in "
             "its device buffers, one stream synchronize")),
     }
+
+    if args.sampler_check:
+        report["sampler"] = sampler_check(frontend_cls, args, prompt, observations, noise, outputs)
 
     text = json.dumps(report, indent=2)
     print(text)

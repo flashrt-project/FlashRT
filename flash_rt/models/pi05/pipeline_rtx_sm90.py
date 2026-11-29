@@ -48,6 +48,19 @@ deploy form is one a trainer cannot compute, the definition it can:
 
 It needs both build options and refuses GEMM timing.
 
+The mode's sampler. The denoising state is FP32 and so is the velocity;
+the deterministic sampler is ``x <- x + dt * v`` (``shared_euler_step``).
+With ``isomorphic_sde=True`` every step is instead ``x <- (a x + b v) +
+sigma eps`` (``shared_affine_step``), the stochastic schedule of a
+trainer's on-policy loop: ``a``, ``b``, ``sigma`` one FP32 value per step
+and ``eps`` FP32 ``(steps, chunk, 32)``, device buffers the frontend fills
+(``weights["iso"]["schedule"]``, ``["step_noise"]``), and the time
+conditioning of the schedule's times in the modulation table. With
+``isomorphic_trace=True`` every step's input state and velocity are copied
+into FP32 ``(steps, chunk, 32)`` buffers (``["trace_x"]``,
+``["trace_v"]``). The deploy sampler's BF16 buffers (``sde``,
+``denoise_trace``) and an RTC prefix are refused in the mode.
+
 The GEMMs stay the library's BF16 GEMMs; SigLIP and prefix attention stay
 the backend's. The action-expert lowering is taken when the frontend
 supplies the merged gate/up weights (``weights["dec_gate_up"]``) and
@@ -109,20 +122,32 @@ class Pi05PipelineSm90(Pi05Pipeline):
     # What the frontend supplies for the mode's two ends (weights["iso"]): FP32 device pointers.
     ISOMORPHIC_ENDS = ("modulation", "action_in_w", "action_in_b", "action_out_w", "action_out_b",
                        "state", "velocity", "vision_stats")
+    # The mode's stochastic sampler (isomorphic_sde): its kernel and its FP32 buffers, per step [a, b, sigma] and the
+    # noise; the trace (isomorphic_trace): every step's input state and velocity.
+    ISOMORPHIC_SDE_KERNELS = ("shared_affine_step",)
+    ISOMORPHIC_SDE_ENDS = ("schedule", "step_noise")
+    ISOMORPHIC_TRACE_ENDS = ("trace_x", "trace_v")
     ARITHMETIC_MODES = ("deploy", "train_isomorphic")
     GEMM_TIMING_ENV = "FLASHRT_PI05_SM90_GEMM_TIMING"
     # What a chunked pass returns when it launched nothing (unaligned operand).
     REFUSED = -1
-    # The mode of an instance; __init__ sets both.
+    # The mode of an instance and the mode's sampler; __init__ sets them.
     arithmetic = "deploy"
     _isomorphic = False
+    _iso_sde = False
+    _iso_trace = False
 
-    def __init__(self, gemm, fvk, attn_backend, weights, *, arithmetic: str = "deploy", **kwargs):
+    def __init__(self, gemm, fvk, attn_backend, weights, *, arithmetic: str = "deploy",
+                 isomorphic_sde: bool = False, isomorphic_trace: bool = False, **kwargs):
         if arithmetic not in self.ARITHMETIC_MODES:
             raise ValueError(f"arithmetic must be one of {self.ARITHMETIC_MODES}, got {arithmetic!r}")
+        if (isomorphic_sde or isomorphic_trace) and arithmetic != "train_isomorphic":
+            raise ValueError("isomorphic_sde / isomorphic_trace are the train_isomorphic sampler's; "
+                             "the deploy sampler takes sde / denoise_trace")
         super().__init__(gemm, fvk, attn_backend, weights, **kwargs)
         self.arithmetic = arithmetic
         self._isomorphic = arithmetic == "train_isomorphic"
+        self._iso_sde, self._iso_trace = bool(isomorphic_sde), bool(isomorphic_trace)
         self._dec_fused = self._init_decoder_fused()
         self._vision_fused = (
             not (self.use_fp8 or self.use_int8_vision or self.use_int8_vision_static
@@ -152,7 +177,14 @@ class Pi05PipelineSm90(Pi05Pipeline):
         if not all(ends.get(key) for key in self.ISOMORPHIC_ENDS):
             missing.append("weights['iso'] (the frontend's FP32 tensors of the two ends)")
         if self.sde or self.denoise_trace:
-            missing.append("a deterministic sampler without the denoise trace (both read the BF16 state)")
+            missing.append("the mode's own sampler buffers (sde / denoise_trace are the deploy sampler's "
+                           "BF16 state; the mode takes isomorphic_sde / isomorphic_trace)")
+        if self._iso_sde:
+            missing += [name for name in self.ISOMORPHIC_SDE_KERNELS if not hasattr(self.fvk, name)]
+            if not all(ends.get(key) for key in self.ISOMORPHIC_SDE_ENDS):
+                missing.append("weights['iso'] schedule and step_noise (the stochastic sampler's FP32 buffers)")
+        if self._iso_trace and not all(ends.get(key) for key in self.ISOMORPHIC_TRACE_ENDS):
+            missing.append("weights['iso'] trace_x and trace_v (the trace's FP32 buffers)")
         for key in ("enc_norm_attn_f32", "enc_norm_ffn_f32"):
             if len(self.weights.get(key) or ()) != ENC_L:
                 missing.append(f"weights[{key!r}] (the frontend's unfolded prefix weights)")
@@ -488,16 +520,29 @@ class Pi05PipelineSm90(Pi05Pipeline):
         if self._isomorphic:
             # v = the FP32 projection of the final norm's BF16 rows (the
             # checkpoint's weights, a sum of stated order per element), then
-            # x <- x + dt * v in FP32 and its BF16 rounding for the next
-            # step's projection.
+            # x <- x + dt * v in FP32 (or, the stochastic schedule,
+            # x <- (a x + b v) + sigma eps) and its BF16 rounding for the
+            # next step's projection. The trace takes the step's input state
+            # and its velocity first.
             iso = W["iso"]
+            noise = B["diffusion_noise"].ptr.value
             self._check(fvk.shared_linear_ordered(
                 x_normed, iso["action_out_w"], iso["action_out_b"], iso["velocity"],
                 ds, DEC_D, ACTION_DIM, self.ORDERED_LANES, True, stream), "action_out")
-            step_size = float(np.float32(-1.0) / np.float32(self.num_steps))
-            self._check(fvk.shared_euler_step(
-                iso["state"], iso["velocity"], step_size, iso["state"], B["diffusion_noise"].ptr.value,
-                ds * ACTION_DIM, stream), "euler step")
+            rows = ds * ACTION_DIM * 4                   # bytes of one FP32 state
+            if self._iso_trace:
+                fvk.gpu_copy(iso["trace_x"] + step * rows, iso["state"], rows, stream)
+                fvk.gpu_copy(iso["trace_v"] + step * rows, iso["velocity"], rows, stream)
+            if self._iso_sde:
+                coef = iso["schedule"] + step * 3 * 4    # [a, b, sigma] of the step
+                self._check(fvk.shared_affine_step(
+                    iso["state"], iso["velocity"], iso["step_noise"] + step * rows, coef, coef + 4, coef + 8,
+                    iso["state"], noise, ds * ACTION_DIM, stream), "sde step")
+            else:
+                step_size = float(np.float32(-1.0) / np.float32(self.num_steps))
+                self._check(fvk.shared_euler_step(
+                    iso["state"], iso["velocity"], step_size, iso["state"], noise,
+                    ds * ACTION_DIM, stream), "euler step")
         elif self.sde:
             # The stochastic update keeps its own kernel.
             gemm.bf16_nn(x_normed, W["decoder_action_out_proj_w"],

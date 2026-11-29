@@ -68,22 +68,36 @@ _ORIN_SWITCHES = (
 _FA2_SITES = frozenset(("siglip", "encoder", "decoder"))
 
 
-def time_embedding_f32(steps: int, dim: int = DEC_D) -> np.ndarray:
-    """The sinusoidal time embedding of every denoising step, ``(steps, dim)``
-    FP32: sin | cos of ``2 pi t / period`` with periods from 4e-3 to 4,
-    evaluated in float64 and rounded once to FP32; ``t`` runs from 1 in FP32
-    steps of ``dt = -1 / steps``."""
-    half = dim // 2
-    out = np.empty((steps, dim), dtype=np.float32)
+def flow_timesteps_f32(steps: int) -> np.ndarray:
+    """The deterministic sampler's times, ``(steps,)`` FP32: ``t`` from 1 in
+    FP32 steps of ``dt = -1 / steps``."""
+    out = np.empty(steps, dtype=np.float32)
     dt = np.float32(-1.0) / np.float32(steps)
     t = np.float32(1.0)
     for step in range(steps):
+        out[step] = t
+        t = np.float32(t + dt)
+    return out
+
+
+def time_embedding_f32(steps: int, dim: int = DEC_D, times: Optional[np.ndarray] = None) -> np.ndarray:
+    """The sinusoidal time embedding of every denoising step, ``(steps, dim)``
+    FP32: sin | cos of ``2 pi t / period`` with periods from 4e-3 to 4,
+    evaluated in float64 and rounded once to FP32; ``t`` is ``times[step]``
+    (FP32 values), by default the deterministic sampler's
+    (:func:`flow_timesteps_f32`)."""
+    half = dim // 2
+    times = flow_timesteps_f32(steps) if times is None else np.asarray(times, dtype=np.float32).reshape(-1)
+    if times.shape != (steps,):
+        raise ValueError(f"times must hold {steps} values, got shape {times.shape}")
+    out = np.empty((steps, dim), dtype=np.float32)
+    for step in range(steps):
+        t = float(times[step])
         for j in range(half):
             period = 4e-3 * math.pow(4.0 / 4e-3, j / (half - 1))
-            argument = 1.0 / period * 2.0 * math.pi * float(t)
+            argument = 1.0 / period * 2.0 * math.pi * t
             out[step, j] = math.sin(argument)
             out[step, half + j] = math.cos(argument)
-        t = np.float32(t + dt)
     return out
 
 
@@ -218,6 +232,9 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
     """
 
     _pipeline_cls = Pi05PipelineSm90
+    # train-isomorphic: the mode's sampler (sde=True, denoise_trace=True); __init__ sets them.
+    _iso_sde = False
+    _iso_trace = False
 
     def __init__(self,
                  checkpoint_dir: Union[str, pathlib.Path],
@@ -249,10 +266,6 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         use_passes = decoder_passes_selected(decoder_kernel)
         self.arithmetic = arithmetic
         self._isomorphic = arithmetic == "train_isomorphic"
-        if self._isomorphic and (sde or denoise_trace):
-            raise NotImplementedError(
-                "arithmetic='train_isomorphic' keeps an FP32 denoising state; the stochastic "
-                "sampler and the denoise trace read the BF16 state of the deploy arithmetic")
         if self._isomorphic and not use_passes:
             raise RuntimeError(
                 "arithmetic='train_isomorphic' needs the fused BF16 passes: rebuild with "
@@ -263,6 +276,15 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         # train-isomorphic: the two ends' FP32 tensors (_isomorphic_ends) and the last call's FP32 actions
         self._iso: Optional[dict] = None
         self._iso_actions: Optional[np.ndarray] = None
+        # train-isomorphic: sde and denoise_trace select the mode's own sampler on FP32 buffers (the stochastic
+        # schedule of set_sampler_schedule and infer's step_noise; the trace of every step's state and velocity),
+        # not the deploy sampler's BF16 ones. The schedule's times (None: the deterministic sampler's), the
+        # checkpoint path the time tables are computed from, whether a schedule was given.
+        self._iso_sde = self._isomorphic and bool(sde)
+        self._iso_trace = self._isomorphic and bool(denoise_trace)
+        self._iso_times: Optional[np.ndarray] = None
+        self._iso_source = None
+        self._iso_schedule_set = False
         self._dec_gate_up: Optional[torch.Tensor] = None
         super().__init__(
             checkpoint_dir,
@@ -278,11 +300,11 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             fp8_layout=fp8_layout,
             state_prompt_mode=state_prompt_mode,
             use_cuda_graph=use_cuda_graph,
-            denoise_trace=denoise_trace,
+            denoise_trace=denoise_trace and not self._isomorphic,
             prefix_features=prefix_features,
             decoder_kernel=decoder_kernel,
             prefix_precision=prefix_precision,
-            sde=sde,
+            sde=sde and not self._isomorphic,
             decoder_precision=decoder_precision)
 
         # Device-side frame staging buffers, made on first use (_fill_img_buf).
@@ -356,14 +378,18 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
     #                   FP32 (shared_silu): one FP32 modulation row
     #                   [scale | shift | gate] per step and norm;
     #   action projections  the FP32 weights and biases as they are.
-    # Computed here, at load and at a weight reload, so a step costs nothing
-    # more. The denoising state and the velocity are FP32 buffers of the
-    # frontend's; the tensors are rewritten in place.
+    # Computed here, at load, at a weight reload and when a stochastic
+    # schedule brings other times (set_sampler_schedule), so a step costs
+    # nothing more. The denoising state and the velocity are FP32 buffers of
+    # the frontend's, and so are the stochastic sampler's schedule and noise
+    # and the trace; the tensors are rewritten in place.
 
     def _isomorphic_ends(self, source) -> None:
         from flash_rt.executors.torch_weights import _autodetect_strip_prefix
         if isinstance(source, (str, pathlib.Path)) and pathlib.Path(source).is_dir():
             source = pathlib.Path(source) / "model.safetensors"
+        # a later schedule with other times reads the checkpoint again (an in-memory mapping is not kept)
+        self._iso_source = source if isinstance(source, (str, pathlib.Path)) else None
         fvk = self.fvk
         missing = [name for name in ("shared_linear_ordered", "shared_silu") if not hasattr(fvk, name)]
         if missing:
@@ -397,7 +423,7 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
 
         expert = "paligemma_with_expert.gemma_expert.model"
         with torch.no_grad():
-            embedding = torch.from_numpy(time_embedding_f32(steps)).to(device)
+            embedding = torch.from_numpy(time_embedding_f32(steps, times=self._iso_times)).to(device)
             condition = silu(linear(silu(linear(embedding, "time_mlp_in")), "time_mlp_out"))
             modulation = torch.empty(steps, 2 * DEC_L + 1, 3 * DEC_D, dtype=f32, device=device)
             for i in range(DEC_L):
@@ -416,6 +442,17 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
                 fresh["velocity"] = torch.zeros(self.chunk_size, ACTION_DIM, dtype=f32, device=device)
                 # SigLIP attention's row maxima and sums (scratch): two FP32 [views * heads * tokens]
                 fresh["vision_stats"] = torch.zeros(2, self.num_views * VIS_NH * VIS_SEQ_PER_VIEW, dtype=f32, device=device)
+                rows = (steps, self.chunk_size, ACTION_DIM)
+                if self._iso_sde:
+                    # [a, b, sigma] per step, the deterministic sampler's (1, dt, 0) until a schedule is given
+                    schedule = torch.zeros(steps, 3, dtype=f32)
+                    schedule[:, 0] = 1.0
+                    schedule[:, 1] = float(np.float32(-1.0) / np.float32(steps))
+                    fresh["schedule"] = schedule.to(device)
+                    fresh["step_noise"] = torch.zeros(rows, dtype=f32, device=device)
+                if self._iso_trace:
+                    fresh["trace_x"] = torch.zeros(rows, dtype=f32, device=device)
+                    fresh["trace_v"] = torch.zeros(rows, dtype=f32, device=device)
                 self._iso = fresh
             else:
                 for key, value in fresh.items():
@@ -430,18 +467,103 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             return self._iso_actions.copy()
         return self._noise_out.float().cpu().numpy()
 
+    def set_sampler_schedule(self, times, a, b, sigma) -> None:
+        """The stochastic sampler's schedule (``arithmetic="train_isomorphic"``,
+        ``sde=True``): step ``s`` evaluates the velocity ``v`` at ``(x,
+        times[s])`` and sets ``x <- (a[s] x + b[s] v) + sigma[s] eps[s]`` in
+        FP32, each product and each sum rounded on its own; ``eps`` is
+        :meth:`infer`'s ``step_noise``. ``times``, ``a``, ``b``, ``sigma``:
+        ``num_steps`` finite values each (taken as FP32), ``sigma``
+        non-negative. Kept for the calls that follow. When the times are not
+        the current ones the time conditioning of every step is computed again
+        here, by the kernels and from the checkpoint the tables were computed
+        from (the path the frontend was loaded or last reloaded from); the
+        sampler then reads nothing per step that the deterministic one does
+        not."""
+        if not self._iso_sde:
+            raise RuntimeError(
+                "set_sampler_schedule is the train_isomorphic stochastic sampler's: build the frontend with "
+                "arithmetic='train_isomorphic', sde=True (the deploy sampler takes infer(sde_sigma=, step_noise=))")
+        values = [np.asarray(v, dtype=np.float32).reshape(-1) for v in (times, a, b, sigma)]
+        steps = self._num_steps
+        for name, value in zip(("times", "a", "b", "sigma"), values):
+            if value.shape != (steps,) or not np.isfinite(value).all():
+                raise ValueError(f"{name} must hold {steps} finite values")
+        times, a, b, sigma = values
+        if (sigma < 0).any():
+            raise ValueError("sigma must be non-negative")
+        current = flow_timesteps_f32(steps) if self._iso_times is None else self._iso_times
+        if not np.array_equal(times.view(np.uint32), current.view(np.uint32)):
+            if self._iso_source is None:
+                raise RuntimeError(
+                    "the schedule's times need the time conditioning computed again, and the weights came from an "
+                    "in-memory mapping: reload them from a checkpoint path, or keep the times")
+            previous = self._iso_times
+            self._iso_times = times.copy()
+            try:
+                self._isomorphic_ends(self._iso_source)
+            except Exception:
+                self._iso_times = previous
+                raise
+        with torch.no_grad():
+            self._iso["schedule"].copy_(torch.from_numpy(np.stack([a, b, sigma], axis=1)))
+        torch.cuda.synchronize()
+        self._iso_schedule_set = True
+
+    def _sampler_timesteps(self) -> list:
+        """The flow time of each denoising step the sampler conditions on:
+        the schedule's times (train-isomorphic, after
+        :meth:`set_sampler_schedule`), else ``1, 1 + dt, ...`` in FP32 steps."""
+        times = self._iso_times if self._isomorphic and self._iso_times is not None else flow_timesteps_f32(self._num_steps)
+        return [float(t) for t in times]
+
+    def _fill_sde(self, step_noise, sde_sigma, generator, stream_int: int, batched: bool = False):
+        """Deploy: the shared frontend's. Train-isomorphic: ``step_noise``
+        ``(num_steps, chunk, 32)`` FP32 into the mode's noise buffer, on the
+        call's stream; it is required with ``sde=True`` and refused without,
+        and ``sde_sigma`` is refused (the schedule is set_sampler_schedule's)."""
+        if not self._isomorphic:
+            return super()._fill_sde(step_noise, sde_sigma, generator, stream_int, batched)
+        if sde_sigma is not None:
+            raise ValueError("arithmetic='train_isomorphic' takes its schedule from set_sampler_schedule(times, a, b, sigma); "
+                             "sde_sigma is the deploy sampler's")
+        if not self._iso_sde:
+            if step_noise is not None:
+                raise ValueError("step_noise needs a frontend built with sde=True")
+            return None
+        if not self._iso_schedule_set:
+            raise RuntimeError("the stochastic sampler has no schedule: set_sampler_schedule(times, a, b, sigma) first")
+        if step_noise is None:
+            raise ValueError("arithmetic='train_isomorphic' with sde=True needs step_noise, (num_steps, chunk, 32) FP32")
+        self._fill_noise(self._iso["step_noise"], step_noise, None)
+        return None
+
     def infer(self, observation: dict, *args, **kwargs) -> dict:
+        """The shared frontend's call. Train-isomorphic: ``actions`` from the
+        FP32 state; with ``sde=True`` ``step_noise`` is required (the schedule
+        is :meth:`set_sampler_schedule`'s); with ``denoise_trace=True`` the
+        result carries ``raw_actions`` (the FP32 state) and ``denoise_trace``:
+        ``x`` and ``v``, every step's input state and velocity, ``(num_steps,
+        chunk, 32)`` FP32, and ``timesteps``."""
         result = super().infer(observation, *args, **kwargs)
         if self._isomorphic:
             # The graph's stream is synchronized: the FP32 state is final.
             self._iso_actions = self._iso["state"].cpu().numpy()
             result["actions"] = unnormalize_actions(self._iso_actions, self.norm_stats)[:, :LIBERO_ACTION_DIM]
+            if self._iso_trace:
+                result["raw_actions"] = self._iso_actions.copy()
+                result["denoise_trace"] = {"x": self._iso["trace_x"].cpu().numpy(), "v": self._iso["trace_v"].cpu().numpy(),
+                                           "timesteps": self._sampler_timesteps()}
         return result
 
     def _pipeline_precision_kwargs(self) -> dict:
         kwargs = super()._pipeline_precision_kwargs()
         if self._isomorphic:
             kwargs["arithmetic"] = self.arithmetic
+            if self._iso_sde:
+                kwargs["isomorphic_sde"] = True
+            if self._iso_trace:
+                kwargs["isomorphic_trace"] = True
         return kwargs
 
     def set_batched_mode(self, *args, **kwargs):
