@@ -124,9 +124,13 @@ def main() -> None:
     ap.add_argument("--save-actions", type=pathlib.Path)
     ap.add_argument("--compare-actions", type=pathlib.Path,
                     help="actions saved by another process, compared bit for bit")
-    ap.add_argument("--no-gemm-autotune", action="store_true",
-                    help="keep the library's default GEMM algorithms instead "
-                         "of timing candidates per process")
+    ap.add_argument("--gemm-timing", action="store_true",
+                    help="time the library's candidate GEMM algorithms per "
+                         "process (FLASHRT_PI05_SM90_GEMM_TIMING=1) instead "
+                         "of keeping its defaults")
+    ap.add_argument("--decoder-kernel", choices=("auto", "cublaslt"), default="auto",
+                    help="auto: the fused action-expert passes when built; "
+                         "cublaslt: the shared BF16 kernels")
     ap.add_argument("--torch-threads", type=int, default=4,
                     help="PyTorch CPU threads for the host-side staging; the "
                          "default thread count is the machine's core count, "
@@ -144,9 +148,7 @@ def main() -> None:
     torch.set_num_threads(args.torch_threads)
     if detect_arch() != ARCH:
         raise RuntimeError("This reproduction targets the validated SM90 path")
-    if args.no_gemm_autotune:
-        from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
-        Pi05Pipeline.autotune_gemms = lambda self: None
+    os.environ["FLASHRT_PI05_SM90_GEMM_TIMING"] = "1" if args.gemm_timing else "0"
 
     fixtures = reference_fixtures(args.reference)
     prompt = args.prompt
@@ -158,7 +160,8 @@ def main() -> None:
 
     frontend_cls = resolve_pipeline_class("pi05", "torch", ARCH)
     frontend = frontend_cls(args.checkpoint, num_views=args.num_views,
-                            chunk_size=args.horizon, num_steps=args.steps)
+                            chunk_size=args.horizon, num_steps=args.steps,
+                            decoder_kernel=args.decoder_kernel)
     frontend.set_prompt(prompt)
     frontend.calibrate([observations[0]])
 
@@ -178,7 +181,9 @@ def main() -> None:
                   "horizon": args.horizon, "steps": args.steps,
                   "prompt_tokens": frontend.current_prompt_len},
         "observations": "real frames" if args.observations else "seeded random frames",
-        "gemm_autotune": not args.no_gemm_autotune,
+        "gemm_timing": args.gemm_timing,
+        "action_expert": ("fused passes" if getattr(frontend.pipeline, "_dec_fused", False)
+                          else "shared kernels"),
         "torch_threads": args.torch_threads,
     }
 

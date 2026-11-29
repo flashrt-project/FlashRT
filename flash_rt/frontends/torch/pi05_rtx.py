@@ -616,6 +616,10 @@ class Pi05TorchFrontendRtx:
     same eval scripts work on both hardware families.
     """
 
+    # Pipeline class of the single-sample paths. A hardware binding of this
+    # frontend may name its own lowering of the same pipeline here.
+    _pipeline_cls = Pi05Pipeline
+
     def __init__(self,
                  checkpoint_dir: Union[str, pathlib.Path],
                  num_views: int = 2,
@@ -1683,7 +1687,7 @@ class Pi05TorchFrontendRtx:
             logger.info("Building fixed-shape Pi05Pipeline (max_prompt_len=%d)...",
                         PI05_STATE_PROMPT_MAX_LEN)
             pipeline_weights = self._build_pipeline_weights()
-            self._fixed_pipeline = Pi05Pipeline(
+            self._fixed_pipeline = self._pipeline_cls(
                 gemm=self.gemm, fvk=self.fvk, attn_backend=self.attn_backend,
                 weights=pipeline_weights,
                 num_views=self.num_views,
@@ -1737,7 +1741,7 @@ class Pi05TorchFrontendRtx:
                 self.calibrated = False
 
                 pipeline_weights = self._build_pipeline_weights()
-                self.pipeline = Pi05Pipeline(
+                self.pipeline = self._pipeline_cls(
                     gemm=self.gemm, fvk=self.fvk, attn_backend=self.attn_backend,
                     weights=pipeline_weights,
                     num_views=self.num_views,
