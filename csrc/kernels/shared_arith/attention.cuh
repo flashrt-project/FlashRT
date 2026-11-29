@@ -1,35 +1,53 @@
 // Softmax attention of stated arithmetic: a query row's result depends on that row, on its sample's first `count` keys
-// and values, and on nothing else (not on the batch, the launch grid, the block a row falls in, or what lies behind
-// the valid keys). A training engine and an inference pipeline that compile this file compute the same bits. The file
-// is self-contained (CUDA headers and ops.cuh) and is kept byte for byte the same wherever it is used.
+// and values, and on nothing else (not on the batch, the launch grid, the block a row falls in, the blocks its keys are
+// spread over, or what lies behind the valid keys). A training engine and an inference pipeline that compile this file
+// compute the same bits. The file is self-contained (CUDA headers and ops.cuh) and is kept byte for byte the same
+// wherever it is used.
 //
-// A sample's keys are compact: the valid ones in their order, key index 0 .. count - 1. Per query row q:
-//   s[k]  the fp32 dot product of q and key k over the head dimension: tensor-core products (bf16 x bf16 into an fp32
-//         accumulator), 16 columns a step in ascending order from +0; columns past the head dimension are zeros.
-//         The columns are the model's: where q and k are stored with their rotary pairs adjacent (`pairs`: stored
-//         column 2 j is column j, stored column 2 j + 1 is column head_dim / 2 + j) the kernel reads them back in
-//         the model's order, so the products of a step are the same sixteen whichever way the rows are stored.
-//   t[k]  = s[k] * c, rounded once (c = scale * log2 e, an fp32 constant: see scale_log2e).
-//   n[k]  = t[k] rounded to the nearest integer (ties to even);  f[k] = t[k] - n[k]  (exact).
-//   M     = the maximum of n[k] over the valid keys.
-//   e[k]  = 2^f[k] * 2^(n[k] - M): 2^f is the chain g = fma(f, g, c_j) over j = 7 .. 1 from g = c_7, then
-//         fma(f, g, 1), with c_j = (ln 2)^j / j!; the power of two scales it exactly. 0 when M - n[k] > 64.
-//   l     = the sum of e[k] in a structure fixed by the key index: chunks of 32 keys in ascending order,
-//         l = l + chunk from +0; a chunk's sum is (a0 + a1) + (a2 + a3), where a_j adds the chunk's keys with
-//         (k mod 8) in {2j, 2j + 1} in ascending order from +0.
-//   w[k]  = bf16(e[k]), nearest even; 0 for k >= count.
-//   A[d]  = the sum over the keys of w[k] * v[k, d]: tensor-core products into an fp32 accumulator, 16 keys a step in
-//         ascending order from +0.
-//   O[d]  = bf16(A[d] / l), the quotient rounded to nearest, then to bf16.
+// A sample's keys are compact: the valid ones in their order, key index 0 .. count - 1. They fall into segments of
+// G = 128 keys (kSegmentKeys, a constant of the definition): segment j holds the keys j G .. min(j G + G, count) - 1,
+// j = 0 .. J - 1 with J = ceil(count / G). Per query row q:
+//   s[k]   the fp32 dot product of q and key k over the head dimension: tensor-core products (bf16 x bf16 into an fp32
+//          accumulator), 16 columns a step in ascending order from +0; columns past the head dimension are zeros.
+//          The columns are the model's: where q and k are stored with their rotary pairs adjacent (`pairs`: stored
+//          column 2 i is column i, stored column 2 i + 1 is column head_dim / 2 + i) the kernel reads them back in
+//          the model's order, so the products of a step are the same sixteen whichever way the rows are stored.
+//   t[k]   = s[k] * c, rounded once (c = scale * log2 e, an fp32 constant: see scale_log2e).
+//   n[k]   = t[k] rounded to the nearest integer (ties to even);  f[k] = t[k] - n[k]  (exact).
+//   M      = the maximum of n[k] over the valid keys of every segment.
+//   e[k]   = 2^f[k] * 2^(n[k] - M): 2^f is the chain g = fma(f, g, c_i) over i = 6 .. 1 from g = c_7, then
+//          fma(f, g, 1), with c_i = (ln 2)^i / i!; the power of two scales it exactly. 0 when M - n[k] > 64.
+//   l_j    = the sum of e[k] over segment j in a structure fixed by the key index: the segment's chunks of 32 keys in
+//          ascending order, l_j = l_j + chunk from +0; a chunk's sum is (a0 + a1) + (a2 + a3), where a_i adds the
+//          chunk's keys with (k mod 8) in {2 i, 2 i + 1} in ascending order from +0.
+//   l      = the l_j added in ascending order of j: l = (..((+0 + l_0) + l_1) + ..) + l_(J-1).
+//   w[k]   = bf16(e[k]), nearest even; 0 for k >= count.
+//   A_j[d] = the sum over segment j of w[k] * v[k, d]: tensor-core products into an fp32 accumulator, 16 keys a step
+//          in ascending order from +0.
+//   A[d]   = the A_j[d] added in ascending order of j, as l: (..((+0 + A_0[d]) + A_1[d]) + ..) + A_(J-1)[d].
+//   O[d]   = bf16(A[d] / l), the quotient rounded to nearest, then to bf16.
 // Every fp32 operation other than the tensor-core products is an IEEE instruction (ops.cuh), so a host evaluates
-// t .. w and O from the device's s and A bit for bit; the tensor-core products themselves a host bounds.
+// t .. w, the l_j and l from the device's s, and O from the device's A_j, bit for bit; the tensor-core products
+// themselves a host bounds.
 //
-// The maximum is exact and needs every score before any weight: the kernel walks the keys twice (the scores are cheap,
-// the weights are the cost). The weights are not divided by l before the products with the values: one division per
-// output element instead of one per key, and no third walk.
+// The maximum is exact (a maximum of integers), so the maximum of the segments' maxima is M; it needs every score
+// before any weight. The weights are not divided by l before the products with the values: one division per output
+// element instead of one per key.
 //
-// With `w_out` the kernel also writes w (the keys of the tiles it walks, below the row pitch) and l per row, for a
-// backward that wants the probabilities p = w / l, and optionally t; the output's bits are the same with and without.
+// How the kernel evaluates it (none of this changes a bit): a block takes a tile of query rows and one segment at a
+// time. The blocks a tile's segments are spread over form a cluster (1 .. 8 blocks: the launch's choice). With no more
+// segments than blocks, each block takes the scores of its segment once, keeps them in registers, and the cluster's
+// blocks exchange their segments' maxima through distributed shared memory (M); each block then forms its weights, l_j
+// and A_j and leaves them in its shared memory, and the cluster's blocks add the segments' partial results in the
+// stated order, each block a share of the tile's output elements. With more segments than blocks, a walk over the scores
+// gives M first and the blocks take the segments in passes, each block keeping its share's running sums between passes
+// (the order of the additions is the same); a cluster of one block is the sequential walk. Two block shapes: for a
+// launch of few blocks 32 rows a block, two warps a row group sharing a segment staged whole; for many, 64 rows, a warp
+// a row group, the keys and values streamed in tiles of 32.
+//
+// With `w_out` the kernel also writes w (the keys of the segments it walks, below the row pitch) and l per row, for a
+// backward that wants the probabilities p = w / l, and optionally t, M, the l_j and the A_j (a test's view); the
+// output's bits are the same with and without.
 //
 // Layouts (bf16 row-major). q and out: [groups, rows, minor, head_dim], a block of `q_group` elements per group; k and
 // v: [groups, keys, minor, head_dim], `kv_group` elements per group. `minor` interleaved heads share the rows (each
@@ -46,19 +64,18 @@
 
 namespace shared_arith {
 
+// G of the definition: the keys of a segment.
+constexpr int kSegmentKeys = 128;
+
 // c of the definition for a model's attention scale.
 inline float scale_log2e(float scale) { return static_cast<float>(static_cast<double>(scale) * 1.4426950408889634); }
 
 namespace attention_detail {
 
-constexpr int kRows = 64;     // query rows a block (4 warps of 16)
-constexpr int kWarps = kRows / 16;
-constexpr int kThreads = kWarps * 32;
-constexpr int kKeys = 32;     // keys a tile (the chunk of the definition)
-constexpr int kNTiles = kKeys / 8;
-constexpr int kKSteps = kKeys / 16;
-constexpr int kStages = 2;    // K / V tiles in flight
+constexpr int kChunk = 32;      // keys of a chunk of l_j's structure
+constexpr int kMaxSpread = 8;   // blocks of a cluster
 constexpr float kLowest = -3.0e38f;
+constexpr size_t kSmemLimit = 227 * 1024;
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 // 16 bytes from global to shared memory; zeros without a read when not valid.
@@ -67,7 +84,10 @@ __device__ __forceinline__ void cp_async_16(void* smem, const void* gmem, bool v
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(smem)), "l"(gmem), "r"(size));
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -91,6 +111,65 @@ __device__ __forceinline__ float round_int(float v) {
   return r;
 }
 __device__ __forceinline__ uint32_t pack2(uint16_t lo, uint16_t hi) { return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16); }
+// bf16(lo) | bf16(hi) << 16, each rounded to nearest even: the bits of bf16_round for finite values (the weights are)
+__device__ __forceinline__ uint32_t bf16x2_rn(float lo, float hi) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+
+// The blocks of a cluster: every thread of every block arrives, then waits; the shared-memory writes before it are
+// visible to the cluster's reads after it. Before SM90 there are no clusters: the launch gives a row tile one block,
+// and the cluster is the block.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__device__ __forceinline__ void cluster_sync() { __syncthreads(); }
+__device__ __forceinline__ uint32_t cluster_addr(uint32_t addr, int) { return addr; }
+__device__ __forceinline__ uint32_t cluster_addr(const void* p, int rank) { return cluster_addr(smem_addr(p), rank); }
+__device__ __forceinline__ float cluster_load(uint32_t addr) {
+  float v;
+  asm volatile("ld.shared.f32 %0, [%1];\n" : "=f"(v) : "r"(addr) : "memory");
+  return v;
+}
+__device__ __forceinline__ float4 cluster_load4(uint32_t addr) {
+  float4 v;
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];\n" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(addr) : "memory");
+  return v;
+}
+#else
+__device__ __forceinline__ void cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+// A shared-memory address of this block as the same location in block `rank` of the cluster.
+__device__ __forceinline__ uint32_t cluster_addr(uint32_t addr, int rank) {
+  uint32_t r;
+  asm("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(r) : "r"(addr), "r"(rank));
+  return r;
+}
+__device__ __forceinline__ uint32_t cluster_addr(const void* p, int rank) { return cluster_addr(smem_addr(p), rank); }
+__device__ __forceinline__ float cluster_load(uint32_t addr) {
+  float v;
+  asm volatile("ld.shared::cluster.f32 %0, [%1];\n" : "=f"(v) : "r"(addr) : "memory");
+  return v;
+}
+__device__ __forceinline__ float4 cluster_load4(uint32_t addr) {
+  float4 v;
+  asm volatile("ld.shared::cluster.v4.f32 {%0, %1, %2, %3}, [%4];\n" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(addr) : "memory");
+  return v;
+}
+#endif
+
+// Whether the current device has thread-block clusters (SM90 and later), per device.
+inline bool device_has_clusters() {
+  static int known[64] = {};  // 0 unknown, 1 no, 2 yes
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
+  if (known[device] == 0) {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) return false;
+    known[device] = major >= 9 ? 2 : 1;
+  }
+  return known[device] == 2;
+}
 
 }  // namespace attention_detail
 
@@ -130,42 +209,116 @@ struct AttentionArgs {
   const uint16_t* v = nullptr;
   uint16_t* out = nullptr;      // as q
   const int* counts = nullptr;  // valid keys per group (device), or null: `count` for every group
-  uint16_t* w_out = nullptr;    // optional: w [groups, minor, rows, w_pitch] bf16 (the keys of the processed tiles)
+  uint16_t* w_out = nullptr;    // optional: w [groups, minor, rows, w_pitch] bf16 (the keys of the segments walked)
   float* l_out = nullptr;       // with w_out: l [groups, minor, rows]
   float* t_out = nullptr;       // with w_out, optional: t [groups, minor, rows, w_pitch] fp32 (a test's view of the scores)
+  float* m_out = nullptr;       // with w_out, optional: M [groups, minor, rows] (a test's view)
+  float* ls_out = nullptr;      // with w_out, optional: l_j [groups, minor, rows, seg_pitch] (a test's view)
+  float* a_out = nullptr;       // with w_out, optional: A_j [groups, minor, rows, seg_pitch, head_dim] (a test's view)
   long long q_group = 0, kv_group = 0;  // elements per group of q / out and of k / v
-  int groups = 0, minor = 1, rows = 0, head_dim = 0, count = 0, w_pitch = 0;
+  int groups = 0, minor = 1, rows = 0, head_dim = 0, count = 0, w_pitch = 0, seg_pitch = 0;
   float c = 0.0f;               // scale * log2 e (scale_log2e)
   int pairs = 0;                // 1: q and k are stored with their rotary pairs adjacent (head_dim must be HD)
+  // The launch's choices (0: the launch picks); none changes a bit. spread: the blocks a row tile's segments are spread
+  // over, 1 .. 8; block_rows: query rows a block, 32 or 64.
+  int spread = 0, block_rows = 0;
 };
 
-template <int HD, bool kWriteW>
-__global__ void __launch_bounds__(attention_detail::kThreads, 1) k_attention(AttentionArgs a) {
-  using namespace attention_detail;
-  constexpr int kStride = HD + 8;  // bf16 elements a shared-memory row: rows start in distinct bank groups
-  constexpr int kTile = kKeys * kStride;
-  constexpr int kDSteps = HD / 16, kDTiles = HD / 8;
-  extern __shared__ __align__(128) uint8_t smem_raw[];
-  uint16_t* q_smem = reinterpret_cast<uint16_t*>(smem_raw);
-  uint16_t* k_stage = q_smem + kRows * kStride;   // [kStages][kTile]
-  uint16_t* v_stage = k_stage + kStages * kTile;  // [kStages][kTile]
+namespace attention_detail {
 
-  const int group = blockIdx.y / a.minor, head = blockIdx.y % a.minor;
+// A block: WR warps of 16 query rows times W2 warps that share a segment (the scores: W2 parts of its keys; the products
+// with the values: W2 parts of the output columns). NS = 0: the segment's keys and values are staged whole. NS > 0
+// (W2 = 1): they stream through NS buffers of 32 keys, and a warp's rows are its own throughout.
+template <int HD, int SEG, int WR, int W2, int NS>
+struct Plan {
+  static constexpr int kRows = 16 * WR, kWarps = WR * W2, kThreads = 32 * kWarps;
+  static constexpr int kStride = HD + 8;    // bf16 a staged row of q, k, v: rows start in distinct bank groups
+  static constexpr int kPStride = HD + 8;   // fp32 a row of a staged partial result
+  static constexpr int kKeys = SEG / W2;    // a warp's keys of the scores
+  static constexpr int kCols = HD / W2;     // a warp's output columns
+  static constexpr int kNT = kKeys / 8;     // n8 tiles of a warp's scores
+  static constexpr int kOT = kCols / 8;     // n8 tiles of a warp's output columns
+  static constexpr int kChunks = SEG / kChunk;
+  static constexpr int kSteps = SEG / 16;   // k16 steps of the products with the values
+  static constexpr int kTiles = 2 * kChunks;  // streamed: the keys' tiles, then the values'
+  static constexpr int kItems = kRows * HD / 4;  // 4-column items of the tile's output
+  static constexpr bool kStaged = NS == 0;
+  static_assert(SEG % kChunk == 0 && kKeys % kChunk == 0 && kCols % 16 == 0 && HD % 16 == 0, "whole chunks and steps a warp");
+  static_assert(kStaged || W2 == 1, "streamed tiles: a warp takes every key and column of its rows");
+  static constexpr size_t kQBytes = static_cast<size_t>(kRows) * kStride * 2;
+  static constexpr size_t kTileBytes = static_cast<size_t>(kChunk) * kStride * 2;
+  static constexpr size_t kOffK = kQBytes;  // staged: k [SEG], v [SEG], the weights' fragments [WR][kSteps][4][32] u32
+  static constexpr size_t kOffV = kOffK + static_cast<size_t>(SEG) * kStride * 2;
+  static constexpr size_t kOffP = kOffV + static_cast<size_t>(SEG) * kStride * 2;
+  static constexpr size_t kOffTiles = kQBytes;  // streamed: NS tiles, then the weights' fragments
+  static constexpr size_t kOffPStream = kOffTiles + static_cast<size_t>(NS) * kTileBytes;
+  static constexpr size_t kOffStat = (kStaged ? kOffP : kOffPStream) + static_cast<size_t>(WR) * kSteps * 128 * 4;
+  // the staged partial result: over k and v (staged), over q and the tiles (streamed)
+  static constexpr size_t kOffPart = kStaged ? kOffK : 0;
+  static_assert(static_cast<size_t>(kRows) * kPStride * 4 <= (kStaged ? kOffP - kOffK : kOffPStream), "the partial result fits");
+  static constexpr size_t kStatFloats = static_cast<size_t>(W2) * kRows + static_cast<size_t>(kRows) * kChunks + 4 * kRows;
+  static constexpr size_t kOffTot = (kOffStat + kStatFloats * 4 + 15) / 16 * 16;
+  // a block's share of the items and the running sums it keeps for them between passes
+  __host__ __device__ static int share(int spread) { return (kItems + spread - 1) / spread; }
+  __host__ __device__ static int slots(int spread) { return (share(spread) + kThreads - 1) / kThreads; }
+  static size_t smem_bytes(int spread) { return kOffTot + static_cast<size_t>(slots(spread)) * kThreads * 16; }
+};
+
+// cp.async.wait_group with an operand the unrolled loops know
+__device__ __forceinline__ void cp_async_wait_n(int n) {
+  switch (n) {
+    case 0: cp_async_wait<0>(); break;
+    case 1: cp_async_wait<1>(); break;
+    case 2: cp_async_wait<2>(); break;
+    case 3: cp_async_wait<3>(); break;
+    case 4: cp_async_wait<4>(); break;
+    case 5: cp_async_wait<5>(); break;
+    case 6: cp_async_wait<6>(); break;
+    default: cp_async_wait<7>(); break;
+  }
+}
+
+template <int HD, int SEG, int WR, int W2, int NS, bool kWriteW>
+__global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, NS>::kThreads, NS == 0 ? 1 : 2) k_attention(AttentionArgs a, int spread) {
+  using P = Plan<HD, SEG, WR, W2, NS>;
+  constexpr int kRows = P::kRows, kThreads = P::kThreads, kStride = P::kStride, kPStride = P::kPStride;
+  constexpr int kKeys = P::kKeys, kCols = P::kCols, kNT = P::kNT, kOT = P::kOT, kChunks = P::kChunks, kSteps = P::kSteps, kTiles = P::kTiles;
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  uint16_t* const q_smem = reinterpret_cast<uint16_t*>(smem_raw);
+  uint16_t* const k_smem = reinterpret_cast<uint16_t*>(smem_raw + P::kOffK);
+  uint16_t* const v_smem = reinterpret_cast<uint16_t*>(smem_raw + P::kOffV);
+  uint32_t* const p_smem = reinterpret_cast<uint32_t*>(smem_raw + (P::kStaged ? P::kOffP : P::kOffPStream));
+  uint16_t* const tiles = reinterpret_cast<uint16_t*>(smem_raw + P::kOffTiles);
+  float* const part = reinterpret_cast<float*>(smem_raw + P::kOffPart);   // [kRows][kPStride]: A_j
+  float* const m_warp = reinterpret_cast<float*>(smem_raw + P::kOffStat);  // [W2][kRows]
+  float* const chunk_sum = m_warp + W2 * kRows;                             // [kRows][kChunks]
+  float* const m_seg = chunk_sum + kRows * kChunks;                          // the block's segment maxima
+  float* const l_seg = m_seg + kRows;                                        // the block's l_j
+  float* const m_row = l_seg + kRows;                                        // M
+  float* const l_row = m_row + kRows;                                        // l (running over the passes)
+  float4* const totals = reinterpret_cast<float4*>(smem_raw + P::kOffTot);  // [slots][kThreads]
+
+  const int rank = static_cast<int>(blockIdx.y);  // the block in the cluster (the cluster spans gridDim.y)
+  const int group = blockIdx.z / a.minor, head = blockIdx.z % a.minor;
   const int row0 = blockIdx.x * kRows;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int wr = warp % WR, wk = warp / WR;  // the warp's 16 rows; its part of the segment
   const int count = a.counts ? a.counts[group] : a.count;
-  const int tiles = (count + kKeys - 1) / kKeys;
+  const int segments = count > 0 ? (count + SEG - 1) / SEG : 0;
+  const bool walk_first = segments > spread;
+  const int passes = walk_first ? (segments + spread - 1) / spread : 1;
   const size_t row_pitch = static_cast<size_t>(a.minor) * a.head_dim;
   const uint16_t* qb = a.q + static_cast<size_t>(group) * a.q_group + static_cast<size_t>(head) * a.head_dim;
   const uint16_t* kb = a.k + static_cast<size_t>(group) * a.kv_group + static_cast<size_t>(head) * a.head_dim;
   const uint16_t* vb = a.v + static_cast<size_t>(group) * a.kv_group + static_cast<size_t>(head) * a.head_dim;
-  const int chunks = a.head_dim / 8;  // 16-byte pieces of a row
+  const int pieces = a.head_dim / 8;  // 16-byte pieces of a row
+  const size_t out_rows = (static_cast<size_t>(group) * a.minor + head) * a.rows;  // the first row of the w / l / t layouts
 
   // rows [first, first + n) of a [.., head_dim] matrix into a shared-memory tile; zeros past `limit` and past head_dim
   const auto load_rows = [&](uint16_t* smem, const uint16_t* base, int first, int n, int limit) {
     for (int c = threadIdx.x; c < n * (HD / 8); c += kThreads) {
       const int r = c / (HD / 8), piece = c % (HD / 8);
-      const bool valid = first + r < limit && piece < chunks;
+      const bool valid = first + r < limit && piece < pieces;
       const uint16_t* src = valid ? base + static_cast<size_t>(first + r) * row_pitch + piece * 8 : base;
       cp_async_16(smem + r * kStride + piece * 8, src, valid);
     }
@@ -192,200 +345,399 @@ __global__ void __launch_bounds__(attention_detail::kThreads, 1) k_attention(Att
       load_rows(smem, base, first, n, limit);
     }
   };
-  // S[this warp's 16 rows, the tile's 32 keys] = Q K^T
-  const auto scores = [&](float (&s)[kNTiles][4], const uint16_t* k_smem) {
+  // S[this warp's 16 rows, `nt` n8 tiles of keys from `keys`] = Q K^T, into s[n0 ..]
+  float s[kNT][4];
+  const auto scores = [&](const uint16_t* keys, int n0, int nt) {
+    const uint16_t* a_base = q_smem + (wr * 16 + (lane & 15)) * kStride + (lane >> 4) * 8;
+    const uint16_t* b_base = keys + ((lane & 7) + ((lane >> 4) << 3)) * kStride + ((lane >> 3) & 1) * 8;
 #pragma unroll
-    for (int n = 0; n < kNTiles; ++n)
+    for (int n = 0; n < kNT; ++n)
+      if (n >= n0 && n < n0 + nt)
 #pragma unroll
-      for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
-    const uint16_t* a_base = q_smem + (warp * 16 + (lane & 15)) * kStride + (lane >> 4) * 8;
-    const uint16_t* b_base = k_smem + ((lane & 7) + ((lane >> 4) << 3)) * kStride + ((lane >> 3) & 1) * 8;
+        for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
 #pragma unroll
-    for (int kk = 0; kk < kDSteps; ++kk) {
-      uint32_t af[4], bf[kNTiles / 2][4];
+    for (int kk = 0; kk < HD / 16; ++kk) {
+      uint32_t af[4], bf[kNT / 2][4];
       ldmatrix_x4(af, a_base + kk * 16);
 #pragma unroll
-      for (int n2 = 0; n2 < kNTiles / 2; ++n2) ldmatrix_x4(bf[n2], b_base + n2 * 16 * kStride + kk * 16);
+      for (int n2 = 0; n2 < kNT / 2; ++n2)
+        if (2 * n2 >= n0 && 2 * n2 < n0 + nt) ldmatrix_x4(bf[n2], b_base + (2 * n2 - n0) * 8 * kStride + kk * 16);
 #pragma unroll
-      for (int n2 = 0; n2 < kNTiles / 2; ++n2) {
-        mma_bf16(s[2 * n2], af, bf[n2][0], bf[n2][1]);
-        mma_bf16(s[2 * n2 + 1], af, bf[n2][2], bf[n2][3]);
-      }
+      for (int n2 = 0; n2 < kNT / 2; ++n2)
+        if (2 * n2 >= n0 && 2 * n2 < n0 + nt) {
+          mma_bf16(s[2 * n2], af, bf[n2][0], bf[n2][1]);
+          mma_bf16(s[2 * n2 + 1], af, bf[n2][2], bf[n2][3]);
+        }
     }
   };
-
-  load_qk(q_smem, qb, row0, kRows, a.rows);
-  load_qk(k_stage, kb, 0, kKeys, count);
-  cp_async_commit();
-
-  // ---- the first walk: M per row ----
-  float m[2] = {kLowest, kLowest};  // the lane's rows: warp * 16 + g and + 8
-  float s[kNTiles][4];
-  for (int j = 0; j < tiles; ++j) {
-    const int stage = j & 1, key0 = j * kKeys;
-    cp_async_wait_all();
-    __syncthreads();
-    if (j + 1 < tiles) {
-      load_qk(k_stage + (stage ^ 1) * kTile, kb, key0 + kKeys, kKeys, count);
-      cp_async_commit();
-    }
-    scores(s, k_stage + stage * kTile);
+  // the lane's keys of the warp's part, in key order: key0 + n * 8 + 2 t + {0, 1}; its rows: r_lo, r_hi of the tile
+  const int r_lo = wr * 16 + g, r_hi = r_lo + 8;
+  const auto key_max = [&](float (&m)[2], int key0) {
 #pragma unroll
-    for (int n = 0; n < kNTiles; ++n)
+    for (int n = 0; n < kNT; ++n)
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int key = key0 + n * 8 + 2 * t + (i & 1);
         const float v = round_int(mul_rn(s[n][i], a.c));
         if (key < count) m[i >> 1] = fmaxf(m[i >> 1], v);
       }
-  }
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
-    m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
-  }
-
-  // ---- the second walk: the weights, their sum and the products with the values ----
-  float o[kDTiles][4];
-#pragma unroll
-  for (int n = 0; n < kDTiles; ++n)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) o[n][i] = 0.0f;
-  float l[2] = {0.0f, 0.0f};
-  const int r_lo = row0 + warp * 16 + g, r_hi = r_lo + 8;
-  __syncthreads();  // the first walk's last tile is done everywhere before stage 0 is refilled
-  load_qk(k_stage, kb, 0, kKeys, count);
-  load_rows(v_stage, vb, 0, kKeys, count);
-  cp_async_commit();
-  const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
-  for (int j = 0; j < tiles; ++j) {
-    const int stage = j & 1, key0 = j * kKeys;
-    cp_async_wait_all();
-    __syncthreads();
-    if (j + 1 < tiles) {
-      load_qk(k_stage + (stage ^ 1) * kTile, kb, key0 + kKeys, kKeys, count);
-      load_rows(v_stage + (stage ^ 1) * kTile, vb, key0 + kKeys, kKeys, count);
-      cp_async_commit();
-    }
-    scores(s, k_stage + stage * kTile);
-    // the lane's keys of the tile, in key order: n * 8 + 2 t + {0, 1}
-    float part[2] = {0.0f, 0.0f};
-    uint16_t w[kNTiles][4];
-#pragma unroll
-    for (int n = 0; n < kNTiles; ++n)
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int key = key0 + n * 8 + 2 * t + (i & 1), h = i >> 1;
-        const float scaled = mul_rn(s[n][i], a.c);
-        if constexpr (kWriteW) {
-          const int r = h == 0 ? r_lo : r_hi;
-          if (a.t_out && r < a.rows && key < a.w_pitch) {
-            a.t_out[((static_cast<size_t>(group) * a.minor + head) * a.rows + r) * a.w_pitch + key] = scaled;
-          }
-        }
-        const float e = key < count ? attention_weight(scaled, m[h]) : 0.0f;
-        s[n][i] = e;
-        w[n][i] = bf16_round(e);
-      }
+  };
+  // the block's maxima per row (the warps of a row group, then the parts), then M over the cluster's blocks
+  const auto cluster_maximum = [&](float (&m)[2]) {
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
+    }
+    if (W2 == 1) {
+      if (t == 0) m_seg[r_lo] = m[0], m_seg[r_hi] = m[1];
+    } else {
+      if (t == 0) m_warp[wk * kRows + r_lo] = m[0], m_warp[wk * kRows + r_hi] = m[1];
+      __syncthreads();
+      if (threadIdx.x < kRows) {
+        float v = m_warp[threadIdx.x];
 #pragma unroll
-      for (int n = 0; n < kNTiles; ++n) {
-        part[h] = add_rn(part[h], s[n][2 * h]);
-        part[h] = add_rn(part[h], s[n][2 * h + 1]);
+        for (int w = 1; w < W2; ++w) v = fmaxf(v, m_warp[w * kRows + threadIdx.x]);
+        m_seg[threadIdx.x] = v;
       }
-      part[h] = add_rn(part[h], __shfl_xor_sync(0xffffffffu, part[h], 1));  // a0 + a1, a2 + a3
-      part[h] = add_rn(part[h], __shfl_xor_sync(0xffffffffu, part[h], 2));  // (a0 + a1) + (a2 + a3)
-      l[h] = add_rn(l[h], part[h]);
+    }
+    cluster_sync();
+    if (threadIdx.x < kRows) {
+      const int blocks = segments < spread ? segments : spread;
+      float v[kMaxSpread];
+#pragma unroll
+      for (int r = 0; r < kMaxSpread; ++r) v[r] = r < blocks ? cluster_load(cluster_addr(m_seg + threadIdx.x, r)) : kLowest;
+      float mx = kLowest;
+#pragma unroll
+      for (int r = 0; r < kMaxSpread; ++r) mx = fmaxf(mx, v[r]);
+      m_row[threadIdx.x] = mx;
+    }
+    __syncthreads();
+  };
+  // streamed: tile i of the segment from seg0 (the keys' tiles, then the values') into its buffer
+  const auto load_tile = [&](int i, int seg0) {
+    uint16_t* dst = tiles + (i % (NS > 0 ? NS : 1)) * (kChunk * kStride);
+    if (i < kChunks) {
+      load_qk(dst, kb, seg0 + i * kChunk, kChunk, count);
+    } else {
+      load_rows(dst, vb, seg0 + (i - kChunks) * kChunk, kChunk, count);
+    }
+    cp_async_commit();
+  };
+
+  load_qk(q_smem, qb, row0, kRows, a.rows);
+  cp_async_commit();
+
+  // ---- M first when a pass does not cover the segments: the blocks walk the scores of their segments ----
+  if (walk_first) {
+    float m[2] = {kLowest, kLowest};
+    for (int j = rank; j < segments; j += spread) {
+      if constexpr (P::kStaged) {
+        __syncthreads();  // k is read everywhere
+        load_qk(k_smem, kb, j * SEG, SEG, count);
+        cp_async_commit();
+        cp_async_wait<0>();
+        __syncthreads();
+        scores(k_smem + wk * kKeys * kStride, 0, kNT);
+      } else {
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+          __syncthreads();  // the buffer is read everywhere
+          load_tile(c, j * SEG);
+          cp_async_wait<0>();
+          __syncthreads();
+          scores(tiles + (c % NS) * (kChunk * kStride), 4 * c, 4);
+        }
+      }
+      key_max(m, j * SEG + wk * kKeys);
+    }
+    cluster_maximum(m);
+  }
+
+  // ---- the passes: a segment a block, its weights, l_j and A_j; then the cluster adds them in the stated order ----
+  const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
+  for (int pass = 0; pass < passes; ++pass) {
+    const int j = pass * spread + rank, seg0 = j * SEG;
+    const bool mine = j < segments;
+    if (mine) {
+      __syncthreads();  // the buffers are free (the previous pass's partial is read everywhere: the cluster's last barrier)
+      if constexpr (P::kStaged) {
+        load_qk(k_smem, kb, seg0, SEG, count);
+        cp_async_commit();
+        load_rows(v_smem, vb, seg0, SEG, count);
+        cp_async_commit();
+        cp_async_wait<1>();  // q and k
+        __syncthreads();
+        scores(k_smem + wk * kKeys * kStride, 0, kNT);
+      } else {
+        if (pass > 0) {  // the previous partial lay over q
+          load_qk(q_smem, qb, row0, kRows, a.rows);
+          cp_async_commit();
+        }
+#pragma unroll
+        for (int i = 0; i < NS && i < kTiles; ++i) load_tile(i, seg0);
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i) {
+          cp_async_wait_n(NS - 1 < kTiles - 1 - i ? NS - 1 : kTiles - 1 - i);  // tile i (and q)
+          __syncthreads();
+          scores(tiles + (i % NS) * (kChunk * kStride), 4 * i, 4);
+          if (i + NS < kTiles) {
+            __syncthreads();
+            load_tile(i + NS, seg0);
+          }
+        }
+      }
+    }
+    if (!walk_first) {
+      float m[2] = {kLowest, kLowest};
+      if (mine) key_max(m, seg0 + wk * kKeys);
+      cluster_maximum(m);
+    }
+    if (mine) {
+      const float m_lo = m_row[r_lo], m_hi = m_row[r_hi];
+      const int key0 = seg0 + wk * kKeys;
+      // a chunk at a time: the weights, their sum (lane t adds the keys with (k mod 8) in {2 t, 2 t + 1}, then
+      // (a0 + a1) + (a2 + a3)), and their bf16 roundings as the A fragments of the products with V (n8 tiles 2 kk and
+      // 2 kk + 1 are the keys of step kk), into shared memory. With one warp a row group (W2 = 1) l_j follows in the
+      // lane; else from shared memory.
+      float l_lane[2] = {0.0f, 0.0f};
+#pragma unroll
+      for (int c = 0; c < kKeys / kChunk; ++c) {
+#pragma unroll
+        for (int n = 4 * c; n < 4 * c + 4; ++n)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int key = key0 + n * 8 + 2 * t + (i & 1), h = i >> 1;
+            const float scaled = mul_rn(s[n][i], a.c);
+            if constexpr (kWriteW) {
+              const int r = row0 + (h == 0 ? r_lo : r_hi);
+              if (a.t_out && r < a.rows && key < a.w_pitch) a.t_out[(out_rows + r) * a.w_pitch + key] = scaled;
+            }
+            s[n][i] = key < count ? attention_weight(scaled, h == 0 ? m_lo : m_hi) : 0.0f;
+          }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int n = 4 * c; n < 4 * c + 4; ++n) {
+            sum = add_rn(sum, s[n][2 * h]);
+            sum = add_rn(sum, s[n][2 * h + 1]);
+          }
+          sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));  // a0 + a1, a2 + a3
+          sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));  // (a0 + a1) + (a2 + a3)
+          if (W2 == 1) {
+            l_lane[h] = add_rn(l_lane[h], sum);  // l_j: the chunks in ascending order from +0
+          } else if (t == 0) {
+            chunk_sum[(h == 0 ? r_lo : r_hi) * kChunks + wk * (kKeys / kChunk) + c] = sum;
+          }
+        }
+#pragma unroll
+        for (int kk = 2 * c; kk < 2 * c + 2; ++kk) {
+          const uint32_t f[4] = {bf16x2_rn(s[2 * kk][0], s[2 * kk][1]), bf16x2_rn(s[2 * kk][2], s[2 * kk][3]), bf16x2_rn(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                                 bf16x2_rn(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+          if constexpr (kWriteW) {
+            const int key = key0 + kk * 16 + 2 * t;
+            uint16_t* lo = a.w_out + (out_rows + row0 + r_lo) * a.w_pitch, *hi = a.w_out + (out_rows + row0 + r_hi) * a.w_pitch;
+            if (row0 + r_lo < a.rows && key < a.w_pitch) *reinterpret_cast<uint32_t*>(lo + key) = f[0];
+            if (row0 + r_hi < a.rows && key < a.w_pitch) *reinterpret_cast<uint32_t*>(hi + key) = f[1];
+            if (row0 + r_lo < a.rows && key + 8 < a.w_pitch) *reinterpret_cast<uint32_t*>(lo + key + 8) = f[2];
+            if (row0 + r_hi < a.rows && key + 8 < a.w_pitch) *reinterpret_cast<uint32_t*>(hi + key + 8) = f[3];
+          }
+          uint32_t* dst = p_smem + (wr * kSteps + wk * (kKeys / 16) + kk) * 128 + lane;
+          dst[0] = f[0], dst[32] = f[1], dst[64] = f[2], dst[96] = f[3];
+        }
+      }
+      if (W2 == 1 && t == 0) l_seg[r_lo] = l_lane[0], l_seg[r_hi] = l_lane[1];
+      float o[kOT][4];
+#pragma unroll
+      for (int n = 0; n < kOT; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[n][i] = 0.0f;
+      // A_j: the segment's steps of 16 keys in ascending order from +0; this warp's columns
+      if constexpr (P::kStaged) {
+        cp_async_wait<0>();  // v
+        __syncthreads();
+        if (W2 > 1 && threadIdx.x < kRows) {  // l_j: the chunks in ascending order from +0
+          float l = 0.0f;
+#pragma unroll
+          for (int c = 0; c < kChunks; ++c) l = add_rn(l, chunk_sum[threadIdx.x * kChunks + c]);
+          l_seg[threadIdx.x] = l;
+        }
+        const uint16_t* v_base = v_smem + v_row0 * kStride + wk * kCols + v_col0;
+#pragma unroll 2
+        for (int kk = 0; kk < kSteps; ++kk) {
+          const uint32_t* src = p_smem + (wr * kSteps + kk) * 128 + lane;
+          const uint32_t f[4] = {src[0], src[32], src[64], src[96]};
+#pragma unroll
+          for (int n2 = 0; n2 < kOT / 2; ++n2) {
+            uint32_t vf[4];
+            ldmatrix_x4_trans(vf, v_base + kk * 16 * kStride + n2 * 16);
+            mma_bf16(o[2 * n2], f, vf[0], vf[1]);
+            mma_bf16(o[2 * n2 + 1], f, vf[2], vf[3]);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int i = kChunks; i < kTiles; ++i) {
+          cp_async_wait_n(NS - 1 < kTiles - 1 - i ? NS - 1 : kTiles - 1 - i);  // tile i
+          __syncthreads();
+          const uint16_t* v_base = tiles + (i % NS) * (kChunk * kStride) + v_row0 * kStride + v_col0;
+#pragma unroll
+          for (int kk = 0; kk < 2; ++kk) {
+            const uint32_t* src = p_smem + (wr * kSteps + 2 * (i - kChunks) + kk) * 128 + lane;  // this warp's own rows
+            const uint32_t f[4] = {src[0], src[32], src[64], src[96]};
+#pragma unroll
+            for (int n2 = 0; n2 < kOT / 2; ++n2) {
+              uint32_t vf[4];
+              ldmatrix_x4_trans(vf, v_base + kk * 16 * kStride + n2 * 16);
+              mma_bf16(o[2 * n2], f, vf[0], vf[1]);
+              mma_bf16(o[2 * n2 + 1], f, vf[2], vf[3]);
+            }
+          }
+          if (i + NS < kTiles) {
+            __syncthreads();
+            load_tile(i + NS, seg0);
+          }
+        }
+      }
+      __syncthreads();  // the buffers are read everywhere: the partial goes over them
+      if constexpr (kWriteW) {
+        if (a.ls_out && threadIdx.x < kRows && row0 + static_cast<int>(threadIdx.x) < a.rows && j < a.seg_pitch) {
+          a.ls_out[(out_rows + row0 + threadIdx.x) * a.seg_pitch + j] = l_seg[threadIdx.x];
+        }
+      }
+#pragma unroll
+      for (int n = 0; n < kOT; ++n) {
+        const int d = wk * kCols + n * 8 + 2 * t;
+        *reinterpret_cast<float2*>(part + r_lo * kPStride + d) = make_float2(o[n][0], o[n][1]);
+        *reinterpret_cast<float2*>(part + r_hi * kPStride + d) = make_float2(o[n][2], o[n][3]);
+        if constexpr (kWriteW) {
+          if (a.a_out && j < a.seg_pitch && d < a.head_dim) {
+            const size_t hd = static_cast<size_t>(a.head_dim);
+            if (row0 + r_lo < a.rows) *reinterpret_cast<float2*>(a.a_out + ((out_rows + row0 + r_lo) * a.seg_pitch + j) * hd + d) = make_float2(o[n][0], o[n][1]);
+            if (row0 + r_hi < a.rows) *reinterpret_cast<float2*>(a.a_out + ((out_rows + row0 + r_hi) * a.seg_pitch + j) * hd + d) = make_float2(o[n][2], o[n][3]);
+          }
+        }
+      }
+    }
+    cluster_sync();  // the pass's partial results are in the blocks' shared memory
+
+    // ---- l, then this block's share of A: the pass's segments in ascending order onto the running sums ----
+    const int blocks = segments - pass * spread < spread ? segments - pass * spread : spread;
+    if (threadIdx.x < kRows) {
+      float v[kMaxSpread];
+#pragma unroll
+      for (int r = 0; r < kMaxSpread; ++r) v[r] = r < blocks ? cluster_load(cluster_addr(l_seg + threadIdx.x, r)) : 0.0f;
+      float l = pass == 0 ? 0.0f : l_row[threadIdx.x];
+#pragma unroll
+      for (int r = 0; r < kMaxSpread; ++r)
+        if (r < blocks) l = add_rn(l, v[r]);
+      l_row[threadIdx.x] = l;
+    }
+    __syncthreads();
+    const bool last = pass == passes - 1;
+    const int share = P::share(spread), first = rank * share, end = first + share < P::kItems ? first + share : P::kItems;
+    int slot = 0;
+    for (int item = first + static_cast<int>(threadIdx.x); item < end; item += kThreads, ++slot) {
+      const int r = item / (HD / 4), d = (item % (HD / 4)) * 4;
+      const uint32_t src = smem_addr(part + r * kPStride + d);
+      float4 v[kMaxSpread];  // every block's partial first, then the additions in order
+#pragma unroll
+      for (int x = 0; x < kMaxSpread; ++x)
+        if (x < blocks) v[x] = cluster_load4(cluster_addr(src, x));
+      float4 sum = pass == 0 ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : totals[slot * kThreads + threadIdx.x];
+#pragma unroll
+      for (int x = 0; x < kMaxSpread; ++x)
+        if (x < blocks) sum.x = add_rn(sum.x, v[x].x), sum.y = add_rn(sum.y, v[x].y), sum.z = add_rn(sum.z, v[x].z), sum.w = add_rn(sum.w, v[x].w);
+      if (!last) {
+        totals[slot * kThreads + threadIdx.x] = sum;
+        continue;
+      }
+      // O = bf16(A / l)
+      if (d < a.head_dim && row0 + r < a.rows) {
+        const float l = l_row[r];
+        uint16_t* dst = a.out + static_cast<size_t>(group) * a.q_group + static_cast<size_t>(head) * a.head_dim + static_cast<size_t>(row0 + r) * row_pitch + d;
+        *reinterpret_cast<uint2*>(dst) = make_uint2(pack2(bf16_round(div_rn(sum.x, l)), bf16_round(div_rn(sum.y, l))),
+                                                    pack2(bf16_round(div_rn(sum.z, l)), bf16_round(div_rn(sum.w, l))));
+      }
     }
     if constexpr (kWriteW) {
-      const size_t base = (static_cast<size_t>(group) * a.minor + head) * a.rows;
-#pragma unroll
-      for (int n = 0; n < kNTiles; ++n) {
-        const int key = key0 + n * 8 + 2 * t;
-        if (key >= a.w_pitch) continue;
-        if (r_lo < a.rows) *reinterpret_cast<uint32_t*>(a.w_out + (base + r_lo) * a.w_pitch + key) = pack2(w[n][0], w[n][1]);
-        if (r_hi < a.rows) *reinterpret_cast<uint32_t*>(a.w_out + (base + r_hi) * a.w_pitch + key) = pack2(w[n][2], w[n][3]);
+      if (last && rank == 0 && threadIdx.x < kRows && row0 + static_cast<int>(threadIdx.x) < a.rows) {
+        a.l_out[out_rows + row0 + threadIdx.x] = l_row[threadIdx.x];
+        if (a.m_out) a.m_out[out_rows + row0 + threadIdx.x] = m_row[threadIdx.x];
       }
     }
-    // the weights as the A fragments of the products with V: n8-tiles 2 kk and 2 kk + 1 are the keys of step kk
-    uint32_t p[kKSteps][4];
-#pragma unroll
-    for (int kk = 0; kk < kKSteps; ++kk) {
-      p[kk][0] = pack2(w[2 * kk][0], w[2 * kk][1]);
-      p[kk][1] = pack2(w[2 * kk][2], w[2 * kk][3]);
-      p[kk][2] = pack2(w[2 * kk + 1][0], w[2 * kk + 1][1]);
-      p[kk][3] = pack2(w[2 * kk + 1][2], w[2 * kk + 1][3]);
-    }
-    const uint16_t* v_smem = v_stage + stage * kTile + v_row0 * kStride + v_col0;
-#pragma unroll
-    for (int kk = 0; kk < kKSteps; ++kk)
-#pragma unroll
-      for (int n2 = 0; n2 < kDSteps; ++n2) {
-        uint32_t vf[4];
-        ldmatrix_x4_trans(vf, v_smem + kk * 16 * kStride + n2 * 16);
-        mma_bf16(o[2 * n2], p[kk], vf[0], vf[1]);
-        mma_bf16(o[2 * n2 + 1], p[kk], vf[2], vf[3]);
-      }
+    cluster_sync();  // the partial results are read everywhere: the next pass's loads, or the exit, may follow
   }
-
-  // ---- O = bf16(A / l) ----
-  uint16_t* ob = a.out + static_cast<size_t>(group) * a.q_group + static_cast<size_t>(head) * a.head_dim;
-#pragma unroll
-  for (int n = 0; n < kDTiles; ++n) {
-    const int d = n * 8 + 2 * t;
-    if (d >= a.head_dim) continue;
-    if (r_lo < a.rows) {
-      *reinterpret_cast<uint32_t*>(ob + static_cast<size_t>(r_lo) * row_pitch + d) = pack2(bf16_round(div_rn(o[n][0], l[0])), bf16_round(div_rn(o[n][1], l[0])));
-    }
-    if (r_hi < a.rows) {
-      *reinterpret_cast<uint32_t*>(ob + static_cast<size_t>(r_hi) * row_pitch + d) = pack2(bf16_round(div_rn(o[n][2], l[1])), bf16_round(div_rn(o[n][3], l[1])));
-    }
-  }
-  if constexpr (kWriteW) {
-    if (t == 0) {
-      const size_t base = (static_cast<size_t>(group) * a.minor + head) * a.rows;
-      if (r_lo < a.rows) a.l_out[base + r_lo] = l[0];
-      if (r_hi < a.rows) a.l_out[base + r_hi] = l[1];
-    }
-  }
+  cp_async_wait<0>();
 }
 
-template <int HD>
-constexpr size_t attention_smem_bytes() {
-  return static_cast<size_t>(attention_detail::kRows + 2 * attention_detail::kStages * attention_detail::kKeys) * (HD + 8) * 2;
+// The multiprocessors of the current device, per device.
+inline int device_multiprocessors() {
+  static int known[64] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return 1;
+  if (known[device] == 0 && cudaDeviceGetAttribute(&known[device], cudaDevAttrMultiProcessorCount, device) != cudaSuccess) known[device] = 0;
+  return known[device] > 0 ? known[device] : 1;
 }
+
+// Launches the kernel of one block shape: spread blocks a row tile (a cluster), every group and head.
+template <int HD, int SEG, int WR, int W2, int NS>
+inline cudaError_t launch_plan(const AttentionArgs& a, int spread, cudaStream_t stream) {
+  using P = Plan<HD, SEG, WR, W2, NS>;
+  const size_t smem = P::smem_bytes(spread);
+  if (smem > kSmemLimit || spread < 1 || spread > kMaxSpread || (spread > 1 && !device_has_clusters())) return cudaErrorInvalidValue;
+  void (*kernel)(AttentionArgs, int) = a.w_out ? k_attention<HD, SEG, WR, W2, NS, true> : k_attention<HD, SEG, WR, W2, NS, false>;
+  static size_t reserved[2] = {0, 0};
+  size_t& have = reserved[a.w_out ? 1 : 0];
+  if (smem > have) {
+    const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    if (err != cudaSuccess) return err;
+    have = smem;
+  }
+  cudaLaunchAttribute attribute[1];
+  attribute[0].id = cudaLaunchAttributeClusterDimension;
+  attribute[0].val.clusterDim.x = 1;
+  attribute[0].val.clusterDim.y = static_cast<unsigned>(spread);
+  attribute[0].val.clusterDim.z = 1;
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(static_cast<unsigned>((a.rows + P::kRows - 1) / P::kRows), static_cast<unsigned>(spread), static_cast<unsigned>(a.groups * a.minor));
+  config.blockDim = dim3(P::kThreads, 1, 1);
+  config.dynamicSmemBytes = smem;
+  config.stream = stream;
+  config.attrs = attribute;
+  config.numAttrs = spread > 1 ? 1 : 0;
+  return cudaLaunchKernelEx(&config, kernel, a, spread);
+}
+
+}  // namespace attention_detail
 
 // Launches the attention for the padded head dimension HD (a multiple of 16, at least head_dim). Returns
 // cudaErrorInvalidValue for a shape it does not take (nothing is launched) and the launch's error code otherwise.
-// Every group needs at least one valid key.
+// Every group needs at least one valid key. The blocks a row tile's segments are spread over follow `count`, else the
+// room of a group's keys (kv_group / (minor * head_dim)); a group with more segments than that takes passes.
 template <int HD>
 inline cudaError_t attention(const AttentionArgs& a, cudaStream_t stream) {
+  using namespace attention_detail;
   if (a.groups <= 0 || a.rows <= 0) return cudaSuccess;
   if (a.minor <= 0 || a.head_dim <= 0 || a.head_dim > HD || (a.head_dim & 7) || (a.pairs && a.head_dim != HD) || (!a.counts && a.count <= 0) || !a.q || !a.k || !a.v || !a.out ||
-      static_cast<long long>(a.groups) * a.minor > 65535 || (a.w_out && (!a.l_out || (a.w_pitch & 1) || a.w_pitch <= 0))) {
+      static_cast<long long>(a.groups) * a.minor > 65535 || (a.w_out && (!a.l_out || (a.w_pitch & 1) || a.w_pitch <= 0)) ||
+      (a.w_out && (a.ls_out || a.a_out) && a.seg_pitch <= 0) || a.spread < 0 || a.spread > kMaxSpread ||
+      (a.block_rows != 0 && a.block_rows != 32 && a.block_rows != 64)) {
     return cudaErrorInvalidValue;
   }
-  const size_t smem = attention_smem_bytes<HD>();
-  const dim3 grid(static_cast<unsigned>((a.rows + attention_detail::kRows - 1) / attention_detail::kRows), static_cast<unsigned>(a.groups * a.minor));
-  if (a.w_out) {
-    static bool reserved = false;
-    if (!reserved) {
-      const cudaError_t err = cudaFuncSetAttribute(k_attention<HD, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-      if (err != cudaSuccess) return err;
-      reserved = true;
-    }
-    k_attention<HD, true><<<grid, attention_detail::kThreads, smem, stream>>>(a);
-  } else {
-    static bool reserved = false;
-    if (!reserved) {
-      const cudaError_t err = cudaFuncSetAttribute(k_attention<HD, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-      if (err != cudaSuccess) return err;
-      reserved = true;
-    }
-    k_attention<HD, false><<<grid, attention_detail::kThreads, smem, stream>>>(a);
-  }
-  return cudaGetLastError();
+  // the keys a group may hold: the count, else the room of a group's keys; the blocks a row tile's segments go to
+  long long keys = a.count > 0 ? a.count : a.kv_group / (static_cast<long long>(a.minor) * a.head_dim);
+  if (keys <= 0) keys = static_cast<long long>(kMaxSpread) * kSegmentKeys;
+  const long long segments = (keys + kSegmentKeys - 1) / kSegmentKeys;
+  int spread = a.spread != 0 ? a.spread : static_cast<int>(segments < kMaxSpread ? segments : kMaxSpread);
+  if (a.spread == 0 && !device_has_clusters()) spread = 1;
+  // few blocks: 32 rows, the segment staged whole and shared by two warps a row group; many: 64 rows, streamed
+  const long long staged_blocks = (a.rows + 31) / 32 * static_cast<long long>(spread) * a.groups * a.minor;
+  const int rows = a.block_rows != 0 ? a.block_rows : (staged_blocks <= device_multiprocessors() ? 32 : 64);
+  constexpr int W2 = (HD / 2) % 16 == 0 ? 2 : 1;  // the warps that share a staged segment
+  if (rows == 32) return launch_plan<HD, kSegmentKeys, 2, W2, 0>(a, spread, stream);
+  return launch_plan<HD, kSegmentKeys, 4, 1, 3>(a, spread, stream);
 }
 
 }  // namespace shared_arith

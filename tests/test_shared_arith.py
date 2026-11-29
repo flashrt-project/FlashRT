@@ -17,6 +17,11 @@ Needs a CUDA GPU and a ``flash_rt_kernels`` build with
     ``eps`` the mean alone;
   * ``shared_silu``: ``x / (1 + exp(-x))`` within the device exponential's
     last place; ``shared_widen_bf16``: exact;
+  * ``shared_attention_view``: from the kernel's own scores the stated
+    maximum, weights, segment sums and sum bit for bit, the output from its
+    segments' products bit for bit, controls of another structure; the
+    launch's choices (the blocks a row tile is spread over, the rows a block)
+    do not change a bit;
   * ``shared_attention``: a softmax attention within the rounding of BF16
     weights; a row alone is the row in a batch; what lies behind the valid
     keys does not matter; a device count is the count; rows stored with
@@ -222,6 +227,169 @@ def test_attention_is_a_softmax_attention_of_its_rows_alone(fvk, rows, keys, cou
     assert torch.equal(_attention(fvk, paired(q), paired(k), v, count, pairs=True).view(torch.int16), bits)
 
 
+SEGMENT = 128     # G of attention.cuh's definition: the keys of a segment
+_COEF = np.array([0.0, 0.6931471805599453, 0.2402265069591007, 0.05550410866482158, 0.009618129107628477,
+                  0.0013333558146428443, 0.00015403530393381608, 1.5252733804059841e-05], dtype=np.float32)
+
+
+def _fma32(a, b, c):
+    """fma in FP32, rounded once: the product is exact in float64, TwoSum gives the sum's error, and a sum that
+    falls on a tie between two FP32 neighbours goes the way of the error."""
+    a, b, c = (np.asarray(x, dtype=np.float32).astype(np.float64) for x in (a, b, c))
+    p = a * b
+    s = p + c
+    bb = s - p
+    err = (p - (s - bb)) + (c - bb)
+    r = s.astype(np.float32)
+    r64 = r.astype(np.float64)
+    up = np.nextafter(r, np.float32(np.inf)).astype(np.float64)
+    down = np.nextafter(r, np.float32(-np.inf)).astype(np.float64)
+    lo, hi = np.where(r64 > s, down, r64), np.where(r64 > s, r64, up)
+    tie = (r64 != s) & ((lo + hi) * 0.5 == s)
+    return np.where(tie & (err > 0), hi, np.where(tie & (err < 0), lo, r64)).astype(np.float32)
+
+
+def _bf16_bits(x):
+    u = np.asarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def _weights(t, m, count):
+    """e of the definition from the kernel's t [rows, keys] and M [rows]."""
+    n = np.rint(t).astype(np.float32)
+    f, below = (t - n).astype(np.float32), (m[:, None] - n).astype(np.float32)
+    g = np.full_like(t, _COEF[7])
+    for j in range(6, 0, -1):
+        g = _fma32(f, g, np.full_like(t, _COEF[j]))
+    g = _fma32(f, g, np.ones_like(t))
+    e = np.ldexp(g, -np.minimum(below, 64).astype(np.int32)).astype(np.float32)
+    e[below > 64] = 0
+    e[:, count:] = 0
+    return e
+
+
+def _chunk(e, k0, k1):
+    a = [np.zeros(e.shape[0], np.float32) for _ in range(4)]
+    for key in range(k0, k1):          # lane i: the keys with (k mod 8) in {2 i, 2 i + 1}, ascending from +0
+        a[(key % 8) // 2] = a[(key % 8) // 2] + e[:, key]
+    return (a[0] + a[1]) + (a[2] + a[3])
+
+
+def _segment_sums(e, count, segment):
+    out = []
+    for s0 in range(0, count, segment):
+        total = np.zeros(e.shape[0], np.float32)
+        for k0 in range(s0, min(s0 + segment, count), 32):
+            total = total + _chunk(e, k0, min(k0 + 32, count))
+        out.append(total)
+    return out
+
+
+def _ascending(parts):
+    total = np.zeros_like(parts[0])
+    for part in parts:
+        total = total + part
+    return total
+
+
+def _pairwise(parts):
+    parts = list(parts)
+    while len(parts) > 1:
+        parts = [parts[i] + parts[i + 1] for i in range(0, len(parts) - 1, 2)] + ([parts[-1]] if len(parts) % 2 else [])
+    return parts[0]
+
+
+def _attention_view(fvk, q, k, v, counts, *, spread=0, block_rows=0, view=True, host_count=0):
+    """q [groups, rows, 256], k and v [groups, keys, 256]; the kernel's out and, with view, w, l, t, M, l_j, A_j."""
+    groups, rows, hd = q.shape
+    keys = k.shape[1]
+    w_pitch, seg_pitch = (keys + 7) // 8 * 8, (keys + SEGMENT - 1) // SEGMENT
+    out = torch.full_like(q, float("nan"))
+    d = torch.tensor(counts, dtype=torch.int32, device="cuda")
+    f32 = dict(device="cuda", dtype=torch.float32)
+    w = torch.zeros(groups, rows, w_pitch, device="cuda", dtype=torch.int16)
+    l, m = torch.zeros(groups, rows, **f32), torch.zeros(groups, rows, **f32)
+    t = torch.zeros(groups, rows, w_pitch, **f32)
+    l_seg, a_seg = torch.zeros(groups, rows, seg_pitch, **f32), torch.zeros(groups, rows, seg_pitch, hd, **f32)
+    ptr = (lambda x: x.data_ptr()) if view else (lambda x: 0)
+    rc = fvk.shared_attention_view(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), 0 if host_count else d.data_ptr(),
+                                   host_count, hd ** -0.5, groups, 1, rows, hd, rows * hd, keys * hd, False,
+                                   ptr(w), ptr(l), ptr(t), ptr(m), ptr(l_seg), ptr(a_seg), w_pitch, seg_pitch, spread, block_rows, 0)
+    torch.cuda.synchronize()
+    assert rc == 0
+    result = {"out": out.view(torch.int16).cpu().numpy().view(np.uint16)}
+    if view:
+        result.update(w=w.cpu().numpy().view(np.uint16), l=l.cpu().numpy(), t=t.cpu().numpy(), m=m.cpu().numpy(),
+                      l_seg=l_seg.cpu().numpy(), a_seg=a_seg.cpu().numpy())
+    return result
+
+
+ATTENTION_CASES = [(1, 400, 866, [866]), (3, 70, 1100, [1, 1025, 600]), (4, 40, 300, [31, 32, 33, 300]),
+                   (3, 33, 260, [128, 129, 255])]
+
+
+@pytest.mark.parametrize("groups, rows, keys, counts", ATTENTION_CASES)
+def test_attention_is_the_stated_definition(fvk, groups, rows, keys, counts):
+    """From the kernel's own t: M, w, the l_j and l bit for bit; from its A_j: out bit for bit; t and the A_j
+    within their accumulations' bounds; controls (no segments, segments of 64, the segments pairwise, the weights
+    divided first) that are other bits."""
+    q, k, v = _bf16(groups, rows, 256, seed=11), _bf16(groups, keys, 256, seed=12), _bf16(groups, keys, 256, seed=13)
+    got = _attention_view(fvk, q, k, v, counts)
+    c = np.float32(np.float64(np.float32(256 ** -0.5)) * 1.4426950408889634)
+    other = dict(chain=0, seg64=0, pairwise=0, normalized=0, out_pairwise=0)
+    for g, count in enumerate(counts):
+        qd, kd, vd = q[g].double().cpu().numpy(), k[g, :count].double().cpu().numpy(), v[g, :count].double().cpu().numpy()
+        t = got["t"][g][:, :count]
+        dot, mag = qd @ kd.T, np.abs(qd) @ np.abs(kd).T
+        assert (np.abs(t - dot * c) <= 18 * 6.0e-8 * mag * c + 1e-30).all()          # 16 steps of 16 products
+        m = np.rint(t).max(axis=1).astype(np.float32)
+        assert m.tobytes() == got["m"][g].tobytes()
+        e = _weights(t, m, count)
+        assert (got["w"][g][:, :count] == _bf16_bits(e)).all()
+        lj = _segment_sums(e, count, SEGMENT)
+        l = _ascending(lj)
+        assert np.stack(lj, axis=1).tobytes() == np.ascontiguousarray(got["l_seg"][g][:, :len(lj)]).tobytes()
+        assert l.tobytes() == got["l"][g].tobytes()
+        other["chain"] += int((_ascending(_segment_sums(e, count, 1 << 30)) != l).sum())
+        other["seg64"] += int((_ascending(_segment_sums(e, count, 64)) != l).sum())
+        other["pairwise"] += int((_pairwise(lj) != l).sum())
+        other["normalized"] += int((_bf16_bits(e / l[:, None]) != got["w"][g][:, :count]).sum())
+        # A_j within the bound of its segment's sum; out from the kernel's A_j in ascending order, one division
+        wv = got["w"][g][:, :count].astype(np.uint32) << 16
+        wd = wv.view(np.float32).astype(np.float64)
+        parts = []
+        for j in range(len(lj)):
+            lo, hi = j * SEGMENT, min((j + 1) * SEGMENT, count)
+            exact, size = wd[:, lo:hi] @ vd[lo:hi], np.abs(wd[:, lo:hi]) @ np.abs(vd[lo:hi])
+            part = got["a_seg"][g][:, j, :]
+            assert (np.abs(part - exact) <= 10 * 6.0e-8 * size + 1e-30).all()      # 8 steps of 16 products
+            parts.append(part.astype(np.float32))
+        total = _ascending(parts)
+        assert (_bf16_bits(total / l[:, None]) == got["out"][g]).all()
+        other["out_pairwise"] += int((_bf16_bits(_pairwise(parts) / l[:, None]) != got["out"][g]).sum())
+    if max(counts) > 2 * SEGMENT:
+        assert other["chain"] > 0 and other["seg64"] > 0, other
+    if max(counts) > 3 * SEGMENT:      # (with three segments the pairwise combine is the ascending one)
+        assert other["pairwise"] > 0, other
+    assert other["normalized"] > 0, other
+
+
+@pytest.mark.parametrize("groups, rows, keys, counts", ATTENTION_CASES[:2])
+def test_attention_launch_choices_do_not_change_a_bit(fvk, groups, rows, keys, counts):
+    """The blocks a row tile's segments are spread over (1: one block walks them; fewer than the segments: passes),
+    the rows a block, the view's outputs, a host count: the same output bits; a group alone is the group in a batch."""
+    q, k, v = _bf16(groups, rows, 256, seed=21), _bf16(groups, keys, 256, seed=22), _bf16(groups, keys, 256, seed=23)
+    bits = _attention_view(fvk, q, k, v, counts, view=False)["out"]
+    assert (_attention_view(fvk, q, k, v, counts)["out"] == bits).all()
+    for spread in (1, 2, 3, 8):
+        for block_rows in (0, 32, 64):
+            assert (_attention_view(fvk, q, k, v, counts, spread=spread, block_rows=block_rows, view=False)["out"] == bits).all(), (spread, block_rows)
+    last = groups - 1
+    alone = _attention_view(fvk, q[last:].contiguous(), k[last:].contiguous(), v[last:].contiguous(), counts[last:],
+                            view=False, host_count=counts[last])["out"]
+    assert (alone == bits[last:]).all()
+
+
 def test_attention_refuses_what_it_does_not_take(fvk):
     q, k = _bf16(8, 256, seed=1), _bf16(8, 256, seed=2)
     out = torch.zeros_like(q)
@@ -232,6 +400,12 @@ def test_attention_refuses_what_it_does_not_take(fvk):
     assert launch(head_dim=250) != 0       # not whole 16-byte pieces
     assert launch(head_dim=512) != 0
     assert launch(head_dim=72, pairs=True) != 0
+    def view(spread=0, block_rows=0):
+        return fvk.shared_attention_view(q.data_ptr(), k.data_ptr(), k.data_ptr(), out.data_ptr(), 0, 8, 0.0625,
+                                         1, 1, 8, 256, q.numel(), k.numel(), False, 0, 0, 0, 0, 0, 0, 8, 1,
+                                         spread, block_rows, 0)
+    assert view(spread=9) != 0             # more blocks than a cluster takes
+    assert view(block_rows=48) != 0
     torch.cuda.synchronize()
     assert not bool(out.any())
 

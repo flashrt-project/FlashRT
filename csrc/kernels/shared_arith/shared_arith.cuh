@@ -47,7 +47,9 @@ int widen_bf16(const uint16_t* in, float* out, long long n, cudaStream_t stream)
 
 // Softmax attention of stated arithmetic (attention.cuh): out = the attention
 // of every query row over its group's first `count` keys and values; a row's
-// bits depend on that row and those keys and values alone. q, out [groups,
+// bits depend on that row and those keys and values alone. The sums over the
+// keys fall into segments of 128 keys added in ascending order, so a launch
+// spreads a row tile's keys over the blocks of a cluster (SM90). q, out [groups,
 // rows, minor, head_dim] BF16 (q_group elements a group); k, v [groups, keys,
 // minor, head_dim] (kv_group elements a group); `minor` interleaved heads
 // share the rows. counts: an int per group on the device, or null: `count`
@@ -58,6 +60,19 @@ int widen_bf16(const uint16_t* in, float* out, long long n, cudaStream_t stream)
 int attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int* counts,
               int count, float scale, int groups, int minor, int rows, int head_dim, long long q_group,
               long long kv_group, bool pairs, cudaStream_t stream);
+
+// The same attention with a test's view of it: w (BF16 [groups, minor,
+// rows, w_pitch], the keys of the segments walked; may be null only with l
+// null), l, M (FP32 [groups, minor, rows]), t (FP32, w's layout), the
+// segments' sums l_j (FP32 [groups, minor, rows, seg_pitch]) and partial
+// products A_j (FP32 [groups, minor, rows, seg_pitch, head_dim]); every
+// output but w and l may be null. spread (the blocks a row tile's segments
+// are spread over, 1 .. 8) and block_rows (32 or 64) are the launch's
+// choices, 0 to let it pick; out's bits are the same with any of them.
+int attention_view(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int* counts,
+                   int count, float scale, int groups, int minor, int rows, int head_dim, long long q_group,
+                   long long kv_group, bool pairs, uint16_t* w, float* l, float* t, float* m, float* l_seg,
+                   float* a_seg, int w_pitch, int seg_pitch, int spread, int block_rows, cudaStream_t stream);
 
 // Attention of a SigLIP tower (vision_attention.cuh): q, k, v, out [batch,
 // 256, heads, 72] BF16, the arithmetic of a training engine's fused vision
