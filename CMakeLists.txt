@@ -828,6 +828,36 @@ else()
   message(STATUS "Pi0.5 skinny decoder kernels: DISABLED")
 endif()
 
+# ── Fused BF16 passes of the Pi0.5 action expert ──
+# Gated residual + adaptive norm, and the two action projections with their
+# neighbours, as one launch each. BF16 in and out, no architecture-specific
+# instruction. Off by default; the SM90 Pi0.5 binding takes them when they
+# are built (docs/pi05_sm90.md) and runs on the shared kernels otherwise.
+option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 action-expert kernels" OFF)
+if(FLASHRT_ENABLE_PI05_FUSED_BF16)
+  message(STATUS "Pi0.5 fused BF16 action-expert kernels: ENABLED")
+  add_library(pi05_decoder_fused_bf16_obj OBJECT
+    csrc/kernels/pi05/pi05_decoder_fused_bf16.cu)
+  set_target_properties(pi05_decoder_fused_bf16_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(pi05_decoder_fused_bf16_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels
+  )
+  # The math flags of flash_rt_kernels: the fused arithmetic has to compile
+  # as the kernels it replaces do.
+  target_compile_options(pi05_decoder_fused_bf16_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "Pi0.5 fused BF16 action-expert kernels: DISABLED")
+endif()
+
 # ── CUTLASS SM120a NVFP4 W4A16 GEMM (Qwen3.6 NVFP4 ckpt) ──
 # Block-scaled FP4 e2m1 weights × FP4 e2m1 act (post quant) × FP8 ue4m3
 # group scales × BF16 output. Ported from NVIDIA unit test
@@ -2647,6 +2677,12 @@ if(FLASHRT_ENABLE_PI05_SKINNY)
     $<TARGET_OBJECTS:pi05_decoder_skinny_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_PI05_DECODER_SKINNY_SM120=1)
+endif()
+if(FLASHRT_ENABLE_PI05_FUSED_BF16)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_decoder_fused_bf16_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_PI05_DECODER_FUSED_BF16=1)
 endif()
 
 # Dedicated M=1 decode GEMV (FP8 + BF16); linked + macro defined wherever the

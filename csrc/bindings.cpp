@@ -83,6 +83,9 @@
 #ifdef FLASHRT_PI05_DECODER_FP4_SM120
 #include "kernels/pi05/pi05_decoder_skinny_fp4_sm120.cuh"
 #endif
+#ifdef FLASHRT_PI05_DECODER_FUSED_BF16
+#include "kernels/pi05/pi05_decoder_fused_bf16.cuh"
+#endif
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
 #include "gemm/fp4/nvfp4_skinny_gemm_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_consumers_sm120.cuh"
@@ -10454,6 +10457,42 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("pdl") = true, py::arg("stream") = 0);
 #endif  // ENABLE_PI05_SDE
 #endif  // FLASHRT_PI05_DECODER_SKINNY_SM120
+
+#ifdef FLASHRT_PI05_DECODER_FUSED_BF16
+    // Fused BF16 passes of the Pi0.5 action expert. See
+    // kernels/pi05/pi05_decoder_fused_bf16.cuh.
+    m.def("pi05_dec_fused_residual_ada_norm", [](uintptr_t x, uintptr_t residual, uintptr_t gate,
+                                                 uintptr_t weight, uintptr_t style, uintptr_t out,
+                                                 uintptr_t gate_out, int rows, int dim, float eps,
+                                                 uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_ada_norm(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(gate),
+            typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style), typed_ptr<__nv_bfloat16>(out),
+            typed_ptr<__nv_bfloat16>(gate_out), rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("gate"), py::arg("weight"), py::arg("style"),
+       py::arg("out"), py::arg("gate_out"), py::arg("rows"), py::arg("dim"), py::arg("eps") = 1e-6f,
+       py::arg("stream") = 0);
+    m.def("pi05_dec_fused_action_in_norm", [](uintptr_t noise, uintptr_t w_in, uintptr_t b_in,
+                                              uintptr_t x, uintptr_t weight, uintptr_t style,
+                                              uintptr_t out, uintptr_t gate_out, int rows, float eps,
+                                              uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::action_in_norm(
+            typed_ptr<__nv_bfloat16>(noise), typed_ptr<__nv_bfloat16>(w_in), typed_ptr<__nv_bfloat16>(b_in),
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style),
+            typed_ptr<__nv_bfloat16>(out), typed_ptr<__nv_bfloat16>(gate_out), rows, eps, to_stream(stream));
+    }, py::arg("noise"), py::arg("w_in"), py::arg("b_in"), py::arg("x"), py::arg("weight"), py::arg("style"),
+       py::arg("out"), py::arg("gate_out"), py::arg("rows"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_dec_fused_action_out_residual", [](uintptr_t x, uintptr_t w_out, uintptr_t b_out,
+                                                   uintptr_t action, uintptr_t noise, uintptr_t trace_x,
+                                                   uintptr_t trace_delta, int rows, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::action_out_residual(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(w_out), typed_ptr<__nv_bfloat16>(b_out),
+            typed_ptr<__nv_bfloat16>(action), typed_ptr<__nv_bfloat16>(noise),
+            typed_ptr<__nv_bfloat16>(trace_x), typed_ptr<__nv_bfloat16>(trace_delta), rows,
+            to_stream(stream));
+    }, py::arg("x"), py::arg("w_out"), py::arg("b_out"), py::arg("action"), py::arg("noise"),
+       py::arg("trace_x"), py::arg("trace_delta"), py::arg("rows"), py::arg("stream") = 0);
+#endif  // FLASHRT_PI05_DECODER_FUSED_BF16
 
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
     // Skinny NVFP4 (W4A4) GEMM family (sm_120a): fragment-major packed weights
