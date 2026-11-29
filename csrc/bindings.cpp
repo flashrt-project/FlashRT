@@ -10635,6 +10635,13 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             to_stream(stream));
     }, py::arg("x"), py::arg("v"), py::arg("dt"), py::arg("out"), py::arg("out_bf16"), py::arg("n"),
        py::arg("stream") = 0);
+    m.def("shared_affine_step", [](uintptr_t x, uintptr_t v, uintptr_t eps, uintptr_t a, uintptr_t b, uintptr_t sigma,
+                                   uintptr_t out, uintptr_t out_bf16, long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::affine_step(
+            typed_ptr<float>(x), typed_ptr<float>(v), typed_ptr<float>(eps), typed_ptr<float>(a), typed_ptr<float>(b),
+            typed_ptr<float>(sigma), typed_ptr<float>(out), typed_ptr<uint16_t>(out_bf16), n, to_stream(stream));
+    }, py::arg("x"), py::arg("v"), py::arg("eps"), py::arg("a"), py::arg("b"), py::arg("sigma"), py::arg("out"),
+       py::arg("out_bf16"), py::arg("n"), py::arg("stream") = 0);
     m.def("shared_widen_bf16", [](uintptr_t in, uintptr_t out, long long n, uintptr_t stream) {
         return flash_rt::shared_arith_kernels::widen_bf16(typed_ptr<uint16_t>(in), typed_ptr<float>(out), n,
                                                           to_stream(stream));

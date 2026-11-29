@@ -28,6 +28,11 @@ int euler_step(const float* x, const float* v, float dt, float* out, uint16_t* o
     return static_cast<int>(shared_arith::euler_step(x, v, dt, out, out_bf16, n, stream));
 }
 
+int affine_step(const float* x, const float* v, const float* eps, const float* a, const float* b,
+                const float* sigma, float* out, uint16_t* out_bf16, long long n, cudaStream_t stream) {
+    return static_cast<int>(shared_arith::affine_step(x, v, eps, a, b, sigma, out, out_bf16, n, stream));
+}
+
 int widen_bf16(const uint16_t* in, float* out, long long n, cudaStream_t stream) {
     return static_cast<int>(shared_arith::widen_bf16(in, out, n, stream));
 }

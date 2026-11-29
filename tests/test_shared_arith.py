@@ -11,6 +11,10 @@ Needs a CUDA GPU and a ``flash_rt_kernels`` build with
     inputs are their FP32 values;
   * ``shared_euler_step``: ``x + dt * v`` with the product and the sum
     rounded apart, and its BF16 rounding;
+  * ``shared_affine_step``: ``(a x + b v) + sigma eps`` with every product
+    and sum rounded on its own (FP32 on the host), the coefficients read from
+    the device; one rounding of the whole expression is other bits; without
+    ``eps`` the mean alone;
   * ``shared_silu``: ``x / (1 + exp(-x))`` within the device exponential's
     last place; ``shared_widen_bf16``: exact;
   * ``shared_attention``: a softmax attention within the rounding of BF16
@@ -125,6 +129,38 @@ def test_euler_step_rounds_the_product_then_the_sum(fvk):
     assert fvk.shared_euler_step(in_place.data_ptr(), v.data_ptr(), dt, in_place.data_ptr(), 0, 1600, 0) == 0
     torch.cuda.synchronize()
     assert torch.equal(in_place, out)
+
+
+def test_affine_step_rounds_every_product_and_sum(fvk):
+    if not hasattr(fvk, "shared_affine_step"):
+        pytest.skip("built before shared_affine_step")
+    generator = torch.Generator(device="cuda").manual_seed(6)
+    n = 1600
+    x = torch.randn(n, device="cuda", generator=generator)
+    v = (3 * torch.randn(n, device="cuda", generator=generator)).contiguous()
+    eps = torch.randn(n, device="cuda", generator=generator)
+    # two steps' [a, b, sigma]: the launch reads the second from the device
+    coef = torch.tensor([[1.0, -0.1, 0.0], [0.9790439, -0.13018, 0.18257418]], device="cuda")
+    at = coef[1].data_ptr()
+    out = torch.zeros_like(x)
+    rounded = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
+    assert fvk.shared_affine_step(x.data_ptr(), v.data_ptr(), eps.data_ptr(), at, at + 4, at + 8, out.data_ptr(),
+                                  rounded.data_ptr(), n, 0) == 0
+    torch.cuda.synchronize()
+    a, b, s = (np.float32(c) for c in coef[1].cpu().numpy())
+    xh, vh, eh = x.cpu().numpy(), v.cpu().numpy(), eps.cpu().numpy()
+    expected = (a * xh + b * vh) + s * eh                     # NumPy FP32: every operation rounded on its own
+    assert expected.dtype == np.float32 and out.cpu().numpy().tobytes() == expected.tobytes()
+    assert torch.equal(rounded.view(torch.int16), out.to(torch.bfloat16).view(torch.int16))
+    # control: the expression rounded once is another number for some elements
+    once = (np.float64(a) * xh.astype(np.float64) + np.float64(b) * vh.astype(np.float64)
+            + np.float64(s) * eh.astype(np.float64)).astype(np.float32)
+    assert (once != expected).any()
+    # without eps the mean alone; in place
+    mean = x.clone()
+    assert fvk.shared_affine_step(mean.data_ptr(), v.data_ptr(), 0, at, at + 4, 0, mean.data_ptr(), 0, n, 0) == 0
+    torch.cuda.synchronize()
+    assert mean.cpu().numpy().tobytes() == (a * xh + b * vh).tobytes()
 
 
 def test_silu_and_widen(fvk):

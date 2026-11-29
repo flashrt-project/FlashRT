@@ -35,6 +35,13 @@ int silu(const float* in, float* out, long long n, cudaStream_t stream);
 int euler_step(const float* x, const float* v, float dt, float* out, uint16_t* out_bf16,
                long long n, cudaStream_t stream);
 
+// out = (a x + b v) + sigma eps over n FP32 elements (the products rounded,
+// their sum rounded, then sigma eps rounded and the sum rounded); a, b and
+// sigma one FP32 value each on the device. eps null: the mean alone. out may
+// be x; out_bf16, when not null, receives the result rounded to BF16.
+int affine_step(const float* x, const float* v, const float* eps, const float* a, const float* b,
+                const float* sigma, float* out, uint16_t* out_bf16, long long n, cudaStream_t stream);
+
 // out = the n BF16 values as FP32.
 int widen_bf16(const uint16_t* in, float* out, long long n, cudaStream_t stream);
 
