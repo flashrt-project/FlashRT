@@ -13,7 +13,12 @@ What this file protects:
     is opened, hands everything else to the shared frontend unchanged, and
     ``load_model`` raises on FP4 / FP16 / FA4 while turning ``use_fp8`` off;
   * the build: ``GPU_ARCH=90`` enables the vendored FA2 attention module and
-    gives it a gencode in both FA2 build modes.
+    gives it a gencode in both FA2 build modes; the fused action-expert
+    kernels are off by default;
+  * the target's lowerings: device frame staging through the table of the
+    host arithmetic, library-default GEMM algorithms unless the timing is
+    asked for, and the action-expert passes, taken only when the build has
+    them.
 
 No GPU, checkpoint or kernel build is needed.
 """
@@ -39,6 +44,7 @@ BINDING_ENV = (
     "FVK_PI05_RTX_INT8_VISION", "FLASHRT_PI05_STRICT_VISUAL",
     "FLASHRT_PI05_PREFIX_PRECISION", "FLASHRT_PI05_DECODER_PRECISION",
     "FLASHRT_PI05_DECODER_KERNEL", "FVK_RTX_FA2", "FVK_RTX_FA2_SITES",
+    "FLASHRT_PI05_SM90_GEMM_TIMING",
 )
 
 
@@ -157,8 +163,10 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
     assert issubclass(cls, Pi05TorchFrontendRtx)
     # A binding, not a second model: construction is all it overrides.
     overridden = {name for name, value in vars(cls).items()
-                  if callable(value) or isinstance(value, (property, staticmethod, classmethod))}
-    assert overridden == {"__init__"}
+                  if (callable(value) and not isinstance(value, type))
+                  or isinstance(value, (property, staticmethod, classmethod))}
+    assert overridden == {"__init__", "_fill_img_buf", "_merged_gate_up",
+                          "_build_pipeline_weights", "reload_weights"}
 
 
 def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path):
@@ -181,6 +189,20 @@ def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path
     names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters)
     assert set(seen) == names
     assert seen == dict(given, checkpoint_dir=tmp_path, use_fp8=False, hardware="rtx_sm90")
+
+
+def test_frame_table_is_the_host_staging_arithmetic():
+    """The device staging maps bytes through this table; every entry must be
+    what the shared frontend computes for that pixel on the host."""
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    table = _binding().frame_value_table()
+    assert table.dtype == torch.bfloat16 and tuple(table.shape) == (256,)
+    for value in range(256):
+        pixel = np.full((1, 1, 3), value, dtype=np.uint8)
+        host = torch.from_numpy(pixel.astype(np.float32) / 127.5 - 1.0).to(torch.bfloat16)
+        assert table[value].view(torch.int16) == host.view(torch.int16)[0, 0, 0]
+    assert table[0] == -1.0 and table[255] == 1.0
 
 
 def test_binding_signature_tracks_the_shared_frontend():
@@ -271,6 +293,96 @@ def test_constructor_reads_the_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("FVK_PI05_RTX_FORCE_INT8", "1")
     with pytest.raises(ValueError, match="FVK_PI05_RTX_FORCE_INT8='1'"):
         Pi05TorchFrontendRtxSm90(tmp_path / "no-such-checkpoint")
+
+
+# ── the SM90 lowering of the action expert ───────────────────────────
+
+
+def _kernels(drop=None):
+    """A stand-in for the extension module."""
+    Pi05PipelineSm90 = _binding().Pi05PipelineSm90
+    return types.SimpleNamespace(**{
+        name: (lambda *a, **k: 0)
+        for name in Pi05PipelineSm90.DECODER_KERNELS if name != drop})
+
+
+def test_passes_are_taken_only_when_the_build_has_them():
+    selected = _binding().decoder_passes_selected
+
+    assert selected(None, kernels=_kernels(), environ={}) is True
+    assert selected("auto", kernels=_kernels(), environ={}) is True
+    assert selected(None, kernels=_kernels(drop="pi05_dec_fused_residual_ada_norm"),
+                    environ={}) is False
+    assert selected(None, kernels=types.SimpleNamespace(), environ={}) is False
+
+
+def test_cublaslt_keeps_the_shared_kernels():
+    selected = _binding().decoder_passes_selected
+
+    assert selected("cublaslt", kernels=_kernels(), environ={}) is False
+    assert selected(None, kernels=_kernels(),
+                    environ={"FLASHRT_PI05_DECODER_KERNEL": "cublaslt"}) is False
+    # The argument wins over the environment, as in the shared frontend.
+    assert selected("auto", kernels=_kernels(),
+                    environ={"FLASHRT_PI05_DECODER_KERNEL": "cublaslt"}) is True
+
+
+def test_sm90_pipeline_is_the_shared_pipeline_with_one_stage_lowered():
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+
+    cls = module.Pi05PipelineSm90
+    assert module.Pi05TorchFrontendRtxSm90._pipeline_cls is cls
+    assert issubclass(cls, Pi05Pipeline)
+    overridden = {name for name, value in vars(cls).items()
+                  if (callable(value) and not isinstance(value, type))
+                  or isinstance(value, (property, staticmethod, classmethod))}
+    assert overridden == {"__init__", "_init_decoder_fused", "autotune_gemms",
+                          "transformer_decoder", "_check"}
+
+
+def test_other_rtx_targets_keep_the_shared_pipeline_class():
+    _binding()
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+
+    assert Pi05TorchFrontendRtx._pipeline_cls is Pi05Pipeline
+
+
+def test_gemm_timing_is_off_unless_asked_for(monkeypatch):
+    """Process-stable arithmetic is the default: no per-process timing."""
+    module = _binding()
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+
+    calls = []
+    monkeypatch.setattr(Pi05Pipeline, "autotune_gemms", lambda self: calls.append("timed"))
+    pipeline = object.__new__(module.Pi05PipelineSm90)
+    pipeline._gemms_autotuned = False
+    pipeline._dec_fused = False
+    pipeline.autotune_gemms()
+    assert calls == [] and pipeline._gemms_autotuned is True
+
+    monkeypatch.setenv("FLASHRT_PI05_SM90_GEMM_TIMING", "1")
+    pipeline._gemms_autotuned = False
+    pipeline.autotune_gemms()
+    assert calls == ["timed"]
+
+
+def test_action_expert_bindings_share_the_build_gate():
+    """Every kernel the lowering requires is bound under its gate, and the
+    gate is off by default."""
+    module = _binding()
+    bindings = (ROOT / "csrc/bindings.cpp").read_text()
+    start = bindings.index("#ifdef FLASHRT_PI05_DECODER_FUSED_BF16\n    //")
+    block = bindings[start:bindings.index("#endif  // FLASHRT_PI05_DECODER_FUSED_BF16")]
+    for name in module.Pi05PipelineSm90.DECODER_KERNELS:
+        assert f'm.def("{name}"' in block
+        assert bindings.count(f'm.def("{name}"') == 1
+    cmake = (ROOT / "CMakeLists.txt").read_text()
+    assert ('option(FLASHRT_ENABLE_PI05_FUSED_BF16 '
+            '"Build the fused BF16 Pi0.5 action-expert kernels" OFF)') in cmake
+    assert "FLASHRT_PI05_DECODER_FUSED_BF16=1" in cmake
+    assert "csrc/kernels/pi05/pi05_decoder_fused_bf16.cu" in cmake
 
 
 # ── load_model ───────────────────────────────────────────────────────

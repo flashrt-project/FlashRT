@@ -27,12 +27,18 @@ import os
 import pathlib
 from typing import Mapping, Optional, Union
 
+import numpy as np
+import torch
+
 from flash_rt.frontends.torch.pi05_rtx import (
     CHUNK_SIZE,
+    IMG_HW,
     MAX_PROMPT_LEN_DEFAULT,
     NUM_STEPS_DEFAULT,
     Pi05TorchFrontendRtx,
 )
+from flash_rt.models.pi05._lifecycle import serialized
+from flash_rt.models.pi05.pipeline_rtx_sm90 import Pi05PipelineSm90
 
 HARDWARE = "rtx_sm90"
 
@@ -121,6 +127,35 @@ def check_sm90_options(*,
             "(H100). Unset it.")
 
 
+def decoder_passes_selected(decoder_kernel: Optional[str], *, kernels=None,
+                            environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the action expert runs on the fused BF16 passes.
+
+    ``decoder_kernel="cublaslt"`` (or ``FLASHRT_PI05_DECODER_KERNEL``) keeps
+    the shared BF16 kernels; otherwise the passes are taken when the build
+    has them (``-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON``). ``kernels`` is the
+    extension module, imported here when not given.
+    """
+    env = os.environ if environ is None else environ
+    mode = (decoder_kernel or env.get("FLASHRT_PI05_DECODER_KERNEL") or "auto").lower()
+    if mode == "cublaslt":
+        return False
+    if kernels is None:
+        try:
+            from flash_rt import flash_rt_kernels as kernels
+        except ImportError:
+            return False   # the shared frontend reports the missing build
+    return all(hasattr(kernels, name) for name in Pi05PipelineSm90.DECODER_KERNELS)
+
+
+def frame_value_table() -> torch.Tensor:
+    """The BF16 value of every ``uint8`` pixel, as the shared frontend's host
+    staging computes it (``float32(pixel) / 127.5 - 1.0`` in NumPy, cast to
+    BF16 by PyTorch on the host). 256 entries, on the CPU."""
+    pixels = np.arange(256, dtype=np.uint8)
+    return torch.from_numpy(pixels.astype(np.float32) / 127.5 - 1.0).to(torch.bfloat16)
+
+
 class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
     """Pi0.5 on Hopper (SM90): the RTX frontend on its BF16 pipeline.
 
@@ -129,7 +164,16 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
     to ``False`` and ``True`` is refused; the NVFP4 tiers, the skinny
     decoder family, the Orin INT8 switches and the external flash-attn
     switches are refused as well, all before the checkpoint is opened.
+
+    Bound for the target, all BF16 and the same model: frames are staged on
+    the device (``_fill_img_buf``); GEMMs keep the library's default
+    algorithms, so processes reproduce each other
+    (:class:`~flash_rt.models.pi05.pipeline_rtx_sm90.Pi05PipelineSm90`); and
+    the action expert's elementwise stages run as fused passes when the build
+    has them (``decoder_kernel="cublaslt"`` keeps the shared BF16 kernels).
     """
+
+    _pipeline_cls = Pi05PipelineSm90
 
     def __init__(self,
                  checkpoint_dir: Union[str, pathlib.Path],
@@ -156,6 +200,8 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             prefix_precision=prefix_precision,
             decoder_precision=decoder_precision,
             decoder_kernel=decoder_kernel)
+        use_passes = decoder_passes_selected(decoder_kernel)
+        self._dec_gate_up: Optional[torch.Tensor] = None
         super().__init__(
             checkpoint_dir,
             num_views=num_views,
@@ -176,3 +222,68 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             prefix_precision=prefix_precision,
             sde=sde,
             decoder_precision=decoder_precision)
+
+        # Device-side frame staging buffers, made on first use (_fill_img_buf).
+        self._frame_table: Optional[torch.Tensor] = None
+        if use_passes:
+            self._dec_gate_up = self._merged_gate_up()
+
+    # The fused passes read gate and up as one projection: the two decoder
+    # FFN weights stacked along N, [L, K, 2H], kept alive here and refreshed
+    # in place by reload_weights.
+
+    def _merged_gate_up(self) -> torch.Tensor:
+        W = self._ckpt_bf16
+        with torch.no_grad():
+            return torch.cat([W["decoder_ffn_gate_w"], W["decoder_ffn_up_w"]], dim=2).contiguous()
+
+    def _build_pipeline_weights(self) -> dict:
+        weights = super()._build_pipeline_weights()
+        if self._dec_gate_up is not None:
+            merged = self._dec_gate_up
+            weights["dec_gate_up"] = [merged[i].data_ptr() for i in range(merged.shape[0])]
+        return weights
+
+    @serialized
+    def reload_weights(self, source) -> float:
+        elapsed = super().reload_weights(source)
+        if self._dec_gate_up is not None:
+            with torch.no_grad():
+                self._dec_gate_up.copy_(self._merged_gate_up())
+            torch.cuda.synchronize()
+        return elapsed
+
+    def _fill_img_buf(self, observation: dict) -> None:
+        """Fill ``self._img_buf`` from ``uint8`` frames on the device.
+
+        The shared frontend normalizes the frames on the host, which costs
+        the call CPU arithmetic over every pixel. Here the bytes are
+        uploaded as they are and mapped through the 256-entry table of that
+        same arithmetic, so the staged BF16 values are the host path's bit
+        for bit. Anything but ``uint8`` frames of the model's size takes the
+        host path.
+        """
+        if "images" in observation:
+            frames = observation["images"]
+        else:
+            frames = [observation["image"], observation["wrist_image"]]
+            if self.num_views >= 3 and "wrist_image_right" in observation:
+                frames.append(observation["wrist_image_right"])
+        frames = frames[:self.num_views]
+        shape = (IMG_HW, IMG_HW, 3)
+        if len(frames) != self.num_views or any(
+                not isinstance(f, np.ndarray) or f.dtype != np.uint8 or f.shape != shape
+                for f in frames):
+            super()._fill_img_buf(observation)
+            return
+        if self._frame_table is None:
+            self._frame_table = frame_value_table().to("cuda")
+            self._frame_bytes = torch.empty(
+                self.num_views, IMG_HW, IMG_HW, 3, dtype=torch.uint8, device="cuda")
+            self._frame_index = torch.empty(
+                self._frame_bytes.numel(), dtype=torch.int32, device="cuda")
+        for view, frame in enumerate(frames):
+            self._frame_bytes[view].copy_(torch.from_numpy(np.ascontiguousarray(frame)))
+        self._frame_index.copy_(self._frame_bytes.view(-1))
+        torch.index_select(self._frame_table, 0, self._frame_index,
+                           out=self._img_buf.view(-1))
