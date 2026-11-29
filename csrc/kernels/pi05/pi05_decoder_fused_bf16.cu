@@ -326,7 +326,144 @@ action_out_residual_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloa
     }
 }
 
+// ── FP32 modulation and FP32 projection weights ──
+// The two action-expert kernels above for a pipeline that keeps the adaptive
+// norms' modulation and the action projection's parameters in FP32. The
+// modulation is one FP32 row [3 * DIM] (scale | shift | gate) for every row
+// of the launch (it depends on the denoising step, not on the row); there is
+// no norm weight. Where the BF16 kernels leave an operation to the
+// translation unit's flags these state it:
+//   norm apply    fma(x * rms, 1 + scale, shift), one rounding to BF16;
+//   gate          the FP32 gate rounded to BF16, nearest even on its bits;
+//   projection    per output the chain acc = fma(noise[k], w[k], acc) over
+//                 k ascending from +0 (IEEE), rounded to BF16, then the FP32
+//                 bias added (IEEE) and the sum rounded to BF16.
+// The sum of squares and its reduction are the BF16 kernels'.
+__device__ __forceinline__ float fma_ieee(float a, float b, float c) {
+    float r;
+    asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c));
+    return r;
+}
+__device__ __forceinline__ float add_ieee(float a, float b) {
+    float r;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ __nv_bfloat16 bf16_nearest_even(float value) {
+    unsigned u = __float_as_uint(value);
+    u = (u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : u + 0x7fffu + ((u >> 16) & 1u);
+    return __ushort_as_bfloat16(static_cast<unsigned short>(u >> 16));
+}
+
+template <int DIM>
+__global__ void __launch_bounds__(256)
+residual_ada_norm_f32m_kernel(const __nv_bfloat16* x_, __nv_bfloat16* __restrict__ residual,
+                              const __nv_bfloat16* gate, const float* __restrict__ modulation,
+                              __nv_bfloat16* out, __nv_bfloat16* gate_out, float eps) {
+    constexpr int PPT = DIM / 512;
+    __shared__ float warp_partial[8];
+    const size_t base = static_cast<size_t>(blockIdx.x) * DIM;
+    const float2* sc2 = reinterpret_cast<const float2*>(modulation);
+    const float2* sh2 = reinterpret_cast<const float2*>(modulation + DIM);
+    const float2* gt2 = reinterpret_cast<const float2*>(modulation + 2 * DIM);
+    float2 sv2[PPT], hv2[PPT], gv2[PPT];
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        sv2[p] = sc2[i]; hv2[p] = sh2[i]; gv2[p] = gt2[i];
+    }
+    __nv_bfloat162* res2 = reinterpret_cast<__nv_bfloat162*>(residual + base);
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(gate + base);
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x_ + base);
+    __nv_bfloat162 kept[PPT];
+    float sq = 0.f;
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        const float2 x = __bfloat1622float2(x2[i]);
+        const float2 rv = __bfloat1622float2(res2[i]);
+        const float2 gv = __bfloat1622float2(g2[i]);
+        kept[p] = __floats2bfloat162_rn(rv.x + x.x * gv.x, rv.y + x.y * gv.y);
+        res2[i] = kept[p];
+        const float2 q = __bfloat1622float2(kept[p]);
+        sq += q.x * q.x + q.y * q.y;
+    }
+    const float rms = rsqrtf(block_reduce_sum(sq, warp_partial) / DIM + eps);
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        const float2 rv = __bfloat1622float2(kept[p]);
+        reinterpret_cast<__nv_bfloat162*>(out + base)[i] = __floats2bfloat162_rn(
+            __fmaf_rn(rv.x * rms, 1.0f + sv2[p].x, hv2[p].x), __fmaf_rn(rv.y * rms, 1.0f + sv2[p].y, hv2[p].y));
+        __nv_bfloat162 g;
+        g.x = bf16_nearest_even(gv2[p].x);
+        g.y = bf16_nearest_even(gv2[p].y);
+        reinterpret_cast<__nv_bfloat162*>(gate_out + base)[i] = g;
+    }
+}
+
+// W_in is [32, 1024] FP32 (the library layout of the BF16 kernel), b_in [1024] FP32.
+__global__ void __launch_bounds__(256)
+action_in_norm_f32_kernel(const __nv_bfloat16* __restrict__ noise, const float* __restrict__ w_in,
+                          const float* __restrict__ b_in, __nv_bfloat16* __restrict__ x,
+                          const float* __restrict__ modulation, __nv_bfloat16* __restrict__ out,
+                          __nv_bfloat16* __restrict__ gate_out, float eps) {
+    constexpr int DIM = 1024, KDIM = 32;
+    __shared__ float warp_partial[8];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const int n0 = tid * 4;
+    const float4 bv = *reinterpret_cast<const float4*>(b_in + n0);
+    const float4 sv = *reinterpret_cast<const float4*>(modulation + n0);
+    const float4 hv = *reinterpret_cast<const float4*>(modulation + DIM + n0);
+    const float4 gv = *reinterpret_cast<const float4*>(modulation + 2 * DIM + n0);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < KDIM; ++k) {
+        const float nv = __bfloat162float(noise[static_cast<size_t>(row) * KDIM + k]);
+        const float4 w = *reinterpret_cast<const float4*>(w_in + k * DIM + n0);
+        acc[0] = fma_ieee(nv, w.x, acc[0]); acc[1] = fma_ieee(nv, w.y, acc[1]);
+        acc[2] = fma_ieee(nv, w.z, acc[2]); acc[3] = fma_ieee(nv, w.w, acc[3]);
+    }
+    // the product rounded to BF16, then the FP32 bias added and rounded again
+    const float2 g0 = __bfloat1622float2(__floats2bfloat162_rn(acc[0], acc[1]));
+    const float2 g1 = __bfloat1622float2(__floats2bfloat162_rn(acc[2], acc[3]));
+    const __nv_bfloat162 x0 = __floats2bfloat162_rn(add_ieee(g0.x, bv.x), add_ieee(g0.y, bv.y));
+    const __nv_bfloat162 x1 = __floats2bfloat162_rn(add_ieee(g1.x, bv.z), add_ieee(g1.y, bv.w));
+    __nv_bfloat162* xrow = reinterpret_cast<__nv_bfloat162*>(x + static_cast<size_t>(row) * DIM + n0);
+    xrow[0] = x0; xrow[1] = x1;
+    const float2 xf0 = __bfloat1622float2(x0), xf1 = __bfloat1622float2(x1);
+    float sq = xf0.x * xf0.x + xf0.y * xf0.y + xf1.x * xf1.x + xf1.y * xf1.y;
+    const float rms = rsqrtf(block_reduce_sum(sq, warp_partial) / DIM + eps);
+    __nv_bfloat162* orow = reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * DIM + n0);
+    orow[0] = __floats2bfloat162_rn(__fmaf_rn(xf0.x * rms, 1.0f + sv.x, hv.x), __fmaf_rn(xf0.y * rms, 1.0f + sv.y, hv.y));
+    orow[1] = __floats2bfloat162_rn(__fmaf_rn(xf1.x * rms, 1.0f + sv.z, hv.z), __fmaf_rn(xf1.y * rms, 1.0f + sv.w, hv.w));
+    __nv_bfloat162* grow = reinterpret_cast<__nv_bfloat162*>(gate_out + static_cast<size_t>(row) * DIM + n0);
+    __nv_bfloat162 ga, gb;
+    ga.x = bf16_nearest_even(gv.x); ga.y = bf16_nearest_even(gv.y);
+    gb.x = bf16_nearest_even(gv.z); gb.y = bf16_nearest_even(gv.w);
+    grow[0] = ga; grow[1] = gb;
+}
+
 }  // namespace
+
+int residual_ada_norm_f32m(const __nv_bfloat16* x, __nv_bfloat16* residual, const __nv_bfloat16* gate,
+                           const float* modulation, __nv_bfloat16* out, __nv_bfloat16* gate_out,
+                           int rows, int dim, float eps, cudaStream_t stream) {
+    if (dim != 1024 || rows < 1 || (reinterpret_cast<uintptr_t>(modulation) & 15))
+        return static_cast<int>(cudaErrorInvalidValue);
+    residual_ada_norm_f32m_kernel<1024><<<rows, 256, 0, stream>>>(x, residual, gate, modulation, out, gate_out, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int action_in_norm_f32(const __nv_bfloat16* noise, const float* w_in, const float* b_in, __nv_bfloat16* x,
+                       const float* modulation, __nv_bfloat16* out, __nv_bfloat16* gate_out, int rows,
+                       float eps, cudaStream_t stream) {
+    if (rows < 1 || ((reinterpret_cast<uintptr_t>(modulation) | reinterpret_cast<uintptr_t>(w_in)
+                      | reinterpret_cast<uintptr_t>(b_in)) & 15))
+        return static_cast<int>(cudaErrorInvalidValue);
+    action_in_norm_f32_kernel<<<rows, 256, 0, stream>>>(noise, w_in, b_in, x, modulation, out, gate_out, eps);
+    return static_cast<int>(cudaGetLastError());
+}
 
 int residual_ada_norm(const __nv_bfloat16* x, __nv_bfloat16* residual, const __nv_bfloat16* gate,
                       const __nv_bfloat16* weight, const __nv_bfloat16* style, __nv_bfloat16* out,
