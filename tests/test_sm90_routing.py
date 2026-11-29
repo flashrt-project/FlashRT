@@ -176,7 +176,9 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                           "_build_pipeline_weights", "_refresh_derived_weights",
                           # the arithmetic mode
                           "_unfold_prefix", "_isomorphic_ends", "_pipeline_precision_kwargs",
-                          "set_batched_mode", "set_rl_mode", "infer", "raw_actions"}
+                          "set_batched_mode", "set_rl_mode", "infer", "raw_actions",
+                          # the mode's sampler
+                          "set_sampler_schedule", "_sampler_timesteps", "_fill_sde"}
 
 
 def test_sm90_pipeline_lowers_the_shared_decoder_loop():
@@ -846,9 +848,43 @@ def test_train_isomorphic_names_what_is_missing():
     ends = dict(_isomorphic_weights()["iso"], state=0)
     assert "weights['iso']" in refused(weights=_isomorphic_weights(iso=ends))
     assert "weights['iso']" in refused(weights=_isomorphic_weights(iso=None))
-    # the stochastic sampler and the denoise trace read the BF16 state
-    assert "deterministic sampler" in refused(sde=True)
-    assert "deterministic sampler" in refused(denoise_trace=True)
+    # the deploy sampler's stochastic step and trace read the BF16 state: the mode takes its own
+    assert "isomorphic_sde / isomorphic_trace" in refused(sde=True)
+    assert "isomorphic_sde / isomorphic_trace" in refused(denoise_trace=True)
+
+
+def test_train_isomorphic_sampler_names_what_is_missing():
+    module = _binding()
+    cls = module.Pi05PipelineSm90
+
+    def pipeline(sde=False, trace=False, kernels=None, ends=()):
+        p = _isomorphic_pipeline(module, kernels=kernels)
+        p.weights["iso"] = dict(p.weights["iso"], **{key: 0x9000 + i for i, key in enumerate(ends)})
+        p._iso_sde, p._iso_trace = sde, trace
+        return p
+
+    sde_ends, trace_ends = cls.ISOMORPHIC_SDE_ENDS, cls.ISOMORPHIC_TRACE_ENDS
+    every = types.SimpleNamespace(**{name: (lambda *a, **k: 0)
+                                     for name in cls.ISOMORPHIC_PASSES + cls.ISOMORPHIC_SHARED + cls.ISOMORPHIC_SDE_KERNELS})
+    pipeline(sde=True, trace=True, kernels=every, ends=sde_ends + trace_ends)._check_isomorphic()
+    pipeline()._check_isomorphic()            # the deterministic sampler needs neither
+
+    def refused(**state):
+        with pytest.raises(RuntimeError, match="arithmetic='train_isomorphic' is not available") as excinfo:
+            pipeline(**state)._check_isomorphic()
+        return str(excinfo.value)
+
+    assert "shared_affine_step" in refused(sde=True, ends=sde_ends)               # a build without the kernel
+    assert "schedule and step_noise" in refused(sde=True, kernels=every)
+    assert "trace_x and trace_v" in refused(trace=True)
+    assert "trace_x and trace_v" in refused(sde=True, trace=True, kernels=every, ends=sde_ends)
+
+
+def test_the_mode_s_sampler_options_need_the_mode():
+    module = _binding()
+    for option in ("isomorphic_sde", "isomorphic_trace"):
+        with pytest.raises(ValueError, match="train_isomorphic sampler's"):
+            module.Pi05PipelineSm90(None, None, None, {}, **{option: True})
 
 
 def test_pipeline_refuses_an_unknown_arithmetic_before_it_builds():
@@ -988,6 +1024,54 @@ def test_train_isomorphic_expert_launches():
         pipeline.transformer_decoder(stream=7, rtc_prefix_len=4)
 
 
+def _sampler_weights():
+    module = _binding()
+    cls = module.Pi05PipelineSm90
+    iso = dict(_isomorphic_weights()["iso"])
+    iso.update({key: 0x100000 * (i + 1) for i, key in enumerate(cls.ISOMORPHIC_SDE_ENDS + cls.ISOMORPHIC_TRACE_ENDS)})
+    return iso
+
+
+@pytest.mark.parametrize("sde, trace", [(True, True), (True, False), (False, True)])
+def test_train_isomorphic_sampler_launches(sde, trace):
+    """The mode's tail with its sampler: after the velocity, the trace copies
+    the step's input state and its velocity (FP32), then the stochastic step
+    x <- (a x + b v) + sigma eps reads the step's [a, b, sigma] and noise rows
+    from the device, or the deterministic step stays x + dt v."""
+    module = _binding()
+    np = pytest.importorskip("numpy")
+    from flash_rt.models.pi05.pipeline_rtx import ACTION_DIM, DEC_L
+
+    launches = _Launches()
+    pipeline = _decoder_pipeline(module, launches)
+    pipeline._isomorphic, pipeline.num_steps = True, 3
+    pipeline._iso_sde, pipeline._iso_trace = sde, trace
+    iso = pipeline.weights["iso"] = _sampler_weights()
+    pipeline.transformer_decoder(stream=7)
+    layer = ["bf16_nn", "qkv_split_rope_devpos", "shared_attention", "bf16_nn", "pi05_dec_fused_residual_ada_norm_f32m",
+             "bf16_nn", "gate_geglu_merged", "bf16_nn_unsplit", "pi05_dec_fused_residual_ada_norm_f32m"]
+    tail = ["shared_linear_ordered"] + (["gpu_copy", "gpu_copy"] if trace else []) + [
+        "shared_affine_step" if sde else "shared_euler_step"]
+    assert launches.names == ["shared_widen_bf16"] + (["pi05_dec_fused_action_in_norm_f32"] + layer * DEC_L + tail) * 3
+    rows = 50 * ACTION_DIM * 4                 # bytes of one FP32 state
+    if trace:
+        copies = [args for name, args, _ in launches.calls if name == "gpu_copy"]
+        assert copies[4:6] == [(iso["trace_x"] + 2 * rows, iso["state"], rows, 7),
+                               (iso["trace_v"] + 2 * rows, iso["velocity"], rows, 7)]
+    if sde:
+        coef = iso["schedule"] + 2 * 12        # step 2's [a, b, sigma]
+        assert launches.arguments("shared_affine_step", 2) == (
+            iso["state"], iso["velocity"], iso["step_noise"] + 2 * rows, coef, coef + 4, coef + 8,
+            iso["state"], "buf:diffusion_noise", 50 * ACTION_DIM, 7)
+    else:
+        dt = float(np.float32(-1.0) / np.float32(3))
+        assert launches.arguments("shared_euler_step", 2) == (
+            iso["state"], iso["velocity"], dt, iso["state"], "buf:diffusion_noise", 50 * ACTION_DIM, 7)
+    # the velocity is computed before the copies read it
+    first = launches.names.index("shared_linear_ordered")
+    assert launches.names[first + 1] == ("gpu_copy" if trace else "shared_affine_step" if sde else "shared_euler_step")
+
+
 def test_time_embedding_is_one_rounding_of_the_float64_phase():
     np = pytest.importorskip("numpy")
     module = _binding()
@@ -1007,12 +1091,123 @@ def test_time_embedding_is_one_rounding_of_the_float64_phase():
     assert table[0, 512 + 511] == np.float32(np.cos(2.0 * np.pi / 4.0))   # t = 1, the longest period
 
 
-@pytest.mark.parametrize("options", [{"sde": True}, {"denoise_trace": True}])
-def test_train_isomorphic_refuses_the_bf16_state_s_readers_before_the_checkpoint(tmp_path, options):
-    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+def test_time_embedding_of_given_times():
+    np = pytest.importorskip("numpy")
+    module = _binding()
+    default = module.time_embedding_f32(10)
+    assert np.array_equal(module.time_embedding_f32(10, times=module.flow_timesteps_f32(10)).view(np.int32), default.view(np.int32))
+    times = np.linspace(1.0, 0.1, 10, dtype=np.float32)        # another schedule's times: other rows where they differ
+    other = module.time_embedding_f32(10, times=times)
+    for step in range(10):
+        same = times[step] == module.flow_timesteps_f32(10)[step]
+        assert np.array_equal(other[step], default[step]) == bool(same)
+    with pytest.raises(ValueError, match="10 values"):
+        module.time_embedding_f32(10, times=times[:9])
 
-    with pytest.raises(NotImplementedError, match="FP32 denoising state"):
-        Pi05TorchFrontendRtxSm90(tmp_path / "no-such-checkpoint", arithmetic="train_isomorphic", **options)
+
+@pytest.mark.parametrize("options", [{"sde": True}, {"denoise_trace": True}, {"sde": True, "denoise_trace": True}])
+def test_train_isomorphic_takes_sde_and_trace_into_its_own_sampler(monkeypatch, tmp_path, options):
+    """The mode's sampler is its own, on FP32 buffers: the shared frontend is
+    built without the deploy sampler's BF16 ones."""
+    module = _binding()
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    seen = {}
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "__init__", lambda self, checkpoint_dir, **k: seen.update(k))
+    monkeypatch.setattr(module, "decoder_passes_selected", lambda *a, **k: True)
+    for name in ("_merged_gate_up", "_unfold_prefix", "_isomorphic_ends"):
+        monkeypatch.setattr(module.Pi05TorchFrontendRtxSm90, name, lambda self, *a: None)
+    monkeypatch.setattr(module.Pi05TorchFrontendRtxSm90, "_checkpoint_path", tmp_path, raising=False)
+    frontend = module.Pi05TorchFrontendRtxSm90(tmp_path, arithmetic="train_isomorphic", **options)
+    assert seen["sde"] is False and seen["denoise_trace"] is False
+    assert frontend._iso_sde == options.get("sde", False) and frontend._iso_trace == options.get("denoise_trace", False)
+    seen.clear()
+    deploy = module.Pi05TorchFrontendRtxSm90(tmp_path, **options)       # deploy: the shared frontend's, as given
+    assert seen["sde"] == options.get("sde", False) and seen["denoise_trace"] == options.get("denoise_trace", False)
+    assert not deploy._iso_sde and not deploy._iso_trace
+
+
+def _sampler_frontend(module, sde=True, trace=True, steps=4):
+    torch = pytest.importorskip("torch")
+    frontend = object.__new__(module.Pi05TorchFrontendRtxSm90)
+    frontend._isomorphic, frontend._iso_sde, frontend._iso_trace = True, sde, trace
+    frontend._num_steps, frontend.chunk_size = steps, 5
+    frontend._iso_times, frontend._iso_source, frontend._iso_schedule_set = None, None, False
+    frontend._iso = {"schedule": torch.zeros(steps, 3), "step_noise": torch.zeros(steps, 5, 32)}
+    return frontend
+
+
+def test_sampler_schedule_is_checked_and_kept(monkeypatch):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    module = _binding()
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    frontend = _sampler_frontend(module)
+    times = module.flow_timesteps_f32(4)
+    a, b, sigma = np.full(4, 0.9, np.float32), np.full(4, -0.3, np.float32), np.array([0.2, 0.1, 0.05, 0.0], np.float32)
+    frontend.set_sampler_schedule(times, a, b, sigma)                   # the current times: no tables computed
+    assert frontend._iso_schedule_set and frontend._iso_times is None
+    assert frontend._iso["schedule"].numpy().tolist() == np.stack([a, b, sigma], axis=1).tolist()
+    for bad, message in ((dict(sigma=-sigma - 1), "non-negative"), (dict(a=a[:3]), "4 finite values"),
+                         (dict(b=np.full(4, np.nan, np.float32)), "4 finite values")):
+        values = {**dict(times=times, a=a, b=b, sigma=sigma), **bad}
+        with pytest.raises(ValueError, match=message):
+            frontend.set_sampler_schedule(**values)
+    # other times compute the tables again from the checkpoint path; without one, a refusal (the old times kept)
+    other = np.linspace(1.0, 0.1, 4, dtype=np.float32)
+    with pytest.raises(RuntimeError, match="in-memory mapping"):
+        frontend.set_sampler_schedule(other, a, b, sigma)
+    assert frontend._iso_times is None
+    computed = []
+    frontend._iso_source = "ckpt/model.safetensors"
+    monkeypatch.setattr(module.Pi05TorchFrontendRtxSm90, "_isomorphic_ends",
+                        lambda self, source: computed.append((source, self._iso_times.tolist())))
+    frontend.set_sampler_schedule(other, a, b, sigma)
+    assert computed == [("ckpt/model.safetensors", other.tolist())]
+    assert frontend._sampler_timesteps() == [float(t) for t in other]
+    with pytest.raises(RuntimeError, match="sde=True"):
+        _sampler_frontend(module, sde=False).set_sampler_schedule(times, a, b, sigma)
+
+
+def test_sampler_noise_is_the_mode_s_own(monkeypatch):
+    np = pytest.importorskip("numpy")
+    module = _binding()
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    frontend = _sampler_frontend(module)
+    eps = np.arange(4 * 5 * 32, dtype=np.float32).reshape(4, 5, 32) / 7.0
+    with pytest.raises(RuntimeError, match="set_sampler_schedule"):
+        frontend._fill_sde(eps, None, None, 0)
+    frontend._iso_schedule_set = True
+    with pytest.raises(ValueError, match="needs step_noise"):
+        frontend._fill_sde(None, None, None, 0)
+    with pytest.raises(ValueError, match="sde_sigma is the deploy sampler's"):
+        frontend._fill_sde(eps, [0.1] * 4, None, 0)
+    with pytest.raises(ValueError, match="noise must have shape"):
+        frontend._fill_sde(eps[:3], None, None, 0)
+    assert frontend._fill_sde(eps, None, None, 0) is None
+    assert frontend._iso["step_noise"].numpy().tobytes() == eps.tobytes()     # FP32, as given
+    deterministic = _sampler_frontend(module, sde=False)
+    assert deterministic._fill_sde(None, None, None, 0) is None
+    with pytest.raises(ValueError, match="sde=True"):
+        deterministic._fill_sde(eps, None, None, 0)
+    # deploy: the shared frontend's
+    called = []
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "_fill_sde", lambda self, *a: called.append(a) or "deploy")
+    frontend._isomorphic = False
+    assert frontend._fill_sde(eps, [0.1] * 4, None, 0) == "deploy" and len(called) == 1
+
+
+def test_the_mode_s_sampler_reaches_the_pipeline(monkeypatch):
+    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "_pipeline_precision_kwargs", lambda self: {"use_fp8": False})
+    frontend = object.__new__(Pi05TorchFrontendRtxSm90)
+    frontend.arithmetic, frontend._isomorphic = "train_isomorphic", True
+    frontend._iso_sde, frontend._iso_trace = True, True
+    assert frontend._pipeline_precision_kwargs() == {"use_fp8": False, "arithmetic": "train_isomorphic",
+                                                     "isomorphic_sde": True, "isomorphic_trace": True}
 
 
 def test_raw_actions_follow_the_mode():
