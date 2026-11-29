@@ -89,6 +89,9 @@
 #ifdef FLASHRT_PI05_SM90
 #include "kernels/pi05/pi05_decoder_attn_cluster_bf16.cuh"
 #endif
+#ifdef FLASHRT_SHARED_ARITH
+#include "kernels/shared_arith/shared_arith.cuh"
+#endif
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
 #include "gemm/fp4/nvfp4_skinny_gemm_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_consumers_sm120.cuh"
@@ -10592,6 +10595,53 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("heads"), py::arg("head_dim"), py::arg("kv_len"), py::arg("prefix"),
        py::arg("prefix_len"), py::arg("scale"), py::arg("scratch"), py::arg("stream") = 0);
 #endif  // FLASHRT_PI05_SM90
+
+#ifdef FLASHRT_SHARED_ARITH
+    // Kernels of stated arithmetic (the same source a training engine
+    // compiles): kernels/shared_arith/shared_arith.cuh.
+    m.def("shared_linear_ordered", [](uintptr_t x, uintptr_t w, uintptr_t bias, uintptr_t out, long long rows,
+                                      int in_features, int out_features, int lanes, bool x_bf16,
+                                      uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::linear_ordered(
+            reinterpret_cast<const void*>(x), x_bf16, typed_ptr<float>(w), typed_ptr<float>(bias),
+            typed_ptr<float>(out), rows, in_features, out_features, lanes, to_stream(stream));
+    }, py::arg("x"), py::arg("w"), py::arg("bias"), py::arg("out"), py::arg("rows"), py::arg("in_features"),
+       py::arg("out_features"), py::arg("lanes"), py::arg("x_bf16") = false, py::arg("stream") = 0);
+    m.def("shared_silu", [](uintptr_t in, uintptr_t out, long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::silu(typed_ptr<float>(in), typed_ptr<float>(out), n, to_stream(stream));
+    }, py::arg("in"), py::arg("out"), py::arg("n"), py::arg("stream") = 0);
+    m.def("shared_euler_step", [](uintptr_t x, uintptr_t v, float dt, uintptr_t out, uintptr_t out_bf16,
+                                  long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::euler_step(
+            typed_ptr<float>(x), typed_ptr<float>(v), dt, typed_ptr<float>(out), typed_ptr<uint16_t>(out_bf16), n,
+            to_stream(stream));
+    }, py::arg("x"), py::arg("v"), py::arg("dt"), py::arg("out"), py::arg("out_bf16"), py::arg("n"),
+       py::arg("stream") = 0);
+    m.def("shared_widen_bf16", [](uintptr_t in, uintptr_t out, long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::widen_bf16(typed_ptr<uint16_t>(in), typed_ptr<float>(out), n,
+                                                          to_stream(stream));
+    }, py::arg("in"), py::arg("out"), py::arg("n"), py::arg("stream") = 0);
+    m.def("shared_attention", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
+                                 int count, float scale, int groups, int minor, int rows, int head_dim,
+                                 long long q_group, long long kv_group, bool pairs, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::attention(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<int>(counts), count, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
+       py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
+       py::arg("q_group"), py::arg("kv_group"), py::arg("pairs") = false, py::arg("stream") = 0);
+    m.def("shared_vision_attention", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t row_m,
+                                        uintptr_t row_l, float scale, int batch, int tokens, int heads,
+                                        int head_dim, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::vision_attention(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<float>(row_m), typed_ptr<float>(row_l), scale, batch, tokens, heads, head_dim,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("row_m"), py::arg("row_l"),
+       py::arg("scale"), py::arg("batch"), py::arg("tokens"), py::arg("heads"), py::arg("head_dim"),
+       py::arg("stream") = 0);
+#endif  // FLASHRT_SHARED_ARITH
 
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
     // Skinny NVFP4 (W4A4) GEMM family (sm_120a): fragment-major packed weights
