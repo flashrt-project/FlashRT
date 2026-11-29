@@ -2225,6 +2225,7 @@ class Pi05Pipeline:
         not run a loop of its own."""
         enc_seq = self.encoder_seq_len
         ds = self.chunk_size
+        self._decoder_begin(rtc_prefix_len, stream)
         prev_decoder_step = getattr(self, "_fp8_current_decoder_step", -1)
         try:
             for step in range(self.num_steps):
@@ -2237,6 +2238,11 @@ class Pi05Pipeline:
                 self._copy_rtc_prefix(rtc_prefix_len, stream)
         finally:
             self._fp8_current_decoder_step = prev_decoder_step
+
+    def _decoder_begin(self, rtc_prefix_len: int, stream: int) -> None:
+        """Before the first step of a call: a binding whose denoising state
+        is not ``diffusion_noise`` itself prepares it here. The base pipeline
+        denoises ``diffusion_noise`` in place."""
 
     def _decoder_step_in(self, step: int, ds: int, stream: int):
         """C0 of a denoising step: the action input projection into
