@@ -379,8 +379,7 @@ def test_action_expert_bindings_share_the_build_gate():
         assert f'm.def("{name}"' in block
         assert bindings.count(f'm.def("{name}"') == 1
     cmake = (ROOT / "CMakeLists.txt").read_text()
-    assert ('option(FLASHRT_ENABLE_PI05_FUSED_BF16 '
-            '"Build the fused BF16 Pi0.5 action-expert kernels" OFF)') in cmake
+    assert 'option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 passes" OFF)' in cmake
     assert "FLASHRT_PI05_DECODER_FUSED_BF16=1" in cmake
     assert "csrc/kernels/pi05/pi05_decoder_fused_bf16.cu" in cmake
 

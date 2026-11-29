@@ -5,6 +5,7 @@
 #include <cstddef>
 
 #include "common.cuh"
+#include "pi05/pi05_rope_bf16.cuh"
 
 namespace flash_rt {
 namespace pi05_dec_fused_bf16 {
@@ -67,6 +68,126 @@ residual_ada_norm_kernel(const __nv_bfloat16* x_, __nv_bfloat16* __restrict__ re
             __floats2bfloat162_rn(n0 * (1.0f + sv.x) + hv.x, n1 * (1.0f + sv.y) + hv.y);
         reinterpret_cast<__nv_bfloat162*>(gate_out + base)[i] = gv2[p];
     }
+}
+
+// residual += x, then the RMS norm of the updated row: residual_add followed
+// by rms_norm, with their roundings and the shared block reduction. One
+// 256-thread block per row; dim a multiple of 512. x may be the buffer `out`.
+template <int DIM>
+__global__ void __launch_bounds__(256)
+residual_rms_norm_kernel(const __nv_bfloat16* x_, __nv_bfloat16* __restrict__ residual,
+                         const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* out, float eps) {
+    constexpr int PPT = DIM / 512;
+    __shared__ float warp_partial[8];
+    const size_t base = static_cast<size_t>(blockIdx.x) * DIM;
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(weight);
+    __nv_bfloat162* res2 = reinterpret_cast<__nv_bfloat162*>(residual + base);
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x_ + base);
+    __nv_bfloat162 kept[PPT], wv2[PPT];
+    float sq = 0.f;
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        wv2[p] = w2[i];
+        const float2 x = __bfloat1622float2(x2[i]);
+        const float2 rv = __bfloat1622float2(res2[i]);
+        kept[p] = __floats2bfloat162_rn(rv.x + x.x, rv.y + x.y);
+        res2[i] = kept[p];
+        const float2 q = __bfloat1622float2(kept[p]);   // rms_norm reads the stored row
+        sq += q.x * q.x + q.y * q.y;
+    }
+    const float rms = rsqrtf(block_reduce_sum(sq, warp_partial) / DIM + eps);
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = threadIdx.x + p * 256;
+        const float2 rv = __bfloat1622float2(kept[p]);
+        const float2 wv = __bfloat1622float2(wv2[p]);
+        reinterpret_cast<__nv_bfloat162*>(out + base)[i] =
+            __floats2bfloat162_rn(rv.x * rms * wv.x, rv.y * rms * wv.y);
+    }
+}
+
+// ── passes over 16-byte chunks ──
+// The shared kernels below take one element per thread; these take a
+// 16-byte chunk (eight elements) per load and store with the same
+// arithmetic per element.
+
+inline bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+
+// gate_geglu's expression for one element (csrc/kernels/activation.cu).
+__device__ __forceinline__ __nv_bfloat16 geglu_one(__nv_bfloat16 gate, __nv_bfloat16 up) {
+    const float g = __bfloat162float(gate);
+    const float u = __bfloat162float(up);
+    const float gelu = g / (1.0f + expf(-1.5957691216057308f * g * (1.0f + 0.044715f * g * g)));
+    return __float2bfloat16(gelu * u);
+}
+
+constexpr int GEGLU_CHUNKS = 4;   // chunks per thread
+
+// out = gelu(gate) * up. out may be gate or up: a chunk is read before it is written.
+__global__ void __launch_bounds__(256)
+geglu_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, long long chunks) {
+    const long long first = (static_cast<long long>(blockIdx.x) * 256 + threadIdx.x) * GEGLU_CHUNKS;
+#pragma unroll
+    for (int j = 0; j < GEGLU_CHUNKS; ++j) {
+        const long long c = first + j;
+        if (c < chunks) {
+            const uint4 gv = reinterpret_cast<const uint4*>(gate)[c];
+            const uint4 uv = reinterpret_cast<const uint4*>(up)[c];
+            const __nv_bfloat16* gh = reinterpret_cast<const __nv_bfloat16*>(&gv);
+            const __nv_bfloat16* uh = reinterpret_cast<const __nv_bfloat16*>(&uv);
+            uint4 ov;
+            __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ov);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) oh[i] = geglu_one(gh[i], uh[i]);
+            reinterpret_cast<uint4*>(out)[c] = ov;
+        }
+    }
+}
+
+// qkv_split_rope: a row of the projection is `heads` query heads, K and V,
+// head_dim wide each; RoPE on the query heads and K, V copied.
+__global__ void __launch_bounds__(256)
+qkv_split_rope_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ rope,
+                      __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ K,
+                      __nv_bfloat16* __restrict__ V, int rows, int heads, int head_dim) {
+    const int head_chunks = head_dim / 8;
+    const int row_chunks = (heads + 2) * head_chunks;
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= rows * row_chunks) return;
+    const int row = idx / row_chunks, c = idx % row_chunks;
+    const int section = c / head_chunks, in = c % head_chunks;
+    const __nv_bfloat16* src = qkv + static_cast<size_t>(row) * row_chunks * 8 + c * 8;
+    if (section <= heads) {
+        const uint4 v = pi05_rope_bf16::rope_chunk(src, rope + static_cast<size_t>(row) * head_dim + in * 8);
+        __nv_bfloat16* dst = section < heads ? Q + static_cast<size_t>(row) * heads * head_dim + c * 8
+                                             : K + static_cast<size_t>(row) * head_dim + in * 8;
+        *reinterpret_cast<uint4*>(dst) = v;
+    } else {
+        *reinterpret_cast<uint4*>(V + static_cast<size_t>(row) * head_dim + in * 8) =
+            *reinterpret_cast<const uint4*>(src);
+    }
+}
+
+// add_bias_bf16 then qkv_split: Q | K | V = bf16(projection + bias), `dim` wide each.
+__global__ void __launch_bounds__(256)
+bias_qkv_split_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ bias,
+                      __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ K,
+                      __nv_bfloat16* __restrict__ V, int rows, int dim) {
+    const int part_chunks = dim / 8;
+    const int row_chunks = 3 * part_chunks;
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= rows * row_chunks) return;
+    const int row = idx / row_chunks, c = idx % row_chunks;
+    const int part = c / part_chunks, in = c % part_chunks;
+    uint4 xv = *reinterpret_cast<const uint4*>(qkv + static_cast<size_t>(row) * row_chunks * 8 + c * 8);
+    const uint4 bv = *reinterpret_cast<const uint4*>(bias + c * 8);
+    __nv_bfloat16* xh = reinterpret_cast<__nv_bfloat16*>(&xv);
+    const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&bv);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) xh[i] = __float2bfloat16(__bfloat162float(xh[i]) + __bfloat162float(bh[i]));
+    __nv_bfloat16* base = part == 0 ? Q : (part == 1 ? K : V);
+    *reinterpret_cast<uint4*>(base + static_cast<size_t>(row) * dim + in * 8) = xv;
 }
 
 // x = bf16(bf16(noise @ W_in) + b_in) into the residual stream, then the
@@ -172,6 +293,48 @@ int residual_ada_norm(const __nv_bfloat16* x, __nv_bfloat16* residual, const __n
     if (dim != 1024 || rows < 1) return static_cast<int>(cudaErrorInvalidValue);
     residual_ada_norm_kernel<1024><<<rows, 256, 0, stream>>>(x, residual, gate, weight, style, out, gate_out,
                                                               eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int residual_rms_norm(const __nv_bfloat16* x, __nv_bfloat16* residual, const __nv_bfloat16* weight,
+                      __nv_bfloat16* out, int rows, int dim, float eps, cudaStream_t stream) {
+    if (dim != 2048 || rows < 1) return static_cast<int>(cudaErrorInvalidValue);
+    residual_rms_norm_kernel<2048><<<rows, 256, 0, stream>>>(x, residual, weight, out, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int geglu(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, long long n,
+          cudaStream_t stream) {
+    if (n < 8 || (n & 7) || !aligned16(gate) || !aligned16(up) || !aligned16(out))
+        return REFUSED;
+    const long long chunks = n / 8;
+    const long long blocks = (chunks + 256 * GEGLU_CHUNKS - 1) / (256 * GEGLU_CHUNKS);
+    geglu_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(gate, up, out, chunks);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int qkv_split_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* rope, __nv_bfloat16* Q,
+                   __nv_bfloat16* K, __nv_bfloat16* V, int rows, int heads, int head_dim,
+                   cudaStream_t stream) {
+    if (rows < 1 || heads < 1 || head_dim < 8 || (head_dim & 7) || !aligned16(qkv) || !aligned16(rope) ||
+        !aligned16(Q) || !aligned16(K) || !aligned16(V))
+        return REFUSED;
+    const long long chunks = static_cast<long long>(rows) * (heads + 2) * (head_dim / 8);
+    if (chunks > 0x7fffffffLL) return REFUSED;
+    qkv_split_rope_kernel<<<static_cast<unsigned>((chunks + 255) / 256), 256, 0, stream>>>(
+        qkv, rope, Q, K, V, rows, heads, head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int bias_qkv_split(const __nv_bfloat16* qkv, const __nv_bfloat16* bias, __nv_bfloat16* Q,
+                   __nv_bfloat16* K, __nv_bfloat16* V, int rows, int dim, cudaStream_t stream) {
+    if (rows < 1 || dim < 8 || (dim & 7) || !aligned16(qkv) || !aligned16(bias) || !aligned16(Q) ||
+        !aligned16(K) || !aligned16(V))
+        return REFUSED;
+    const long long chunks = static_cast<long long>(rows) * 3 * (dim / 8);
+    if (chunks > 0x7fffffffLL) return REFUSED;
+    bias_qkv_split_kernel<<<static_cast<unsigned>((chunks + 255) / 256), 256, 0, stream>>>(
+        qkv, bias, Q, K, V, rows, dim);
     return static_cast<int>(cudaGetLastError());
 }
 

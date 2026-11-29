@@ -10492,6 +10492,36 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             to_stream(stream));
     }, py::arg("x"), py::arg("w_out"), py::arg("b_out"), py::arg("action"), py::arg("noise"),
        py::arg("trace_x"), py::arg("trace_delta"), py::arg("rows"), py::arg("stream") = 0);
+    m.def("pi05_fused_residual_rms_norm", [](uintptr_t x, uintptr_t residual, uintptr_t weight,
+                                             uintptr_t out, int rows, int dim, float eps,
+                                             uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_rms_norm(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(weight),
+            typed_ptr<__nv_bfloat16>(out), rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("out"), py::arg("rows"),
+       py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_geglu", [](uintptr_t gate, uintptr_t up, uintptr_t out, long long n,
+                                 uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::geglu(
+            typed_ptr<__nv_bfloat16>(gate), typed_ptr<__nv_bfloat16>(up), typed_ptr<__nv_bfloat16>(out),
+            n, to_stream(stream));
+    }, py::arg("gate"), py::arg("up"), py::arg("out"), py::arg("n"), py::arg("stream") = 0);
+    m.def("pi05_fused_qkv_split_rope", [](uintptr_t qkv, uintptr_t rope, uintptr_t Q, uintptr_t K,
+                                          uintptr_t V, int rows, int heads, int head_dim,
+                                          uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::qkv_split_rope(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(rope), typed_ptr<__nv_bfloat16>(Q),
+            typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V), rows, heads, head_dim,
+            to_stream(stream));
+    }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rows"),
+       py::arg("heads"), py::arg("head_dim"), py::arg("stream") = 0);
+    m.def("pi05_fused_bias_qkv_split", [](uintptr_t qkv, uintptr_t bias, uintptr_t Q, uintptr_t K,
+                                          uintptr_t V, int rows, int dim, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::bias_qkv_split(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(bias), typed_ptr<__nv_bfloat16>(Q),
+            typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V), rows, dim, to_stream(stream));
+    }, py::arg("qkv"), py::arg("bias"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rows"),
+       py::arg("dim"), py::arg("stream") = 0);
 #endif  // FLASHRT_PI05_DECODER_FUSED_BF16
 
 #ifdef FLASHRT_NVFP4_SKINNY_SM120

@@ -828,14 +828,17 @@ else()
   message(STATUS "Pi0.5 skinny decoder kernels: DISABLED")
 endif()
 
-# ── Fused BF16 passes of the Pi0.5 action expert ──
-# Gated residual + adaptive norm, and the two action projections with their
-# neighbours, as one launch each. BF16 in and out, no architecture-specific
-# instruction. Off by default; the SM90 Pi0.5 binding takes them when they
-# are built (docs/pi05_sm90.md) and runs on the shared kernels otherwise.
-option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 action-expert kernels" OFF)
+# ── Fused BF16 passes of Pi0.5 ──
+# Action expert: gated residual + adaptive norm, and the two action
+# projections with their neighbours, as one launch each. Prefix: residual +
+# RMS norm as one launch, GeGLU and the QKV split + RoPE over 16-byte chunks.
+# SigLIP: QKV bias + split as one chunked pass. BF16 in and out, no
+# architecture-specific instruction. Off by default; the SM90 Pi0.5 binding
+# takes them when they are built (docs/pi05_sm90.md) and runs on the shared
+# kernels otherwise.
+option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 passes" OFF)
 if(FLASHRT_ENABLE_PI05_FUSED_BF16)
-  message(STATUS "Pi0.5 fused BF16 action-expert kernels: ENABLED")
+  message(STATUS "Pi0.5 fused BF16 passes: ENABLED")
   add_library(pi05_decoder_fused_bf16_obj OBJECT
     csrc/kernels/pi05/pi05_decoder_fused_bf16.cu)
   set_target_properties(pi05_decoder_fused_bf16_obj PROPERTIES
@@ -855,7 +858,7 @@ if(FLASHRT_ENABLE_PI05_FUSED_BF16)
     >
   )
 else()
-  message(STATUS "Pi0.5 fused BF16 action-expert kernels: DISABLED")
+  message(STATUS "Pi0.5 fused BF16 passes: DISABLED")
 endif()
 
 # ── CUTLASS SM120a NVFP4 W4A16 GEMM (Qwen3.6 NVFP4 ckpt) ──
