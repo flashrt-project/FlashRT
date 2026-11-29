@@ -86,6 +86,9 @@
 #ifdef FLASHRT_PI05_DECODER_FUSED_BF16
 #include "kernels/pi05/pi05_decoder_fused_bf16.cuh"
 #endif
+#ifdef FLASHRT_PI05_SM90
+#include "kernels/pi05/pi05_decoder_attn_cluster_bf16.cuh"
+#endif
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
 #include "gemm/fp4/nvfp4_skinny_gemm_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_consumers_sm120.cuh"
@@ -10523,6 +10526,38 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
     }, py::arg("qkv"), py::arg("bias"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rows"),
        py::arg("dim"), py::arg("stream") = 0);
 #endif  // FLASHRT_PI05_DECODER_FUSED_BF16
+
+#ifdef FLASHRT_PI05_SM90
+    // Attention of the Pi0.5 action rows as one launch (SM90). See
+    // kernels/pi05/pi05_decoder_attn_cluster_bf16.cuh.
+    m.def("pi05_dec_attn_cluster_max_kv_len", []() {
+        return flash_rt::pi05_dec_attn_cluster::max_kv_len();
+    });
+    m.def("pi05_dec_attn_cluster_scratch_floats", [](int rows, int heads, int kv_len) {
+        return flash_rt::pi05_dec_attn_cluster::scratch_floats(rows, heads, kv_len);
+    }, py::arg("rows"), py::arg("heads"), py::arg("kv_len"));
+    m.def("pi05_dec_attn_cluster", [](uintptr_t Q, uintptr_t K, uintptr_t V, uintptr_t O, int rows,
+                                      int heads, int head_dim, int kv_len, uintptr_t seqused, float scale,
+                                      uintptr_t scratch, uintptr_t stream) {
+        return flash_rt::pi05_dec_attn_cluster::attn(
+            typed_ptr<__nv_bfloat16>(Q), typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V),
+            typed_ptr<__nv_bfloat16>(O), rows, heads, head_dim, kv_len, typed_ptr<int>(seqused), scale,
+            typed_ptr<float>(scratch), to_stream(stream));
+    }, py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("rows"), py::arg("heads"),
+       py::arg("head_dim"), py::arg("kv_len"), py::arg("seqused"), py::arg("scale"), py::arg("scratch"),
+       py::arg("stream") = 0);
+    m.def("pi05_dec_attn_cluster_qkv", [](uintptr_t qkv, uintptr_t rope, uintptr_t K, uintptr_t V,
+                                          uintptr_t O, int rows, int heads, int head_dim, int kv_len,
+                                          uintptr_t prefix, int prefix_len, float scale,
+                                          uintptr_t scratch, uintptr_t stream) {
+        return flash_rt::pi05_dec_attn_cluster::attn_qkv(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(rope), typed_ptr<__nv_bfloat16>(K),
+            typed_ptr<__nv_bfloat16>(V), typed_ptr<__nv_bfloat16>(O), rows, heads, head_dim, kv_len,
+            typed_ptr<int>(prefix), prefix_len, scale, typed_ptr<float>(scratch), to_stream(stream));
+    }, py::arg("qkv"), py::arg("rope"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("rows"),
+       py::arg("heads"), py::arg("head_dim"), py::arg("kv_len"), py::arg("prefix"),
+       py::arg("prefix_len"), py::arg("scale"), py::arg("scratch"), py::arg("stream") = 0);
+#endif  // FLASHRT_PI05_SM90
 
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
     // Skinny NVFP4 (W4A4) GEMM family (sm_120a): fragment-major packed weights
