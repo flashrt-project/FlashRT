@@ -67,7 +67,7 @@ from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.models.pi05.pipeline_rtx import (
     ACTION_DIM, DEC_D, DEC_H, DEC_HD, DEC_L, DEC_NH, DEC_NKV,
     ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH, ENC_NKV,
-    VIS_D, VIS_H, VIS_SEQ_PER_VIEW,
+    VIS_D, VIS_H, VIS_HD, VIS_NH, VIS_SEQ_PER_VIEW,
     Pi05Pipeline,
 )
 
@@ -99,7 +99,16 @@ class Pi05PipelineSm90(Pi05Pipeline):
     VISION_PASSES = ("pi05_fused_bias_qkv_split",)
     # arithmetic="train_isomorphic": the prefix RMS norms with an FP32 weight
     # vector (same build flag as the prefix passes).
-    ISOMORPHIC_PASSES = ("pi05_fused_residual_rms_norm_f32w", "pi05_fused_rms_norm_f32w")
+    ISOMORPHIC_PASSES = ("pi05_fused_residual_rms_norm_f32w", "pi05_fused_rms_norm_f32w",
+                         "pi05_dec_fused_residual_ada_norm_f32m", "pi05_dec_fused_action_in_norm_f32")
+    # The kernels of stated arithmetic (-DFLASHRT_ENABLE_SHARED_ARITH=ON) the mode launches.
+    ISOMORPHIC_SHARED = ("shared_linear_ordered", "shared_euler_step", "shared_widen_bf16",
+                         "shared_attention", "shared_vision_attention")
+    # Lanes of the ordered FP32 linears over 1024-wide rows (the time path's and the action head's).
+    ORDERED_LANES = 32
+    # What the frontend supplies for the mode's two ends (weights["iso"]): FP32 device pointers.
+    ISOMORPHIC_ENDS = ("modulation", "action_in_w", "action_in_b", "action_out_w", "action_out_b",
+                       "state", "velocity", "vision_stats")
     ARITHMETIC_MODES = ("deploy", "train_isomorphic")
     GEMM_TIMING_ENV = "FLASHRT_PI05_SM90_GEMM_TIMING"
     # What a chunked pass returns when it launched nothing (unaligned operand).
@@ -137,6 +146,13 @@ class Pi05PipelineSm90(Pi05Pipeline):
             missing.append("GemmRunner.bf16_nn_unsplit")
         if not (self._dec_fused and self._vision_fused and self._prefix_fused):
             missing.append("the fused BF16 passes (-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON)")
+        if not all(hasattr(self.fvk, name) for name in self.ISOMORPHIC_SHARED):
+            missing.append("the kernels of stated arithmetic (-DFLASHRT_ENABLE_SHARED_ARITH=ON)")
+        ends = self.weights.get("iso") or {}
+        if not all(ends.get(key) for key in self.ISOMORPHIC_ENDS):
+            missing.append("weights['iso'] (the frontend's FP32 tensors of the two ends)")
+        if self.sde or self.denoise_trace:
+            missing.append("a deterministic sampler without the denoise trace (both read the BF16 state)")
         for key in ("enc_norm_attn_f32", "enc_norm_ffn_f32"):
             if len(self.weights.get(key) or ()) != ENC_L:
                 missing.append(f"weights[{key!r}] (the frontend's unfolded prefix weights)")
@@ -210,7 +226,17 @@ class Pi05PipelineSm90(Pi05Pipeline):
             fvk.add_bias_bf16(qkv, W["vision_attn_qkv_b"][i], seq, 3 * VIS_D, stream=stream)
             fvk.qkv_split(qkv, ptrs["vis_Q"], ptrs["vis_K"], ptrs["vis_V"],
                           seq, VIS_D, VIS_D, VIS_D, stream=stream)
-        attn_out = self.attn.run("siglip", i, q_seq=VIS_SEQ_PER_VIEW, stream=stream)
+        if self._isomorphic:
+            # The trainer's fused vision attention (the same kernel source).
+            views = seq // VIS_SEQ_PER_VIEW
+            attn_out = self.attn._vis_O72.data_ptr()
+            stats = W["iso"]["vision_stats"]
+            self._check(fvk.shared_vision_attention(
+                ptrs["vis_Q"], ptrs["vis_K"], ptrs["vis_V"], attn_out, stats,
+                stats + views * VIS_NH * VIS_SEQ_PER_VIEW * 4, 1.0 / math.sqrt(VIS_HD),
+                views, VIS_SEQ_PER_VIEW, VIS_NH, VIS_HD, stream), "SigLIP attention")
+        else:
+            attn_out = self.attn.run("siglip", i, q_seq=VIS_SEQ_PER_VIEW, stream=stream)
         gemm.bf16_nn(attn_out, W["vision_attn_o_w"][i], x_norm, seq, VIS_D, VIS_D, stream=stream)
         # bias + residual, then the pre-FFN LayerNorm.
         fvk.bias_residual_layer_norm_bf16(
@@ -286,7 +312,20 @@ class Pi05PipelineSm90(Pi05Pipeline):
         if i == ENC_L - 1 and not self.prefix_export:
             # The last layer's output is its K/V, already in the cache.
             return
-        attn_out = self.attn.run("encoder", i, q_seq=seq, stream=stream)
+        if self._isomorphic:
+            # The attention of stated arithmetic over the layer's keys and
+            # values: the valid prefix rows, by device count in a fixed-shape
+            # graph. Q and K hold their rotary pairs adjacent here; the
+            # kernel takes the dot products in the model's column order.
+            k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+            attn_out = self.attn._enc_O.data_ptr()
+            self._check(fvk.shared_attention(
+                self._attn_ptrs["enc_Q"], k_base, v_base, attn_out,
+                self.attn.enc_seqused.data_ptr() if self._fixed_shape else 0, seq,
+                1.0 / math.sqrt(ENC_HD), 1, 1, seq * ENC_NH, ENC_HD,
+                seq * ENC_NH * ENC_HD, seq * ENC_HD, True, stream), "prefix attention")
+        else:
+            attn_out = self.attn.run("encoder", i, q_seq=seq, stream=stream)
         gemm.bf16_nn(attn_out, W["encoder_attn_o_w"][i], x_norm, seq, ENC_D, ENC_D, stream=stream)
         # residual += attention; FFN norm.
         residual_norm("enc_norm_ffn_f32", i, "prefix FFN norm")
@@ -305,10 +344,41 @@ class Pi05PipelineSm90(Pi05Pipeline):
     # The decoder: the shared loop (Pi05Pipeline.transformer_decoder) runs the
     # steps and layers; with the fused passes this binding lowers each piece.
 
+    # train_isomorphic: the denoising state is FP32 (iso["state"]); the BF16
+    # buffer holds its rounding, which is what the action projection reads.
+    # Each step's modulation is one FP32 row per norm: [step, norm, 3 * D].
+
+    def _iso_modulation(self, step: int, norm: int) -> int:
+        return self.weights["iso"]["modulation"] + ((step * (2 * DEC_L + 1) + norm) * 3 * DEC_D) * 4
+
+    def _iso_ada_norm(self, step: int, norm: int, what: str, stream: int) -> None:
+        B = self.bufs
+        x_normed, gate = B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value
+        self._check(self.fvk.pi05_dec_fused_residual_ada_norm_f32m(
+            x_normed, B["decoder_x"].ptr.value, gate, self._iso_modulation(step, norm), x_normed, gate,
+            self.chunk_size, DEC_D, 1e-6, stream), what)
+
+    def _decoder_begin(self, rtc_prefix_len: int, stream: int) -> None:
+        if not (self._dec_fused and self._isomorphic):
+            super()._decoder_begin(rtc_prefix_len, stream)
+            return
+        if rtc_prefix_len:
+            raise NotImplementedError("arithmetic='train_isomorphic' does not take an RTC prefix")
+        self._check(self.fvk.shared_widen_bf16(
+            self.bufs["diffusion_noise"].ptr.value, self.weights["iso"]["state"],
+            self.chunk_size * ACTION_DIM, stream), "state")
+
     def _decoder_step_in(self, step: int, ds: int, stream: int):
         if not self._dec_fused:
             return super()._decoder_step_in(step, ds, stream)
         W, B = self.weights, self.bufs
+        if self._isomorphic:
+            iso = W["iso"]
+            self._check(self.fvk.pi05_dec_fused_action_in_norm_f32(
+                B["diffusion_noise"].ptr.value, iso["action_in_w"], iso["action_in_b"], B["decoder_x"].ptr.value,
+                self._iso_modulation(step, 0), B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value,
+                ds, 1e-6, stream), "action_in")
+            return lambda i: True
         # Action input projection + bias into the residual stream and layer 0's
         # attention norm.
         self._check(self.fvk.pi05_dec_fused_action_in_norm(
@@ -333,7 +403,29 @@ class Pi05PipelineSm90(Pi05Pipeline):
         # QKV projection.
         gemm.bf16_nn(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
                      ds, (DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D, stream=stream)
-        if self._dec_attn_scratch is not None:
+        if self._isomorphic:
+            # RoPE, the action rows' K and V behind the valid prefix rows of
+            # the layer's cache (compact keys), then the attention of stated
+            # arithmetic over them.
+            k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+            dec_o = self._attn_ptrs["dec_O"]
+            if self._fixed_shape:
+                fvk.qkv_split_rope_devpos(
+                    B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                    self._attn_ptrs["dec_Q"], k_base, v_base, self.attn.dec_devpos.data_ptr(),
+                    ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
+            else:
+                k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
+                fvk.qkv_split_rope(
+                    B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                    self._attn_ptrs["dec_Q"], k_ptr, v_ptr,
+                    ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
+            self._check(fvk.shared_attention(
+                self._attn_ptrs["dec_Q"], k_base, v_base, dec_o,
+                self.attn.dec_seqused.data_ptr() if self._fixed_shape else 0, enc_seq + ds,
+                1.0 / math.sqrt(DEC_HD), 1, 1, ds * DEC_NH, DEC_HD,
+                ds * DEC_NH * DEC_HD, (enc_seq + ds) * DEC_HD, True, stream), "attention")
+        elif self._dec_attn_scratch is not None:
             # Queries, and the action rows as keys, straight from the
             # projection; the prefix keys from the layer's cache.
             k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
@@ -361,9 +453,12 @@ class Pi05PipelineSm90(Pi05Pipeline):
         # Output projection -> gated residual + FFN norm.
         gemm.bf16_nn(dec_o, W["decoder_attn_o_w"][i], x_normed,
                      ds, DEC_D, DEC_NH * DEC_HD, stream=stream)
-        self._check(fvk.pi05_dec_fused_residual_ada_norm(
-            x_normed, x, gate, ones, self._style_slice_ptr("decoder_style_ffn", step, i),
-            x_normed, gate, ds, DEC_D, 1e-6, stream), "o norm")
+        if self._isomorphic:
+            self._iso_ada_norm(step, 2 * i + 1, "o norm", stream)
+        else:
+            self._check(fvk.pi05_dec_fused_residual_ada_norm(
+                x_normed, x, gate, ones, self._style_slice_ptr("decoder_style_ffn", step, i),
+                x_normed, gate, ds, DEC_D, 1e-6, stream), "o norm")
         # gate | up in one GEMM -> GeGLU.
         gemm.bf16_nn(x_normed, W["dec_gate_up"][i], merged, ds, 2 * DEC_H, DEC_D, stream=stream)
         fvk.gate_geglu_merged(merged, hidden, ds, DEC_H, stream=stream)
@@ -375,6 +470,9 @@ class Pi05PipelineSm90(Pi05Pipeline):
         down_gemm = gemm.bf16_nn_unsplit if self._isomorphic else gemm.bf16_nn
         down_gemm(hidden, W["decoder_ffn_down_w"][i], x_normed,
                   ds, DEC_D, DEC_H, stream=stream)
+        if self._isomorphic:
+            self._iso_ada_norm(step, 2 * (i + 1), "down norm", stream)       # 2 * DEC_L: the final norm
+            return
         style = (self._style_slice_ptr("decoder_style_attn", step, i + 1) if i < DEC_L - 1
                  else self._style_slice_ptr("decoder_style_final", step))
         self._check(fvk.pi05_dec_fused_residual_ada_norm(
@@ -387,7 +485,20 @@ class Pi05PipelineSm90(Pi05Pipeline):
             return
         fvk, gemm, W, B = self.fvk, self.gemm, self.weights, self.bufs
         x_normed = B["x_normed_buf"].ptr.value
-        if self.sde:
+        if self._isomorphic:
+            # v = the FP32 projection of the final norm's BF16 rows (the
+            # checkpoint's weights, a sum of stated order per element), then
+            # x <- x + dt * v in FP32 and its BF16 rounding for the next
+            # step's projection.
+            iso = W["iso"]
+            self._check(fvk.shared_linear_ordered(
+                x_normed, iso["action_out_w"], iso["action_out_b"], iso["velocity"],
+                ds, DEC_D, ACTION_DIM, self.ORDERED_LANES, True, stream), "action_out")
+            step_size = float(np.float32(-1.0) / np.float32(self.num_steps))
+            self._check(fvk.shared_euler_step(
+                iso["state"], iso["velocity"], step_size, iso["state"], B["diffusion_noise"].ptr.value,
+                ds * ACTION_DIM, stream), "euler step")
+        elif self.sde:
             # The stochastic update keeps its own kernel.
             gemm.bf16_nn(x_normed, W["decoder_action_out_proj_w"],
                          B["decoder_action_buf"].ptr.value, ds, ACTION_DIM, DEC_D, stream=stream)

@@ -23,6 +23,7 @@ Usage::
 
 from __future__ import annotations
 
+import math
 import os
 import pathlib
 from typing import Mapping, Optional, Union
@@ -39,6 +40,9 @@ from flash_rt.frontends.torch.pi05_rtx import (
     NUM_STEPS_DEFAULT,
     Pi05TorchFrontendRtx,
 )
+from flash_rt.core.utils.actions import LIBERO_ACTION_DIM, unnormalize_actions
+from flash_rt.models.pi05._lifecycle import serialized
+from flash_rt.models.pi05.pipeline_rtx import ACTION_DIM, DEC_D, DEC_L, VIS_NH, VIS_SEQ_PER_VIEW
 from flash_rt.models.pi05.pipeline_rtx_sm90 import Pi05PipelineSm90
 
 HARDWARE = "rtx_sm90"
@@ -62,6 +66,25 @@ _ORIN_SWITCHES = (
 # module unless FVK_RTX_FA2 / FVK_RTX_FA2_SITES move them to the external
 # flash-attn package.
 _FA2_SITES = frozenset(("siglip", "encoder", "decoder"))
+
+
+def time_embedding_f32(steps: int, dim: int = DEC_D) -> np.ndarray:
+    """The sinusoidal time embedding of every denoising step, ``(steps, dim)``
+    FP32: sin | cos of ``2 pi t / period`` with periods from 4e-3 to 4,
+    evaluated in float64 and rounded once to FP32; ``t`` runs from 1 in FP32
+    steps of ``dt = -1 / steps``."""
+    half = dim // 2
+    out = np.empty((steps, dim), dtype=np.float32)
+    dt = np.float32(-1.0) / np.float32(steps)
+    t = np.float32(1.0)
+    for step in range(steps):
+        for j in range(half):
+            period = 4e-3 * math.pow(4.0 / 4e-3, j / (half - 1))
+            argument = 1.0 / period * 2.0 * math.pi * float(t)
+            out[step, j] = math.sin(argument)
+            out[step, half + j] = math.cos(argument)
+        t = np.float32(t + dt)
+    return out
 
 
 def check_sm90_options(*,
@@ -226,6 +249,10 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         use_passes = decoder_passes_selected(decoder_kernel)
         self.arithmetic = arithmetic
         self._isomorphic = arithmetic == "train_isomorphic"
+        if self._isomorphic and (sde or denoise_trace):
+            raise NotImplementedError(
+                "arithmetic='train_isomorphic' keeps an FP32 denoising state; the stochastic "
+                "sampler and the denoise trace read the BF16 state of the deploy arithmetic")
         if self._isomorphic and not use_passes:
             raise RuntimeError(
                 "arithmetic='train_isomorphic' needs the fused BF16 passes: rebuild with "
@@ -233,6 +260,9 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         # train-isomorphic: the prefix norms' FP32 weight vectors 1 + g, [layers, 2048] each
         self._enc_norm_attn_f32: Optional[torch.Tensor] = None
         self._enc_norm_ffn_f32: Optional[torch.Tensor] = None
+        # train-isomorphic: the two ends' FP32 tensors (_isomorphic_ends) and the last call's FP32 actions
+        self._iso: Optional[dict] = None
+        self._iso_actions: Optional[np.ndarray] = None
         self._dec_gate_up: Optional[torch.Tensor] = None
         super().__init__(
             checkpoint_dir,
@@ -261,6 +291,7 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             self._dec_gate_up = self._merged_gate_up()
         if self._isomorphic:
             self._unfold_prefix(self._checkpoint_path)
+            self._isomorphic_ends(self._checkpoint_path)
 
     # The fused passes read gate and up as one projection: the two decoder
     # FFN weights stacked along N, [L, K, 2H], kept alive here and refreshed
@@ -313,6 +344,100 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
         if device.type == "cuda":
             torch.cuda.synchronize()
 
+    # Train-isomorphic arithmetic of the two ends, from the checkpoint's FP32
+    # parameters (the deploy tables come from their BF16 rounding, and its
+    # output projection carries the step size):
+    #   time embedding  sin / cos of 2 pi t / period in float64, rounded once
+    #                   to FP32; t from 1 in FP32 steps of dt = -1 / steps;
+    #   time MLP and the adaptive norms' dense layers  FP32 linears whose
+    #                   inner sum has a stated order: 32 lanes of fma
+    #                   chains added as a tree, then the bias
+    #                   (shared_linear_ordered), SiLU x / (1 + exp(-x)) in
+    #                   FP32 (shared_silu): one FP32 modulation row
+    #                   [scale | shift | gate] per step and norm;
+    #   action projections  the FP32 weights and biases as they are.
+    # Computed here, at load and at a weight reload, so a step costs nothing
+    # more. The denoising state and the velocity are FP32 buffers of the
+    # frontend's; the tensors are rewritten in place.
+
+    def _isomorphic_ends(self, source) -> None:
+        from flash_rt.executors.torch_weights import _autodetect_strip_prefix
+        if isinstance(source, (str, pathlib.Path)) and pathlib.Path(source).is_dir():
+            source = pathlib.Path(source) / "model.safetensors"
+        fvk = self.fvk
+        missing = [name for name in ("shared_linear_ordered", "shared_silu") if not hasattr(fvk, name)]
+        if missing:
+            raise RuntimeError(
+                "arithmetic='train_isomorphic' needs the kernels of stated arithmetic: rebuild with "
+                "-DFLASHRT_ENABLE_SHARED_ARITH=ON (missing " + ", ".join(missing) + ")")
+        reader = _StateReader(source)
+        strip = _autodetect_strip_prefix(set(reader.keys()))
+        device = self._ckpt_bf16["decoder_attn_qkv_w"].device
+        steps, f32 = self._num_steps, torch.float32
+
+        def raw(key: str) -> torch.Tensor:
+            return reader.get_tensor((strip + key) if strip else key).to(device).to(f32).contiguous()
+
+        def launched(code: int, what: str) -> None:
+            if code != 0:
+                raise RuntimeError(f"{what}: CUDA error {code}")
+
+        def linear(x: torch.Tensor, prefix: str) -> torch.Tensor:
+            weight, bias = raw(prefix + ".weight"), raw(prefix + ".bias")
+            out = torch.empty(x.shape[0], weight.shape[0], dtype=f32, device=device)
+            launched(fvk.shared_linear_ordered(x.data_ptr(), weight.data_ptr(), bias.data_ptr(), out.data_ptr(),
+                                               x.shape[0], weight.shape[1], weight.shape[0],
+                                               Pi05PipelineSm90.ORDERED_LANES, False, 0), prefix)
+            torch.cuda.synchronize()            # weight and bias stay alive until the launch is done
+            return out
+
+        def silu(x: torch.Tensor) -> torch.Tensor:
+            launched(fvk.shared_silu(x.data_ptr(), x.data_ptr(), x.numel(), 0), "SiLU")
+            return x
+
+        expert = "paligemma_with_expert.gemma_expert.model"
+        with torch.no_grad():
+            embedding = torch.from_numpy(time_embedding_f32(steps)).to(device)
+            condition = silu(linear(silu(linear(embedding, "time_mlp_in")), "time_mlp_out"))
+            modulation = torch.empty(steps, 2 * DEC_L + 1, 3 * DEC_D, dtype=f32, device=device)
+            for i in range(DEC_L):
+                modulation[:, 2 * i] = linear(condition, f"{expert}.layers.{i}.input_layernorm.dense")
+                modulation[:, 2 * i + 1] = linear(condition, f"{expert}.layers.{i}.post_attention_layernorm.dense")
+            modulation[:, 2 * DEC_L] = linear(condition, f"{expert}.norm.dense")
+            fresh = {
+                "time_embedding": embedding, "condition": condition, "modulation": modulation.contiguous(),
+                "action_in_w": raw("action_in_proj.weight").t().contiguous(),    # [32, 1024]
+                "action_in_b": raw("action_in_proj.bias"),
+                "action_out_w": raw("action_out_proj.weight"),                  # [32, 1024]
+                "action_out_b": raw("action_out_proj.bias"),
+            }
+            if self._iso is None:
+                fresh["state"] = torch.zeros(self.chunk_size, ACTION_DIM, dtype=f32, device=device)
+                fresh["velocity"] = torch.zeros(self.chunk_size, ACTION_DIM, dtype=f32, device=device)
+                # SigLIP attention's row maxima and sums (scratch): two FP32 [views * heads * tokens]
+                fresh["vision_stats"] = torch.zeros(2, self.num_views * VIS_NH * VIS_SEQ_PER_VIEW, dtype=f32, device=device)
+                self._iso = fresh
+            else:
+                for key, value in fresh.items():
+                    self._iso[key].copy_(value)
+        torch.cuda.synchronize()
+
+    def raw_actions(self) -> np.ndarray:
+        """The last call's actions in the model's normalized space,
+        ``(chunk, 32)`` FP32: the BF16 state widened (deploy), or the FP32
+        state itself (train-isomorphic)."""
+        if self._isomorphic:
+            return self._iso_actions.copy()
+        return self._noise_out.float().cpu().numpy()
+
+    def infer(self, observation: dict, *args, **kwargs) -> dict:
+        result = super().infer(observation, *args, **kwargs)
+        if self._isomorphic:
+            # The graph's stream is synchronized: the FP32 state is final.
+            self._iso_actions = self._iso["state"].cpu().numpy()
+            result["actions"] = unnormalize_actions(self._iso_actions, self.norm_stats)[:, :LIBERO_ACTION_DIM]
+        return result
+
     def _pipeline_precision_kwargs(self) -> dict:
         kwargs = super()._pipeline_precision_kwargs()
         if self._isomorphic:
@@ -339,6 +464,7 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             for key, vectors in (("enc_norm_attn_f32", self._enc_norm_attn_f32),
                                  ("enc_norm_ffn_f32", self._enc_norm_ffn_f32)):
                 weights[key] = [vectors[i].data_ptr() for i in range(vectors.shape[0])]
+            weights["iso"] = {key: tensor.data_ptr() for key, tensor in self._iso.items()}
         if self._dec_gate_up is not None:
             merged = self._dec_gate_up
             weights["dec_gate_up"] = [merged[i].data_ptr() for i in range(merged.shape[0])]
@@ -347,6 +473,7 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
     def _refresh_derived_weights(self, source) -> None:
         if self._isomorphic:
             self._unfold_prefix(source)
+            self._isomorphic_ends(source)
         if self._dec_gate_up is not None:
             with torch.no_grad():
                 self._dec_gate_up.copy_(self._merged_gate_up())

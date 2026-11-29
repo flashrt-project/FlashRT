@@ -172,7 +172,7 @@ def main() -> None:
 
     def infer(observation: dict, sample_noise: np.ndarray):
         out = frontend.infer(observation, noise=sample_noise)
-        raw = frontend._noise_out.float().cpu().numpy().copy()
+        raw = frontend.raw_actions().copy()
         if not np.isfinite(raw).all():
             raise RuntimeError("non-finite actions")
         return raw, np.asarray(out["actions"]).copy()

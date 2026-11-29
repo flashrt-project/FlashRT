@@ -175,8 +175,8 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
     assert overridden == {"__init__", "_fill_img_buf", "_merged_gate_up",
                           "_build_pipeline_weights", "_refresh_derived_weights",
                           # the arithmetic mode
-                          "_unfold_prefix", "_pipeline_precision_kwargs",
-                          "set_batched_mode", "set_rl_mode"}
+                          "_unfold_prefix", "_isomorphic_ends", "_pipeline_precision_kwargs",
+                          "set_batched_mode", "set_rl_mode", "infer", "raw_actions"}
 
 
 def test_sm90_pipeline_lowers_the_shared_decoder_loop():
@@ -191,7 +191,7 @@ def test_sm90_pipeline_lowers_the_shared_decoder_loop():
     assert issubclass(Pi05PipelineSm90, Pi05Pipeline)
     assert "transformer_decoder" not in vars(Pi05PipelineSm90)
     decoder = {name for name in vars(Pi05PipelineSm90) if name.startswith("_decoder")}
-    assert decoder == {"_decoder_step_in", "_decoder_layer", "_decoder_step_out"}
+    assert decoder == {"_decoder_begin", "_decoder_step_in", "_decoder_layer", "_decoder_step_out"}
 
 
 def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path):
@@ -368,7 +368,9 @@ def test_sm90_pipeline_is_the_shared_pipeline_with_its_layers_lowered():
     assert overridden == {"__init__", "_init_decoder_fused", "autotune_gemms",
                           "_vision_layer", "_encoder_layer", "_decoder_step_in",
                           "_decoder_layer", "_decoder_step_out", "_ran", "_check",
-                          "_check_isomorphic"}
+                          "_check_isomorphic",
+                          # train_isomorphic's state and modulation
+                          "_decoder_begin", "_iso_modulation", "_iso_ada_norm"}
 
 
 def test_other_rtx_targets_keep_the_shared_pipeline_class():
@@ -567,7 +569,11 @@ def _layer_pipeline(module, launches):
     pipeline.attn = types.SimpleNamespace(
         run=launches.run,
         dec_devpos=types.SimpleNamespace(data_ptr=lambda: "ptr:devpos"),
-        dec_seqused=types.SimpleNamespace(data_ptr=lambda: "ptr:seqused"))
+        dec_seqused=types.SimpleNamespace(data_ptr=lambda: "ptr:seqused"),
+        enc_seqused=types.SimpleNamespace(data_ptr=lambda: "ptr:enc_seqused"),
+        _enc_O=types.SimpleNamespace(data_ptr=lambda: "ptr:enc_O"),
+        _vis_O72=types.SimpleNamespace(data_ptr=lambda: "ptr:vis_O"))
+    pipeline._fixed_shape = False
     pipeline.bufs = _Named(_buffer)
     pipeline.weights = _Named(lambda name: [f"w:{name}:{i}" for i in range(32)])
     pipeline._attn_ptrs = _Named(lambda name: f"attn:{name}")
@@ -789,18 +795,30 @@ def test_train_isomorphic_needs_the_fused_build(monkeypatch, tmp_path):
     assert len(opened) == 1
 
 
-def _isomorphic_pipeline(module, kernels=None, gemm=None, weights=None, fused=(True, True, True)):
+def _isomorphic_pipeline(module, kernels=None, gemm=None, weights=None, fused=(True, True, True),
+                         sde=False, denoise_trace=False):
     from flash_rt.models.pi05.pipeline_rtx import ENC_L
 
     cls = module.Pi05PipelineSm90
     pipeline = object.__new__(cls)
-    passes = types.SimpleNamespace(**{name: (lambda *a, **k: 0) for name in cls.ISOMORPHIC_PASSES})
+    passes = types.SimpleNamespace(**{name: (lambda *a, **k: 0)
+                                      for name in cls.ISOMORPHIC_PASSES + cls.ISOMORPHIC_SHARED})
     pipeline.fvk = passes if kernels is None else kernels
     pipeline.gemm = types.SimpleNamespace(bf16_nn_unsplit=lambda *a, **k: None) if gemm is None else gemm
-    vectors = {key: list(range(ENC_L)) for key in ("enc_norm_attn_f32", "enc_norm_ffn_f32")}
-    pipeline.weights = vectors if weights is None else weights
+    pipeline.weights = _isomorphic_weights() if weights is None else weights
     pipeline._dec_fused, pipeline._vision_fused, pipeline._prefix_fused = fused
+    pipeline.sde, pipeline.denoise_trace = sde, denoise_trace
     return pipeline
+
+
+def _isomorphic_weights(**changed):
+    from flash_rt.models.pi05.pipeline_rtx import ENC_L
+
+    module = _binding()
+    weights = {key: list(range(ENC_L)) for key in ("enc_norm_attn_f32", "enc_norm_ffn_f32")}
+    weights["iso"] = {key: 0x1000 * (i + 1) for i, key in enumerate(module.Pi05PipelineSm90.ISOMORPHIC_ENDS)}
+    weights.update(changed)
+    return weights
 
 
 def test_train_isomorphic_names_what_is_missing():
@@ -814,14 +832,23 @@ def test_train_isomorphic_names_what_is_missing():
             _isomorphic_pipeline(module, **state)._check_isomorphic()
         return str(excinfo.value)
 
-    one_pass = types.SimpleNamespace(pi05_fused_rms_norm_f32w=lambda *a, **k: 0)
-    assert "pi05_fused_residual_rms_norm_f32w" in refused(kernels=one_pass)
+    cls = module.Pi05PipelineSm90
+    one_pass = types.SimpleNamespace(**{name: (lambda *a, **k: 0)
+                                        for name in cls.ISOMORPHIC_PASSES[1:] + cls.ISOMORPHIC_SHARED})
+    assert cls.ISOMORPHIC_PASSES[0] in refused(kernels=one_pass)
+    no_shared = types.SimpleNamespace(**{name: (lambda *a, **k: 0) for name in cls.ISOMORPHIC_PASSES})
+    assert "FLASHRT_ENABLE_SHARED_ARITH=ON" in refused(kernels=no_shared)
     assert "GemmRunner.bf16_nn_unsplit" in refused(gemm=types.SimpleNamespace())
     for fused in ((False, True, True), (True, False, True), (True, True, False)):
         assert "FLASHRT_ENABLE_PI05_FUSED_BF16=ON" in refused(fused=fused)
-    assert "weights['enc_norm_ffn_f32']" in refused(weights={"enc_norm_attn_f32": list(range(ENC_L))})
-    assert "weights['enc_norm_attn_f32']" in refused(
-        weights={"enc_norm_attn_f32": [0], "enc_norm_ffn_f32": list(range(ENC_L))})
+    assert "weights['enc_norm_ffn_f32']" in refused(weights=_isomorphic_weights(enc_norm_ffn_f32=None))
+    assert "weights['enc_norm_attn_f32']" in refused(weights=_isomorphic_weights(enc_norm_attn_f32=[0]))
+    ends = dict(_isomorphic_weights()["iso"], state=0)
+    assert "weights['iso']" in refused(weights=_isomorphic_weights(iso=ends))
+    assert "weights['iso']" in refused(weights=_isomorphic_weights(iso=None))
+    # the stochastic sampler and the denoise trace read the BF16 state
+    assert "deterministic sampler" in refused(sde=True)
+    assert "deterministic sampler" in refused(denoise_trace=True)
 
 
 def test_pipeline_refuses_an_unknown_arithmetic_before_it_builds():
@@ -847,7 +874,8 @@ def test_train_isomorphic_prefix_layer_launches():
         pipeline._encoder_layer(i, 781, False, 7)
         return launches
 
-    body = [name + "_f32w" if name == "pi05_fused_residual_rms_norm" else name for name in _PREFIX_BODY]
+    renamed = {"pi05_fused_residual_rms_norm": "pi05_fused_residual_rms_norm_f32w", "run": "shared_attention"}
+    body = [renamed.get(name, name) for name in _PREFIX_BODY]
     assert body != _PREFIX_BODY
     assert run(0).names == ["pi05_fused_rms_norm_f32w"] + body + ["pi05_fused_residual_rms_norm_f32w"]
     assert run(ENC_L - 1).names == ["bf16_nn", "pi05_fused_qkv_split_rope"]
@@ -862,6 +890,12 @@ def test_train_isomorphic_prefix_layer_launches():
         x_norm, x, "w:enc_norm_attn_f32:6", x_norm, 781, ENC_D, 1e-6, 7)
     assert run(0).arguments("pi05_fused_rms_norm_f32w") == (
         x, "w:enc_norm_attn_f32:0", x_norm, 781, ENC_D, 1e-6, 7)
+    # the attention of stated arithmetic: every query row over the layer's 781 keys and values (the valid rows by a
+    # device count in a fixed-shape graph), into the backend's output buffer, which the output projection reads
+    assert launches.arguments("shared_attention") == (
+        "attn:enc_Q", "K:5:0", "V:5:0", "ptr:enc_O", 0, 781, 1.0 / 16.0, 1, 1, 781 * 8, 256, 781 * 8 * 256, 781 * 256, True, 7)
+    assert [args for name, args, _ in launches.calls if name == "bf16_nn"][1][0] == "ptr:enc_O"
+    assert run(5, _fixed_shape=True).arguments("shared_attention")[4:6] == ("ptr:enc_seqused", 781)
     # The projections read the same weight slots; what the frontend puts
     # there is the unfolded weight.
     assert [args[1] for name, args, _ in launches.calls if name == "bf16_nn"] == [
@@ -883,30 +917,133 @@ def test_a_failed_train_isomorphic_norm_is_an_error(kernel, layer, what):
     assert launches.names[-1] == kernel
 
 
-def test_train_isomorphic_expert_down_projection_is_unsplit():
+def test_train_isomorphic_expert_launches():
+    """The mode's action expert: an FP32 state behind the BF16 buffer, the
+    action projection and the adaptive norms on FP32 parameters and one FP32
+    modulation row per step and norm, the down projection unsplit, and the
+    tail as an ordered FP32 projection and an FP32 Euler step."""
     module = _binding()
-    from flash_rt.models.pi05.pipeline_rtx import DEC_D, DEC_H, DEC_L
+    np = pytest.importorskip("numpy")
+    from flash_rt.models.pi05.pipeline_rtx import ACTION_DIM, DEC_D, DEC_H, DEC_L
 
-    def run(isomorphic):
+    def run(isomorphic, steps=1):
         launches = _Launches()
         pipeline = _decoder_pipeline(module, launches)
-        pipeline._isomorphic = isomorphic
+        pipeline._isomorphic, pipeline.num_steps = isomorphic, steps
+        pipeline.weights["iso"] = _isomorphic_weights()["iso"]
         pipeline.transformer_decoder(stream=7)
         return launches
 
-    deploy, isomorphic = run(False), run(True)
-    assert "bf16_nn_unsplit" not in deploy.names
-    # One launch for one: the down projection moves to the unsplit entry
-    # with the arguments it had.
-    assert len(deploy.calls) == len(isomorphic.calls)
-    moved = [(a, b) for a, b in zip(deploy.calls, isomorphic.calls) if a != b]
-    assert len(moved) == DEC_L
-    for index, (before, after) in enumerate(moved):
-        assert (before[0], after[0]) == ("bf16_nn", "bf16_nn_unsplit")
-        assert before[1:] == after[1:]
-        assert after[1] == ("buf:decoder_hidden", f"w:decoder_ffn_down_w:{index}", "buf:x_normed_buf",
-                            50, DEC_D, DEC_H)
-        assert after[2] == {"stream": 7}
+    deploy = run(False)
+    assert not [name for name in deploy.names if name.startswith("shared_") or name.endswith(("_f32", "_f32m", "_unsplit"))]
+
+    launches = run(True, steps=2)
+    layer = ["bf16_nn", "qkv_split_rope_devpos", "shared_attention", "bf16_nn", "pi05_dec_fused_residual_ada_norm_f32m",
+             "bf16_nn", "gate_geglu_merged", "bf16_nn_unsplit", "pi05_dec_fused_residual_ada_norm_f32m"]
+    step = ["pi05_dec_fused_action_in_norm_f32"] + layer * DEC_L + ["shared_linear_ordered", "shared_euler_step"]
+    assert launches.names == ["shared_widen_bf16"] + step * 2
+    # RoPE with the action rows' K and V behind the valid prefix rows (compact keys), then the attention of stated
+    # arithmetic over prefix + action keys: by device count in a fixed-shape graph
+    assert launches.arguments("qkv_split_rope_devpos", 3)[2:6] == ("attn:dec_Q", "K:3:0", "V:3:0", "ptr:devpos")
+    assert launches.arguments("shared_attention", 3) == (
+        "attn:dec_Q", "K:3:0", "V:3:0", "attn:dec_O", "ptr:seqused", 831, 1.0 / 16.0, 1, 1, 50 * 8, 256,
+        50 * 8 * 256, 831 * 256, True, 7)
+    plain = _decoder_pipeline(module, _Launches(), fixed_shape=False)
+    plain._isomorphic, plain.weights["iso"] = True, _isomorphic_weights()["iso"]
+    plain.transformer_decoder(stream=7)
+    assert plain.fvk.names[3:5] == ["qkv_split_rope", "shared_attention"]
+    assert plain.fvk.arguments("qkv_split_rope")[2:5] == ("attn:dec_Q", "K:0:781", "V:0:781")
+    assert plain.fvk.arguments("shared_attention")[4:6] == (0, 831)
+
+    iso = _isomorphic_weights()["iso"]
+    noise, x, x_normed, gate = "buf:diffusion_noise", "buf:decoder_x", "buf:x_normed_buf", "buf:gate_buf"
+    row = 3 * DEC_D * 4                       # bytes of one FP32 modulation row
+
+    def modulation(step_index, norm):
+        return iso["modulation"] + (step_index * (2 * DEC_L + 1) + norm) * row
+
+    assert launches.arguments("shared_widen_bf16") == (noise, iso["state"], 50 * ACTION_DIM, 7)
+    for index in (0, 1):
+        assert launches.arguments("pi05_dec_fused_action_in_norm_f32", index) == (
+            noise, iso["action_in_w"], iso["action_in_b"], x, modulation(index, 0), x_normed, gate, 50, 1e-6, 7)
+    # a step's norms in order: after the output projection (2 i + 1), after the down projection (2 i + 2);
+    # the last one is the final norm
+    norms = [args[3] for name, args, _ in launches.calls if name == "pi05_dec_fused_residual_ada_norm_f32m"]
+    assert norms == [modulation(s, n) for s in (0, 1) for n in range(1, 2 * DEC_L + 1)]
+    assert launches.arguments("pi05_dec_fused_residual_ada_norm_f32m") == (
+        x_normed, x, gate, modulation(0, 1), x_normed, gate, 50, DEC_D, 1e-6, 7)
+    downs = [args for name, args, _ in launches.calls if name == "bf16_nn_unsplit"]
+    assert len(downs) == 2 * DEC_L
+    assert downs[1] == ("buf:decoder_hidden", "w:decoder_ffn_down_w:1", x_normed, 50, DEC_D, DEC_H)
+    # the tail: v from the final norm's BF16 rows, then x <- x + dt v with its BF16 rounding into the noise buffer
+    assert launches.arguments("shared_linear_ordered", 1) == (
+        x_normed, iso["action_out_w"], iso["action_out_b"], iso["velocity"], 50, DEC_D, ACTION_DIM, 32, True, 7)
+    dt = float(np.float32(-1.0) / np.float32(2))
+    assert launches.arguments("shared_euler_step", 1) == (
+        iso["state"], iso["velocity"], dt, iso["state"], noise, 50 * ACTION_DIM, 7)
+    with pytest.raises(NotImplementedError, match="RTC prefix"):
+        pipeline = _decoder_pipeline(module, _Launches())
+        pipeline._isomorphic = True
+        pipeline.weights["iso"] = iso
+        pipeline.transformer_decoder(stream=7, rtc_prefix_len=4)
+
+
+def test_time_embedding_is_one_rounding_of_the_float64_phase():
+    np = pytest.importorskip("numpy")
+    module = _binding()
+    table = module.time_embedding_f32(10)
+    assert table.dtype == np.float32 and table.shape == (10, 1024)
+    # t = 1, then FP32 steps of -1 / 10; sin | cos of 2 pi t / period, periods 4e-3 .. 4 over 512 fractions
+    t, dt = np.float32(1.0), np.float32(-1.0) / np.float32(10)
+    fraction = np.arange(512, dtype=np.float64) / 511.0
+    scaling = 1.0 / (4e-3 * (4.0 / 4e-3) ** fraction) * 2.0 * np.pi
+    for step in range(10):
+        argument = scaling * np.float64(t)
+        # numpy's and the C library's sin / cos may differ in the last place of the float64: one FP32 unit at most
+        expected = np.concatenate([np.sin(argument), np.cos(argument)]).astype(np.float32)
+        assert np.abs(table[step].view(np.int32).astype(np.int64) - expected.view(np.int32)).max() <= 1
+        assert (table[step] == expected).mean() > 0.999
+        t = np.float32(t + dt)
+    assert table[0, 512 + 511] == np.float32(np.cos(2.0 * np.pi / 4.0))   # t = 1, the longest period
+
+
+@pytest.mark.parametrize("options", [{"sde": True}, {"denoise_trace": True}])
+def test_train_isomorphic_refuses_the_bf16_state_s_readers_before_the_checkpoint(tmp_path, options):
+    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+
+    with pytest.raises(NotImplementedError, match="FP32 denoising state"):
+        Pi05TorchFrontendRtxSm90(tmp_path / "no-such-checkpoint", arithmetic="train_isomorphic", **options)
+
+
+def test_raw_actions_follow_the_mode():
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
+    frontend = object.__new__(Pi05TorchFrontendRtxSm90)
+    frontend._isomorphic = False
+    frontend._noise_out = torch.tensor([[1.5, -0.25]], dtype=torch.bfloat16)
+    assert frontend.raw_actions().tolist() == [[1.5, -0.25]]
+    frontend._isomorphic = True
+    frontend._iso_actions = np.array([[0.1, 0.2]], dtype=np.float32)
+    raw = frontend.raw_actions()
+    assert raw.dtype == np.float32 and raw.tolist() == frontend._iso_actions.tolist()
+    raw[0, 0] = 9.0                                   # a copy
+    assert frontend._iso_actions[0, 0] == np.float32(0.1)
+
+
+def test_train_isomorphic_siglip_attention_is_the_trainer_s_kernel():
+    module = _binding()
+    launches = _Launches()
+    pipeline = _layer_pipeline(module, launches)
+    pipeline._isomorphic = True
+    pipeline.weights["iso"] = _isomorphic_weights()["iso"]
+    pipeline._vision_layer(3, 768, False, 7)
+    assert "run" not in launches.names and launches.names[2] == "shared_vision_attention"
+    stats = pipeline.weights["iso"]["vision_stats"]
+    assert launches.arguments("shared_vision_attention") == (
+        "attn:vis_Q", "attn:vis_K", "attn:vis_V", "ptr:vis_O", stats, stats + 3 * 16 * 256 * 4,
+        1.0 / 72 ** 0.5, 3, 256, 16, 72, 7)
+    assert [args for name, args, _ in launches.calls if name == "bf16_nn"][1][0] == "ptr:vis_O"
 
 
 def test_siglip_norms_take_the_mode_s_epsilon():
