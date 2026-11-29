@@ -62,7 +62,9 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 
 #include "ops.cuh"
 
@@ -698,23 +700,72 @@ inline int device_multiprocessors() {
   return known[device] > 0 ? known[device] : 1;
 }
 
+// The walk's fallback from its kept scores, counted: launches that took the products again because the scores could not
+// be kept (the walk's kernel could share a multiprocessor with another walk block, no device memory for them, or a
+// capture in progress before the memory exists). Each cause is also printed once a device on stderr.
+inline std::atomic<long long>& walk_recomputed_counter() {
+  static std::atomic<long long> launches{0};
+  return launches;
+}
+inline void walk_recomputed(int device, int cause, const char* why) {
+  static std::atomic<bool> told[64][3] = {};
+  walk_recomputed_counter().fetch_add(1);
+  if (device >= 0 && device < 64 && cause >= 0 && cause < 3 && !told[device][cause].exchange(true)) {
+    std::fprintf(stderr, "stated attention: the walk takes its scores' products again on device %d: %s\n", device, why);
+  }
+}
+
+// Whether a walk kernel may keep its scores in a slot of its multiprocessor: only when no two blocks of any walk kernel
+// can be resident on one multiprocessor, by construction: this kernel's occupancy is one block, and one block takes more
+// than half a multiprocessor's shared memory (so neither another block of it nor of another walk kernel that keeps its
+// scores fits beside it). Asked once a device and kernel.
+inline bool walk_alone_on_multiprocessor(const void* kernel, int threads, size_t smem, int device) {
+  int blocks = 0, per_sm = 0;
+  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, smem) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  if (cudaDeviceGetAttribute(&per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return blocks == 1 && 2 * (smem + 1024) > static_cast<size_t>(per_sm);  // (1 KB a block the system reserves)
+}
+
 // Device memory for the walk's kept scores, a slot of `slot_floats` a multiprocessor, allocated once a device and never
-// freed (a captured graph keeps its address); null while a capture is in progress before it exists, or when it cannot
-// be had: the walk then takes the products again (the same bits).
-inline float* walk_stash(size_t slot_floats, int* slots, cudaStream_t stream) {
+// freed (a captured graph keeps its address). Null when the kernel is not alone on its multiprocessor (`alone`), when
+// the memory cannot be had, and while a capture is in progress before it exists: the walk then takes the products
+// again (the same bits), and the launch is counted.
+inline float* walk_stash(size_t slot_floats, bool alone, int* slots, cudaStream_t stream) {
   static float* stash[64] = {};
   static size_t room[64] = {};
   static bool failed[64] = {};
   int device = 0;
   *slots = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64 || failed[device]) return nullptr;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    walk_recomputed(-1, 1, "no device");
+    return nullptr;
+  }
+  if (!alone) {
+    walk_recomputed(device, 0, "its kernel could share a multiprocessor with another walk block");
+    return nullptr;
+  }
+  if (failed[device]) {
+    walk_recomputed(device, 1, "no device memory for its scores");
+    return nullptr;
+  }
   if (!stash[device]) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) return nullptr;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) {
+      cudaGetLastError();
+      walk_recomputed(device, 2, "a capture in progress before the memory for its scores exists");
+      return nullptr;
+    }
     const size_t floats = slot_floats * static_cast<size_t>(device_multiprocessors());
     if (cudaMalloc(&stash[device], floats * sizeof(float)) != cudaSuccess) {
       cudaGetLastError();
       stash[device] = nullptr, failed[device] = true;
+      walk_recomputed(device, 1, "no device memory for its scores");
       return nullptr;
     }
     room[device] = floats;
@@ -1094,8 +1145,13 @@ inline cudaError_t launch_walk(const AttentionArgs& a, cudaStream_t stream) {
     if (err != cudaSuccess) return err;
     reserved[a.w_out ? 1 : 0] = true;
   }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) device = 0;
+  static signed char alone[64][2] = {};  // 0 not asked, 1 alone, -1 not
+  signed char& verdict = alone[device][a.w_out ? 1 : 0];
+  if (verdict == 0) verdict = walk_alone_on_multiprocessor(reinterpret_cast<const void*>(kernel), P::kThreads, P::kBytes, device) ? 1 : -1;
   int slots = 0;
-  float* const stash = walk_stash(P::kSlotFloats, &slots, stream);
+  float* const stash = walk_stash(P::kSlotFloats, verdict == 1, &slots, stream);
   const dim3 grid(static_cast<unsigned>((a.rows + P::kRows - 1) / P::kRows), 1, static_cast<unsigned>(a.groups * a.minor));
   kernel<<<grid, P::kThreads, P::kBytes, stream>>>(a, stash, slots);
   return cudaGetLastError();
@@ -1170,5 +1226,9 @@ inline cudaError_t attention(const AttentionArgs& a, cudaStream_t stream) {
   if (rows == 32) return launch_plan<HD, kSegmentKeys, 2, W2, 0>(a, spread, stream);
   return launch_plan<HD, kSegmentKeys, 4, 1, 3>(a, spread, stream);
 }
+
+// Launches of the walk that took their scores' products again because the scores could not be kept (see
+// attention_detail::walk_stash), since the process started.
+inline long long attention_walk_recomputed_launches() { return attention_detail::walk_recomputed_counter().load(); }
 
 }  // namespace shared_arith
