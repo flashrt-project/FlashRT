@@ -91,6 +91,23 @@ public:
                  int M, int N, int K,
                  cudaStream_t stream = 0);
 
+    // The same product on an algorithm that does not split the inner
+    // dimension (split-K 1): the library's first-ranked one, or, where every
+    // ranked algorithm splits, its default with the split removed. The
+    // library's default follows the shape and may split K for some row
+    // counts, which sums an output's terms in another order; this entry
+    // keeps one order whatever the row count. Throws when the library has
+    // no such algorithm for the shape.
+    void bf16_nn_unsplit(void* A, void* B, void* D,
+                         int M, int N, int K,
+                         cudaStream_t stream = 0);
+    // The configuration bf16_nn_unsplit runs for a shape, as the library
+    // reports it.
+    struct AlgoConfig {
+        int id, tile, stages, split_k, reduction, swizzle, custom, cluster;
+    };
+    AlgoConfig bf16_nn_unsplit_config(int M, int N, int K);
+
     // BF16 GEMM with a fused FP32 bias epilogue (PyTorch addmm equivalent).
     void bf16_nn_bias_f32(void* A, void* B, void* D, void* bias,
                           int M, int N, int K, cudaStream_t stream = 0);
@@ -240,7 +257,7 @@ private:
     // ── GEMM descriptor + algorithm cache ──
     enum GemmType { BF16_NN = 0, BF16_NN_RES = 1, FP8_NN_DEV = 2,
                     FP8_NT_DEV = 5, FP16_NN = 4, FP8_NN_DEV_FP16 = 6,
-                    BF16_NN_FP32 = 7
+                    BF16_NN_FP32 = 7, BF16_NN_UNSPLIT = 8
 #ifdef ENABLE_NVFP4
         , FP4_NN_DEV = 3
 #endif
