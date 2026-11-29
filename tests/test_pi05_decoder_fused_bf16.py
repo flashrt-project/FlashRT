@@ -13,6 +13,10 @@ Needs a CUDA GPU and a ``flash_rt_kernels`` build with
     (the norm's weight an FP32 vector) must equal the BF16-weight kernels bit
     for bit when the vector holds BF16 values, must read the vector as FP32
     otherwise, and are held to the FP32 formula within one BF16 rounding;
+  * ``pi05_dec_fused_residual_ada_norm_f32m`` and
+    ``pi05_dec_fused_action_in_norm_f32`` (FP32 modulation row, FP32
+    projection parameters) must equal the BF16 kernels bit for bit when the
+    FP32 operands hold BF16 values, and must read them as FP32 otherwise;
   * the chunked passes (``pi05_fused_geglu``, ``pi05_fused_qkv_split_rope``,
     ``pi05_fused_bias_qkv_split``) must equal the shared kernels they stand
     for bit for bit and refuse operands they cannot take;
@@ -167,6 +171,103 @@ def test_residual_rms_norm_refuses_other_widths(fvk):
     buffer = torch.zeros(4, 1024, dtype=BF16, device="cuda")
     assert fvk.pi05_fused_residual_rms_norm(
         buffer.data_ptr(), buffer.data_ptr(), buffer.data_ptr(), buffer.data_ptr(), 4, 1024, 1e-6, 0) != 0
+
+
+def _f32m(fvk):
+    if not hasattr(fvk, "pi05_dec_fused_residual_ada_norm_f32m"):
+        pytest.skip("built without the FP32-modulation kernels")
+    return fvk
+
+
+@pytest.mark.parametrize("rows", [1, 10, 50])
+def test_f32_modulation_norm_is_the_bf16_kernel_on_bf16_values(fvk, rows):
+    """One modulation row of BF16 values for every row is the BF16 kernel's
+    style repeated: the same residual, norm and gate."""
+    fvk = _f32m(fvk)
+    ones = torch.ones(DIM, dtype=BF16, device="cuda")
+    for trial in range(6):
+        x = _rand(rows, DIM, seed=3 * trial)
+        residual = _rand(rows, DIM, scale=3.0, seed=3 * trial + 1)
+        gate = _rand(rows, DIM, scale=0.5, seed=3 * trial + 2)
+        style_row = _rand(3 * DIM, scale=0.3, seed=100 + trial)
+        style = style_row.expand(rows, -1).contiguous()
+        modulation = style_row.float().contiguous()
+
+        res_ref, out_ref, gate_ref = residual.clone(), torch.zeros_like(x), torch.zeros_like(x)
+        assert fvk.pi05_dec_fused_residual_ada_norm(
+            x.data_ptr(), res_ref.data_ptr(), gate.data_ptr(), ones.data_ptr(), style.data_ptr(),
+            out_ref.data_ptr(), gate_ref.data_ptr(), rows, DIM, 1e-6, 0) == 0
+        res, out, gate_out = residual.clone(), x.clone(), gate.clone()      # the pipeline's aliasing
+        assert fvk.pi05_dec_fused_residual_ada_norm_f32m(
+            out.data_ptr(), res.data_ptr(), gate_out.data_ptr(), modulation.data_ptr(),
+            out.data_ptr(), gate_out.data_ptr(), rows, DIM, 1e-6, 0) == 0
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(res), _bits(res_ref))
+        assert torch.equal(_bits(out), _bits(out_ref))
+        assert torch.equal(_bits(gate_out), _bits(gate_ref))
+
+
+@pytest.mark.parametrize("rows", [10, 50])
+def test_f32_action_in_norm_is_the_bf16_kernel_on_bf16_values(fvk, rows):
+    fvk = _f32m(fvk)
+    ones = torch.ones(DIM, dtype=BF16, device="cuda")
+    for trial in range(4):
+        noise = _rand(rows, 32, seed=7 * trial)
+        w_in = _rand(32, DIM, scale=0.1, seed=7 * trial + 1)
+        b_in = _rand(DIM, scale=0.1, seed=7 * trial + 2)
+        style_row = _rand(3 * DIM, scale=0.3, seed=7 * trial + 3)
+        style = style_row.expand(rows, -1).contiguous()
+        outs = []
+        for f32 in (False, True):
+            x, out, gate = (torch.zeros(rows, DIM, dtype=BF16, device="cuda") for _ in range(3))
+            if f32:
+                w, b, m = w_in.float().contiguous(), b_in.float().contiguous(), style_row.float().contiguous()
+                rc = fvk.pi05_dec_fused_action_in_norm_f32(
+                    noise.data_ptr(), w.data_ptr(), b.data_ptr(), x.data_ptr(), m.data_ptr(),
+                    out.data_ptr(), gate.data_ptr(), rows, 1e-6, 0)
+            else:
+                rc = fvk.pi05_dec_fused_action_in_norm(
+                    noise.data_ptr(), w_in.data_ptr(), b_in.data_ptr(), x.data_ptr(), ones.data_ptr(),
+                    style.data_ptr(), out.data_ptr(), gate.data_ptr(), rows, 1e-6, 0)
+            torch.cuda.synchronize()
+            assert rc == 0
+            outs.append((x, out, gate))
+        for reference, got in zip(*outs):
+            assert torch.equal(_bits(got), _bits(reference))
+
+
+def test_f32_modulation_kernels_read_fp32_and_refuse_what_they_cannot_take(fvk):
+    fvk, rows = _f32m(fvk), 16
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    modulation = (0.3 * torch.randn(3 * DIM, device="cuda", generator=generator)).contiguous()
+    rounded = modulation.to(BF16).float().contiguous()
+    x, residual, gate = _rand(rows, DIM, seed=1), _rand(rows, DIM, scale=3.0, seed=2), _rand(rows, DIM, scale=0.5, seed=3)
+
+    def run(vector):
+        res, out, gate_out = residual.clone(), torch.zeros_like(x), torch.zeros_like(x)
+        assert fvk.pi05_dec_fused_residual_ada_norm_f32m(
+            x.data_ptr(), res.data_ptr(), gate.data_ptr(), vector.data_ptr(), out.data_ptr(),
+            gate_out.data_ptr(), rows, DIM, 1e-6, 0) == 0
+        torch.cuda.synchronize()
+        return res, out, gate_out
+
+    res, out, gate_out = run(modulation)
+    # the gate is the FP32 gate rounded to BF16; the norm is the FP32 formula within one BF16 rounding
+    assert torch.equal(_bits(gate_out), _bits(modulation[2 * DIM:].to(BF16).expand(rows, -1)))
+    row = res.double()
+    exact = row * torch.rsqrt(row.square().mean(dim=1, keepdim=True) + 1e-6) * (1 + modulation[:DIM].double()) + modulation[DIM:2 * DIM].double()
+    assert (out.float() == exact.to(BF16).float()).float().mean().item() > 0.98
+    assert not torch.equal(_bits(out), _bits(run(rounded)[1]))          # control: the rounded row is another modulation
+    # other widths and an unaligned modulation row launch nothing
+    narrow = torch.zeros(4, 512, dtype=BF16, device="cuda")
+    assert fvk.pi05_dec_fused_residual_ada_norm_f32m(
+        narrow.data_ptr(), narrow.data_ptr(), narrow.data_ptr(), modulation.data_ptr(), narrow.data_ptr(),
+        narrow.data_ptr(), 4, 512, 1e-6, 0) != 0
+    untouched = torch.zeros(rows, DIM, dtype=BF16, device="cuda")
+    assert fvk.pi05_dec_fused_residual_ada_norm_f32m(
+        x.data_ptr(), untouched.data_ptr(), gate.data_ptr(), modulation.data_ptr() + 4, untouched.data_ptr(),
+        untouched.data_ptr(), rows, DIM, 1e-6, 0) != 0
+    assert not bool(untouched.any())
 
 
 def _f32w(fvk):

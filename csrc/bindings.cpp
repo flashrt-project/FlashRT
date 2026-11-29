@@ -10517,6 +10517,24 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             to_stream(stream));
     }, py::arg("x"), py::arg("w_out"), py::arg("b_out"), py::arg("action"), py::arg("noise"),
        py::arg("trace_x"), py::arg("trace_delta"), py::arg("rows"), py::arg("stream") = 0);
+    m.def("pi05_dec_fused_residual_ada_norm_f32m", [](uintptr_t x, uintptr_t residual, uintptr_t gate,
+                                                      uintptr_t modulation, uintptr_t out, uintptr_t gate_out,
+                                                      int rows, int dim, float eps, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_ada_norm_f32m(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(gate),
+            typed_ptr<float>(modulation), typed_ptr<__nv_bfloat16>(out), typed_ptr<__nv_bfloat16>(gate_out),
+            rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("gate"), py::arg("modulation"), py::arg("out"),
+       py::arg("gate_out"), py::arg("rows"), py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_dec_fused_action_in_norm_f32", [](uintptr_t noise, uintptr_t w_in, uintptr_t b_in, uintptr_t x,
+                                                  uintptr_t modulation, uintptr_t out, uintptr_t gate_out,
+                                                  int rows, float eps, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::action_in_norm_f32(
+            typed_ptr<__nv_bfloat16>(noise), typed_ptr<float>(w_in), typed_ptr<float>(b_in),
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<float>(modulation), typed_ptr<__nv_bfloat16>(out),
+            typed_ptr<__nv_bfloat16>(gate_out), rows, eps, to_stream(stream));
+    }, py::arg("noise"), py::arg("w_in"), py::arg("b_in"), py::arg("x"), py::arg("modulation"), py::arg("out"),
+       py::arg("gate_out"), py::arg("rows"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
     m.def("pi05_fused_residual_rms_norm", [](uintptr_t x, uintptr_t residual, uintptr_t weight,
                                              uintptr_t out, int rows, int dim, float eps,
                                              uintptr_t stream) {

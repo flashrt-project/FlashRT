@@ -48,6 +48,23 @@ int residual_ada_norm(const __nv_bfloat16* x, __nv_bfloat16* residual,
                       __nv_bfloat16* gate_out, int rows, int dim, float eps,
                       cudaStream_t stream);
 
+// The same for a pipeline that keeps the modulation in FP32: one FP32 row
+// [3 * dim] (scale | shift | gate, 16-byte aligned) for every row of the
+// launch, no norm weight; the apply is fma(x * rms, 1 + scale, shift) and the
+// gate is the FP32 gate rounded to BF16. dim = 1024.
+int residual_ada_norm_f32m(const __nv_bfloat16* x, __nv_bfloat16* residual, const __nv_bfloat16* gate,
+                           const float* modulation, __nv_bfloat16* out, __nv_bfloat16* gate_out,
+                           int rows, int dim, float eps, cudaStream_t stream);
+
+// The action input projection with FP32 parameters and that norm:
+// x = bf16(bf16(chain) + b_in) with chain the fma chain over the 32 inputs
+// in ascending order from +0 (noise [rows, 32] BF16, w_in [32, 1024] FP32,
+// b_in [1024] FP32), then the adaptive RMS norm of x with the FP32
+// modulation row into `out` and the gate into `gate_out`.
+int action_in_norm_f32(const __nv_bfloat16* noise, const float* w_in, const float* b_in, __nv_bfloat16* x,
+                       const float* modulation, __nv_bfloat16* out, __nv_bfloat16* gate_out, int rows,
+                       float eps, cudaStream_t stream);
+
 // residual += x; then the RMS norm of the updated row with the norm weight
 // into `out`. The arithmetic of residual_add followed by rms_norm.
 // dim = 2048. x may alias out.
