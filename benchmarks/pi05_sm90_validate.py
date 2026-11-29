@@ -131,6 +131,10 @@ def main() -> None:
     ap.add_argument("--decoder-kernel", choices=("auto", "cublaslt"), default="auto",
                     help="auto: the fused action-expert passes when built; "
                          "cublaslt: the shared BF16 kernels")
+    ap.add_argument("--arithmetic", choices=("deploy", "train_isomorphic"), default="deploy",
+                    help="deploy: the binding's default arithmetic; "
+                         "train_isomorphic: the definitions a trainer can "
+                         "compute (docs/pi05_sm90.md)")
     ap.add_argument("--torch-threads", type=int, default=4,
                     help="PyTorch CPU threads for the host-side staging; the "
                          "default thread count is the machine's core count, "
@@ -161,7 +165,8 @@ def main() -> None:
     frontend_cls = resolve_pipeline_class("pi05", "torch", ARCH)
     frontend = frontend_cls(args.checkpoint, num_views=args.num_views,
                             chunk_size=args.horizon, num_steps=args.steps,
-                            decoder_kernel=args.decoder_kernel)
+                            decoder_kernel=args.decoder_kernel,
+                            arithmetic=args.arithmetic)
     frontend.set_prompt(prompt)
     frontend.calibrate([observations[0]])
 
@@ -182,6 +187,7 @@ def main() -> None:
                   "prompt_tokens": frontend.current_prompt_len},
         "observations": "real frames" if args.observations else "seeded random frames",
         "gemm_timing": args.gemm_timing,
+        "arithmetic": args.arithmetic,
         "action_expert": ("fused passes" if getattr(frontend.pipeline, "_dec_fused", False)
                           else "shared kernels"),
         "torch_threads": args.torch_threads,

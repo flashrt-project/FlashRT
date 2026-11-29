@@ -33,6 +33,21 @@ build flag:
     the cached prefix is one launch that reads the QKV projection (RoPE
     included), in place of the split kernel and the backend's two.
 
+Arithmetic mode. ``arithmetic="deploy"`` (the default) is everything above.
+``arithmetic="train_isomorphic"`` keeps the lowerings and takes, where the
+deploy form is one a trainer cannot compute, the definition it can:
+
+  * SigLIP's LayerNorm epsilon is the model's, 1e-6 (the shared pipeline's
+    norms use 1e-5);
+  * the prefix RMS norms multiply by the norm's own weight, an FP32 vector
+    ``1 + g`` per norm, over projection weights that are the checkpoint's
+    (deploy folds ``1 + g`` into the Q/K/V and gate/up weights at load);
+  * the action expert's down projection runs the library's first-ranked
+    algorithm that does not split the inner dimension (the library's default
+    for a few action rows may split it, another order of the sum).
+
+It needs both build options and refuses GEMM timing.
+
 The GEMMs stay the library's BF16 GEMMs; SigLIP and prefix attention stay
 the backend's. The action-expert lowering is taken when the frontend
 supplies the merged gate/up weights (``weights["dec_gate_up"]``) and
@@ -82,12 +97,23 @@ class Pi05PipelineSm90(Pi05Pipeline):
     # SigLIP's QKV bias and split as one pass over 16-byte chunks, bit-identical
     # to add_bias_bf16 + qkv_split (same build flag).
     VISION_PASSES = ("pi05_fused_bias_qkv_split",)
+    # arithmetic="train_isomorphic": the prefix RMS norms with an FP32 weight
+    # vector (same build flag as the prefix passes).
+    ISOMORPHIC_PASSES = ("pi05_fused_residual_rms_norm_f32w", "pi05_fused_rms_norm_f32w")
+    ARITHMETIC_MODES = ("deploy", "train_isomorphic")
     GEMM_TIMING_ENV = "FLASHRT_PI05_SM90_GEMM_TIMING"
     # What a chunked pass returns when it launched nothing (unaligned operand).
     REFUSED = -1
+    # The mode of an instance; __init__ sets both.
+    arithmetic = "deploy"
+    _isomorphic = False
 
-    def __init__(self, gemm, fvk, attn_backend, weights, **kwargs):
+    def __init__(self, gemm, fvk, attn_backend, weights, *, arithmetic: str = "deploy", **kwargs):
+        if arithmetic not in self.ARITHMETIC_MODES:
+            raise ValueError(f"arithmetic must be one of {self.ARITHMETIC_MODES}, got {arithmetic!r}")
         super().__init__(gemm, fvk, attn_backend, weights, **kwargs)
+        self.arithmetic = arithmetic
+        self._isomorphic = arithmetic == "train_isomorphic"
         self._dec_fused = self._init_decoder_fused()
         self._vision_fused = (
             not (self.use_fp8 or self.use_int8_vision or self.use_int8_vision_static
@@ -99,6 +125,25 @@ class Pi05PipelineSm90(Pi05Pipeline):
             not (self.use_fp8 or self.use_int8_encoder or self._strict_visual_fusion)
             and ENC_NKV == 1
             and all(hasattr(fvk, name) for name in self.PREFIX_PASSES))
+        if self._isomorphic:
+            self._check_isomorphic()
+            self._siglip_ln_eps = 1e-6
+
+    def _check_isomorphic(self) -> None:
+        """Everything the train-isomorphic arithmetic runs on, or an error
+        that names what is missing: no part of it falls back to deploy."""
+        missing = [name for name in self.ISOMORPHIC_PASSES if not hasattr(self.fvk, name)]
+        if not hasattr(self.gemm, "bf16_nn_unsplit"):
+            missing.append("GemmRunner.bf16_nn_unsplit")
+        if not (self._dec_fused and self._vision_fused and self._prefix_fused):
+            missing.append("the fused BF16 passes (-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON)")
+        for key in ("enc_norm_attn_f32", "enc_norm_ffn_f32"):
+            if len(self.weights.get(key) or ()) != ENC_L:
+                missing.append(f"weights[{key!r}] (the frontend's unfolded prefix weights)")
+        if missing:
+            raise RuntimeError(
+                "arithmetic='train_isomorphic' is not available in this build or for "
+                "these weights: missing " + ", ".join(missing))
 
     def _init_decoder_fused(self) -> bool:
         self._dec_attn_scratch = None
@@ -123,6 +168,10 @@ class Pi05PipelineSm90(Pi05Pipeline):
         return True
 
     def autotune_gemms(self) -> None:
+        if self._isomorphic and os.environ.get(self.GEMM_TIMING_ENV, "0") == "1":
+            raise ValueError(
+                f"{self.GEMM_TIMING_ENV}=1 picks GEMM algorithms by timing; "
+                "arithmetic='train_isomorphic' keeps the library's algorithms. Unset it.")
         if os.environ.get(self.GEMM_TIMING_ENV, "0") != "1":
             # Library default algorithms: nothing here depends on a timing.
             self._gemms_autotuned = True
@@ -167,7 +216,7 @@ class Pi05PipelineSm90(Pi05Pipeline):
         fvk.bias_residual_layer_norm_bf16(
             x, x_norm, W["vision_attn_o_b"][i],
             W["vision_pre_ffn_norm_w"][i], W["vision_pre_ffn_norm_b"][i],
-            x_norm, seq, VIS_D, 1e-5, stream=stream)
+            x_norm, seq, VIS_D, self._siglip_ln_eps, stream=stream)
         gemm.bf16_nn(x_norm, W["vision_ffn_up_w"][i], hidden, seq, VIS_H, VIS_D, stream=stream)
         fvk.bias_gelu_bf16_strict(hidden, W["vision_ffn_up_b"][i], seq, VIS_H, stream=stream)
         gemm.bf16_nn(hidden, W["vision_ffn_down_w"][i], x_norm, seq, VIS_D, VIS_H, stream=stream)
@@ -178,7 +227,7 @@ class Pi05PipelineSm90(Pi05Pipeline):
             fvk.bias_residual_layer_norm_bf16(
                 x, x_norm, W["vision_ffn_down_b"][i],
                 W["vision_pre_attn_norm_w"][i + 1], W["vision_pre_attn_norm_b"][i + 1],
-                x_norm, seq, VIS_D, 1e-5, stream=stream)
+                x_norm, seq, VIS_D, self._siglip_ln_eps, stream=stream)
 
     def _encoder_layer(self, i: int, seq: int, fuse_b1: bool, stream: int) -> None:
         """One Gemma-2B prefix layer of the BF16 path on fewer launches.
@@ -200,8 +249,27 @@ class Pi05PipelineSm90(Pi05Pipeline):
         qkv = B["encoder_QKV"].ptr.value
         gate = B["encoder_gate_merged"].ptr.value
         hidden = B["encoder_hidden"].ptr.value
+
+        # The two norms of a layer: deploy multiplies by ones (the weight is
+        # folded into the projections), train-isomorphic by the norm's own
+        # FP32 vector 1 + g.
+        def norm_first(layer: int) -> None:
+            if self._isomorphic:
+                self._check(fvk.pi05_fused_rms_norm_f32w(
+                    x, W["enc_norm_attn_f32"][layer], x_norm, seq, ENC_D, 1e-6, stream), "prefix attention norm")
+            else:
+                fvk.rms_norm(x, ones, x_norm, seq, ENC_D, 1e-6, stream=stream)
+
+        def residual_norm(weight_key: str, layer: int, what: str) -> None:
+            if self._isomorphic:
+                self._check(fvk.pi05_fused_residual_rms_norm_f32w(
+                    x_norm, x, W[weight_key][layer], x_norm, seq, ENC_D, 1e-6, stream), what)
+            else:
+                self._check(fvk.pi05_fused_residual_rms_norm(
+                    x_norm, x, ones, x_norm, seq, ENC_D, 1e-6, stream), what)
+
         if i == 0:
-            fvk.rms_norm(x, ones, x_norm, seq, ENC_D, 1e-6, stream=stream)
+            norm_first(0)
         gemm.bf16_nn(x_norm, W["encoder_attn_qkv_w"][i], qkv,
                      seq, (ENC_NH + 2 * ENC_NKV) * ENC_HD, ENC_D, stream=stream)
         # Q with RoPE; K (RoPE) and V into this layer's cache slice. The
@@ -221,8 +289,7 @@ class Pi05PipelineSm90(Pi05Pipeline):
         attn_out = self.attn.run("encoder", i, q_seq=seq, stream=stream)
         gemm.bf16_nn(attn_out, W["encoder_attn_o_w"][i], x_norm, seq, ENC_D, ENC_D, stream=stream)
         # residual += attention; FFN norm.
-        self._check(fvk.pi05_fused_residual_rms_norm(
-            x_norm, x, ones, x_norm, seq, ENC_D, 1e-6, stream), "prefix FFN norm")
+        residual_norm("enc_norm_ffn_f32", i, "prefix FFN norm")
         gemm.bf16_nn(x_norm, W["encoder_ffn_gate_w"][i], gate, seq, ENC_H, ENC_D, stream=stream)
         gemm.bf16_nn(x_norm, W["encoder_ffn_up_w"][i], hidden, seq, ENC_H, ENC_D, stream=stream)
         if not self._ran(fvk.pi05_fused_geglu(gate, hidden, hidden, seq * ENC_H, stream),
@@ -231,8 +298,7 @@ class Pi05PipelineSm90(Pi05Pipeline):
         gemm.bf16_nn(hidden, W["encoder_ffn_down_w"][i], x_norm, seq, ENC_D, ENC_H, stream=stream)
         if i < ENC_L - 1:
             # residual += FFN; the next layer's attention norm.
-            self._check(fvk.pi05_fused_residual_rms_norm(
-                x_norm, x, ones, x_norm, seq, ENC_D, 1e-6, stream), "prefix attention norm")
+            residual_norm("enc_norm_attn_f32", i + 1, "prefix attention norm")
         else:
             fvk.residual_add(x, x_norm, seq * ENC_D, stream=stream)
 
@@ -303,8 +369,12 @@ class Pi05PipelineSm90(Pi05Pipeline):
         fvk.gate_geglu_merged(merged, hidden, ds, DEC_H, stream=stream)
         # down -> gated residual + the next layer's attention norm, or the
         # final norm after the last layer.
-        gemm.bf16_nn(hidden, W["decoder_ffn_down_w"][i], x_normed,
-                     ds, DEC_D, DEC_H, stream=stream)
+        # The down projection: the library's default algorithm for the action
+        # rows, or (train-isomorphic) its first one that keeps the inner
+        # dimension in one piece.
+        down_gemm = gemm.bf16_nn_unsplit if self._isomorphic else gemm.bf16_nn
+        down_gemm(hidden, W["decoder_ffn_down_w"][i], x_normed,
+                  ds, DEC_D, DEC_H, stream=stream)
         style = (self._style_slice_ptr("decoder_style_attn", step, i + 1) if i < DEC_L - 1
                  else self._style_slice_ptr("decoder_style_final", step))
         self._check(fvk.pi05_dec_fused_residual_ada_norm(
