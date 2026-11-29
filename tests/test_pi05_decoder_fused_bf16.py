@@ -9,6 +9,10 @@ Needs a CUDA GPU and a ``flash_rt_kernels`` build with
     gate_out);
   * ``pi05_fused_residual_rms_norm`` must equal ``residual_add`` followed
     by ``rms_norm`` bit for bit, with separate buffers and with x as out;
+  * ``pi05_fused_residual_rms_norm_f32w`` and ``pi05_fused_rms_norm_f32w``
+    (the norm's weight an FP32 vector) must equal the BF16-weight kernels bit
+    for bit when the vector holds BF16 values, must read the vector as FP32
+    otherwise, and are held to the FP32 formula within one BF16 rounding;
   * the chunked passes (``pi05_fused_geglu``, ``pi05_fused_qkv_split_rope``,
     ``pi05_fused_bias_qkv_split``) must equal the shared kernels they stand
     for bit for bit and refuse operands they cannot take;
@@ -163,6 +167,97 @@ def test_residual_rms_norm_refuses_other_widths(fvk):
     buffer = torch.zeros(4, 1024, dtype=BF16, device="cuda")
     assert fvk.pi05_fused_residual_rms_norm(
         buffer.data_ptr(), buffer.data_ptr(), buffer.data_ptr(), buffer.data_ptr(), 4, 1024, 1e-6, 0) != 0
+
+
+def _f32w(fvk):
+    if not hasattr(fvk, "pi05_fused_residual_rms_norm_f32w"):
+        pytest.skip("built without the FP32-weight norms")
+    return fvk
+
+
+@pytest.mark.parametrize("rows", [1, 16, 532, 788])
+@pytest.mark.parametrize("aliased", [False, True])
+def test_f32_weight_norms_are_the_bf16_weight_kernels_on_bf16_values(fvk, rows, aliased):
+    """A vector of BF16 values is the same multiplier either way: the sum of
+    squares, its reduction and the rounding are the BF16-weight kernels'."""
+    fvk, dim = _f32w(fvk), 2048
+    for trial in range(6):
+        x = _rand(rows, dim, seed=3 * trial)
+        residual = _rand(rows, dim, scale=3.0, seed=3 * trial + 1)
+        weight = _rand(dim, scale=0.5, seed=100 + trial) + 1 if trial else torch.ones(dim, dtype=BF16, device="cuda")
+        weight_f32 = weight.float().contiguous()
+
+        res_ref, out_ref = residual.clone(), torch.zeros_like(x)
+        assert fvk.pi05_fused_residual_rms_norm(
+            x.data_ptr(), res_ref.data_ptr(), weight.data_ptr(), out_ref.data_ptr(), rows, dim, 1e-6, 0) == 0
+        res = residual.clone()
+        out = x.clone() if aliased else torch.zeros_like(x)   # the pipeline passes x as out
+        x_in = out if aliased else x
+        rc = fvk.pi05_fused_residual_rms_norm_f32w(
+            x_in.data_ptr(), res.data_ptr(), weight_f32.data_ptr(), out.data_ptr(), rows, dim, 1e-6, 0)
+        torch.cuda.synchronize()
+        assert rc == 0
+        assert torch.equal(_bits(res), _bits(res_ref))
+        assert torch.equal(_bits(out), _bits(out_ref))
+
+        # The norm alone: the shared rms_norm, and the row is not written.
+        plain_ref, plain = torch.zeros_like(x), torch.zeros_like(x)
+        fvk.rms_norm(residual.data_ptr(), weight.data_ptr(), plain_ref.data_ptr(), rows, dim, 1e-6, stream=0)
+        kept = residual.clone()
+        rc = fvk.pi05_fused_rms_norm_f32w(kept.data_ptr(), weight_f32.data_ptr(), plain.data_ptr(), rows, dim, 1e-6, 0)
+        torch.cuda.synchronize()
+        assert rc == 0
+        assert torch.equal(_bits(plain), _bits(plain_ref))
+        assert torch.equal(_bits(kept), _bits(residual))
+
+
+def test_f32_weight_norms_read_the_vector_as_fp32(fvk):
+    """A weight between two BF16 values: the result is the FP32 formula's
+    within one BF16 rounding, and it is not what the rounded weight gives."""
+    fvk, rows, dim = _f32w(fvk), 64, 2048
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    weight = (1.0 + 0.3 * torch.randn(dim, device="cuda", generator=generator)).contiguous()
+    rounded = weight.to(BF16).float().contiguous()
+    assert not torch.equal(weight, rounded)
+    x = _rand(rows, dim, seed=5)
+    residual = _rand(rows, dim, scale=3.0, seed=6)
+
+    def run(vector):
+        res, out, plain = residual.clone(), torch.zeros_like(x), torch.zeros_like(x)
+        assert fvk.pi05_fused_residual_rms_norm_f32w(
+            x.data_ptr(), res.data_ptr(), vector.data_ptr(), out.data_ptr(), rows, dim, 1e-6, 0) == 0
+        assert fvk.pi05_fused_rms_norm_f32w(
+            res.data_ptr(), vector.data_ptr(), plain.data_ptr(), rows, dim, 1e-6, 0) == 0
+        torch.cuda.synchronize()
+        return res, out, plain
+
+    res, out, plain = run(weight)
+    assert torch.equal(_bits(out), _bits(plain))         # the same row, the same norm
+    row = res.double()
+    exact = row * torch.rsqrt(row.square().mean(dim=1, keepdim=True) + 1e-6) * weight.double()
+    step = torch.maximum(exact.abs(), torch.tensor(1e-30, device="cuda", dtype=torch.float64))
+    step = torch.pow(2.0, torch.floor(torch.log2(step)) - 7)      # one BF16 unit at the value
+    assert bool(((out.double() - exact).abs() <= step).all())
+    assert (out.float() == exact.to(BF16).float()).float().mean().item() > 0.99
+    # control: the rounded vector is another multiplier
+    _, out_rounded, _ = run(rounded)
+    assert not torch.equal(_bits(out), _bits(out_rounded))
+
+
+def test_f32_weight_norms_refuse_what_they_cannot_take(fvk):
+    fvk = _f32w(fvk)
+    narrow = torch.zeros(4, 1024, dtype=BF16, device="cuda")
+    wide, other = torch.zeros(4, 2048, dtype=BF16, device="cuda"), torch.zeros(4, 2048, dtype=BF16, device="cuda")
+    weight = torch.ones(2048 + 1, dtype=torch.float32, device="cuda")
+    assert fvk.pi05_fused_residual_rms_norm_f32w(
+        narrow.data_ptr(), narrow.data_ptr(), weight.data_ptr(), narrow.data_ptr(), 4, 1024, 1e-6, 0) != 0
+    assert fvk.pi05_fused_rms_norm_f32w(narrow.data_ptr(), weight.data_ptr(), wide.data_ptr(), 4, 1024, 1e-6, 0) != 0
+    # an FP32 vector that is not 8-byte aligned; the norm alone in place
+    assert fvk.pi05_fused_residual_rms_norm_f32w(
+        wide.data_ptr(), other.data_ptr(), weight.data_ptr() + 4, wide.data_ptr(), 4, 2048, 1e-6, 0) != 0
+    assert fvk.pi05_fused_rms_norm_f32w(wide.data_ptr(), weight.data_ptr() + 4, other.data_ptr(), 4, 2048, 1e-6, 0) != 0
+    assert fvk.pi05_fused_rms_norm_f32w(wide.data_ptr(), weight.data_ptr(), wide.data_ptr(), 4, 2048, 1e-6, 0) != 0
+    assert not bool(wide.any()) and not bool(other.any())
 
 
 def _special_values(count, seed):
