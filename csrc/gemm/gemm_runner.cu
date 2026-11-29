@@ -147,6 +147,58 @@ GemmRunner::CachedGemm& GemmRunner::get_or_create_cached(GemmType type, int M, i
         throw std::runtime_error("cuBLASLt: no algorithm found for cached GEMM");
     }
     entry.algo = heuristic.algo;
+    if (type == BF16_NN_UNSPLIT) {
+        auto split_of = [](const cublasLtMatmulAlgo_t& algo) {
+            int split_k = 0;
+            size_t written = 0;
+            CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&algo,
+                CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k, sizeof(split_k), &written));
+            return split_k;
+        };
+        // The first of the library's ranked algorithms that keeps the inner
+        // dimension in one piece.
+        constexpr int kRanked = 32;
+        cublasLtMatmulHeuristicResult_t ranked[kRanked];
+        int found = 0;
+        cublasLtMatmulPreference_t pref;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref,
+            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size_, sizeof(workspace_size_)));
+        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(handle_, entry.matmul_desc,
+            entry.A_desc, entry.B_desc, C_layout, entry.D_desc,
+            pref, kRanked, ranked, &found));
+        cublasLtMatmulPreferenceDestroy(pref);
+        bool chosen = false;
+        for (int i = 0; i < found && !chosen; ++i) {
+            if (ranked[i].state != CUBLAS_STATUS_SUCCESS || split_of(ranked[i].algo) != 1) continue;
+            entry.algo = ranked[i].algo;
+            chosen = true;
+        }
+        if (!chosen) {
+            // Every ranked algorithm splits (a few rows of a wide inner
+            // dimension): the default with its split removed, if the
+            // library accepts that configuration for the shape.
+            cublasLtMatmulAlgo_t whole = heuristic.algo;
+            const int one = 1;
+            const uint32_t no_reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
+            CUBLAS_CHECK(cublasLtMatmulAlgoConfigSetAttribute(&whole,
+                CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &one, sizeof(one)));
+            CUBLAS_CHECK(cublasLtMatmulAlgoConfigSetAttribute(&whole,
+                CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &no_reduction, sizeof(no_reduction)));
+            cublasLtMatmulHeuristicResult_t checked;
+            const cublasStatus_t status = cublasLtMatmulAlgoCheck(handle_, entry.matmul_desc,
+                entry.A_desc, entry.B_desc, C_layout, entry.D_desc, &whole, &checked);
+            if (status == CUBLAS_STATUS_SUCCESS && checked.state == CUBLAS_STATUS_SUCCESS
+                    && checked.workspaceSize <= workspace_size_ && split_of(checked.algo) == 1) {
+                entry.algo = checked.algo;
+                chosen = true;
+            }
+        }
+        if (!chosen) {
+            throw std::runtime_error("cuBLASLt: no algorithm without a split of the inner dimension for "
+                                     + std::to_string(M) + "x" + std::to_string(N) + "x" + std::to_string(K));
+        }
+    }
 
     auto [inserted_it, _] = gemm_cache_.emplace(key, entry);
     return inserted_it->second;
@@ -741,6 +793,33 @@ void GemmRunner::bf16_nn(void* A, void* B, void* D,
         &alpha, A, entry.A_desc, B, entry.B_desc,
         &beta, D, entry.D_desc, D, entry.D_desc,
         &entry.algo, workspace_, workspace_size_, stream));
+}
+
+void GemmRunner::bf16_nn_unsplit(void* A, void* B, void* D,
+                                 int M, int N, int K, cudaStream_t stream) {
+    auto& entry = get_or_create_cached(BF16_NN_UNSPLIT, M, N, K);
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, entry.matmul_desc,
+        &alpha, A, entry.A_desc, B, entry.B_desc,
+        &beta, D, entry.D_desc, D, entry.D_desc,
+        &entry.algo, workspace_, workspace_size_, stream));
+}
+
+GemmRunner::AlgoConfig GemmRunner::bf16_nn_unsplit_config(int M, int N, int K) {
+    auto& entry = get_or_create_cached(BF16_NN_UNSPLIT, M, N, K);
+    auto read = [&](cublasLtMatmulAlgoConfigAttributes_t attribute) {
+        // Each attribute is an integer of the size the library reports.
+        uint64_t value = 0;
+        size_t size = 0;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, nullptr, 0, &size));
+        if (size == 0 || size > sizeof(value)) return -1;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, &value, size, &size));
+        return static_cast<int>(value);
+    };
+    return {read(CUBLASLT_ALGO_CONFIG_ID), read(CUBLASLT_ALGO_CONFIG_TILE_ID),
+            read(CUBLASLT_ALGO_CONFIG_STAGES_ID), read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM),
+            read(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), read(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
+            read(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), read(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID)};
 }
 
 // ================================================================
