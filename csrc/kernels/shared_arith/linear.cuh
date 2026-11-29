@@ -16,6 +16,9 @@
 //                    waits for a memory load at almost every step; 32 lanes load 32 columns each at once.)
 //   silu             out = x / (1 + expf(-x)), the sum and the quotient rounded to nearest.
 //   euler_step       out = x + dt * v, the product rounded, then the sum; optionally the result rounded to bf16 too.
+//   affine_step      out = (a x + b v) + sigma eps: the two products rounded, their sum rounded, then sigma eps rounded
+//                    and the sum rounded (no fused multiply-add); a, b and sigma read from the device; optionally the
+//                    result rounded to bf16 too.
 //   widen_bf16       out = the bf16 values as fp32 (exact).
 #pragma once
 
@@ -132,7 +135,7 @@ inline cudaError_t linear_ordered(const XT* x, const WT* w, const float* bias, f
   return cudaGetLastError();
 }
 
-// ---- silu, euler_step, widen_bf16 ---------------------------------------------------------------------------------
+// ---- silu, euler_step, affine_step, widen_bf16 --------------------------------------------------------------------
 static __global__ void k_silu(const float* in, float* out, long long n) {
   const long long i = (static_cast<long long>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -159,6 +162,26 @@ static __global__ void k_euler_step(const float* x, const float* v, float dt, fl
 inline cudaError_t euler_step(const float* x, const float* v, float dt, float* out, uint16_t* out_bf16, long long n, cudaStream_t stream) {
   if (n <= 0) return cudaSuccess;
   k_euler_step<<<grid_for(n, 256), 256, 0, stream>>>(x, v, dt, out, out_bf16, n);
+  return cudaGetLastError();
+}
+
+// A sampler's step whose mean is affine in the state and the velocity (the flow-SDE transitions of on-policy methods).
+// a, b and sigma are one fp32 value each on the device, so a captured graph reads the values of its replay.
+static __global__ void k_affine_step(const float* x, const float* v, const float* eps, const float* a, const float* b, const float* sigma,
+                                     float* out, uint16_t* out_bf16, long long n) {
+  const long long i = (static_cast<long long>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float mean = add_rn(mul_rn(*a, x[i]), mul_rn(*b, v[i]));
+  const float next = eps ? add_rn(mean, mul_rn(*sigma, eps[i])) : mean;
+  out[i] = next;
+  if (out_bf16) out_bf16[i] = bf16_round(next);
+}
+
+// out may be x. eps null: the mean alone (sigma is not read). out_bf16 (optional) receives bf16(out).
+inline cudaError_t affine_step(const float* x, const float* v, const float* eps, const float* a, const float* b, const float* sigma, float* out,
+                               uint16_t* out_bf16, long long n, cudaStream_t stream) {
+  if (n <= 0) return cudaSuccess;
+  k_affine_step<<<grid_for(n, 256), 256, 0, stream>>>(x, v, eps, a, b, sigma, out, out_bf16, n);
   return cudaGetLastError();
 }
 
