@@ -45,9 +45,10 @@
 // of few blocks 32 rows a block, two warps a row group sharing a segment staged whole; for more, 64 rows, a warp a row
 // group, the keys and values streamed in tiles of 32; when 64-row tiles fill half the device, no cluster: a block
 // walks its tile's segments, the scores once for M (eight warps of 32 rows by a chunk), then each segment's l_j and
-// A_j onto running sums in registers (sixteen warps: four parts of a segment's chunks times four groups of 16 rows),
-// the scaled scores of the first walk kept in device memory for the second where it can (else taken again). q and k
-// stored with their rotary pairs adjacent land as stored and are put in the model's order in shared memory.
+// A_j onto running sums in registers (sixteen warps: the weights four parts of a segment's chunks times four groups of
+// 16 rows, the products with the values 32 rows by 32 columns a warp), the scaled scores of the first walk kept in
+// device memory for the second where it can (else taken again). q and k stored with their rotary pairs adjacent land as
+// stored and are put in the model's order in shared memory.
 //
 // With `w_out` the kernel also writes w (the keys of the segments it walks, below the row pitch) and l per row, for a
 // backward that wants the probabilities p = w / l, and optionally t, M, the l_j and the A_j (a test's view); the
@@ -1011,11 +1012,15 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
   for (int mt = 0; mt < MR; ++mt) mrow[mt][0] = m_row[row_of(mt, 0)], mrow[mt][1] = m_row[row_of(mt, 1)];
 
   // ---- the segments in ascending order: weights, l_j, A_j; l and A from +0 ----
-  float acc[MR][kOT][4];
+  // The products with the values (kWide): a warp 32 rows (two row groups) x 32 columns, 4 fragment loads per 8
+  // products instead of 5 for 16 rows x 64 columns; else the warp's row group x its columns.
+  constexpr int kPT = kWide ? 2 : MR, kPN = kWide ? 4 : kOT;
+  const int pv_group0 = kWide ? 2 * (warp & 1) : wr * MR, pv_col0 = kWide ? (warp >> 1) * 32 : wk * kCols;
+  float acc[kPT][kPN][4];
 #pragma unroll
-  for (int mt = 0; mt < MR; ++mt)
+  for (int mt = 0; mt < kPT; ++mt)
 #pragma unroll
-    for (int n = 0; n < kOT; ++n)
+    for (int n = 0; n < kPN; ++n)
 #pragma unroll
       for (int i = 0; i < 4; ++i) acc[mt][n][i] = 0.0f;
   const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
@@ -1110,39 +1115,39 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
       __syncthreads();
     }
     // A_j over the segment's steps of 16 keys from +0, this warp's columns; A = A + A_j
-    float o[MR][kOT][4];
+    float o[kPT][kPN][4];
 #pragma unroll
-    for (int mt = 0; mt < MR; ++mt)
+    for (int mt = 0; mt < kPT; ++mt)
 #pragma unroll
-      for (int n = 0; n < kOT; ++n)
+      for (int n = 0; n < kPN; ++n)
 #pragma unroll
         for (int i = 0; i < 4; ++i) o[mt][n][i] = 0.0f;
-    const uint16_t* v_base = vals + v_row0 * kStride + wk * kCols + v_col0;
+    const uint16_t* v_base = vals + v_row0 * kStride + pv_col0 + v_col0;
 #pragma unroll 2
     for (int kk = 0; kk < kSteps; ++kk) {
-      uint32_t f[MR][4];
+      uint32_t f[kPT][4];
 #pragma unroll
-      for (int mt = 0; mt < MR; ++mt) {
-        const uint32_t* src = p_smem + ((wr * MR + mt) * kSteps + kk) * 128 + lane;
+      for (int mt = 0; mt < kPT; ++mt) {
+        const uint32_t* src = p_smem + ((pv_group0 + mt) * kSteps + kk) * 128 + lane;
         f[mt][0] = src[0], f[mt][1] = src[32], f[mt][2] = src[64], f[mt][3] = src[96];
       }
 #pragma unroll
-      for (int n2 = 0; n2 < kOT / 2; ++n2) {
+      for (int n2 = 0; n2 < kPN / 2; ++n2) {
         uint32_t vf[4];
         ldmatrix_x4_trans(vf, v_base + kk * 16 * kStride + n2 * 16);
 #pragma unroll
-        for (int mt = 0; mt < MR; ++mt) {
+        for (int mt = 0; mt < kPT; ++mt) {
           mma_bf16(o[mt][2 * n2], f[mt], vf[0], vf[1]);
           mma_bf16(o[mt][2 * n2 + 1], f[mt], vf[2], vf[3]);
         }
       }
     }
 #pragma unroll
-    for (int mt = 0; mt < MR; ++mt)
+    for (int mt = 0; mt < kPT; ++mt)
 #pragma unroll
-      for (int n = 0; n < kOT; ++n) {
+      for (int n = 0; n < kPN; ++n) {
         if constexpr (kWriteW) {
-          const int d = wk * kCols + n * 8 + 2 * t, r_lo = row_of(mt, 0), r_hi = row_of(mt, 1);
+          const int d = pv_col0 + n * 8 + 2 * t, r_lo = (pv_group0 + mt) * 16 + g, r_hi = r_lo + 8;
           if (a.a_out && j < a.seg_pitch && d < a.head_dim) {
             const size_t hd = static_cast<size_t>(a.head_dim);
             if (row0 + r_lo < a.rows) *reinterpret_cast<float2*>(a.a_out + ((out_rows + row0 + r_lo) * a.seg_pitch + j) * hd + d) = make_float2(o[mt][n][0], o[mt][n][1]);
@@ -1162,12 +1167,12 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
   // ---- O = bf16(A / l) ----
   uint16_t* ob = a.out + static_cast<size_t>(group) * a.q_group + static_cast<size_t>(head) * a.head_dim;
 #pragma unroll
-  for (int mt = 0; mt < MR; ++mt) {
-    const int r_lo = row_of(mt, 0), r_hi = row_of(mt, 1);
+  for (int mt = 0; mt < kPT; ++mt) {
+    const int r_lo = (pv_group0 + mt) * 16 + g, r_hi = r_lo + 8;
     const float l_lo = l_row[r_lo], l_hi = l_row[r_hi];
 #pragma unroll
-    for (int n = 0; n < kOT; ++n) {
-      const int d = wk * kCols + n * 8 + 2 * t;
+    for (int n = 0; n < kPN; ++n) {
+      const int d = pv_col0 + n * 8 + 2 * t;
       if (d >= a.head_dim) continue;
       if (row0 + r_lo < a.rows) {
         *reinterpret_cast<uint32_t*>(ob + static_cast<size_t>(row0 + r_lo) * row_pitch + d) =
