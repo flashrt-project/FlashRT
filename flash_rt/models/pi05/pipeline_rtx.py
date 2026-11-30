@@ -2212,123 +2212,148 @@ class Pi05Pipeline:
 
     def transformer_decoder(self, stream: int = 0,
                             rtc_prefix_len: int = 0) -> None:
-        """Run 10-step diffusion denoise on ``bufs['diffusion_noise']``."""
-        fvk = self.fvk
-        gemm = self.gemm
-        W = self.weights
-        B = self.bufs
+        """Run 10-step diffusion denoise on ``bufs['diffusion_noise']``.
+
+        The one denoising loop of the model: per step the input projection
+        (:meth:`_decoder_step_in`), the decoder layers (:meth:`_decoder_layer`)
+        and the output projection with the state's update
+        (:meth:`_decoder_step_out`), the RTC prefix re-imposed around them. A
+        hardware binding overrides those three with its lowerings; it does
+        not run a loop of its own."""
         enc_seq = self.encoder_seq_len
         ds = self.chunk_size
-        fused = self.use_fp8_decoder and self.fp8_calibrated
-
         prev_decoder_step = getattr(self, "_fp8_current_decoder_step", -1)
         try:
             for step in range(self.num_steps):
                 self._fp8_current_decoder_step = step
                 self._copy_rtc_prefix(rtc_prefix_len, stream)
-                skinny_step = fused and self._skinny
-                if skinny_step and self._dec_fp4:
-                    # C0 + C1 of layer 0 in one launch, the norm emitting NVFP4.
-                    rc = fvk.pi05_dec_fp4_action_in_norm(
-                        B["diffusion_noise"].ptr.value,
-                        W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
-                        B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
-                        self._style_slice_ptr("decoder_style_attn", step, 0),
-                        B["dec_act_fp8"].ptr.value, B["dec_act_sf"].ptr.value, B["gate_buf"].ptr.value,
-                        self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
-                        ds, 1e-6, self._skinny_pdl, stream)
-                    if rc != 0:
-                        raise RuntimeError(f"NVFP4 decoder action_in failed: cudaError {rc}")
-                elif skinny_step:
-                    # C0 + C1 of layer 0 in one launch: action input
-                    # projection with bias into the residual stream, then
-                    # the first adaptive norm to FP8.
-                    rc = fvk.pi05_dec_skinny_action_in_norm(
-                        B["diffusion_noise"].ptr.value,
-                        W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
-                        B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
-                        self._style_slice_ptr("decoder_style_attn", step, 0),
-                        B["dec_act_fp8"].ptr.value, B["gate_buf"].ptr.value,
-                        self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
-                        ds, 1e-6, self._skinny_pdl, stream)
-                    if rc != 0:
-                        raise RuntimeError(f"skinny decoder action_in failed: cudaError {rc}")
-                else:
-                    # C0: Action input projection: noise (ds, 32) → decoder_x (ds, 1024)
-                    gemm.bf16_nn(
-                        B["diffusion_noise"].ptr.value,
-                        W["decoder_action_in_proj_w"],
-                        B["decoder_x"].ptr.value,
-                        ds, DEC_D, ACTION_DIM, stream=stream)
-                    self._bias_add_bf16(
-                        B["decoder_x"].ptr.value, W["decoder_action_in_proj_b"],
-                        ds, DEC_D, stream)
-
-                # 18 decoder layers
+                skip_c1 = self._decoder_step_in(step, ds, stream)
                 for i in range(DEC_L):
-                    skip_c1 = ((fused or self.use_int8_decoder) and i > 0) or skinny_step
-                    self._decoder_layer(i, step, enc_seq, ds, skip_c1, stream)
-
-                if skinny_step:
-                    # C8 in one launch: output projection with bias, the
-                    # trace copies, and the in-place Euler update.
-                    trace_x = trace_delta = 0
-                    if self.denoise_trace:
-                        off = step * ds * ACTION_DIM * 2
-                        trace_x = B["denoise_trace_x"].ptr.value + off
-                        trace_delta = B["denoise_trace_delta"].ptr.value + off
-                    if self.sde:
-                        rc = fvk.pi05_dec_skinny_action_out_residual_sde(
-                            B["x_normed_buf"].ptr.value,
-                            W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
-                            B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
-                            trace_x, trace_delta, *self._sde_step_ptrs(step, ds),
-                            ds, self._skinny_pdl, stream)
-                    else:
-                        rc = fvk.pi05_dec_skinny_action_out_residual(
-                            B["x_normed_buf"].ptr.value,
-                            W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
-                            B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
-                            trace_x, trace_delta, ds, self._skinny_pdl, stream)
-                    if rc != 0:
-                        raise RuntimeError(f"skinny decoder action_out failed: cudaError {rc}")
-                else:
-                    # C8: Final AdaRMSNorm + output projection
-                    fvk.ada_rms_norm_style(
-                        B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
-                        self._style_slice_ptr("decoder_style_final", step),
-                        B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value,
-                        ds, DEC_D, 1e-6, stream=stream)
-                    gemm.bf16_nn(
-                        B["x_normed_buf"].ptr.value,
-                        W["decoder_action_out_proj_w"],
-                        B["decoder_action_buf"].ptr.value,
-                        ds, ACTION_DIM, DEC_D, stream=stream)
-                    self._bias_add_bf16(
-                        B["decoder_action_buf"].ptr.value,
-                        W["decoder_action_out_proj_b"],
-                        ds, ACTION_DIM, stream)
-                    if self.denoise_trace:
-                        self._record_denoise_step(
-                            step, B["diffusion_noise"], B["decoder_action_buf"],
-                            ds, stream)
-                    # noise += action_buf (weights pre-scaled by -1/num_steps by frontend)
-                    if self.sde:
-                        eps_ptr, sigma_ptr = self._sde_step_ptrs(step, ds)
-                        rc = fvk.pi05_sde_residual_add(
-                            B["diffusion_noise"].ptr.value,
-                            B["decoder_action_buf"].ptr.value,
-                            eps_ptr, sigma_ptr, ds * ACTION_DIM, stream)
-                        if rc != 0:
-                            raise RuntimeError(f"pi05_sde_residual_add failed: cudaError {rc}")
-                    else:
-                        fvk.residual_add(
-                            B["diffusion_noise"].ptr.value,
-                            B["decoder_action_buf"].ptr.value,
-                            ds * ACTION_DIM, stream=stream)
+                    self._decoder_layer(i, step, enc_seq, ds, skip_c1(i), stream)
+                self._decoder_step_out(step, ds, stream)
                 self._copy_rtc_prefix(rtc_prefix_len, stream)
         finally:
             self._fp8_current_decoder_step = prev_decoder_step
+
+    def _decoder_step_in(self, step: int, ds: int, stream: int):
+        """C0 of a denoising step: the action input projection into
+        ``decoder_x`` (and, on the fused routes, layer 0's attention norm).
+        Returns ``skip_c1(i)``: whether layer ``i``'s attention norm (C1) was
+        already written by the launch before it."""
+        fvk = self.fvk
+        gemm = self.gemm
+        W = self.weights
+        B = self.bufs
+        fused = self.use_fp8_decoder and self.fp8_calibrated
+        skinny_step = fused and self._skinny
+        if skinny_step and self._dec_fp4:
+            # C0 + C1 of layer 0 in one launch, the norm emitting NVFP4.
+            rc = fvk.pi05_dec_fp4_action_in_norm(
+                B["diffusion_noise"].ptr.value,
+                W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
+                B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+                self._style_slice_ptr("decoder_style_attn", step, 0),
+                B["dec_act_fp8"].ptr.value, B["dec_act_sf"].ptr.value, B["gate_buf"].ptr.value,
+                self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
+                ds, 1e-6, self._skinny_pdl, stream)
+            if rc != 0:
+                raise RuntimeError(f"NVFP4 decoder action_in failed: cudaError {rc}")
+        elif skinny_step:
+            # C0 + C1 of layer 0 in one launch: action input
+            # projection with bias into the residual stream, then
+            # the first adaptive norm to FP8.
+            rc = fvk.pi05_dec_skinny_action_in_norm(
+                B["diffusion_noise"].ptr.value,
+                W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
+                B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+                self._style_slice_ptr("decoder_style_attn", step, 0),
+                B["dec_act_fp8"].ptr.value, B["gate_buf"].ptr.value,
+                self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
+                ds, 1e-6, self._skinny_pdl, stream)
+            if rc != 0:
+                raise RuntimeError(f"skinny decoder action_in failed: cudaError {rc}")
+        else:
+            # C0: Action input projection: noise (ds, 32) → decoder_x (ds, 1024)
+            gemm.bf16_nn(
+                B["diffusion_noise"].ptr.value,
+                W["decoder_action_in_proj_w"],
+                B["decoder_x"].ptr.value,
+                ds, DEC_D, ACTION_DIM, stream=stream)
+            self._bias_add_bf16(
+                B["decoder_x"].ptr.value, W["decoder_action_in_proj_b"],
+                ds, DEC_D, stream)
+
+        def skip_c1(i: int) -> bool:
+            return ((fused or self.use_int8_decoder) and i > 0) or skinny_step
+        return skip_c1
+
+    def _decoder_step_out(self, step: int, ds: int, stream: int) -> None:
+        """C8 of a denoising step: the final norm, the output projection and
+        the state's update (Euler, or the stochastic step), the denoise trace
+        recorded on the way."""
+        fvk = self.fvk
+        gemm = self.gemm
+        W = self.weights
+        B = self.bufs
+        fused = self.use_fp8_decoder and self.fp8_calibrated
+        skinny_step = fused and self._skinny
+        if skinny_step:
+            # C8 in one launch: output projection with bias, the
+            # trace copies, and the in-place Euler update.
+            trace_x = trace_delta = 0
+            if self.denoise_trace:
+                off = step * ds * ACTION_DIM * 2
+                trace_x = B["denoise_trace_x"].ptr.value + off
+                trace_delta = B["denoise_trace_delta"].ptr.value + off
+            if self.sde:
+                rc = fvk.pi05_dec_skinny_action_out_residual_sde(
+                    B["x_normed_buf"].ptr.value,
+                    W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
+                    B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
+                    trace_x, trace_delta, *self._sde_step_ptrs(step, ds),
+                    ds, self._skinny_pdl, stream)
+            else:
+                rc = fvk.pi05_dec_skinny_action_out_residual(
+                    B["x_normed_buf"].ptr.value,
+                    W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
+                    B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
+                    trace_x, trace_delta, ds, self._skinny_pdl, stream)
+            if rc != 0:
+                raise RuntimeError(f"skinny decoder action_out failed: cudaError {rc}")
+        else:
+            # C8: Final AdaRMSNorm + output projection
+            fvk.ada_rms_norm_style(
+                B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+                self._style_slice_ptr("decoder_style_final", step),
+                B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value,
+                ds, DEC_D, 1e-6, stream=stream)
+            gemm.bf16_nn(
+                B["x_normed_buf"].ptr.value,
+                W["decoder_action_out_proj_w"],
+                B["decoder_action_buf"].ptr.value,
+                ds, ACTION_DIM, DEC_D, stream=stream)
+            self._bias_add_bf16(
+                B["decoder_action_buf"].ptr.value,
+                W["decoder_action_out_proj_b"],
+                ds, ACTION_DIM, stream)
+            if self.denoise_trace:
+                self._record_denoise_step(
+                    step, B["diffusion_noise"], B["decoder_action_buf"],
+                    ds, stream)
+            # noise += action_buf (weights pre-scaled by -1/num_steps by frontend)
+            if self.sde:
+                eps_ptr, sigma_ptr = self._sde_step_ptrs(step, ds)
+                rc = fvk.pi05_sde_residual_add(
+                    B["diffusion_noise"].ptr.value,
+                    B["decoder_action_buf"].ptr.value,
+                    eps_ptr, sigma_ptr, ds * ACTION_DIM, stream)
+                if rc != 0:
+                    raise RuntimeError(f"pi05_sde_residual_add failed: cudaError {rc}")
+            else:
+                fvk.residual_add(
+                    B["diffusion_noise"].ptr.value,
+                    B["decoder_action_buf"].ptr.value,
+                    ds * ACTION_DIM, stream=stream)
 
     def _decoder_layer(self, i: int, step: int, enc_seq: int, ds: int,
                        skip_c1: bool, stream: int) -> None:

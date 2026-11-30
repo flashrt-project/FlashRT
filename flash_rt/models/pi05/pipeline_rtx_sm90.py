@@ -236,98 +236,110 @@ class Pi05PipelineSm90(Pi05Pipeline):
         else:
             fvk.residual_add(x, x_norm, seq * ENC_D, stream=stream)
 
-    def transformer_decoder(self, stream: int = 0, rtc_prefix_len: int = 0) -> None:
+    # The decoder: the shared loop (Pi05Pipeline.transformer_decoder) runs the
+    # steps and layers; with the fused passes this binding lowers each piece.
+
+    def _decoder_step_in(self, step: int, ds: int, stream: int):
         if not self._dec_fused:
-            super().transformer_decoder(stream, rtc_prefix_len)
+            return super()._decoder_step_in(step, ds, stream)
+        W, B = self.weights, self.bufs
+        # Action input projection + bias into the residual stream and layer 0's
+        # attention norm.
+        self._check(self.fvk.pi05_dec_fused_action_in_norm(
+            B["diffusion_noise"].ptr.value,
+            W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
+            B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+            self._style_slice_ptr("decoder_style_attn", step, 0),
+            B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value, ds, 1e-6, stream), "action_in")
+        return lambda i: True  # every layer's attention norm comes from the launch before it
+
+    def _decoder_layer(self, i: int, step: int, enc_seq: int, ds: int, skip_c1: bool, stream: int) -> None:
+        if not self._dec_fused:
+            super()._decoder_layer(i, step, enc_seq, ds, skip_c1, stream)
             return
         fvk, gemm, W, B = self.fvk, self.gemm, self.weights, self.bufs
-        enc_seq, ds = self.encoder_seq_len, self.chunk_size
         ones = self._rms_ones_dec.ptr.value
         x = B["decoder_x"].ptr.value
         x_normed = B["x_normed_buf"].ptr.value
         gate = B["gate_buf"].ptr.value
         merged = B["decoder_gate_merged"].ptr.value
         hidden = B["decoder_hidden"].ptr.value
-        for step in range(self.num_steps):
-            self._copy_rtc_prefix(rtc_prefix_len, stream)
-            # Action input projection + bias into the residual stream and
-            # layer 0's attention norm.
-            self._check(fvk.pi05_dec_fused_action_in_norm(
-                B["diffusion_noise"].ptr.value,
-                W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
-                x, ones, self._style_slice_ptr("decoder_style_attn", step, 0),
-                x_normed, gate, ds, 1e-6, stream), "action_in")
-            for i in range(DEC_L):
-                # QKV projection.
-                gemm.bf16_nn(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
-                             ds, (DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D, stream=stream)
-                if self._dec_attn_scratch is not None:
-                    # Queries, and the action rows as keys, straight from the
-                    # projection; the prefix keys from the layer's cache.
-                    k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
-                    dec_o = self._attn_ptrs["dec_O"]
-                    self._check(fvk.pi05_dec_attn_cluster_qkv(
-                        B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
-                        k_base, v_base, dec_o, ds, DEC_NH, DEC_HD, enc_seq + ds,
-                        self.attn.dec_devpos.data_ptr() if self._fixed_shape else 0, enc_seq,
-                        1.0 / math.sqrt(DEC_HD), self._dec_attn_scratch.ptr.value, stream), "attention")
-                else:
-                    # RoPE + K/V cache append, then the backend's attention.
-                    if self._fixed_shape:
-                        k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
-                        fvk.qkv_split_rope_devpos(
-                            B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
-                            self._attn_ptrs["dec_Q"], k_base, v_base, self.attn.dec_devpos.data_ptr(),
-                            ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
-                    else:
-                        k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
-                        fvk.qkv_split_rope(
-                            B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
-                            self._attn_ptrs["dec_Q"], k_ptr, v_ptr,
-                            ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
-                    dec_o = self.attn.run("decoder", i, q_seq=ds, kv_seq=enc_seq + ds, stream=stream)
-                # Output projection -> gated residual + FFN norm.
-                gemm.bf16_nn(dec_o, W["decoder_attn_o_w"][i], x_normed,
-                             ds, DEC_D, DEC_NH * DEC_HD, stream=stream)
-                self._check(fvk.pi05_dec_fused_residual_ada_norm(
-                    x_normed, x, gate, ones, self._style_slice_ptr("decoder_style_ffn", step, i),
-                    x_normed, gate, ds, DEC_D, 1e-6, stream), "o norm")
-                # gate | up in one GEMM -> GeGLU.
-                gemm.bf16_nn(x_normed, W["dec_gate_up"][i], merged, ds, 2 * DEC_H, DEC_D, stream=stream)
-                fvk.gate_geglu_merged(merged, hidden, ds, DEC_H, stream=stream)
-                # down -> gated residual + the next layer's attention norm,
-                # or the final norm after the last layer.
-                gemm.bf16_nn(hidden, W["decoder_ffn_down_w"][i], x_normed,
-                             ds, DEC_D, DEC_H, stream=stream)
-                style = (self._style_slice_ptr("decoder_style_attn", step, i + 1) if i < DEC_L - 1
-                         else self._style_slice_ptr("decoder_style_final", step))
-                self._check(fvk.pi05_dec_fused_residual_ada_norm(
-                    x_normed, x, gate, ones, style, x_normed, gate, ds, DEC_D, 1e-6, stream),
-                    "down norm")
-            if self.sde:
-                # The stochastic update keeps its own kernel.
-                gemm.bf16_nn(x_normed, W["decoder_action_out_proj_w"],
-                             B["decoder_action_buf"].ptr.value, ds, ACTION_DIM, DEC_D, stream=stream)
-                self._bias_add_bf16(B["decoder_action_buf"].ptr.value,
-                                    W["decoder_action_out_proj_b"], ds, ACTION_DIM, stream)
-                if self.denoise_trace:
-                    self._record_denoise_step(
-                        step, B["diffusion_noise"], B["decoder_action_buf"], ds, stream)
-                eps_ptr, sigma_ptr = self._sde_step_ptrs(step, ds)
-                self._check(fvk.pi05_sde_residual_add(
-                    B["diffusion_noise"].ptr.value, B["decoder_action_buf"].ptr.value,
-                    eps_ptr, sigma_ptr, ds * ACTION_DIM, stream), "sde update")
+        # QKV projection.
+        gemm.bf16_nn(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
+                     ds, (DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D, stream=stream)
+        if self._dec_attn_scratch is not None:
+            # Queries, and the action rows as keys, straight from the
+            # projection; the prefix keys from the layer's cache.
+            k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+            dec_o = self._attn_ptrs["dec_O"]
+            self._check(fvk.pi05_dec_attn_cluster_qkv(
+                B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                k_base, v_base, dec_o, ds, DEC_NH, DEC_HD, enc_seq + ds,
+                self.attn.dec_devpos.data_ptr() if self._fixed_shape else 0, enc_seq,
+                1.0 / math.sqrt(DEC_HD), self._dec_attn_scratch.ptr.value, stream), "attention")
+        else:
+            # RoPE + K/V cache append, then the backend's attention.
+            if self._fixed_shape:
+                k_base, v_base = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+                fvk.qkv_split_rope_devpos(
+                    B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                    self._attn_ptrs["dec_Q"], k_base, v_base, self.attn.dec_devpos.data_ptr(),
+                    ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
             else:
-                trace_x = trace_delta = 0
-                if self.denoise_trace:
-                    off = step * ds * ACTION_DIM * 2
-                    trace_x = B["denoise_trace_x"].ptr.value + off
-                    trace_delta = B["denoise_trace_delta"].ptr.value + off
-                self._check(fvk.pi05_dec_fused_action_out_residual(
-                    x_normed, W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
-                    B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
-                    trace_x, trace_delta, ds, stream), "action_out")
-            self._copy_rtc_prefix(rtc_prefix_len, stream)
+                k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
+                fvk.qkv_split_rope(
+                    B["decoder_QKV"].ptr.value, B["decoder_rope_weights"].ptr.value,
+                    self._attn_ptrs["dec_Q"], k_ptr, v_ptr,
+                    ds, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD, stream=stream)
+            dec_o = self.attn.run("decoder", i, q_seq=ds, kv_seq=enc_seq + ds, stream=stream)
+        # Output projection -> gated residual + FFN norm.
+        gemm.bf16_nn(dec_o, W["decoder_attn_o_w"][i], x_normed,
+                     ds, DEC_D, DEC_NH * DEC_HD, stream=stream)
+        self._check(fvk.pi05_dec_fused_residual_ada_norm(
+            x_normed, x, gate, ones, self._style_slice_ptr("decoder_style_ffn", step, i),
+            x_normed, gate, ds, DEC_D, 1e-6, stream), "o norm")
+        # gate | up in one GEMM -> GeGLU.
+        gemm.bf16_nn(x_normed, W["dec_gate_up"][i], merged, ds, 2 * DEC_H, DEC_D, stream=stream)
+        fvk.gate_geglu_merged(merged, hidden, ds, DEC_H, stream=stream)
+        # down -> gated residual + the next layer's attention norm, or the
+        # final norm after the last layer.
+        gemm.bf16_nn(hidden, W["decoder_ffn_down_w"][i], x_normed,
+                     ds, DEC_D, DEC_H, stream=stream)
+        style = (self._style_slice_ptr("decoder_style_attn", step, i + 1) if i < DEC_L - 1
+                 else self._style_slice_ptr("decoder_style_final", step))
+        self._check(fvk.pi05_dec_fused_residual_ada_norm(
+            x_normed, x, gate, ones, style, x_normed, gate, ds, DEC_D, 1e-6, stream),
+            "down norm")
+
+    def _decoder_step_out(self, step: int, ds: int, stream: int) -> None:
+        if not self._dec_fused:
+            super()._decoder_step_out(step, ds, stream)
+            return
+        fvk, gemm, W, B = self.fvk, self.gemm, self.weights, self.bufs
+        x_normed = B["x_normed_buf"].ptr.value
+        if self.sde:
+            # The stochastic update keeps its own kernel.
+            gemm.bf16_nn(x_normed, W["decoder_action_out_proj_w"],
+                         B["decoder_action_buf"].ptr.value, ds, ACTION_DIM, DEC_D, stream=stream)
+            self._bias_add_bf16(B["decoder_action_buf"].ptr.value,
+                                W["decoder_action_out_proj_b"], ds, ACTION_DIM, stream)
+            if self.denoise_trace:
+                self._record_denoise_step(
+                    step, B["diffusion_noise"], B["decoder_action_buf"], ds, stream)
+            eps_ptr, sigma_ptr = self._sde_step_ptrs(step, ds)
+            self._check(fvk.pi05_sde_residual_add(
+                B["diffusion_noise"].ptr.value, B["decoder_action_buf"].ptr.value,
+                eps_ptr, sigma_ptr, ds * ACTION_DIM, stream), "sde update")
+        else:
+            trace_x = trace_delta = 0
+            if self.denoise_trace:
+                off = step * ds * ACTION_DIM * 2
+                trace_x = B["denoise_trace_x"].ptr.value + off
+                trace_delta = B["denoise_trace_delta"].ptr.value + off
+            self._check(fvk.pi05_dec_fused_action_out_residual(
+                x_normed, W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
+                B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
+                trace_x, trace_delta, ds, stream), "action_out")
 
     def _ran(self, rc: int, what: str) -> bool:
         """Whether a chunked pass ran: False when it refused its operands
