@@ -1,5 +1,5 @@
 """FlashRT -- Pi0.5 RTX pipeline on the fused BF16 lowerings, the pipeline of the
-target bindings that run them (SM90: H100).
+target bindings that run them (SM90: H100; SM80: A100 / A800).
 
 The semantic pipeline is :class:`~flash_rt.models.pi05.pipeline_rtx.Pi05Pipeline`
 on its BF16 path; nothing about the model is redefined here. The stages
@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import math
 import os
+from typing import Optional
 
 import numpy as np
 
@@ -94,6 +95,34 @@ def _bf16_bits_rounded_once(x: np.ndarray) -> np.ndarray:
     mantissa, exponent = np.frexp(np.asarray(x, dtype=np.float64))
     rounded = np.ldexp(np.round(mantissa * 256.0) / 256.0, exponent)   # np.round: half to even
     return (rounded.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+
+class _SelectedGemm:
+    """The GEMM runner of train_isomorphic where ISOMORPHIC_GEMM_SAMPLES is set: every BF16 GEMM runs the algorithm
+    the library ranks first for `samples` times the call's rows (GemmRunner.bf16_nn_selected). The rest of the
+    runner is the runner's."""
+
+    def __init__(self, runner, samples: int, units=None):
+        self._runner, self._samples = runner, int(samples)
+        self._units = dict(units or {})   # a call's rows -> the trainer's rows per sample at that site (else the rows)
+
+    def _select_rows(self, M):
+        return self._samples * self._units.get(M, M)
+
+    def bf16_nn(self, A, B, D, M, N, K, stream=0):
+        self._runner.bf16_nn_selected(A, B, D, M, N, K, N, N, self._select_rows(M), stream)
+
+    bf16_nn_unsplit = bf16_nn  # the down projection as well: the trainer's selection, not the unsplit one
+
+    def bf16_nn_parts(self, A, B, D, M, parts, K, stream=0):
+        """D (M, sum(parts)) = A @ B as one GEMM per consecutive column range `parts` of B and D."""
+        N, col = sum(parts), 0
+        for n in parts:
+            self._runner.bf16_nn_selected(A, B + 2 * col, D + 2 * col, M, n, K, N, N, self._select_rows(M), stream)
+            col += n
+
+    def __getattr__(self, name):
+        return getattr(self._runner, name)
 
 
 class Pi05PipelineFused(Pi05Pipeline):
@@ -139,6 +168,11 @@ class Pi05PipelineFused(Pi05Pipeline):
     ISOMORPHIC_SDE_ENDS = ("schedule", "step_noise")
     ISOMORPHIC_TRACE_ENDS = ("trace_x", "trace_v")
     ARITHMETIC_MODES = ("deploy", "train_isomorphic")
+    # train_isomorphic's BF16 GEMMs. None: each call runs the library's algorithm for its own rows. An integer n (a
+    # target binding's): each runs the algorithm the library ranks first for n times its rows, the way FlashRT-Train
+    # pins a GEMM's algorithm at its reference width of n samples on that target, and the action rows' QKV projection
+    # is the trainer's three GEMMs (queries, keys, values) over column ranges of the same weight and output.
+    ISOMORPHIC_GEMM_SAMPLES = None
     GEMM_TIMING_ENV = "FLASHRT_PI05_SM90_GEMM_TIMING"
     # What a chunked pass returns when it launched nothing (unaligned operand).
     REFUSED = -1
@@ -149,7 +183,8 @@ class Pi05PipelineFused(Pi05Pipeline):
     _iso_trace = False
 
     def __init__(self, gemm, fvk, attn_backend, weights, *, arithmetic: str = "deploy",
-                 isomorphic_sde: bool = False, isomorphic_trace: bool = False, **kwargs):
+                 isomorphic_sde: bool = False, isomorphic_trace: bool = False,
+                 isomorphic_prefix_rows: Optional[int] = None, **kwargs):
         if arithmetic not in self.ARITHMETIC_MODES:
             raise ValueError(f"arithmetic must be one of {self.ARITHMETIC_MODES}, got {arithmetic!r}")
         if (isomorphic_sde or isomorphic_trace) and arithmetic != "train_isomorphic":
@@ -173,6 +208,13 @@ class Pi05PipelineFused(Pi05Pipeline):
         if self._isomorphic:
             self._check_isomorphic()
             self._siglip_ln_eps = 1e-6
+            if self.ISOMORPHIC_GEMM_SAMPLES:
+                if isomorphic_prefix_rows is not None and isomorphic_prefix_rows < self.encoder_seq_len:
+                    raise ValueError(f"isomorphic_prefix_rows {isomorphic_prefix_rows}: fewer than the prefix's "
+                                     f"{self.encoder_seq_len} rows")
+                # a call's rows per sample, as the trainer's: the prefix's are the trainer's prefix rows
+                units = {self.encoder_seq_len: isomorphic_prefix_rows} if isomorphic_prefix_rows else {}
+                self.gemm = _SelectedGemm(self.gemm, self.ISOMORPHIC_GEMM_SAMPLES, units)
             self._build_rope_table()  # again, in this mode's rounding
 
     def _build_rope_table(self) -> None:
@@ -198,6 +240,8 @@ class Pi05PipelineFused(Pi05Pipeline):
         missing = [name for name in self.ISOMORPHIC_PASSES if not hasattr(self.fvk, name)]
         if not hasattr(self.gemm, "bf16_nn_unsplit"):
             missing.append("GemmRunner.bf16_nn_unsplit")
+        if self.ISOMORPHIC_GEMM_SAMPLES and not hasattr(self.gemm, "bf16_nn_selected"):
+            missing.append("GemmRunner.bf16_nn_selected")
         if not (self._dec_fused and self._vision_fused and self._prefix_fused):
             missing.append("the fused BF16 passes (-DFLASHRT_ENABLE_PI05_FUSED_BF16=ON)")
         if not all(hasattr(self.fvk, name) for name in self.ISOMORPHIC_SHARED):
@@ -462,8 +506,12 @@ class Pi05PipelineFused(Pi05Pipeline):
         merged = B["decoder_gate_merged"].ptr.value
         hidden = B["decoder_hidden"].ptr.value
         # QKV projection.
-        gemm.bf16_nn(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
-                     ds, (DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D, stream=stream)
+        if self._isomorphic and self.ISOMORPHIC_GEMM_SAMPLES:
+            gemm.bf16_nn_parts(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
+                               ds, (DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD), DEC_D, stream=stream)
+        else:
+            gemm.bf16_nn(x_normed, W["decoder_attn_qkv_w"][i], B["decoder_QKV"].ptr.value,
+                         ds, (DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D, stream=stream)
         if self._isomorphic:
             # RoPE, the action rows' K and V behind the valid prefix rows of
             # the layer's cache (compact keys), then the attention of stated

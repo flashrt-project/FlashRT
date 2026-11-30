@@ -227,8 +227,8 @@ def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path
                  denoise_trace=True, prefix_features=True, decoder_kernel="cublaslt",
                  prefix_precision="fp8", sde=True, decoder_precision="fp8")
     Pi05TorchFrontendRtxSm90(tmp_path, **given)
-    # (the arithmetic mode is the binding's own option)
-    names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters) - {"arithmetic"}
+    # (the arithmetic mode and its trainer's prefix rows are the binding's own options)
+    names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters) - {"arithmetic", "isomorphic_prefix_rows"}
     assert set(seen) == names
     assert seen == dict(given, checkpoint_dir=tmp_path, use_fp8=False, hardware="rtx_sm90")
 
@@ -255,9 +255,9 @@ def test_binding_signature_tracks_the_shared_frontend():
 
     base = inspect.signature(Pi05TorchFrontendRtx).parameters
     bound = inspect.signature(Pi05TorchFrontendRtxSm90).parameters
-    # The binding's one option of its own comes last and defaults to deploy.
-    assert list(bound) == list(base) + ["arithmetic"]
-    assert bound["arithmetic"].default == "deploy"
+    # The binding's options of its own come last: the arithmetic (deploy by default), the trainer's prefix rows.
+    assert list(bound) == list(base) + ["arithmetic", "isomorphic_prefix_rows"]
+    assert bound["arithmetic"].default == "deploy" and bound["isomorphic_prefix_rows"].default is None
     for name, parameter in base.items():
         if name == "use_fp8":
             assert parameter.default is True and bound[name].default is False
