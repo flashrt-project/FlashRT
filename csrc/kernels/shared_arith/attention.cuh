@@ -178,6 +178,19 @@ inline bool device_has_clusters() {
   return known[device] == 2;
 }
 
+// The shared memory a block of this device may take (the opt-in limit), asked once a device.
+inline size_t device_block_smem() {
+  static int known[64] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return 0;
+  if (known[device] == 0) {
+    int bytes = 0;
+    if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) return 0;
+    known[device] = bytes > 0 ? bytes : -1;
+  }
+  return known[device] > 0 ? static_cast<size_t>(known[device]) : 0;
+}
+
 }  // namespace attention_detail
 
 // 2^f for |f| <= 1/2 as the definition's chain; host and device.
@@ -1197,7 +1210,7 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
 template <int HD, int SEG, int WR, int PARTS, int MR>
 inline cudaError_t launch_walk(const AttentionArgs& a, cudaStream_t stream) {
   using P = WalkPlan<HD, SEG, WR, PARTS, MR>;
-  if (P::kBytes > kSmemLimit) return cudaErrorInvalidValue;
+  if (P::kBytes > kSmemLimit || P::kBytes > device_block_smem()) return cudaErrorInvalidValue;
   void (*kernel)(AttentionArgs, float*, int) = a.w_out ? k_attention_walk<HD, SEG, WR, PARTS, MR, true> : k_attention_walk<HD, SEG, WR, PARTS, MR, false>;
   static bool reserved[2] = {false, false};
   if (!reserved[a.w_out ? 1 : 0]) {
@@ -1223,7 +1236,9 @@ template <int HD, int SEG, int WR, int W2, int NS>
 inline cudaError_t launch_plan(const AttentionArgs& a, int spread, cudaStream_t stream) {
   using P = Plan<HD, SEG, WR, W2, NS>;
   const size_t smem = P::smem_bytes(spread);
-  if (smem > kSmemLimit || spread < 1 || spread > kMaxSpread || (spread > 1 && !device_has_clusters())) return cudaErrorInvalidValue;
+  if (smem > kSmemLimit || smem > device_block_smem() || spread < 1 || spread > kMaxSpread || (spread > 1 && !device_has_clusters())) {
+    return cudaErrorInvalidValue;
+  }
   void (*kernel)(AttentionArgs, int) = a.w_out ? k_attention<HD, SEG, WR, W2, NS, true> : k_attention<HD, SEG, WR, W2, NS, false>;
   static size_t reserved[2] = {0, 0};
   size_t& have = reserved[a.w_out ? 1 : 0];
@@ -1280,11 +1295,38 @@ inline cudaError_t attention(const AttentionArgs& a, cudaStream_t stream) {
   bool walk = kWalk && a.spread == 0 && a.block_rows == 0 && (2 * tiles64 >= sms || !device_has_clusters());
   if (kWalk && a.spread == 1 && a.block_rows == 64) walk = true;  // the launch's choice spelled out
   if constexpr (kWalk) {
-    if (walk) return launch_walk<HD, kSegmentKeys, 4, 4, 1>(a, stream);
+    // a block a tile of 64 rows, or of 32 where a block's shared memory is smaller (an A100-class device): the same bits
+    if (walk && a.spread == 1 && a.block_rows == 64) return launch_walk<HD, kSegmentKeys, 4, 4, 1>(a, stream);
+    if (walk && WalkPlan<HD, kSegmentKeys, 4, 4, 1>::kBytes <= device_block_smem()) return launch_walk<HD, kSegmentKeys, 4, 4, 1>(a, stream);
+    if (walk) return launch_walk<HD, kSegmentKeys, 2, 4, 1>(a, stream);
   }
   const int rows = a.block_rows != 0 ? a.block_rows : (staged_blocks <= sms ? 32 : 64);
   if (rows == 32) return launch_plan<HD, kSegmentKeys, 2, W2, 0>(a, spread, stream);
   return launch_plan<HD, kSegmentKeys, 4, 1, 3>(a, spread, stream);
+}
+
+// Whether this device runs a launch choice of attention<HD> (AttentionArgs::spread, block_rows; 0 the launch's own
+// choice): the blocks of a cluster need SM90 or newer, and each block shape its shared memory. A device that runs the
+// launch's own choice for HD = 256 runs every pi0.5 attention.
+template <int HD>
+inline bool attention_launch_available(int spread, int block_rows) {
+  using namespace attention_detail;
+  constexpr int W2 = (HD / 2) % 16 == 0 ? 2 : 1;
+  constexpr bool kWalk = (HD / 4) % 16 == 0;
+  const size_t room = device_block_smem();
+  if (spread > 1 && !device_has_clusters()) return false;
+  if (spread == 0 && block_rows == 0) {
+    if constexpr (kWalk) {
+      if (!device_has_clusters()) return WalkPlan<HD, kSegmentKeys, 2, 4, 1>::kBytes <= room;
+    }
+    return Plan<HD, kSegmentKeys, 2, W2, 0>::smem_bytes(1) <= room;
+  }
+  if constexpr (kWalk) {
+    if (spread == 1 && block_rows == 64) return WalkPlan<HD, kSegmentKeys, 4, 4, 1>::kBytes <= room;
+  }
+  const int spread_used = spread > 0 ? spread : 1;
+  if (block_rows == 32) return Plan<HD, kSegmentKeys, 2, W2, 0>::smem_bytes(spread_used) <= room;
+  return Plan<HD, kSegmentKeys, 4, 1, 3>::smem_bytes(spread_used) <= room;
 }
 
 // Launches of the walk that took their scores' products again because the scores could not be kept (see
