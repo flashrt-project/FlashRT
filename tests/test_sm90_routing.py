@@ -36,6 +36,7 @@ import inspect
 import logging
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -1150,8 +1151,9 @@ def _sampler_frontend(module, sde=True, trace=True, steps=4):
     frontend = object.__new__(module.Pi05TorchFrontendRtxSm90)
     frontend._isomorphic, frontend._iso_sde, frontend._iso_trace = True, sde, trace
     frontend._num_steps, frontend.chunk_size = steps, 5
-    frontend._iso_times, frontend._iso_source, frontend._iso_schedule_set = None, None, False
+    frontend._iso_times, frontend._iso_params, frontend._iso_schedule_set = None, None, False
     frontend._iso = {"schedule": torch.zeros(steps, 3), "step_noise": torch.zeros(steps, 5, 32)}
+    frontend._lifecycle_lock, frontend._reload_failed = threading.RLock(), False
     return frontend
 
 
@@ -1171,17 +1173,17 @@ def test_sampler_schedule_is_checked_and_kept(monkeypatch):
         values = {**dict(times=times, a=a, b=b, sigma=sigma), **bad}
         with pytest.raises(ValueError, match=message):
             frontend.set_sampler_schedule(**values)
-    # other times compute the tables again from the checkpoint path; without one, a refusal (the old times kept)
+    # other times compute the tables again from the parameters the last load or reload kept, whatever its source;
+    # a failure keeps the old times
     other = np.linspace(1.0, 0.1, 4, dtype=np.float32)
-    with pytest.raises(RuntimeError, match="in-memory mapping"):
+    with pytest.raises(RuntimeError, match="from a checkpoint first"):
         frontend.set_sampler_schedule(other, a, b, sigma)
     assert frontend._iso_times is None
     computed = []
-    frontend._iso_source = "ckpt/model.safetensors"
     monkeypatch.setattr(module.Pi05TorchFrontendRtxSm90, "_isomorphic_ends",
                         lambda self, source: computed.append((source, self._iso_times.tolist())))
     frontend.set_sampler_schedule(other, a, b, sigma)
-    assert computed == [("ckpt/model.safetensors", other.tolist())]
+    assert computed == [(None, other.tolist())]
     assert frontend._sampler_timesteps() == [float(t) for t in other]
     with pytest.raises(RuntimeError, match="sde=True"):
         _sampler_frontend(module, sde=False).set_sampler_schedule(times, a, b, sigma)
@@ -1233,6 +1235,7 @@ def test_raw_actions_follow_the_mode():
     torch = pytest.importorskip("torch")
     Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
     frontend = object.__new__(Pi05TorchFrontendRtxSm90)
+    frontend._lifecycle_lock, frontend._reload_failed = threading.RLock(), False
     frontend._isomorphic = False
     frontend._noise_out = torch.tensor([[1.5, -0.25]], dtype=torch.bfloat16)
     assert frontend.raw_actions().tolist() == [[1.5, -0.25]]
@@ -1481,3 +1484,37 @@ def test_cmake_gencode_for_sm90_is_the_accelerated_variant():
     condition = _cmake_condition(
         cmake, 'set(GPU_GENCODE "-gencode=arch=compute_${GPU_ARCH}a,code=sm_${GPU_ARCH}a")')
     assert 'GPU_ARCH STREQUAL "90"' in condition
+
+
+def test_fused_reads_its_results_under_the_instance_lock(monkeypatch):
+    """The FP32 state and the trace are read before the lock is let go (two callers on one frontend)."""
+    torch = pytest.importorskip("torch")
+    import threading
+    _binding()
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    lock = threading.RLock()
+
+    class Owned:
+        def __init__(self):
+            self.reads = 0
+
+        def cpu(self):
+            assert lock._is_owned(), "a result read outside the instance lock"
+            self.reads += 1
+            return torch.zeros(2, 2)
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = lock, False
+    fe._isomorphic, fe._iso_trace = True, True
+    state = Owned()
+    fe._iso = {"state": state, "trace_x": Owned(), "trace_v": Owned()}
+    fe.norm_stats = None
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "infer", lambda self, *a, **k: {})
+    monkeypatch.setattr(fused, "unnormalize_actions", lambda a, stats: a)
+    monkeypatch.setattr(fused.Pi05TorchFrontendRtxFused, "_sampler_timesteps", lambda self: [])
+    fe.infer({})
+    assert state.reads == 1 and not lock._is_owned()
+    for name in ("infer", "set_prompt", "raw_actions", "set_sampler_schedule"):
+        assert hasattr(getattr(fused.Pi05TorchFrontendRtxFused, name), "__wrapped__"), name
