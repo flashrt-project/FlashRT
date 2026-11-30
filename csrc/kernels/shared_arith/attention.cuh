@@ -43,11 +43,11 @@
 // gives M first and the blocks take the segments in passes, each block keeping its share's running sums between passes
 // (the order of the additions is the same); a cluster of one block is the sequential walk. Block shapes: for a launch
 // of few blocks 32 rows a block, two warps a row group sharing a segment staged whole; for more, 64 rows, a warp a row
-// group, the keys and values streamed in tiles of 32; when 64-row tiles alone fill the device, no cluster: a block
-// walks its tile's segments, the scores once for M, then each segment's l_j and A_j onto running sums in registers
-// (sixteen warps: four parts of a segment's chunks times four groups of 16 rows), the scaled scores of the first walk
-// kept in device memory for the second where it can (else taken again). q and k stored with their rotary pairs
-// adjacent land as stored and are put in the model's order in shared memory.
+// group, the keys and values streamed in tiles of 32; when 64-row tiles fill half the device, no cluster: a block
+// walks its tile's segments, the scores once for M (eight warps of 32 rows by a chunk), then each segment's l_j and
+// A_j onto running sums in registers (sixteen warps: four parts of a segment's chunks times four groups of 16 rows),
+// the scaled scores of the first walk kept in device memory for the second where it can (else taken again). q and k
+// stored with their rotary pairs adjacent land as stored and are put in the model's order in shared memory.
 //
 // With `w_out` the kernel also writes w (the keys of the segments it walks, below the row pitch) and l per row, for a
 // backward that wants the probabilities p = w / l, and optionally t, M, the l_j and the A_j (a test's view); the
@@ -896,9 +896,22 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
   load_rows(q_smem, qb, row0, kRows, a.rows);
 
   // ---- the scores' walk: M ----
-  float m[MR][2];
+  // Sixteen warps of 16 rows x one chunk take 3 fragment loads per 4 products; the scores' walk needs no running sums,
+  // so (kWide) half the warps take 32 rows x one chunk each (4 loads per 8 products) and the others only load: warp
+  // w < 8 has rows 32 (w % 2) .., chunk w / 2, the scores of the second walk's warps (2 (w % 2) + mt, chunk w / 2).
+  constexpr bool kWide = WR == 4 && PARTS == 4 && MR == 1 && kMine == 1 && HD == 256;
+  constexpr int kTiles1 = kWide ? 2 : MR;  // the 16-row tiles of a warp in the scores' walk
+  const bool scoring = !kWide || warp < 8;
+  const int wr1 = kWide ? (warp & 1) : wr, wk1 = kWide ? (warp >> 1) : wk;  // the walk's row group (of kTiles1 tiles), chunk
+  float m[kTiles1][2];
 #pragma unroll
-  for (int mt = 0; mt < MR; ++mt) m[mt][0] = m[mt][1] = kLowest;
+  for (int mt = 0; mt < kTiles1; ++mt) m[mt][0] = m[mt][1] = kLowest;
+  float* slot1[kTiles1];  // where a tile's scores go: the slot part of the second walk's warp that reads them
+#pragma unroll
+  for (int mt = 0; mt < kTiles1; ++mt) {
+    const int w2 = kWide ? wk1 * WR + 2 * wr1 + mt : warp;
+    slot1[mt] = stashed ? stash + smid * P::kSlotFloats + static_cast<size_t>(w2) * P::kValues * 32 + lane : nullptr;
+  }
   if (segments > 0) load_rows(k_smem, kb, 0, SEG, count);
   for (int j = 0; j < segments; ++j) {
     uint16_t* const keys = (j & 1) ? v_smem : k_smem;
@@ -910,30 +923,72 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
       order_pairs(keys, SEG);
       __syncthreads();
     }
-    scores(keys);
+    if constexpr (kWide) {
+      if (scoring) {
+        float s1[2][4][4];
 #pragma unroll
-    for (int x = 0; x < kMine; ++x)
+        for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-      for (int mt = 0; mt < MR; ++mt)
+          for (int n = 0; n < 4; ++n)
 #pragma unroll
-        for (int n = 0; n < 4; ++n)
+            for (int i = 0; i < 4; ++i) s1[mt][n][i] = 0.0f;
+        const uint16_t* a_base = q_smem + (wr1 * 32 + (lane & 15)) * kStride + (lane >> 4) * 8;
+        const uint16_t* b_base = keys + (wk1 * kChunk + (lane & 7) + ((lane >> 4) << 3)) * kStride + ((lane >> 3) & 1) * 8;
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const int key = j * SEG + (wk + x * kParts) * kChunk + n * 8 + 2 * t + (i & 1);
-            const float scaled = mul_rn(s[x][mt][n][i], a.c);
-            if (stashed) slot[stashed_at(j, x, mt, n, i)] = scaled;
-            if (key < count) m[mt][i >> 1] = fmaxf(m[mt][i >> 1], round_int(scaled));
-          }
-  }
+        for (int kk = 0; kk < HD / 16; ++kk) {
+          uint32_t af[2][4], bf[2][4];
+          ldmatrix_x4(af[0], a_base + kk * 16);
+          ldmatrix_x4(af[1], a_base + 16 * kStride + kk * 16);
+          ldmatrix_x4(bf[0], b_base + kk * 16);
+          ldmatrix_x4(bf[1], b_base + 16 * kStride + kk * 16);
 #pragma unroll
-  for (int mt = 0; mt < MR; ++mt)
+          for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      float v = m[mt][h];
-      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-      if (t == 0) m_part[wk * kRows + row_of(mt, h)] = v;
+            for (int n2 = 0; n2 < 2; ++n2) {
+              mma_bf16(s1[mt][2 * n2], af[mt], bf[n2][0], bf[n2][1]);
+              mma_bf16(s1[mt][2 * n2 + 1], af[mt], bf[n2][2], bf[n2][3]);
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+          for (int n = 0; n < 4; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const int key = j * SEG + wk1 * kChunk + n * 8 + 2 * t + (i & 1);
+              const float scaled = mul_rn(s1[mt][n][i], a.c);
+              if (stashed) slot1[mt][stashed_at(j, 0, 0, n, i)] = scaled;
+              if (key < count) m[mt][i >> 1] = fmaxf(m[mt][i >> 1], round_int(scaled));
+            }
+      }
+    } else {
+      scores(keys);
+#pragma unroll
+      for (int x = 0; x < kMine; ++x)
+#pragma unroll
+        for (int mt = 0; mt < MR; ++mt)
+#pragma unroll
+          for (int n = 0; n < 4; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const int key = j * SEG + (wk + x * kParts) * kChunk + n * 8 + 2 * t + (i & 1);
+              const float scaled = mul_rn(s[x][mt][n][i], a.c);
+              if (stashed) slot[stashed_at(j, x, mt, n, i)] = scaled;
+              if (key < count) m[mt][i >> 1] = fmaxf(m[mt][i >> 1], round_int(scaled));
+            }
     }
+  }
+  if (scoring) {
+#pragma unroll
+    for (int mt = 0; mt < kTiles1; ++mt)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float v = m[mt][h];
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+        if (t == 0) m_part[wk1 * kRows + (wr1 * kTiles1 + mt) * 16 + g + 8 * h] = v;
+      }
+  }
   __syncthreads();  // also: the walk's buffers are read everywhere
   if (threadIdx.x < kRows) {
     float v = m_part[threadIdx.x];
@@ -1210,14 +1265,14 @@ inline cudaError_t attention(const AttentionArgs& a, cudaStream_t stream) {
   int spread = a.spread != 0 ? a.spread : static_cast<int>(segments < kMaxSpread ? segments : kMaxSpread);
   if (a.spread == 0 && !device_has_clusters()) spread = 1;
   // the block shapes, by the launch's size: few blocks, 32 rows, the segment staged whole and shared by two warps a row
-  // group; more, 64 rows streamed; when 64-row tiles alone fill the device (or there are no clusters), the walk: a
+  // group; more, 64 rows streamed; when 64-row tiles fill half the device (or there are no clusters), the walk: a
   // block a tile, sixteen warps, no cluster
   constexpr int W2 = (HD / 2) % 16 == 0 ? 2 : 1;  // the warps that share a staged segment
   constexpr bool kWalk = (HD / 4) % 16 == 0;
   const int sms = device_multiprocessors();
   const long long tiles64 = (a.rows + 63) / 64 * static_cast<long long>(a.groups) * a.minor;
   const long long staged_blocks = (a.rows + 31) / 32 * static_cast<long long>(spread) * a.groups * a.minor;
-  bool walk = kWalk && a.spread == 0 && a.block_rows == 0 && (4 * tiles64 >= 3LL * sms || !device_has_clusters());
+  bool walk = kWalk && a.spread == 0 && a.block_rows == 0 && (2 * tiles64 >= sms || !device_has_clusters());
   if (kWalk && a.spread == 1 && a.block_rows == 64) walk = true;  // the launch's choice spelled out
   if constexpr (kWalk) {
     if (walk) return launch_walk<HD, kSegmentKeys, 4, 4, 1>(a, stream);
