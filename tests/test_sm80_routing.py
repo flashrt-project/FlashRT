@@ -207,3 +207,28 @@ def test_isomorphic_frame_table_is_the_trainers_pixel_map():
     iso = frame_value_table("train_isomorphic")
     assert torch.equal(iso.view(torch.int16), trainer.view(torch.int16))
     assert not torch.equal(iso.view(torch.int16), deploy.view(torch.int16))
+
+
+def test_action_expert_reload_takes_exactly_the_expert():
+    import threading
+
+    import torch
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+    from flash_rt.models.pi05.pipeline_rtx import DEC_L
+
+    names = fused.ACTION_EXPERT_NAMES
+    assert len(names) == len(set(names)) == 11 * DEC_L + 2 + 8
+    assert set(fused._ISO_PARAMS) <= {name.rsplit(".", 1)[0] for name in names}
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
+    fe._int8_weights = fe._force_int8_decoder = False
+    full = {name: torch.zeros(1) for name in names}
+    with pytest.raises(ValueError, match="missing"):
+        fe.reload_action_expert({k: v for k, v in full.items() if not k.startswith("time_mlp_in")})
+    vision = "paligemma_with_expert.paligemma.model.vision_tower.vision_model.embeddings.patch_embedding.bias"
+    with pytest.raises(ValueError, match="reload_weights takes those"):
+        fe.reload_action_expert({**full, vision: torch.zeros(1)})
+    with pytest.raises(ValueError, match="floating-point"):
+        fe.reload_action_expert({**full, "time_mlp_in.bias": torch.zeros(1, dtype=torch.int32)})
+    assert not fe._reload_failed            # refused before anything was touched

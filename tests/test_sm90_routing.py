@@ -191,6 +191,8 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                           "set_sampler_schedule", "_sampler_timesteps", "_fill_sde", "_fill_noise",
                           # the prompt's uploads finished before a replay
                           "set_prompt",
+                          # the action expert's weights alone
+                          "reload_action_expert",
                           # several observations a replay, in a training engine's prefix layout
                           "infer_isomorphic_batch", "set_isomorphic_batch_size", "_frame_value_table_device",
                           "isomorphic_batch_prefix"}
