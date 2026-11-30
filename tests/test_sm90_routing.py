@@ -167,7 +167,22 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                   if (callable(value) and not isinstance(value, type))
                   or isinstance(value, (property, staticmethod, classmethod))}
     assert overridden == {"__init__", "_fill_img_buf", "_merged_gate_up",
-                          "_build_pipeline_weights", "reload_weights"}
+                          "_build_pipeline_weights", "_refresh_derived_weights"}
+
+
+def test_sm90_pipeline_lowers_the_shared_decoder_loop():
+    """The denoising loop is the shared pipeline's: the SM90 pipeline lowers
+    its pieces (a step's input and output, a decoder layer) and runs no loop
+    of its own."""
+    _binding()
+    import importlib
+    from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+    Pi05PipelineSm90 = importlib.import_module("flash_rt.models.pi05.pipeline_rtx_sm90").Pi05PipelineSm90
+
+    assert issubclass(Pi05PipelineSm90, Pi05Pipeline)
+    assert "transformer_decoder" not in vars(Pi05PipelineSm90)
+    decoder = {name for name in vars(Pi05PipelineSm90) if name.startswith("_decoder")}
+    assert decoder == {"_decoder_step_in", "_decoder_layer", "_decoder_step_out"}
 
 
 def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path):
@@ -339,8 +354,8 @@ def test_sm90_pipeline_is_the_shared_pipeline_with_its_layers_lowered():
                   if (callable(value) and not isinstance(value, type))
                   or isinstance(value, (property, staticmethod, classmethod))}
     assert overridden == {"__init__", "_init_decoder_fused", "autotune_gemms",
-                          "_vision_layer", "_encoder_layer", "transformer_decoder",
-                          "_ran", "_check"}
+                          "_vision_layer", "_encoder_layer", "_decoder_step_in",
+                          "_decoder_layer", "_decoder_step_out", "_ran", "_check"}
 
 
 def test_other_rtx_targets_keep_the_shared_pipeline_class():
