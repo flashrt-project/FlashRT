@@ -91,7 +91,7 @@ def test_detect_arch_maps_hopper_and_keeps_the_rest(monkeypatch, capability, arc
     assert detect_arch() == arch
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (10, 0)])
+@pytest.mark.parametrize("capability", [(8, 6), (10, 0)])
 def test_detect_arch_still_refuses_unlisted_capabilities(monkeypatch, capability):
     """9.0 must not have opened the door for its neighbours."""
     from flash_rt.hardware import detect_arch
@@ -160,18 +160,27 @@ def _binding():
     return importlib.import_module(SM90_TARGET[0])
 
 
+def _overridden(cls):
+    return {name for name, value in vars(cls).items()
+            if (callable(value) and not isinstance(value, type))
+            or isinstance(value, (property, staticmethod, classmethod))}
+
+
 def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
     _binding()
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     from flash_rt.hardware import resolve_pipeline_class
 
+    from flash_rt.frontends.torch.pi05_rtx_fused import Pi05TorchFrontendRtxFused
+
     cls = resolve_pipeline_class(*SM90_KEY)
     assert cls.__name__ == "Pi05TorchFrontendRtxSm90"
-    assert issubclass(cls, Pi05TorchFrontendRtx)
-    # A binding, not a second model: construction is all it overrides.
-    overridden = {name for name, value in vars(cls).items()
-                  if (callable(value) and not isinstance(value, type))
-                  or isinstance(value, (property, staticmethod, classmethod))}
+    assert issubclass(cls, Pi05TorchFrontendRtxFused) and issubclass(cls, Pi05TorchFrontendRtx)
+    # The target binding names the target; the fused lowerings are its base's.
+    assert _overridden(cls) == set()
+    assert (cls.HARDWARE, cls.TARGET_NAME) == ("rtx_sm90", "SM90 (H100)")
+    # A binding, not a second model: construction is all the base overrides.
+    overridden = _overridden(Pi05TorchFrontendRtxFused)
     assert overridden == {"__init__", "_fill_img_buf", "_merged_gate_up",
                           "_build_pipeline_weights", "_refresh_derived_weights",
                           # the arithmetic mode
@@ -188,11 +197,13 @@ def test_sm90_pipeline_lowers_the_shared_decoder_loop():
     _binding()
     import importlib
     from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
+    from flash_rt.models.pi05.pipeline_rtx_fused import Pi05PipelineFused
     Pi05PipelineSm90 = importlib.import_module("flash_rt.models.pi05.pipeline_rtx_sm90").Pi05PipelineSm90
 
-    assert issubclass(Pi05PipelineSm90, Pi05Pipeline)
-    assert "transformer_decoder" not in vars(Pi05PipelineSm90)
-    decoder = {name for name in vars(Pi05PipelineSm90) if name.startswith("_decoder")}
+    assert issubclass(Pi05PipelineSm90, Pi05PipelineFused) and issubclass(Pi05PipelineFused, Pi05Pipeline)
+    for cls in (Pi05PipelineSm90, Pi05PipelineFused):
+        assert "transformer_decoder" not in vars(cls)
+    decoder = {name for name in vars(Pi05PipelineFused) if name.startswith("_decoder")}
     assert decoder == {"_decoder_begin", "_decoder_step_in", "_decoder_layer", "_decoder_step_out"}
 
 
@@ -361,12 +372,13 @@ def test_sm90_pipeline_is_the_shared_pipeline_with_its_layers_lowered():
     module = _binding()
     from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
 
+    from flash_rt.models.pi05.pipeline_rtx_fused import Pi05PipelineFused
+
     cls = module.Pi05PipelineSm90
     assert module.Pi05TorchFrontendRtxSm90._pipeline_cls is cls
-    assert issubclass(cls, Pi05Pipeline)
-    overridden = {name for name, value in vars(cls).items()
-                  if (callable(value) and not isinstance(value, type))
-                  or isinstance(value, (property, staticmethod, classmethod))}
+    assert issubclass(cls, Pi05PipelineFused) and issubclass(Pi05PipelineFused, Pi05Pipeline)
+    assert _overridden(cls) == set()     # the SM90 pipeline is the fused lowerings as they are
+    overridden = _overridden(Pi05PipelineFused)
     assert overridden == {"__init__", "_init_decoder_fused", "autotune_gemms",
                           "_vision_layer", "_encoder_layer", "_decoder_step_in",
                           "_decoder_layer", "_decoder_step_out", "_ran", "_check",
@@ -788,7 +800,8 @@ def test_train_isomorphic_needs_the_fused_build(monkeypatch, tmp_path):
 
     opened = []
     monkeypatch.setattr(Pi05TorchFrontendRtx, "__init__", lambda self, *a, **k: opened.append(a))
-    monkeypatch.setattr(module, "decoder_passes_selected", lambda *a, **k: False)
+    import flash_rt.frontends.torch.pi05_rtx_fused as fused
+    monkeypatch.setattr(fused, "decoder_passes_selected", lambda *a, **k: False)
     with pytest.raises(RuntimeError, match="FLASHRT_ENABLE_PI05_FUSED_BF16=ON"):
         module.Pi05TorchFrontendRtxSm90(tmp_path, arithmetic="train_isomorphic")
     assert opened == []
@@ -1114,7 +1127,8 @@ def test_train_isomorphic_takes_sde_and_trace_into_its_own_sampler(monkeypatch, 
 
     seen = {}
     monkeypatch.setattr(Pi05TorchFrontendRtx, "__init__", lambda self, checkpoint_dir, **k: seen.update(k))
-    monkeypatch.setattr(module, "decoder_passes_selected", lambda *a, **k: True)
+    import flash_rt.frontends.torch.pi05_rtx_fused as fused
+    monkeypatch.setattr(fused, "decoder_passes_selected", lambda *a, **k: True)
     for name in ("_merged_gate_up", "_unfold_prefix", "_isomorphic_ends"):
         monkeypatch.setattr(module.Pi05TorchFrontendRtxSm90, name, lambda self, *a: None)
     monkeypatch.setattr(module.Pi05TorchFrontendRtxSm90, "_checkpoint_path", tmp_path, raising=False)
