@@ -752,16 +752,21 @@ inline bool walk_alone_on_multiprocessor(const void* kernel, int threads, size_t
   return blocks == 1 && 2 * (smem + 1024) > static_cast<size_t>(per_sm);  // (1 KB a block the system reserves)
 }
 
-// Device memory for the walk's kept scores, a slot of `slot_floats` a multiprocessor, allocated once a device and never
-// freed (a captured graph keeps its address). Null when the kernel is not alone on its multiprocessor (`alone`), when
-// the memory cannot be had, and while a capture is in progress before it exists: the walk then takes the products
-// again (the same bits), and the launch is counted.
-inline float* walk_stash(size_t slot_floats, bool alone, int* slots, cudaStream_t stream) {
+// Device memory for the walk's kept scores, a slot of `slot_floats` a multiprocessor, and a flag a slot (`flags`, zero:
+// free), allocated once a device and never freed (a captured graph keeps their addresses). A block takes a free slot
+// when it starts and gives it back when it ends: at most one walk block a multiprocessor is resident, so there are as
+// many as there can be blocks at once, also when a block resumes on another multiprocessor after a preemption (the
+// device shared in time with another context), where a slot named by the multiprocessor would be another block's too.
+// Null when the kernel is not alone on its multiprocessor (`alone`), when the memory cannot be had, and while a capture
+// is in progress before it exists: the walk then takes the products again (the same bits), and the launch is counted.
+inline float* walk_stash(size_t slot_floats, bool alone, int* slots, int** flags, cudaStream_t stream) {
   static float* stash[64] = {};
+  static int* taken[64] = {};
   static size_t room[64] = {};
   static bool failed[64] = {};
   int device = 0;
   *slots = 0;
+  *flags = nullptr;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
     walk_recomputed(-1, 1, "no device");
     return nullptr;
@@ -781,16 +786,22 @@ inline float* walk_stash(size_t slot_floats, bool alone, int* slots, cudaStream_
       walk_recomputed(device, 2, "a capture in progress before the memory for its scores exists");
       return nullptr;
     }
-    const size_t floats = slot_floats * static_cast<size_t>(device_multiprocessors());
-    if (cudaMalloc(&stash[device], floats * sizeof(float)) != cudaSuccess) {
+    const int sms = device_multiprocessors();
+    const size_t floats = slot_floats * static_cast<size_t>(sms);
+    if (cudaMalloc(&stash[device], floats * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&taken[device], static_cast<size_t>(sms) * sizeof(int)) != cudaSuccess ||
+        cudaMemset(taken[device], 0, static_cast<size_t>(sms) * sizeof(int)) != cudaSuccess) {
       cudaGetLastError();
-      stash[device] = nullptr, failed[device] = true;
+      if (stash[device]) cudaFree(stash[device]);
+      if (taken[device]) cudaFree(taken[device]);
+      stash[device] = nullptr, taken[device] = nullptr, failed[device] = true;
       walk_recomputed(device, 1, "no device memory for its scores");
       return nullptr;
     }
     room[device] = floats;
   }
   *slots = static_cast<int>(room[device] / slot_floats);
+  *flags = taken[device];
   return stash[device];
 }
 
@@ -815,7 +826,7 @@ struct WalkPlan {
 };
 
 template <int HD, int SEG, int WR, int PARTS, int MR, bool kWriteW>
-__global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1) k_attention_walk(AttentionArgs a, float* stash, int slots) {
+__global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1) k_attention_walk(AttentionArgs a, float* stash, int* flags, int slots) {
   using P = WalkPlan<HD, SEG, WR, PARTS, MR>;
   constexpr int kRows = P::kRows, kThreads = P::kThreads, kWarps = P::kWarps, kStride = P::kStride, kParts = P::kParts;
   constexpr int kCols = P::kCols, kOT = P::kOT, kSteps = P::kSteps, kChunks = P::kChunks, kMine = P::kMine;
@@ -841,12 +852,27 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
   const uint16_t* vb = a.v + static_cast<size_t>(group) * a.kv_group + static_cast<size_t>(head) * a.head_dim;
   const int pieces = a.head_dim / 8;
   const size_t out_rows = (static_cast<size_t>(group) * a.minor + head) * a.rows;
-  // the scores' walk keeps the scaled scores in this multiprocessor's slot (one walk block a multiprocessor: its shared
-  // memory), and the second walk reads them instead of taking the products again; else it takes them again
-  uint32_t smid;
-  asm("mov.u32 %0, %%smid;" : "=r"(smid));
-  const bool stashed = stash != nullptr && static_cast<int>(smid) < slots && segments <= kStashSegments;
-  float* const slot = stashed ? stash + smid * P::kSlotFloats + static_cast<size_t>(warp) * P::kValues * 32 + lane : nullptr;
+  // the scores' walk keeps the scaled scores in a slot the block takes (the one its multiprocessor names if free, else
+  // the next free one; walk_stash), and the second walk reads them instead of taking the products again; with no slot
+  // it takes them again
+  __shared__ int taken_slot;
+  if (threadIdx.x == 0) {
+    int mine = -1;
+    if (stash != nullptr && flags != nullptr && slots > 0 && segments <= kStashSegments) {
+      uint32_t smid;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+      for (int k = 0; k < slots && mine < 0; ++k) {
+        const int c = static_cast<int>((smid + static_cast<uint32_t>(k)) % static_cast<uint32_t>(slots));
+        if (atomicCAS(flags + c, 0, 1) == 0) mine = c;
+      }
+      __threadfence();
+    }
+    taken_slot = mine;
+  }
+  __syncthreads();
+  const int slot_index = taken_slot;
+  const bool stashed = slot_index >= 0;
+  float* const slot = stashed ? stash + static_cast<size_t>(slot_index) * P::kSlotFloats + static_cast<size_t>(warp) * P::kValues * 32 + lane : nullptr;
   const auto stashed_at = [&](int j, int x, int mt, int n, int i) -> size_t {
     return (static_cast<size_t>(j) * kWarps * P::kValues + ((x * MR + mt) * 4 + n) * 4 + i) * 32;
   };
@@ -930,7 +956,7 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
 #pragma unroll
   for (int mt = 0; mt < kTiles1; ++mt) {
     const int w2 = kWide ? wk1 * WR + 2 * wr1 + mt : warp;
-    slot1[mt] = stashed ? stash + smid * P::kSlotFloats + static_cast<size_t>(w2) * P::kValues * 32 + lane : nullptr;
+    slot1[mt] = stashed ? stash + static_cast<size_t>(slot_index) * P::kSlotFloats + static_cast<size_t>(w2) * P::kValues * 32 + lane : nullptr;
   }
   if (segments > 0) load_rows(k_smem, kb, 0, SEG, count);
   for (int j = 0; j < segments; ++j) {
@@ -1210,6 +1236,14 @@ __global__ void __launch_bounds__(WalkPlan<HD, SEG, WR, PARTS, MR>::kThreads, 1)
     }
   }
   cp_async_wait<0>();
+  // the slot back, once every warp has read its scores
+  if (stashed) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      __threadfence();
+      atomicExch(flags + slot_index, 0);
+    }
+  }
 }
 
 // Launches the walk: a block a row tile, every group and head.
@@ -1217,7 +1251,7 @@ template <int HD, int SEG, int WR, int PARTS, int MR>
 inline cudaError_t launch_walk(const AttentionArgs& a, cudaStream_t stream) {
   using P = WalkPlan<HD, SEG, WR, PARTS, MR>;
   if (P::kBytes > kSmemLimit || P::kBytes > device_block_smem()) return cudaErrorInvalidValue;
-  void (*kernel)(AttentionArgs, float*, int) = a.w_out ? k_attention_walk<HD, SEG, WR, PARTS, MR, true> : k_attention_walk<HD, SEG, WR, PARTS, MR, false>;
+  void (*kernel)(AttentionArgs, float*, int*, int) = a.w_out ? k_attention_walk<HD, SEG, WR, PARTS, MR, true> : k_attention_walk<HD, SEG, WR, PARTS, MR, false>;
   static bool reserved[2] = {false, false};
   if (!reserved[a.w_out ? 1 : 0]) {
     const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(P::kBytes));
@@ -1230,9 +1264,10 @@ inline cudaError_t launch_walk(const AttentionArgs& a, cudaStream_t stream) {
   signed char& verdict = alone[device][a.w_out ? 1 : 0];
   if (verdict == 0) verdict = walk_alone_on_multiprocessor(reinterpret_cast<const void*>(kernel), P::kThreads, P::kBytes, device) ? 1 : -1;
   int slots = 0;
-  float* const stash = walk_stash(P::kSlotFloats, verdict == 1, &slots, stream);
+  int* flags = nullptr;
+  float* const stash = walk_stash(P::kSlotFloats, verdict == 1, &slots, &flags, stream);
   const dim3 grid(static_cast<unsigned>((a.rows + P::kRows - 1) / P::kRows), 1, static_cast<unsigned>(a.groups * a.minor));
-  kernel<<<grid, P::kThreads, P::kBytes, stream>>>(a, stash, slots);
+  kernel<<<grid, P::kThreads, P::kBytes, stream>>>(a, stash, flags, slots);
   return cudaGetLastError();
 }
 
