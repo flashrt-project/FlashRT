@@ -85,6 +85,7 @@
 #endif
 #ifdef FLASHRT_PI05_DECODER_FUSED_BF16
 #include "kernels/pi05/pi05_decoder_fused_bf16.cuh"
+#include "kernels/pi05/pi05_iso_batch.cuh"
 #endif
 #ifdef FLASHRT_PI05_SM90
 #include "kernels/pi05/pi05_decoder_attn_cluster_bf16.cuh"
@@ -10595,6 +10596,21 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             to_stream(stream));
     }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rows"),
        py::arg("heads"), py::arg("head_dim"), py::arg("stream") = 0);
+    m.def("pi05_iso_keys_model_order", [](uintptr_t src, uintptr_t dst, long long rows, int heads, int head_dim,
+                                          uintptr_t stream) {
+        return flash_rt::pi05_iso_batch::keys_model_order(typed_ptr<__nv_bfloat16>(src), typed_ptr<__nv_bfloat16>(dst),
+                                                          rows, heads, head_dim, to_stream(stream));
+    }, py::arg("src"), py::arg("dst"), py::arg("rows"), py::arg("heads"), py::arg("head_dim"), py::arg("stream") = 0);
+    m.def("pi05_iso_qkv_split_rope_slab", [](uintptr_t qkv, uintptr_t rope, uintptr_t Q, uintptr_t K,
+                                             uintptr_t V, uintptr_t offsets, int samples, int rows_per_sample,
+                                             int slab, int heads, int head_dim, uintptr_t stream) {
+        return flash_rt::pi05_iso_batch::qkv_split_rope_slab(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(rope), typed_ptr<__nv_bfloat16>(Q),
+            typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V), typed_ptr<int>(offsets), samples,
+            rows_per_sample, slab, heads, head_dim, to_stream(stream));
+    }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("offsets"),
+       py::arg("samples"), py::arg("rows_per_sample"), py::arg("slab"), py::arg("heads"), py::arg("head_dim"),
+       py::arg("stream") = 0);
     m.def("pi05_fused_bias_qkv_split", [](uintptr_t qkv, uintptr_t bias, uintptr_t Q, uintptr_t K,
                                           uintptr_t V, int rows, int dim, uintptr_t stream) {
         return flash_rt::pi05_dec_fused_bf16::bias_qkv_split(

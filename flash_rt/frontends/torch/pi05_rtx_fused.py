@@ -306,6 +306,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         self._iso_trace = self._isomorphic and bool(denoise_trace)
         self._iso_times: Optional[np.ndarray] = None
         self._iso_params = None   # the FP32 parameters the two ends are computed from (host copies)
+        self._iso_batches = {}    # (batch, text slots) -> Pi05IsoBatch
+        self._iso_batch_size = 16
         self._iso_schedule_set = False
         self._dec_gate_up: Optional[torch.Tensor] = None
         super().__init__(
@@ -530,6 +532,51 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         super()._fill_noise(self._iso["noise"], noise, generator)
         buf.copy_(self._iso["noise"].view(buf.shape))
 
+    def _frame_value_table_device(self) -> torch.Tensor:
+        """The mode's pixel table (frame_value_table) on the device."""
+        return frame_value_table(self.arithmetic).to("cuda")
+
+    @serialized
+    def infer_isomorphic_batch(self, images, prompts, noise, step_noise, *, text_tokens: int):
+        """Several observations in one replay, each with its own prompt, through this mode's arithmetic in a
+        training engine's prefix layout (flash_rt.models.pi05.pipeline_rtx_iso_batch): `images` per observation a list
+        of `num_views` uint8 frames, `noise` (n, chunk, 32) and `step_noise` (num_steps, n, chunk, 32) FP32, the
+        schedule set_sampler_schedule's; `text_tokens` the text slots of a sample's prefix. Returns (actions, trace x,
+        trace v) FP32 host arrays, (n, chunk, 32) and (num_steps, n, chunk, 32), valid until the next call. A batch of
+        `max_batch` (isomorphic_batch_size) observations is built on first use and kept."""
+        if not self._iso_schedule_set:
+            raise RuntimeError("the stochastic sampler has no schedule: set_sampler_schedule(times, a, b, sigma) first")
+        from flash_rt.models.pi05.pipeline_rtx_iso_batch import Pi05IsoBatch
+        key = (self._iso_batch_size, int(text_tokens))
+        batch = self._iso_batches.get(key)
+        if batch is None:
+            batch = self._iso_batches[key] = Pi05IsoBatch(self, *key)
+        n = len(images)
+        if n > batch.B:
+            out = [self.infer_isomorphic_batch(images[i:i + batch.B], prompts[i:i + batch.B], noise[i:i + batch.B],
+                                               step_noise[:, i:i + batch.B], text_tokens=text_tokens)
+                   for i in range(0, n, batch.B)]
+            return (np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out], axis=1),
+                    np.concatenate([o[2] for o in out], axis=1))
+        self._iso_last_batch = batch
+        return batch.run(images, prompts, noise, step_noise)
+
+    @serialized
+    def isomorphic_batch_prefix(self) -> dict:
+        """The last infer_isomorphic_batch call's prefix (Pi05IsoBatch.prefix): device pointers valid until the next
+        call. Read under the frontend's lock; a caller that hands them on does so before its next call."""
+        batch = getattr(self, "_iso_last_batch", None)
+        if batch is None:
+            raise RuntimeError("no batched call yet")
+        return batch.prefix()
+
+    def set_isomorphic_batch_size(self, size: int) -> None:
+        """The batch infer_isomorphic_batch builds (its graph's): a call of fewer observations fills it, more runs
+        it several times."""
+        if int(size) < 1:
+            raise ValueError("a positive batch size")
+        self._iso_batch_size = int(size)
+
     @serialized
     def raw_actions(self) -> np.ndarray:
         """The last call's actions in the model's normalized space,
@@ -672,6 +719,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         if self._isomorphic:
             self._unfold_prefix(source)
             self._isomorphic_ends(source)
+            for batch in self._iso_batches.values():
+                batch._text_cache.clear()        # the prompts' rows come from the embedding table
         if self._dec_gate_up is not None:
             with torch.no_grad():
                 self._dec_gate_up.copy_(self._merged_gate_up())
