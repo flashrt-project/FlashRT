@@ -37,7 +37,6 @@ from flash_rt.frontends.torch.pi05_rtx import (
     NUM_STEPS_DEFAULT,
     Pi05TorchFrontendRtx,
 )
-from flash_rt.models.pi05._lifecycle import serialized
 from flash_rt.models.pi05.pipeline_rtx_sm90 import Pi05PipelineSm90
 
 HARDWARE = "rtx_sm90"
@@ -230,7 +229,8 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
 
     # The fused passes read gate and up as one projection: the two decoder
     # FFN weights stacked along N, [L, K, 2H], kept alive here and refreshed
-    # in place by reload_weights.
+    # in place by the shared reload (_refresh_derived_weights, inside its
+    # guard).
 
     def _merged_gate_up(self) -> torch.Tensor:
         W = self._ckpt_bf16
@@ -244,14 +244,10 @@ class Pi05TorchFrontendRtxSm90(Pi05TorchFrontendRtx):
             weights["dec_gate_up"] = [merged[i].data_ptr() for i in range(merged.shape[0])]
         return weights
 
-    @serialized
-    def reload_weights(self, source) -> float:
-        elapsed = super().reload_weights(source)
+    def _refresh_derived_weights(self, source) -> None:
         if self._dec_gate_up is not None:
             with torch.no_grad():
                 self._dec_gate_up.copy_(self._merged_gate_up())
-            torch.cuda.synchronize()
-        return elapsed
 
     def _fill_img_buf(self, observation: dict) -> None:
         """Fill ``self._img_buf`` from ``uint8`` frames on the device.

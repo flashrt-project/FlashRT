@@ -1068,6 +1068,14 @@ class Pi05TorchFrontendRtx:
                 seen[id(pipe)] = pipe
         return list(seen.values())
 
+    def _refresh_derived_weights(self, source) -> None:
+        """Refresh, in place, the weights a hardware binding derives from the
+        checkpoint (``source``: the mapping being loaded) or from the converted
+        weights, and keeps in tensors of its own. Called by
+        :meth:`reload_weights` while it mutates, inside its guard: an
+        exception here leaves the frontend refusing to run, as a failed
+        reload of the primary weights does. The base pipeline derives none."""
+
     @reload_guard
     def reload_weights(self, source) -> float:
         """Replace every model weight in place without rebuilding or
@@ -1161,6 +1169,7 @@ class Pi05TorchFrontendRtx:
                 self._quantize_ffn_nvfp4(inplace=True)
             if self._dec_nvfp4_weights:
                 self._quantize_decoder_nvfp4(inplace=True)
+            self._refresh_derived_weights(source)
             torch.cuda.synchronize(); phases["quantize"] = time.perf_counter() - t0 - sum(phases.values())
             self._precomputed_styles = _precompute_decoder_styles(
                 self._ckpt_bf16, self.chunk_size, num_steps=self._num_steps)
