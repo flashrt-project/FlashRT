@@ -187,7 +187,9 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                           "_unfold_prefix", "_isomorphic_ends", "_pipeline_precision_kwargs",
                           "set_batched_mode", "set_rl_mode", "infer", "raw_actions",
                           # the mode's sampler
-                          "set_sampler_schedule", "_sampler_timesteps", "_fill_sde", "_fill_noise"}
+                          "set_sampler_schedule", "_sampler_timesteps", "_fill_sde", "_fill_noise",
+                          # the prompt's uploads finished before a replay
+                          "set_prompt"}
 
 
 def test_sm90_pipeline_lowers_the_shared_decoder_loop():
