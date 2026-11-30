@@ -39,6 +39,7 @@ def detect_arch() -> str:
         ``"rtx_sm89"``  — RTX 4090 / Ada, SM89 (cc 8.9)
         ``"rtx_sm87"``  — Jetson Orin via RTX consumer backend, SM87 (cc 8.7)
         ``"rtx_sm90"``  — H100 (Hopper), SM90 (cc 9.0); Pi0.5 torch, BF16
+        ``"rtx_sm80"``  — A100 / A800 (datacenter Ampere), SM80 (cc 8.0); Pi0.5 torch, BF16
         ``"amd_cdna3"`` — AMD Instinct MI300 series, ROCm (gfx942)
         ``"amd_cdna4"`` — AMD Instinct MI350 series, ROCm (gfx950)
         ``"amd_rdna3"``  — AMD RDNA 3 (gfx1100 / Radeon Pro W7900D)
@@ -117,11 +118,13 @@ def detect_arch() -> str:
         return "rtx_sm89"
     if (major, minor) == (9, 0):
         return "rtx_sm90"
+    if (major, minor) == (8, 0):
+        return "rtx_sm80"
     raise RuntimeError(
         f"FlashRT: unsupported GPU SM {major}.{minor}. "
         f"Supported architectures: SM110 (Thor), SM120/SM121 (Blackwell), "
         f"SM89 (RTX 4090), SM87 (Jetson Orin experimental), "
-        f"SM90 (H100, Pi0.5 BF16)."
+        f"SM90 (H100, Pi0.5 BF16), SM80 (A100 / A800, Pi0.5 BF16)."
     )
 
 
@@ -199,6 +202,11 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     # validated on SM90. See docs/pi05_sm90.md.
     ("pi05", "torch", "rtx_sm90"):
         ("flash_rt.frontends.torch.pi05_rtx_sm90", "Pi05TorchFrontendRtxSm90"),
+    # A100 / A800 (SM80, datacenter Ampere): the same fused BF16 lowerings
+    # without the cluster kernels, and the arithmetic option. See
+    # docs/pi05_sm80.md.
+    ("pi05", "torch", "rtx_sm80"):
+        ("flash_rt.frontends.torch.pi05_rtx_sm80", "Pi05TorchFrontendRtxSm80"),
     ("pi05", "torch", "amd_cdna4"):
         ("flash_rt.amd.frontends.torch.pi05", "Pi05TorchFrontendAmd"),
     ("pi05", "torch", "amd_cdna3"):
@@ -453,6 +461,12 @@ _SM90_ALLOWED = {
     ("pi05", "torch", "rtx_sm90"),
 }
 
+# SM80 (A100 / A800): the same rule, the frontends with a pipeline validated
+# on SM80.
+_SM80_ALLOWED = {
+    ("pi05", "torch", "rtx_sm80"),
+}
+
 
 def resolve_pipeline_class(config: str, framework: str, arch: str):
     """Resolve (config, framework, arch) to a pipeline class object.
@@ -472,6 +486,13 @@ def resolve_pipeline_class(config: str, framework: str, arch: str):
         supported = sorted({c for (c, f, _) in _SM90_ALLOWED if f == framework})
         raise RuntimeError(
             "FlashRT: SM90 (H100) supports the following configs with "
+            f"framework={framework!r}: {supported}. "
+            f"config={config!r} is not supported yet."
+        )
+    if arch == "rtx_sm80" and key not in _SM80_ALLOWED:
+        supported = sorted({c for (c, f, _) in _SM80_ALLOWED if f == framework})
+        raise RuntimeError(
+            "FlashRT: SM80 (A100 / A800) supports the following configs with "
             f"framework={framework!r}: {supported}. "
             f"config={config!r} is not supported yet."
         )
