@@ -190,7 +190,10 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                           # the mode's sampler
                           "set_sampler_schedule", "_sampler_timesteps", "_fill_sde", "_fill_noise",
                           # the prompt's uploads finished before a replay
-                          "set_prompt"}
+                          "set_prompt",
+                          # several observations a replay, in a training engine's prefix layout
+                          "infer_isomorphic_batch", "set_isomorphic_batch_size", "_frame_value_table_device",
+                          "isomorphic_batch_prefix"}
 
 
 def test_sm90_pipeline_lowers_the_shared_decoder_loop():

@@ -840,7 +840,8 @@ option(FLASHRT_ENABLE_PI05_FUSED_BF16 "Build the fused BF16 Pi0.5 passes" OFF)
 if(FLASHRT_ENABLE_PI05_FUSED_BF16)
   message(STATUS "Pi0.5 fused BF16 passes: ENABLED")
   add_library(pi05_decoder_fused_bf16_obj OBJECT
-    csrc/kernels/pi05/pi05_decoder_fused_bf16.cu)
+    csrc/kernels/pi05/pi05_decoder_fused_bf16.cu
+    csrc/kernels/pi05/pi05_iso_batch.cu)
   set_target_properties(pi05_decoder_fused_bf16_obj PROPERTIES
     CUDA_STANDARD 17
     POSITION_INDEPENDENT_CODE ON
