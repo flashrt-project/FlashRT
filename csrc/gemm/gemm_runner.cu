@@ -26,6 +26,13 @@ GemmRunner::~GemmRunner() {
         cublasLtMatmulDescDestroy(entry.matmul_desc);
     }
     gemm_cache_.clear();
+    for (auto& [key, entry] : selected_cache_) {
+        cublasLtMatrixLayoutDestroy(entry.A_desc);
+        cublasLtMatrixLayoutDestroy(entry.B_desc);
+        cublasLtMatrixLayoutDestroy(entry.D_desc);
+        cublasLtMatmulDescDestroy(entry.matmul_desc);
+    }
+    selected_cache_.clear();
     if (d_scale_b_) cudaFree(d_scale_b_);
     if (d_scale_a_) cudaFree(d_scale_a_);
     if (workspace_) cudaFree(workspace_);
@@ -809,6 +816,95 @@ GemmRunner::AlgoConfig GemmRunner::bf16_nn_unsplit_config(int M, int N, int K) {
     auto& entry = get_or_create_cached(BF16_NN_UNSPLIT, M, N, K);
     auto read = [&](cublasLtMatmulAlgoConfigAttributes_t attribute) {
         // Each attribute is an integer of the size the library reports.
+        uint64_t value = 0;
+        size_t size = 0;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, nullptr, 0, &size));
+        if (size == 0 || size > sizeof(value)) return -1;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, &value, size, &size));
+        return static_cast<int>(value);
+    };
+    return {read(CUBLASLT_ALGO_CONFIG_ID), read(CUBLASLT_ALGO_CONFIG_TILE_ID),
+            read(CUBLASLT_ALGO_CONFIG_STAGES_ID), read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM),
+            read(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), read(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
+            read(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), read(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID)};
+}
+
+GemmRunner::CachedGemm& GemmRunner::get_or_create_selected(int M, int N, int K, int ldb, int ldd,
+                                                           int select_rows) {
+    const std::array<int, 6> key{M, N, K, ldb, ldd, select_rows};
+    auto it = selected_cache_.find(key);
+    if (it != selected_cache_.end()) return it->second;
+    if (M <= 0 || N <= 0 || K <= 0 || ldb < N || ldd < N || select_rows <= 0) {
+        throw std::invalid_argument("bf16_nn_selected: positive M, N, K, select_rows and ldb, ldd >= N are required");
+    }
+    const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
+    const cublasOperation_t op_N = CUBLAS_OP_N;
+    auto layout = [&](int rows, int cols, int ld) {
+        cublasLtMatrixLayout_t l;
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&l, CUDA_R_16BF, rows, cols, ld));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+        return l;
+    };
+    CachedGemm entry;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&entry.matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_N, sizeof(op_N)));
+    entry.A_desc = layout(M, K, K);
+    entry.B_desc = layout(K, N, ldb);
+    entry.D_desc = layout(M, N, ldd);
+    auto release = [&]() {
+        cublasLtMatrixLayoutDestroy(entry.A_desc);
+        cublasLtMatrixLayoutDestroy(entry.B_desc);
+        cublasLtMatrixLayoutDestroy(entry.D_desc);
+        cublasLtMatmulDescDestroy(entry.matmul_desc);
+    };
+    // the library's first-ranked algorithm for select_rows rows
+    cublasLtMatrixLayout_t select_A = layout(select_rows, K, K);
+    cublasLtMatrixLayout_t select_D = layout(select_rows, N, ldd);
+    cublasLtMatmulPreference_t preference;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size_, sizeof(workspace_size_)));
+    int found = 0;
+    cublasLtMatmulHeuristicResult_t heuristic;
+    const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(handle_, entry.matmul_desc,
+        select_A, entry.B_desc, select_D, select_D, preference, 1, &heuristic, &found);
+    cublasLtMatmulPreferenceDestroy(preference);
+    cublasLtMatrixLayoutDestroy(select_A);
+    cublasLtMatrixLayoutDestroy(select_D);
+    if (status != CUBLAS_STATUS_SUCCESS || found == 0) {
+        release();
+        throw std::runtime_error("bf16_nn_selected: no algorithm for " + std::to_string(select_rows) + " rows");
+    }
+    // and that it runs M rows
+    cublasLtMatmulHeuristicResult_t checked;
+    const cublasStatus_t check = cublasLtMatmulAlgoCheck(handle_, entry.matmul_desc,
+        entry.A_desc, entry.B_desc, entry.D_desc, entry.D_desc, &heuristic.algo, &checked);
+    if (check != CUBLAS_STATUS_SUCCESS || checked.state != CUBLAS_STATUS_SUCCESS
+            || checked.workspaceSize > workspace_size_) {
+        release();
+        throw std::runtime_error("bf16_nn_selected: the algorithm chosen for " + std::to_string(select_rows)
+                                 + " rows cannot run " + std::to_string(M) + " rows (" + std::to_string(M) + "x"
+                                 + std::to_string(N) + "x" + std::to_string(K) + ")");
+    }
+    entry.algo = heuristic.algo;
+    return selected_cache_.emplace(key, entry).first->second;
+}
+
+void GemmRunner::bf16_nn_selected(void* A, void* B, void* D, int M, int N, int K,
+                                  int ldb, int ldd, int select_rows, cudaStream_t stream) {
+    auto& entry = get_or_create_selected(M, N, K, ldb, ldd, select_rows);
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, entry.matmul_desc,
+        &alpha, A, entry.A_desc, B, entry.B_desc,
+        &beta, D, entry.D_desc, D, entry.D_desc,
+        &entry.algo, workspace_, workspace_size_, stream));
+}
+
+GemmRunner::AlgoConfig GemmRunner::bf16_nn_selected_config(int M, int N, int K, int ldb, int ldd,
+                                                            int select_rows) {
+    auto& entry = get_or_create_selected(M, N, K, ldb, ldd, select_rows);
+    auto read = [&](cublasLtMatmulAlgoConfigAttributes_t attribute) {
         uint64_t value = 0;
         size_t size = 0;
         CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, nullptr, 0, &size));

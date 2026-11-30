@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <map>
+#include <array>
 #include <functional>
 
 // Check cuBLAS status
@@ -107,6 +109,18 @@ public:
         int id, tile, stages, split_k, reduction, swizzle, custom, cluster;
     };
     AlgoConfig bf16_nn_unsplit_config(int M, int N, int K);
+    // BF16 no-transpose, D(M,N) = A(M,K) @ B(K,N) with B and D row-major at
+    // leading dimensions ldb and ldd (>= N), run with the algorithm the
+    // library ranks first for `select_rows` rows of the same operands rather
+    // than for M. An engine whose GEMMs run the algorithm chosen at a fixed
+    // row count (FlashRT-Train pins its algorithms at a reference row count)
+    // is matched by asking at that count. Throws when that algorithm cannot
+    // run M rows.
+    void bf16_nn_selected(void* A, void* B, void* D, int M, int N, int K,
+                          int ldb, int ldd, int select_rows,
+                          cudaStream_t stream = 0);
+    AlgoConfig bf16_nn_selected_config(int M, int N, int K, int ldb, int ldd,
+                                       int select_rows);
 
     // BF16 GEMM with a fused FP32 bias epilogue (PyTorch addmm equivalent).
     void bf16_nn_bias_f32(void* A, void* B, void* D, void* bias,
@@ -288,6 +302,9 @@ private:
     };
 
     std::unordered_map<GemmKey, CachedGemm, GemmKeyHash> gemm_cache_;
+    // bf16_nn_selected: (M, N, K, ldb, ldd, select_rows) -> descriptors, algorithm
+    std::map<std::array<int, 6>, CachedGemm> selected_cache_;
+    CachedGemm& get_or_create_selected(int M, int N, int K, int ldb, int ldd, int select_rows);
 
     // Setup descriptors for a given GEMM type and shape, store in cache
     CachedGemm& get_or_create_cached(GemmType type, int M, int N, int K);
