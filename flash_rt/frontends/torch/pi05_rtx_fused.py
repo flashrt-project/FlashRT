@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import os
 import pathlib
+import time
 from typing import Mapping, Optional, Union
 
 import numpy as np
@@ -23,6 +24,7 @@ import torch
 
 from flash_rt.frontends.torch.pi05_rtx import (
     _interleave_qk,
+    _precompute_decoder_styles,
     _StateReader,
     CHUNK_SIZE,
     IMG_HW,
@@ -31,7 +33,7 @@ from flash_rt.frontends.torch.pi05_rtx import (
     Pi05TorchFrontendRtx,
 )
 from flash_rt.core.utils.actions import LIBERO_ACTION_DIM, unnormalize_actions
-from flash_rt.models.pi05._lifecycle import serialized
+from flash_rt.models.pi05._lifecycle import reload_guard, serialized
 from flash_rt.models.pi05.pipeline_rtx import ACTION_DIM, DEC_D, DEC_L, VIS_NH, VIS_SEQ_PER_VIEW
 from flash_rt.models.pi05.pipeline_rtx_fused import Pi05PipelineFused
 
@@ -219,6 +221,61 @@ _ISO_PARAMS = (("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_pro
                + tuple(f"{_ISO_EXPERT}.layers.{i}.{norm}.dense" for i in range(DEC_L)
                        for norm in ("input_layernorm", "post_attention_layernorm"))
                + (f"{_ISO_EXPERT}.norm.dense",))
+
+# The action expert's checkpoint parameters: the expert's layers and final
+# norm modulation, the time MLP and the two action projections. A policy
+# that trains these and keeps the vision tower and the language model
+# frozen changes nothing else the pipelines read.
+_EXPERT_LAYER_LEAVES = (
+    "input_layernorm.dense.weight", "input_layernorm.dense.bias",
+    "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+    "post_attention_layernorm.dense.weight", "post_attention_layernorm.dense.bias",
+    "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
+ACTION_EXPERT_NAMES = (
+    tuple(f"{_ISO_EXPERT}.layers.{i}.{leaf}" for i in range(DEC_L) for leaf in _EXPERT_LAYER_LEAVES)
+    + (f"{_ISO_EXPERT}.norm.dense.weight", f"{_ISO_EXPERT}.norm.dense.bias")
+    + tuple(f"{name}.{leaf}" for name in ("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
+            for leaf in ("weight", "bias")))
+
+
+def convert_action_expert(source, sink) -> None:
+    """The action expert's part of ``convert_pi05_safetensors``: the same
+    converted tensors under the same keys (``decoder_*``, the time
+    embedding table aside, which no weight enters), streamed to
+    ``sink(key, tensor, layer)``. ``source`` is a mapping or a safetensors
+    path holding :data:`ACTION_EXPERT_NAMES`, with or without the
+    ``model.`` wrap."""
+    from flash_rt.executors.torch_weights import _autodetect_strip_prefix
+
+    reader = _StateReader(source)
+    strip = _autodetect_strip_prefix(set(reader.keys()))
+    bf16 = torch.bfloat16
+
+    def g(key: str) -> torch.Tensor:
+        return reader.get_tensor((strip + key) if strip else key).to("cuda", bf16, non_blocking=True)
+
+    dp = f"{_ISO_EXPERT}.layers"
+    for i in range(DEC_L):
+        sink("decoder_pre_attn_norm_mod_w", g(f"{dp}.{i}.input_layernorm.dense.weight").t(), i)
+        sink("decoder_pre_attn_norm_mod_b", g(f"{dp}.{i}.input_layernorm.dense.bias"), i)
+        q_w = g(f"{dp}.{i}.self_attn.q_proj.weight")
+        k_w = g(f"{dp}.{i}.self_attn.k_proj.weight")
+        v_w = g(f"{dp}.{i}.self_attn.v_proj.weight")
+        q_w = _interleave_qk(q_w.float(), 8).to(q_w.dtype)
+        k_w = _interleave_qk(k_w.float(), 1).to(k_w.dtype)
+        sink("decoder_attn_qkv_w", torch.cat([q_w, k_w, v_w], dim=0).t(), i)
+        sink("decoder_attn_o_w", g(f"{dp}.{i}.self_attn.o_proj.weight").t(), i)
+        sink("decoder_pre_ffn_norm_mod_w", g(f"{dp}.{i}.post_attention_layernorm.dense.weight").t(), i)
+        sink("decoder_pre_ffn_norm_mod_b", g(f"{dp}.{i}.post_attention_layernorm.dense.bias"), i)
+        sink("decoder_ffn_gate_w", g(f"{dp}.{i}.mlp.gate_proj.weight").t(), i)
+        sink("decoder_ffn_up_w", g(f"{dp}.{i}.mlp.up_proj.weight").t(), i)
+        sink("decoder_ffn_down_w", g(f"{dp}.{i}.mlp.down_proj.weight").t(), i)
+    sink("decoder_final_norm_mod_w", g(f"{_ISO_EXPERT}.norm.dense.weight").t(), None)
+    sink("decoder_final_norm_mod_b", g(f"{_ISO_EXPERT}.norm.dense.bias"), None)
+    for name, key in (("time_mlp_in", "decoder_time_mlp_in"), ("time_mlp_out", "decoder_time_mlp_out"),
+                      ("action_in_proj", "decoder_action_in_proj"), ("action_out_proj", "decoder_action_out_proj")):
+        sink(f"{key}_w", g(f"{name}.weight").t(), None)
+        sink(f"{key}_b", g(f"{name}.bias"), None)
 
 
 class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
@@ -724,6 +781,94 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         if self._dec_gate_up is not None:
             with torch.no_grad():
                 self._dec_gate_up.copy_(self._merged_gate_up())
+
+    ACTION_EXPERT_NAMES = ACTION_EXPERT_NAMES
+
+    @reload_guard
+    def reload_action_expert(self, source) -> float:
+        """Replace the action expert's weights in place, the rest of the model
+        kept as loaded: :meth:`reload_weights` for a policy whose vision tower
+        and language model stay frozen.
+
+        ``source`` is a mapping (or a safetensors path) of exactly
+        :data:`ACTION_EXPERT_NAMES`, with or without the ``model.`` wrap,
+        floating-point tensors of the loaded model's shapes; any other name
+        is refused, so a changed vision or language weight cannot be left
+        behind (those take :meth:`reload_weights`). What is refreshed is what
+        :meth:`reload_weights` refreshes from these weights: the decoder's
+        BF16 tensors, their quantized copies, the merged gate and up, the
+        train-isomorphic ends and the decoder styles of every live pipeline.
+        The prefix's weights, its norm vectors and the prompts' rows are kept
+        (none of these parameters enters them). Captured graphs keep
+        replaying. Returns the wall time in seconds."""
+        if self._int8_weights or self._force_int8_decoder:
+            raise NotImplementedError("weight reload is not available for INT8 modes")
+        from flash_rt.executors.torch_weights import _autodetect_strip_prefix
+
+        t0 = time.perf_counter()
+        reader = _StateReader(source)
+        keys = set(reader.keys())
+        strip = _autodetect_strip_prefix(keys)
+        expected = {strip + name for name in ACTION_EXPERT_NAMES}
+        missing, extra = sorted(expected - keys), sorted(keys - expected)
+        if missing or extra:
+            raise ValueError("reload_action_expert takes exactly the action expert's parameters: "
+                             + (f"missing {missing[:3]} ({len(missing)}) " if missing else "")
+                             + (f"not the expert's {extra[:3]} ({len(extra)}), reload_weights takes those" if extra else ""))
+        for key in expected:
+            value = reader.get_tensor(key)
+            if not isinstance(value, torch.Tensor) or not value.is_floating_point():
+                raise ValueError(f"reload_action_expert: {key} must be a floating-point tensor")
+
+        seen = set()
+
+        def validate(key, value, layer):
+            dst = self._ckpt_bf16[key]
+            if layer is not None:
+                dst = dst[layer]
+            if value.shape != dst.shape or value.dtype != dst.dtype:
+                raise ValueError(f"reload_action_expert: incompatible shape/dtype for {key}")
+            seen.add((key, layer))
+
+        with torch.no_grad():
+            convert_action_expert(source, validate)
+        torch.cuda.synchronize()
+        self._reload_mutating = True
+        scale_out = -1.0 / self._num_steps
+
+        def sink(key, value, layer):
+            dst = self._ckpt_bf16[key]
+            if layer is not None:
+                dst = dst[layer]
+            if key in ("decoder_action_out_proj_w", "decoder_action_out_proj_b"):
+                value = value * scale_out
+            dst.copy_(value)
+
+        phases = {}
+        with torch.no_grad():
+            convert_action_expert(source, sink)
+            torch.cuda.synchronize(); phases["convert_copy"] = time.perf_counter() - t0
+            if self._fp8_weights:
+                self._quantize_all_fp8(inplace=True)
+            if self._ffn_nvfp4_weights:
+                self._quantize_ffn_nvfp4(inplace=True)
+            if self._dec_nvfp4_weights:
+                self._quantize_decoder_nvfp4(inplace=True)
+            if self._isomorphic:
+                self._isomorphic_ends(source)
+            if self._dec_gate_up is not None:
+                self._dec_gate_up.copy_(self._merged_gate_up())
+            torch.cuda.synchronize(); phases["derived"] = time.perf_counter() - t0 - sum(phases.values())
+            self._precomputed_styles = _precompute_decoder_styles(
+                self._ckpt_bf16, self.chunk_size, num_steps=self._num_steps)
+        for pipe in self._live_pipelines():
+            pipe.weights["precomputed"] = self._precomputed_styles
+            pipe._upload_precomputed_styles()
+        torch.cuda.synchronize(); phases["styles"] = time.perf_counter() - t0 - sum(phases.values())
+        self._weight_version = self.weight_version + 1
+        elapsed = time.perf_counter() - t0
+        self._last_reload_phases = phases
+        return elapsed
 
     def _fill_img_buf(self, observation: dict) -> None:
         """Fill ``self._img_buf`` from ``uint8`` frames on the device.
