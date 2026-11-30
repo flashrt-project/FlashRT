@@ -467,6 +467,28 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                     self._iso[key].copy_(value)
         torch.cuda.synchronize()
 
+    def set_prompt(self, prompt_text: str, state=None) -> None:
+        """The shared frontend's, with the call's stream the one the active
+        pipeline's graph replays on.
+
+        A pipeline captures its graph on the stream the frontend had when it
+        was calibrated, and a calibration makes the frontend a new stream: with
+        the pipelines of two prompt lengths, the inputs of a call (frames,
+        noise) went onto the last calibration's stream and the graph of the
+        other prompt replayed on its own, with nothing ordering the two, so a
+        replay could read the previous call's inputs (seen with another process
+        on the device). The prompt's uploads and its copy into the prefix rows
+        run on the legacy default stream, which the call's stream does not wait
+        for: a device synchronize closes them."""
+        super().set_prompt(prompt_text, state)
+        replay = getattr(self.pipeline, "_graph_stream", None)
+        handle = getattr(replay, "value", replay)
+        if getattr(self.pipeline, "_graph", None) is not None and handle:
+            current = getattr(self, "_graph_torch_stream", None)
+            if current is None or current.cuda_stream != int(handle):
+                self._graph_torch_stream = torch.cuda.ExternalStream(int(handle))
+        torch.cuda.synchronize()
+
     def _fill_noise(self, buf: torch.Tensor, noise, generator) -> None:
         """Train-isomorphic, the initial noise: FP32 as given (or drawn in FP32), the state's start; the BF16
         staging buffer gets its rounding. Everything else: the shared frontend's."""
