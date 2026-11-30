@@ -865,6 +865,28 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             self.bf16_nn_unsplit(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, to_stream(stream));
         }, py::arg("A"), py::arg("B"), py::arg("D"),
            py::arg("M"), py::arg("N"), py::arg("K"), py::arg("stream") = 0)
+        .def("bf16_nn_selected", [](GemmRunner& self,
+                                     uintptr_t A, uintptr_t B, uintptr_t D,
+                                     int M, int N, int K, int ldb, int ldd, int select_rows,
+                                     uintptr_t stream) {
+            self.bf16_nn_selected(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, ldb, ldd, select_rows,
+                                  to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("bf16_nn_selected_config", [](GemmRunner& self, int M, int N, int K, int ldb, int ldd,
+                                            int select_rows) {
+            const GemmRunner::AlgoConfig c = self.bf16_nn_selected_config(M, N, K, ldb, ldd, select_rows);
+            py::dict config;
+            config["id"] = c.id;
+            config["tile"] = c.tile;
+            config["stages"] = c.stages;
+            config["split_k"] = c.split_k;
+            config["reduction"] = c.reduction;
+            config["swizzle"] = c.swizzle;
+            config["custom"] = c.custom;
+            config["cluster"] = c.cluster;
+            return config;
+        }, py::arg("M"), py::arg("N"), py::arg("K"), py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"))
         .def("bf16_nn_unsplit_config", [](GemmRunner& self, int M, int N, int K) {
             const GemmRunner::AlgoConfig c = self.bf16_nn_unsplit_config(M, N, K);
             py::dict config;
