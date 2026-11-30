@@ -214,6 +214,13 @@ def frame_value_table(arithmetic: str = "deploy") -> torch.Tensor:
     return torch.from_numpy(pixels / 127.5 - 1.0).to(torch.bfloat16)
 
 
+_ISO_EXPERT = "paligemma_with_expert.gemma_expert.model"
+_ISO_PARAMS = (("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
+               + tuple(f"{_ISO_EXPERT}.layers.{i}.{norm}.dense" for i in range(DEC_L)
+                       for norm in ("input_layernorm", "post_attention_layernorm"))
+               + (f"{_ISO_EXPERT}.norm.dense",))
+
+
 class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
     """Pi0.5 on the fused BF16 lowerings: the RTX frontend on its BF16 pipeline.
     A target subclass sets ``HARDWARE`` and ``TARGET_NAME``.
@@ -290,7 +297,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         self._iso_sde = self._isomorphic and bool(sde)
         self._iso_trace = self._isomorphic and bool(denoise_trace)
         self._iso_times: Optional[np.ndarray] = None
-        self._iso_source = None
+        self._iso_params = None   # the FP32 parameters the two ends are computed from (host copies)
         self._iso_schedule_set = False
         self._dec_gate_up: Optional[torch.Tensor] = None
         super().__init__(
@@ -391,25 +398,40 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
     # the frontend's, and so are the stochastic sampler's schedule and noise
     # and the trace; the tensors are rewritten in place.
 
+    # The checkpoint's FP32 parameters the two ends are computed from, by name.
+    _ISO_EXPERT = _ISO_EXPERT
+    _ISO_PARAMS = _ISO_PARAMS
+
     def _isomorphic_ends(self, source) -> None:
-        from flash_rt.executors.torch_weights import _autodetect_strip_prefix
-        if isinstance(source, (str, pathlib.Path)) and pathlib.Path(source).is_dir():
-            source = pathlib.Path(source) / "model.safetensors"
-        # a later schedule with other times reads the checkpoint again (an in-memory mapping is not kept)
-        self._iso_source = source if isinstance(source, (str, pathlib.Path)) else None
+        """The two ends' FP32 tensors from `source` (a checkpoint path or an in-memory mapping), or, with None, from
+        the parameters the last load or reload kept (a schedule with other times): a host copy of the FP32
+        parameters they are computed from is kept at every load and reload, so other times are computed from the
+        weights in use whatever the source was."""
+        if source is None and self._iso_params is None:
+            raise RuntimeError("the two ends are computed from a checkpoint first (load or reload_weights)")
         fvk = self.fvk
         missing = [name for name in ("shared_linear_ordered", "shared_silu") if not hasattr(fvk, name)]
         if missing:
             raise RuntimeError(
                 "arithmetic='train_isomorphic' needs the kernels of stated arithmetic: rebuild with "
                 "-DFLASHRT_ENABLE_SHARED_ARITH=ON (missing " + ", ".join(missing) + ")")
-        reader = _StateReader(source)
-        strip = _autodetect_strip_prefix(set(reader.keys()))
+        if source is not None:
+            from flash_rt.executors.torch_weights import _autodetect_strip_prefix
+            if isinstance(source, (str, pathlib.Path)) and pathlib.Path(source).is_dir():
+                source = pathlib.Path(source) / "model.safetensors"
+            reader = _StateReader(source)
+            strip = _autodetect_strip_prefix(set(reader.keys()))
+            kept = {}
+            for prefix in self._ISO_PARAMS:
+                for leaf in (".weight", ".bias"):
+                    key = prefix + leaf
+                    kept[key] = reader.get_tensor((strip + key) if strip else key).to("cpu", torch.float32).contiguous()
+            self._iso_params = kept
         device = self._ckpt_bf16["decoder_attn_qkv_w"].device
         steps, f32 = self._num_steps, torch.float32
 
         def raw(key: str) -> torch.Tensor:
-            return reader.get_tensor((strip + key) if strip else key).to(device).to(f32).contiguous()
+            return self._iso_params[key].to(device).contiguous()
 
         def launched(code: int, what: str) -> None:
             if code != 0:
@@ -428,7 +450,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             launched(fvk.shared_silu(x.data_ptr(), x.data_ptr(), x.numel(), 0), "SiLU")
             return x
 
-        expert = "paligemma_with_expert.gemma_expert.model"
+        expert = self._ISO_EXPERT
         with torch.no_grad():
             embedding = torch.from_numpy(time_embedding_f32(steps, times=self._iso_times)).to(device)
             condition = silu(linear(silu(linear(embedding, "time_mlp_in")), "time_mlp_out"))
@@ -467,6 +489,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                     self._iso[key].copy_(value)
         torch.cuda.synchronize()
 
+    @serialized
     def set_prompt(self, prompt_text: str, state=None) -> None:
         """The shared frontend's, with the call's stream the one the active
         pipeline's graph replays on.
@@ -498,6 +521,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         super()._fill_noise(self._iso["noise"], noise, generator)
         buf.copy_(self._iso["noise"].view(buf.shape))
 
+    @serialized
     def raw_actions(self) -> np.ndarray:
         """The last call's actions in the model's normalized space,
         ``(chunk, 32)`` FP32: the BF16 state widened (deploy), or the FP32
@@ -506,6 +530,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             return self._iso_actions.copy()
         return self._noise_out.float().cpu().numpy()
 
+    @serialized
     def set_sampler_schedule(self, times, a, b, sigma) -> None:
         """The stochastic sampler's schedule (``arithmetic="train_isomorphic"``,
         ``sde=True``): step ``s`` evaluates the velocity ``v`` at ``(x,
@@ -515,10 +540,10 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         ``num_steps`` finite values each (taken as FP32), ``sigma``
         non-negative. Kept for the calls that follow. When the times are not
         the current ones the time conditioning of every step is computed again
-        here, by the kernels and from the checkpoint the tables were computed
-        from (the path the frontend was loaded or last reloaded from); the
-        sampler then reads nothing per step that the deterministic one does
-        not."""
+        here, by the kernels, from the parameters of the last load or reload
+        (whether it came from a path or an in-memory mapping); the sampler then
+        reads nothing per step that the deterministic one does not. Under the
+        frontend's lock, as a call is."""
         if not self._iso_sde:
             raise RuntimeError(
                 "set_sampler_schedule is the train_isomorphic stochastic sampler's: build the frontend with "
@@ -533,14 +558,10 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             raise ValueError("sigma must be non-negative")
         current = flow_timesteps_f32(steps) if self._iso_times is None else self._iso_times
         if not np.array_equal(times.view(np.uint32), current.view(np.uint32)):
-            if self._iso_source is None:
-                raise RuntimeError(
-                    "the schedule's times need the time conditioning computed again, and the weights came from an "
-                    "in-memory mapping: reload them from a checkpoint path, or keep the times")
             previous = self._iso_times
             self._iso_times = times.copy()
             try:
-                self._isomorphic_ends(self._iso_source)
+                self._isomorphic_ends(None)      # from the parameters in use
             except Exception:
                 self._iso_times = previous
                 raise
@@ -577,6 +598,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         self._fill_noise(self._iso["step_noise"], step_noise, None)
         return None
 
+    @serialized
     def infer(self, observation: dict, *args, **kwargs) -> dict:
         """The shared frontend's call. Train-isomorphic: ``actions`` from the
         FP32 state; with ``sde=True`` ``step_noise`` is required (the schedule
