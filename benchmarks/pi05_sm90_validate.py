@@ -1,6 +1,7 @@
-"""Reproduce the Pi0.5 SM90 (H100) readings: latency, repeatability, reference.
+"""Reproduce the Pi0.5 readings of the fused BF16 bindings, SM90 (H100) and
+SM80 (A100 / A800): latency, repeatability, reference.
 
-One process builds the SM90 frontend through the routing table, captures
+One process builds the card's frontend through the routing table, captures
 its graph and reports:
 
   latency        the whole ``infer`` call (host uint8 frames and pinned noise
@@ -43,7 +44,7 @@ import time
 import numpy as np
 
 FIXTURE_KEYS = ("img", "wrist", "wrist_right")
-ARCH = "rtx_sm90"
+ARCHES = ("rtx_sm90", "rtx_sm80")   # the targets of the fused BF16 bindings
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -214,8 +215,9 @@ def main() -> None:
     from flash_rt.hardware import detect_arch, resolve_pipeline_class
 
     torch.set_num_threads(args.torch_threads)
-    if detect_arch() != ARCH:
-        raise RuntimeError("This reproduction targets the validated SM90 path")
+    arch = detect_arch()
+    if arch not in ARCHES:
+        raise RuntimeError(f"This reproduction targets the fused BF16 bindings ({', '.join(ARCHES)}); this card is {arch}")
     os.environ["FLASHRT_PI05_SM90_GEMM_TIMING"] = "1" if args.gemm_timing else "0"
 
     fixtures = reference_fixtures(args.reference)
@@ -226,7 +228,7 @@ def main() -> None:
     observations = load_observations(args.observations, args.num_views)
     noise = pinned_noise(args.noise_seed, args.horizon)
 
-    frontend_cls = resolve_pipeline_class("pi05", "torch", ARCH)
+    frontend_cls = resolve_pipeline_class("pi05", "torch", arch)
     frontend = frontend_cls(args.checkpoint, num_views=args.num_views,
                             chunk_size=args.horizon, num_steps=args.steps,
                             decoder_kernel=args.decoder_kernel,
@@ -243,7 +245,7 @@ def main() -> None:
 
     report = {
         "frontend": frontend_cls.__name__,
-        "arch": ARCH, "gpu": torch.cuda.get_device_name(0),
+        "arch": arch, "gpu": torch.cuda.get_device_name(0),
         "torch": torch.__version__, "torch_cuda": torch.version.cuda,
         "precision": "FP8" if frontend.pipeline.use_fp8 else "BF16",
         "shape": {"batch": 1, "views": args.num_views, "image": [224, 224, 3],
