@@ -77,7 +77,11 @@ constexpr int kSegmentKeys = 128;
 // c of the definition for a model's attention scale.
 inline float scale_log2e(float scale) { return static_cast<float>(static_cast<double>(scale) * 1.4426950408889634); }
 
+// The details are this translation unit's own (an unnamed namespace): a library that compiles this header keeps its
+// own state (which kernels it has given their shared memory, the walk's stash), not one shared through a symbol the
+// dynamic linker would make one across every library of a process that has it (another library with this header).
 namespace attention_detail {
+namespace {
 
 constexpr int kChunk = 32;      // keys of a chunk of l_j's structure
 constexpr int kMaxSpread = 8;   // blocks of a cluster
@@ -191,6 +195,7 @@ inline size_t device_block_smem() {
   return known[device] > 0 ? static_cast<size_t>(known[device]) : 0;
 }
 
+}  // namespace
 }  // namespace attention_detail
 
 // 2^f for |f| <= 1/2 as the definition's chain; host and device.
@@ -245,6 +250,7 @@ struct AttentionArgs {
 };
 
 namespace attention_detail {
+namespace {
 
 // A block: WR warps of 16 query rows times W2 warps that share a segment (the scores: W2 parts of its keys; the products
 // with the values: W2 parts of the output columns). NS = 0: the segment's keys and values are staged whole. NS > 0
@@ -1262,6 +1268,7 @@ inline cudaError_t launch_plan(const AttentionArgs& a, int spread, cudaStream_t 
   return cudaLaunchKernelEx(&config, kernel, a, spread);
 }
 
+}  // namespace
 }  // namespace attention_detail
 
 // Launches the attention for the padded head dimension HD (a multiple of 16, at least head_dim). Returns
