@@ -35,7 +35,11 @@ def check_sm80_options(*, environ: Optional[Mapping[str, str]] = None, **options
 
 
 class Pi05PipelineSm80(Pi05PipelineFused):
-    """The fused BF16 pipeline of the SM80 binding (no cluster kernels in an SM80 build)."""
+    """The fused BF16 pipeline of the SM80 binding (no cluster kernels in an SM80 build). In train_isomorphic its
+    GEMMs run the algorithms FlashRT-Train's cuda_sm80 target pins: chosen at the trainer's reference width of
+    8 samples, where the library's choice for a call's own rows may split the inner dimension."""
+
+    ISOMORPHIC_GEMM_SAMPLES = 8
 
 
 class Pi05TorchFrontendRtxSm80(Pi05TorchFrontendRtxFused):

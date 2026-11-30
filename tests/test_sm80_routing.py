@@ -90,6 +90,9 @@ def test_sm80_resolves_to_a_target_binding_of_the_fused_lowerings():
     assert _overridden(cls) == set()
     assert (cls.HARDWARE, cls.TARGET_NAME) == ("rtx_sm80", "SM80 (A100 / A800)")
     assert issubclass(cls._pipeline_cls, Pi05PipelineFused) and _overridden(cls._pipeline_cls) == set()
+    # train_isomorphic's GEMMs: the algorithms FlashRT-Train's cuda_sm80 target pins (its reference width)
+    assert cls._pipeline_cls.ISOMORPHIC_GEMM_SAMPLES == 8
+    assert Pi05PipelineFused.ISOMORPHIC_GEMM_SAMPLES is None
 
 
 def test_the_base_is_not_a_target(tmp_path):
@@ -118,3 +121,89 @@ def test_sm80_takes_the_arithmetic_option():
     check(environ={}, arithmetic="train_isomorphic")
     with pytest.raises(ValueError, match="arithmetic must be one of"):
         check(environ={}, arithmetic="fast")
+
+
+def test_rope_table_rounds_each_value_once():
+    """train_isomorphic's rotary table: float64 to BF16 in one rounding, not through float32."""
+    _binding()
+    import numpy as np
+    from flash_rt.models.pi05.pipeline_rtx_fused import _bf16_bits_rounded_once
+
+    def exact(x):   # sign, exponent and 7 fraction bits of the float64, the dropped 45 bits rounded to nearest even
+        b = np.asarray(x, np.float64).view(np.uint64)
+        keep, rest, half = (b >> np.uint64(45)), b & np.uint64((1 << 45) - 1), np.uint64(1 << 44)
+        up = (rest > half) | ((rest == half) & ((keep & np.uint64(1)) == 1))
+        v = keep + up.astype(np.uint64)                  # sign | 11-bit exponent | 7 bits, carries included
+        sign, e, m = v >> np.uint64(18), (v >> np.uint64(7)) & np.uint64(0x7ff), v & np.uint64(0x7f)
+        e8 = np.where(e == 0, 0, e.astype(np.int64) - 1023 + 127).astype(np.uint64)
+        return ((sign << np.uint64(15)) | (e8 << np.uint64(7)) | np.where(e == 0, 0, m).astype(np.uint64)).astype(np.uint16)
+
+    rng = np.random.default_rng(0)
+    x = np.concatenate([rng.standard_normal(200_000), np.sin(np.arange(1, 50_000) * 0.37), [0.0, -0.0, 1.0, -1.0]])
+    assert np.array_equal(_bf16_bits_rounded_once(x), exact(x))
+    # within float32 rounding of a BF16 tie: through float32 it would round to the tie, then to even (0x3e4a)
+    assert _bf16_bits_rounded_once(np.array([0.1967773384577077]))[0] == 0x3E49
+
+
+class _Runner:
+    def __init__(self):
+        self.calls = []
+
+    def bf16_nn_selected(self, *args):
+        self.calls.append(args)
+
+    def other(self):
+        return "runner's"
+
+
+def test_selected_gemm_asks_at_the_sample_rows_and_splits_by_columns():
+    _binding()
+    from flash_rt.models.pi05.pipeline_rtx_fused import _SelectedGemm
+
+    runner = _Runner()
+    gemm = _SelectedGemm(runner, 8)
+    gemm.bf16_nn(1000, 2000, 3000, 50, 1024, 4096, stream=7)
+    gemm.bf16_nn_unsplit(1000, 2000, 3000, 50, 1024, 4096, stream=7)
+    gemm.bf16_nn_parts(1000, 2000, 3000, 50, (2048, 256, 256), 1024, stream=7)
+    assert runner.calls == [
+        (1000, 2000, 3000, 50, 1024, 4096, 1024, 1024, 400, 7),
+        (1000, 2000, 3000, 50, 1024, 4096, 1024, 1024, 400, 7),
+        (1000, 2000, 3000, 50, 2048, 1024, 2560, 2560, 400, 7),
+        (1000, 2000 + 2 * 2048, 3000 + 2 * 2048, 50, 256, 1024, 2560, 2560, 400, 7),
+        (1000, 2000 + 2 * 2304, 3000 + 2 * 2304, 50, 256, 1024, 2560, 2560, 400, 7),
+    ]
+    assert gemm.other() == "runner's"
+
+
+def test_selected_gemm_takes_the_trainers_prefix_rows():
+    _binding()
+    from flash_rt.models.pi05.pipeline_rtx_fused import _SelectedGemm
+
+    runner = _Runner()
+    gemm = _SelectedGemm(runner, 8, {526: 552})     # the prompt's 526 prefix rows; the trainer's 512 + 40 slots
+    gemm.bf16_nn(1, 2, 3, 526, 2048, 16384)
+    gemm.bf16_nn(1, 2, 3, 512, 1152, 4304)
+    assert [call[8] for call in runner.calls] == [8 * 552, 8 * 512]
+
+
+def test_isomorphic_prefix_rows_is_the_modes(tmp_path):
+    from flash_rt.frontends.torch.pi05_rtx_sm80 import Pi05TorchFrontendRtxSm80
+
+    with pytest.raises(ValueError, match="isomorphic_prefix_rows"):
+        Pi05TorchFrontendRtxSm80(tmp_path, arithmetic="deploy", isomorphic_prefix_rows=552)
+
+
+def test_isomorphic_frame_table_is_the_trainers_pixel_map():
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    _binding()
+    from flash_rt.frontends.torch.pi05_rtx_fused import frame_value_table
+
+    pixels = np.arange(256, dtype=np.float32)
+    deploy = torch.from_numpy(pixels / 127.5 - 1.0).to(torch.bfloat16)
+    assert torch.equal(frame_value_table().view(torch.int16), deploy.view(torch.int16))
+    # FlashRT-Train's frt_images_to_model: FP32 (pixel * (1 / 255)) * 2 - 1, each operation rounded
+    trainer = torch.from_numpy((pixels * np.float32(1 / 255)) * np.float32(2) - np.float32(1)).to(torch.bfloat16)
+    iso = frame_value_table("train_isomorphic")
+    assert torch.equal(iso.view(torch.int16), trainer.view(torch.int16))
+    assert not torch.equal(iso.view(torch.int16), deploy.view(torch.int16))

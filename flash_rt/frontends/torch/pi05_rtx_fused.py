@@ -1,5 +1,5 @@
 """FlashRT -- Pi0.5 torch frontend on the fused BF16 lowerings, the base of
-the target bindings that run them (SM90: H100).
+the target bindings that run them (SM90: H100; SM80: A100 / A800).
 
 A binding, not a second model: the semantic pipeline, checkpoint loading,
 calibration entry points and graph capture are those of
@@ -8,7 +8,7 @@ subclass names its hardware tag and display name (``HARDWARE``,
 ``TARGET_NAME``); this class fixes what such a target runs and refuses what
 it does not. BF16 is the tier validated on these targets, so it is bound by
 construction and every request for another tier or kernel family is refused
-before a weight is read. See ``docs/pi05_sm90.md``.
+before a weight is read. See ``docs/pi05_sm90.md`` and ``docs/pi05_sm80.md``.
 """
 
 from __future__ import annotations
@@ -245,6 +245,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
     # train-isomorphic: the mode's sampler (sde=True, denoise_trace=True); __init__ sets them.
     _iso_sde = False
     _iso_trace = False
+    _iso_prefix_rows = None
 
     def __init__(self,
                  checkpoint_dir: Union[str, pathlib.Path],
@@ -266,10 +267,11 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                  prefix_precision: Optional[str] = None,
                  sde: bool = False,
                  decoder_precision: Optional[str] = None,
-                 arithmetic: str = "deploy"):
+                 arithmetic: str = "deploy",
+                 isomorphic_prefix_rows: Optional[int] = None):
         if self.HARDWARE is None:
             raise TypeError("Pi05TorchFrontendRtxFused is a base: construct a target binding "
-                            "(Pi05TorchFrontendRtxSm90)")
+                            "(Pi05TorchFrontendRtxSm90, Pi05TorchFrontendRtxSm80)")
         check_fused_options(
             target=self.HARDWARE, target_name=self.TARGET_NAME, binding=type(self).__name__,
             use_fp8=use_fp8, hardware=hardware,
@@ -280,6 +282,12 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         use_passes = decoder_passes_selected(decoder_kernel)
         self.arithmetic = arithmetic
         self._isomorphic = arithmetic == "train_isomorphic"
+        # train-isomorphic: the prefix rows a sample has in the trainer whose arithmetic the mode computes (its image
+        # rows and its text token slots: FlashRT-Train's prefix_len()), where a target picks the prefix GEMMs'
+        # algorithms at the trainer's row counts (ISOMORPHIC_GEMM_SAMPLES); None: the prompt's own rows.
+        if isomorphic_prefix_rows is not None and (not self._isomorphic or int(isomorphic_prefix_rows) <= 0):
+            raise ValueError("isomorphic_prefix_rows is a positive row count of arithmetic='train_isomorphic'")
+        self._iso_prefix_rows = None if isomorphic_prefix_rows is None else int(isomorphic_prefix_rows)
         if self._isomorphic and not use_passes:
             raise RuntimeError(
                 "arithmetic='train_isomorphic' needs the fused BF16 passes: rebuild with "
@@ -630,6 +638,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                 kwargs["isomorphic_sde"] = True
             if self._iso_trace:
                 kwargs["isomorphic_trace"] = True
+            if self._iso_prefix_rows is not None:
+                kwargs["isomorphic_prefix_rows"] = self._iso_prefix_rows
         return kwargs
 
     def set_batched_mode(self, *args, **kwargs):
