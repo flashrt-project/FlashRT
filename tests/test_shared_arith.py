@@ -415,8 +415,9 @@ SPLIT_CASES = [(1, 1, 80, 562, [562]),                    # an action expert's r
 
 
 @pytest.mark.parametrize("groups, minor, rows, keys, counts", SPLIT_CASES)
-def test_attention_split_is_the_walk(fvk, groups, minor, rows, keys, counts):
-    """A device without clusters: a block a segment of a row tile, two launches (the split), gives the walk's bits,
+def test_attention_split_and_stream_are_the_walk(fvk, groups, minor, rows, keys, counts):
+    """A device without clusters: a block a segment of a row tile (the split) and the walk streamed in pieces of 64
+    rows a block give the walk's bits,
     q and k stored with their rotary pairs adjacent or not, a host count, launch after launch (each tile's ticket back
     at zero); the launch's own choice is one of them. With counts on the device the host count is not a bound."""
     if torch.cuda.get_device_capability()[0] >= 9:
@@ -437,12 +438,13 @@ def test_attention_split_is_the_walk(fvk, groups, minor, rows, keys, counts):
         assert code == 0, (form, code)
         return out.view(torch.int16)
     walk = run(1)
-    for _ in range(3):
-        assert torch.equal(run(2), walk)
+    for form in (2, 3):
+        for _ in range(3):
+            assert torch.equal(run(form), walk), form
+        assert torch.equal(run(form, paired(q), paired(k), pairs=True), walk), form
+        if len(set(counts)) == 1:
+            assert torch.equal(run(form, host=True), walk), form
     assert torch.equal(run(0), walk)
-    assert torch.equal(run(2, paired(q), paired(k), pairs=True), walk)
-    if len(set(counts)) == 1:
-        assert torch.equal(run(2, host=True), walk)
 
 
 def test_attention_refuses_what_it_does_not_take(fvk):
@@ -481,3 +483,4 @@ def test_vision_attention_is_a_softmax_attention(fvk):
     assert bool(((out.double() - exact).abs() <= bound).all())
     assert fvk.shared_vision_attention(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), stats[0].data_ptr(),
                                        stats[1].data_ptr(), dim ** -0.5, views, 128, heads, dim, 0) != 0
+
