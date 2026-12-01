@@ -288,3 +288,89 @@ def test_isomorphic_mode_points_batched_callers_to_its_batch():
     fe._isomorphic = True
     with pytest.raises(NotImplementedError, match="infer_isomorphic_batch"):
         fe.set_batched_mode(batch_size=4)
+
+
+# ── load_model ───────────────────────────────────────────────────────
+
+
+def _fake_sm80_binding(monkeypatch):
+    """Stand in for the binding module so load_model runs without a build."""
+    import sys
+    import types
+
+    from flash_rt import _extensions
+
+    seen = {}
+
+    class Recorder:
+        def __init__(self, checkpoint, num_views=2, use_fp8=False, hardware=None,
+                     num_steps=10, state_prompt_mode="exact"):
+            seen.update(checkpoint=checkpoint, num_views=num_views, use_fp8=use_fp8,
+                        hardware=hardware, num_steps=num_steps,
+                        state_prompt_mode=state_prompt_mode)
+
+    module = types.ModuleType(SM80_TARGET[0])
+    setattr(module, SM80_TARGET[1], Recorder)
+    monkeypatch.setitem(sys.modules, SM80_TARGET[0], module)
+    monkeypatch.setattr(_extensions, "require", lambda *a, **k: None)
+    return seen, Recorder
+
+
+@pytest.mark.parametrize("options", [{}, {"use_fp8": False}])
+def test_load_model_builds_the_sm80_binding_on_bf16(monkeypatch, caplog, options):
+    """The documented call: load_model's default use_fp8=True is turned off, not passed to the BF16 binding."""
+    import logging
+
+    pytest.importorskip("torch")
+    from flash_rt.api import load_model
+
+    seen, recorder = _fake_sm80_binding(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="flash_rt.api"):
+        model = load_model("ckpt", config="pi05", framework="torch", hardware="rtx_sm80",
+                           num_views=2, num_steps=5, **options)
+    assert isinstance(model.pipeline, recorder)
+    assert seen == {"checkpoint": "ckpt", "num_views": 2, "use_fp8": False,
+                    "hardware": "rtx_sm80", "num_steps": 5, "state_prompt_mode": "exact"}
+    warned = any("SM80 (A100 / A800) runs the BF16 pipeline only; turning use_fp8" in r.getMessage()
+                 for r in caplog.records)
+    assert warned == ("use_fp8" not in options)
+
+
+def test_load_model_detects_sm80_and_builds_the_binding(monkeypatch):
+    """hardware="auto" on a cc 8.0 device: the binding, BF16."""
+    pytest.importorskip("torch")
+    from flash_rt.api import load_model
+
+    _patch_cuda(monkeypatch, (8, 0))
+    seen, recorder = _fake_sm80_binding(monkeypatch)
+    model = load_model("ckpt", config="pi05", framework="torch")
+    assert isinstance(model.pipeline, recorder)
+    assert seen["use_fp8"] is False and seen["hardware"] == "rtx_sm80"
+
+
+@pytest.mark.parametrize("options", [
+    {"use_fp4": True},
+    {"use_fp16": True, "use_fp8": False},
+    {"use_fa4": True},
+])
+def test_load_model_refuses_requested_tiers_on_sm80(options):
+    pytest.importorskip("torch")
+    from flash_rt.api import load_model
+
+    with pytest.raises(ValueError, match=r"SM80 \(A100 / A800\) supports BF16 only"):
+        load_model("unused", config="pi05", hardware="rtx_sm80", **options)
+
+
+@pytest.mark.parametrize("options", [{"config": "groot"}, {"config": "pi05", "framework": "jax"}])
+def test_load_model_refuses_other_configs_on_sm80(monkeypatch, caplog, options):
+    """The resolver's refusal comes first: no tier message, no warning."""
+    import logging
+
+    pytest.importorskip("torch")
+    from flash_rt.api import load_model
+
+    _fake_sm80_binding(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="flash_rt.api"):
+        with pytest.raises(RuntimeError, match=r"SM80 \(A100 / A800\) supports"):
+            load_model("unused", hardware="rtx_sm80", **options)
+    assert not any("use_fp8" in r.getMessage() for r in caplog.records)
