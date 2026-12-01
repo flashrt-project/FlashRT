@@ -23,8 +23,9 @@ What the layout asks of the arithmetic, and how it keeps a sample's bits those o
 
 The layers and the denoising steps are the model's loops (``Pi05Loops``, the ones every pipeline runs); this pass
 supplies their pieces, its layout and launches around them. The frontend owns the weights (the pointers of its
-pipelines, rewritten in place by a reload) and the two ends' FP32 tensors; this object owns the batch's buffers and
-its graph.
+pipelines, rewritten in place by a reload) and the two ends' FP32 tensors; this object owns the batch's buffers, its
+graph and its copies of two weights (the position embedding over its views, the prompts' text rows), which a reload
+of the whole model refreshes (``refresh_derived``).
 """
 
 from __future__ import annotations
@@ -297,6 +298,17 @@ class Pi05IsoBatch(Pi05Loops):
         coef = iso["schedule"] + step * 3 * 4
         self._check(fvk.shared_affine_step(b["state"], b["velocity"], b["step_noise"] + step * state_bytes, coef, coef + 4, coef + 8,
                                            b["state"], b["noise_bf16"], rh * ACTION_DIM, stream), "step")
+
+    def refresh_derived(self) -> None:
+        """After a reload of the whole model (inside the frontend's reload guard): the batch's own copies of the
+        frontend's weights, the vision position embedding repeated over the batch's views and the prompts' text rows
+        (from the embedding table), taken again. The weights' pointers are the frontend's, rewritten in place."""
+        with torch.no_grad():
+            pos = self.fe._ckpt_bf16["vision_position_embedding"].reshape(VIS_SEQ_PER_VIEW, VIS_D)
+            self.buf["pos"].copy_(pos.repeat(self.B * self.V, 1))
+        self._text_cache.clear()
+        if self.buf["pos"].is_cuda:
+            torch.cuda.synchronize()
 
     def prefix(self) -> dict:
         """The last call's prefix, for a training engine's kept prefix (FlashRT-Train's policy_prefix_given), valid
