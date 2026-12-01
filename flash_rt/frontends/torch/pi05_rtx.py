@@ -143,6 +143,85 @@ def _stack(layers: list):
     return torch.stack(layers) if len(layers) else None
 
 
+# The action expert's checkpoint parameters: the expert's layers and final
+# norm modulation, the time MLP and the two action projections. A policy
+# that trains these and keeps the vision tower and the language model frozen
+# changes nothing else the pipelines read.
+ACTION_EXPERT_MODEL = "paligemma_with_expert.gemma_expert.model"
+_EXPERT_LAYER_LEAVES = (
+    "input_layernorm.dense.weight", "input_layernorm.dense.bias",
+    "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+    "post_attention_layernorm.dense.weight", "post_attention_layernorm.dense.bias",
+    "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
+ACTION_EXPERT_NAMES = (
+    tuple(f"{ACTION_EXPERT_MODEL}.layers.{i}.{leaf}" for i in range(DEC_L) for leaf in _EXPERT_LAYER_LEAVES)
+    + (f"{ACTION_EXPERT_MODEL}.norm.dense.weight", f"{ACTION_EXPERT_MODEL}.norm.dense.bias")
+    + tuple(f"{name}.{leaf}" for name in ("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
+            for leaf in ("weight", "bias")))
+
+
+def convert_action_expert_tensors(g, ckpt) -> None:
+    """The action expert's converted tensors (``decoder_*`` from
+    :data:`ACTION_EXPERT_NAMES`), written into ``ckpt``: a dict, or a
+    ``_SinkDict`` that streams each tensor (layer by layer) to its sink.
+    ``g(name)`` reads a checkpoint parameter as a BF16 device tensor. The
+    one mapping of these parameters: :func:`convert_pi05_safetensors` and an
+    expert-only reload both run it."""
+    # ── Decoder (18 Gemma-300M layers) ──
+    dp = f"{ACTION_EXPERT_MODEL}.layers"
+    dec_qkv_list, dec_o_list = _LayerList("decoder_attn_qkv_w", ckpt), _LayerList("decoder_attn_o_w", ckpt)
+    dec_gate_list, dec_up_list, dec_down_list = _LayerList("decoder_ffn_gate_w", ckpt), _LayerList("decoder_ffn_up_w", ckpt), _LayerList("decoder_ffn_down_w", ckpt)
+    dec_attn_mod_w_list, dec_attn_mod_b_list = _LayerList("decoder_pre_attn_norm_mod_w", ckpt), _LayerList("decoder_pre_attn_norm_mod_b", ckpt)
+    dec_ffn_mod_w_list, dec_ffn_mod_b_list = _LayerList("decoder_pre_ffn_norm_mod_w", ckpt), _LayerList("decoder_pre_ffn_norm_mod_b", ckpt)
+
+    for i in range(DEC_L):
+        dec_attn_mod_w_list.append(g(f"{dp}.{i}.input_layernorm.dense.weight").t())
+        dec_attn_mod_b_list.append(g(f"{dp}.{i}.input_layernorm.dense.bias"))
+
+        q_w = g(f"{dp}.{i}.self_attn.q_proj.weight")
+        k_w = g(f"{dp}.{i}.self_attn.k_proj.weight")
+        v_w = g(f"{dp}.{i}.self_attn.v_proj.weight")
+        q_w = _interleave_qk(q_w.float(), 8).to(q_w.dtype)
+        k_w = _interleave_qk(k_w.float(), 1).to(k_w.dtype)
+        dec_qkv_list.append(torch.cat([q_w, k_w, v_w], dim=0).t())
+
+        dec_o_list.append(g(f"{dp}.{i}.self_attn.o_proj.weight").t())
+
+        dec_ffn_mod_w_list.append(
+            g(f"{dp}.{i}.post_attention_layernorm.dense.weight").t())
+        dec_ffn_mod_b_list.append(
+            g(f"{dp}.{i}.post_attention_layernorm.dense.bias"))
+
+        dec_gate_list.append(g(f"{dp}.{i}.mlp.gate_proj.weight").t())
+        dec_up_list.append(g(f"{dp}.{i}.mlp.up_proj.weight").t())
+        dec_down_list.append(g(f"{dp}.{i}.mlp.down_proj.weight").t())
+
+    ckpt["decoder_attn_qkv_w"] = _stack(dec_qkv_list)
+    ckpt["decoder_attn_o_w"] = _stack(dec_o_list)
+    ckpt["decoder_ffn_gate_w"] = _stack(dec_gate_list)
+    ckpt["decoder_ffn_up_w"] = _stack(dec_up_list)
+    ckpt["decoder_ffn_down_w"] = _stack(dec_down_list)
+    ckpt["decoder_pre_attn_norm_mod_w"] = _stack(dec_attn_mod_w_list)
+    ckpt["decoder_pre_attn_norm_mod_b"] = _stack(dec_attn_mod_b_list)
+    ckpt["decoder_pre_ffn_norm_mod_w"] = _stack(dec_ffn_mod_w_list)
+    ckpt["decoder_pre_ffn_norm_mod_b"] = _stack(dec_ffn_mod_b_list)
+
+    ckpt["decoder_final_norm_mod_w"] = g(f"{ACTION_EXPERT_MODEL}.norm.dense.weight").t()
+    ckpt["decoder_final_norm_mod_b"] = g(f"{ACTION_EXPERT_MODEL}.norm.dense.bias")
+
+    # ── Time MLP ──
+    ckpt["decoder_time_mlp_in_w"] = g("time_mlp_in.weight").t()
+    ckpt["decoder_time_mlp_in_b"] = g("time_mlp_in.bias")
+    ckpt["decoder_time_mlp_out_w"] = g("time_mlp_out.weight").t()
+    ckpt["decoder_time_mlp_out_b"] = g("time_mlp_out.bias")
+
+    # ── Action projections (pre-scaled by frontend before pipeline build) ──
+    ckpt["decoder_action_in_proj_w"] = g("action_in_proj.weight").t()
+    ckpt["decoder_action_in_proj_b"] = g("action_in_proj.bias")
+    ckpt["decoder_action_out_proj_w"] = g("action_out_proj.weight").t()
+    ckpt["decoder_action_out_proj_b"] = g("action_out_proj.bias")
+
+
 def convert_pi05_safetensors(safetensors_path, sink=None) -> dict:
     """Convert a HuggingFace Pi0.5 safetensors file to BF16 torch tensor dict.
 
@@ -289,56 +368,10 @@ def convert_pi05_safetensors(safetensors_path, sink=None) -> dict:
     ckpt["encoder_ffn_up_w"] = _stack(enc_up_list)
     ckpt["encoder_ffn_down_w"] = _stack(enc_down_list)
 
-    # ── Decoder (18 Gemma-300M layers) ──
-    dp = "paligemma_with_expert.gemma_expert.model.layers"
-    dec_qkv_list, dec_o_list = _LayerList("decoder_attn_qkv_w", ckpt), _LayerList("decoder_attn_o_w", ckpt)
-    dec_gate_list, dec_up_list, dec_down_list = _LayerList("decoder_ffn_gate_w", ckpt), _LayerList("decoder_ffn_up_w", ckpt), _LayerList("decoder_ffn_down_w", ckpt)
-    dec_attn_mod_w_list, dec_attn_mod_b_list = _LayerList("decoder_pre_attn_norm_mod_w", ckpt), _LayerList("decoder_pre_attn_norm_mod_b", ckpt)
-    dec_ffn_mod_w_list, dec_ffn_mod_b_list = _LayerList("decoder_pre_ffn_norm_mod_w", ckpt), _LayerList("decoder_pre_ffn_norm_mod_b", ckpt)
+    # ── The action expert: decoder layers, final norm, time MLP, action projections ──
+    convert_action_expert_tensors(g, ckpt)
 
-    for i in range(DEC_L):
-        dec_attn_mod_w_list.append(g(f"{dp}.{i}.input_layernorm.dense.weight").t())
-        dec_attn_mod_b_list.append(g(f"{dp}.{i}.input_layernorm.dense.bias"))
-
-        q_w = g(f"{dp}.{i}.self_attn.q_proj.weight")
-        k_w = g(f"{dp}.{i}.self_attn.k_proj.weight")
-        v_w = g(f"{dp}.{i}.self_attn.v_proj.weight")
-        q_w = _interleave_qk(q_w.float(), 8).to(q_w.dtype)
-        k_w = _interleave_qk(k_w.float(), 1).to(k_w.dtype)
-        dec_qkv_list.append(torch.cat([q_w, k_w, v_w], dim=0).t())
-
-        dec_o_list.append(g(f"{dp}.{i}.self_attn.o_proj.weight").t())
-
-        dec_ffn_mod_w_list.append(
-            g(f"{dp}.{i}.post_attention_layernorm.dense.weight").t())
-        dec_ffn_mod_b_list.append(
-            g(f"{dp}.{i}.post_attention_layernorm.dense.bias"))
-
-        dec_gate_list.append(g(f"{dp}.{i}.mlp.gate_proj.weight").t())
-        dec_up_list.append(g(f"{dp}.{i}.mlp.up_proj.weight").t())
-        dec_down_list.append(g(f"{dp}.{i}.mlp.down_proj.weight").t())
-
-    ckpt["decoder_attn_qkv_w"] = _stack(dec_qkv_list)
-    ckpt["decoder_attn_o_w"] = _stack(dec_o_list)
-    ckpt["decoder_ffn_gate_w"] = _stack(dec_gate_list)
-    ckpt["decoder_ffn_up_w"] = _stack(dec_up_list)
-    ckpt["decoder_ffn_down_w"] = _stack(dec_down_list)
-    ckpt["decoder_pre_attn_norm_mod_w"] = _stack(dec_attn_mod_w_list)
-    ckpt["decoder_pre_attn_norm_mod_b"] = _stack(dec_attn_mod_b_list)
-    ckpt["decoder_pre_ffn_norm_mod_w"] = _stack(dec_ffn_mod_w_list)
-    ckpt["decoder_pre_ffn_norm_mod_b"] = _stack(dec_ffn_mod_b_list)
-
-    ckpt["decoder_final_norm_mod_w"] = g(
-        "paligemma_with_expert.gemma_expert.model.norm.dense.weight").t()
-    ckpt["decoder_final_norm_mod_b"] = g(
-        "paligemma_with_expert.gemma_expert.model.norm.dense.bias")
-
-    # ── Time MLP + sinusoidal embeddings ──
-    ckpt["decoder_time_mlp_in_w"] = g("time_mlp_in.weight").t()
-    ckpt["decoder_time_mlp_in_b"] = g("time_mlp_in.bias")
-    ckpt["decoder_time_mlp_out_w"] = g("time_mlp_out.weight").t()
-    ckpt["decoder_time_mlp_out_b"] = g("time_mlp_out.bias")
-
+    # ── Sinusoidal time embeddings (no weight enters them) ──
     num_steps = NUM_STEPS_DEFAULT
     dt = -1.0 / num_steps
     t = torch.tensor(1.0, dtype=torch.float32)
@@ -355,11 +388,6 @@ def convert_pi05_safetensors(safetensors_path, sink=None) -> dict:
         t = t + dt
     ckpt["decoder_time_embeds"] = torch.cat(time_emb_list, dim=0)  # (10, 1024)
 
-    # ── Action projections (pre-scaled by frontend before pipeline build) ──
-    ckpt["decoder_action_in_proj_w"] = g("action_in_proj.weight").t()
-    ckpt["decoder_action_in_proj_b"] = g("action_in_proj.bias")
-    ckpt["decoder_action_out_proj_w"] = g("action_out_proj.weight").t()
-    ckpt["decoder_action_out_proj_b"] = g("action_out_proj.bias")
 
     # ── Embedding matrix (for prompt tokenisation) ──
     ckpt["embedding_weight"] = g("paligemma_with_expert.paligemma.lm_head.weight")
