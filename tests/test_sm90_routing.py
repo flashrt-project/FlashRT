@@ -1518,3 +1518,57 @@ def test_fused_reads_its_results_under_the_instance_lock(monkeypatch):
     assert state.reads == 1 and not lock._is_owned()
     for name in ("infer", "set_prompt", "raw_actions", "set_sampler_schedule"):
         assert hasattr(getattr(fused.Pi05TorchFrontendRtxFused, name), "__wrapped__"), name
+
+
+def test_train_isomorphic_returns_the_fp32_noise_it_started_from(monkeypatch):
+    """return_noise=True: the FP32 initial noise the state started from (1.003 stays 1.003), not the BF16 staging
+    buffer's rounding (1.0), read under the instance lock."""
+    torch = pytest.importorskip("torch")
+    import numpy as np
+    _binding()
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    lock = threading.RLock()
+    noise = torch.full((5, 32), 1.003, dtype=torch.float32)
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = lock, False
+    fe._isomorphic, fe._iso_trace = True, False
+    fe._iso = {"state": torch.zeros(5, 32), "noise": noise}
+    fe.norm_stats = None
+
+    def shared_infer(self, *args, **kwargs):  # the shared call returns its BF16 staging buffer
+        return {"noise": noise.to(torch.bfloat16).float().numpy()} if kwargs.get("return_noise") else {}
+
+    monkeypatch.setattr(Pi05TorchFrontendRtx, "infer", shared_infer)
+    monkeypatch.setattr(fused, "unnormalize_actions", lambda a, stats: a)
+    got = fe.infer({}, return_noise=True)["noise"]
+    assert got.dtype == np.float32 and (got == np.float32(1.003)).all()
+    assert "noise" not in fe.infer({})
+
+
+def test_isomorphic_ends_keep_their_own_copy_of_the_parameters():
+    """The FP32 parameters the two ends are computed from are the frontend's own copy: a caller's CPU FP32 tensors
+    (which a conversion to CPU FP32 would keep as they are) changed after the reload do not reach them."""
+    torch = pytest.importorskip("torch")
+    _binding()
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+
+    class Kernels:  # the ends' first launch fails: the parameters are kept by then
+        def shared_linear_ordered(self, *args):
+            return 1
+
+        def shared_silu(self, *args):
+            return 0
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe.fvk, fe._num_steps, fe._iso_times, fe._iso_params = Kernels(), 4, None, None
+    fe._ckpt_bf16 = {"decoder_attn_qkv_w": torch.zeros(1)}
+    source = {prefix + leaf: torch.ones(2, 2, dtype=torch.float32) for prefix in fused.Pi05TorchFrontendRtxFused._ISO_PARAMS
+              for leaf in (".weight", ".bias")}
+    with pytest.raises(RuntimeError, match="CUDA error"):
+        fe._isomorphic_ends(source)
+    key = "time_mlp_in.weight"
+    source[key].mul_(3.0)                       # the caller changes its tensor after the reload
+    assert torch.equal(fe._iso_params[key], torch.ones(2, 2))
+    assert fe._iso_params[key].data_ptr() != source[key].data_ptr()

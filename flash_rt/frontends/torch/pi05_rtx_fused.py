@@ -425,7 +425,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             for prefix in self._ISO_PARAMS:
                 for leaf in (".weight", ".bias"):
                     key = prefix + leaf
-                    kept[key] = reader.get_tensor((strip + key) if strip else key).to("cpu", torch.float32).contiguous()
+                    # a copy of its own: a CPU FP32 tensor of the caller's would otherwise be kept as it is
+                    kept[key] = reader.get_tensor((strip + key) if strip else key).to("cpu", torch.float32, copy=True).contiguous()
             self._iso_params = kept
         device = self._ckpt_bf16["decoder_attn_qkv_w"].device
         steps, f32 = self._num_steps, torch.float32
@@ -605,10 +606,14 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         is :meth:`set_sampler_schedule`'s); with ``denoise_trace=True`` the
         result carries ``raw_actions`` (the FP32 state) and ``denoise_trace``:
         ``x`` and ``v``, every step's input state and velocity, ``(num_steps,
-        chunk, 32)`` FP32, and ``timesteps``."""
+        chunk, 32)`` FP32, and ``timesteps``; with ``return_noise=True``
+        ``noise`` is the FP32 initial noise the state started from (a call
+        given it again computes the same bits)."""
         result = super().infer(observation, *args, **kwargs)
         if self._isomorphic:
             # The graph's stream is synchronized: the FP32 state is final.
+            if "noise" in result:
+                result["noise"] = self._iso["noise"].cpu().numpy()
             self._iso_actions = self._iso["state"].cpu().numpy()
             result["actions"] = unnormalize_actions(self._iso_actions, self.norm_stats)[:, :LIBERO_ACTION_DIM]
             if self._iso_trace:
