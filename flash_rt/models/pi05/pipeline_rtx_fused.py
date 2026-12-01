@@ -97,11 +97,20 @@ def _bf16_bits_rounded_once(x: np.ndarray) -> np.ndarray:
     return (rounded.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
 
 
-def selected_gemm_call(runner):
-    """The runner's call for a GEMM with the bits of the algorithm the library ranks first for a given row count:
-    bf16_nn_matched (the fastest algorithm with those bits for the call's rows) where the build has it, else
-    bf16_nn_selected (that algorithm). FLASHRT_ISO_GEMM_MATCH=0 takes bf16_nn_selected: the same bits."""
-    if os.environ.get("FLASHRT_ISO_GEMM_MATCH", "1") != "0" and hasattr(runner, "bf16_nn_matched"):
+GEMM_MATCH_ENV = "FLASHRT_ISO_GEMM_MATCH"
+
+
+def selected_gemm_call(runner, environ=None):
+    """The runner's call for a GEMM of the algorithm the library ranks first for a given row count: by default
+    bf16_nn_selected, that algorithm itself. FLASHRT_ISO_GEMM_MATCH=1 opts in to bf16_nn_matched where the build has
+    it: for the call's rows, the fastest candidate whose output equalled that algorithm's on two inputs of the call's
+    shape. Two inputs agreeing is evidence, not a proof that every input does, so the match is an explicit choice
+    and never the default."""
+    environ = os.environ if environ is None else environ
+    value = environ.get(GEMM_MATCH_ENV, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{GEMM_MATCH_ENV} is 0 (the selected algorithm, the default) or 1 (the match), got {value!r}")
+    if value == "1" and hasattr(runner, "bf16_nn_matched"):
         return runner.bf16_nn_matched
     return runner.bf16_nn_selected
 
