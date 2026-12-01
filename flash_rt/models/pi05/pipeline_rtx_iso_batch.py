@@ -63,10 +63,11 @@ def prompt_token_ids(prompt: str) -> tuple:
 
 
 def check_batch_inputs(images, prompts, noise, step_noise, *, views: int, horizon: int, steps: int, text_tokens: int,
-                       max_observations=None) -> int:
+                       max_observations=None):
     """A batched call's inputs refused on the host, before a batch is chosen or built: `images` a list of `views`
     uint8 (224, 224, 3) frames per observation, one prompt each, at most `text_tokens` tokens; `noise` (n, horizon,
-    32) and `step_noise` (steps, n, horizon, 32). Returns n."""
+    32) and `step_noise` (steps, n, horizon, 32), taken as FP32 here. Returns (n, noise, step_noise), the two as
+    contiguous FP32 arrays: what the call uses, so nothing the call takes is converted after a batch exists."""
     if isinstance(text_tokens, bool) or int(text_tokens) != text_tokens or text_tokens < 1:
         raise ValueError(f"text_tokens is a positive number of text slots, got {text_tokens!r}")
     n = len(images)
@@ -81,15 +82,26 @@ def check_batch_inputs(images, prompts, noise, step_noise, *, views: int, horizo
         for f in frames:
             if not isinstance(f, np.ndarray) or f.dtype != np.uint8 or f.shape != (IMG_HW, IMG_HW, 3):
                 raise ValueError("uint8 frames of 224 x 224 x 3")
-    if np.shape(noise) != (n, horizon, ACTION_DIM):
-        raise ValueError(f"noise is ({n}, {horizon}, {ACTION_DIM}), got {np.shape(noise)}")
-    if np.shape(step_noise) != (steps, n, horizon, ACTION_DIM):
-        raise ValueError(f"step_noise is ({steps}, {n}, {horizon}, {ACTION_DIM}), got {np.shape(step_noise)}")
+    noise = _fp32(noise, "noise", (n, horizon, ACTION_DIM))
+    step_noise = _fp32(step_noise, "step_noise", (steps, n, horizon, ACTION_DIM))
     for prompt in prompts:
         length = len(prompt_token_ids(prompt))
         if length > text_tokens:
             raise ValueError(f"the prompt takes {length} tokens; the prefix has {text_tokens} text slots")
-    return n
+    return n, noise, step_noise
+
+
+def _fp32(value, name: str, shape: tuple) -> np.ndarray:
+    """`value` as a contiguous FP32 array of `shape`, finite (NumPy takes None as NaN), or a ValueError naming it."""
+    try:
+        array = np.ascontiguousarray(value, dtype=np.float32)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{name} must be FP32 numbers of shape {shape}: {e}") from None
+    if array.shape != shape:
+        raise ValueError(f"{name} is {shape}, got {array.shape}")
+    if not np.isfinite(array).all():
+        raise ValueError(f"{name} must be finite FP32 numbers")
+    return array
 
 
 class Pi05IsoBatch(Pi05Loops):
@@ -397,8 +409,8 @@ class Pi05IsoBatch(Pi05Loops):
         (n, horizon, 32) and `step_noise` (steps, n, horizon, 32) FP32. The schedule is the frontend's
         (set_sampler_schedule). Returns (actions (n, horizon, 32), trace x, trace v (steps, n, horizon, 32)), FP32 host
         arrays of the caller's own."""
-        n = check_batch_inputs(images, prompts, noise, step_noise, views=self.V, horizon=self.H, steps=self.S,
-                               text_tokens=self.T, max_observations=self.B)
+        n, noise, step_noise = check_batch_inputs(images, prompts, noise, step_noise, views=self.V, horizon=self.H,
+                                                  steps=self.S, text_tokens=self.T, max_observations=self.B)
         V, H, S, P = self.V, self.H, self.S, self.P
         hs = self.host
         frames = hs["frames"].numpy()
@@ -413,8 +425,8 @@ class Pi05IsoBatch(Pi05Loops):
         # the prefix rows computed: the image rows and the text slots up to the longest prompt, a multiple of 8
         R = min(P, int(-(-(int(valid.max())) // 8) * 8))
         rh = n * H
-        hs["noise"].numpy()[:rh] = np.asarray(noise, np.float32).reshape(rh, ACTION_DIM)
-        hs["step_noise"].numpy().reshape(-1)[:S * rh * ACTION_DIM] = np.asarray(step_noise, np.float32).reshape(-1)
+        hs["noise"].numpy()[:rh] = noise.reshape(rh, ACTION_DIM)
+        hs["step_noise"].numpy().reshape(-1)[:S * rh * ACTION_DIM] = step_noise.reshape(-1)
         idx_p = hs["prefix_index"].numpy()[:n * R].reshape(n, R)
         idx_d = hs["dec_index"].numpy()[:rh].reshape(n, H)
         np.minimum(np.arange(R)[None, :], valid[:, None] - 1, out=idx_p)

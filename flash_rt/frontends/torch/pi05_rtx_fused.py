@@ -579,9 +579,9 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             raise RuntimeError("the stochastic sampler has no schedule: set_sampler_schedule(times, a, b, sigma) first")
         from flash_rt.models.pi05.pipeline_rtx_iso_batch import Pi05IsoBatch, check_batch_inputs
         # the inputs first: a refused call builds nothing
-        n = check_batch_inputs(images, prompts, noise, step_noise, views=self.num_views, horizon=self.chunk_size,
-                               steps=self._num_steps, text_tokens=text_tokens)
-        noise, step_noise = np.asarray(noise), np.asarray(step_noise)
+        n, noise, step_noise = check_batch_inputs(images, prompts, noise, step_noise, views=self.num_views,
+                                                  horizon=self.chunk_size, steps=self._num_steps,
+                                                  text_tokens=text_tokens)
         key = (self._iso_batch_size, int(text_tokens))
         batch = self._iso_batches.get(key)
         if batch is not None:

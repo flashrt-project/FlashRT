@@ -632,6 +632,12 @@ def test_a_refused_batched_call_builds_no_batch(monkeypatch):
         (dict(noise=np.zeros((2, 10, 7), np.float32)), "noise is"),
         (dict(step_noise=np.zeros((4, 2, 10, 32), np.float32)), "step_noise is"),
         (dict(prompts=["one two three four five six"] * 2, text_tokens=5), "the prompt takes 6 tokens"),
+        # the right shapes, not FP32 numbers: refused before a batch exists, not when it is filled
+        (dict(noise=np.full((2, 10, 32), "x", dtype=object)), "noise must be FP32 numbers"),
+        (dict(noise=np.full((2, 10, 32), None, dtype=object)), "noise must be finite"),     # NumPy: None -> NaN
+        (dict(step_noise=np.full((5, 2, 10, 32), np.inf, np.float32)), "step_noise must be finite"),
+        (dict(step_noise=np.full((5, 2, 10, 32), "x")), "step_noise must be FP32 numbers"),
+        (dict(step_noise=[[[[object()] * 32] * 10] * 2] * 5), "step_noise must be FP32 numbers"),
     ]
     for change, message in refused:
         args = dict(images=frames, prompts=prompts, noise=noise, step_noise=eps, text_tokens=40)
@@ -657,6 +663,8 @@ def test_the_batch_cache_keeps_a_bounded_number_of_shapes(monkeypatch):
             events.append(("built", self.key))
 
         def run(self, images, prompts, noise, step_noise):
+            # what the call hands over: FP32 already, converted before the batch was chosen
+            assert noise.dtype == np.float32 and step_noise.dtype == np.float32
             n = len(images)
             return np.zeros((n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32)
 
@@ -668,7 +676,9 @@ def test_the_batch_cache_keeps_a_bounded_number_of_shapes(monkeypatch):
     fe = _iso_frontend(monkeypatch, {})
     assert fused.Pi05TorchFrontendRtxFused.ISO_BATCH_SHAPES == 2
     for text_tokens in (40, 48, 40, 56, 64, 40):
-        fe.infer_isomorphic_batch(*_iso_inputs(2), text_tokens=text_tokens)
+        frames, prompts, noise, eps = _iso_inputs(2)
+        fe.infer_isomorphic_batch(frames, prompts, noise.astype(np.float64).tolist(), eps.astype(np.float16),
+                                  text_tokens=text_tokens)
         assert len(fe._iso_batches) <= 2
     assert events == [("built", (2, 40)), ("built", (2, 48)),
                       ("released", (2, 48)), ("empty_cache",), ("built", (2, 56)),     # 40 was used last: 48 goes
