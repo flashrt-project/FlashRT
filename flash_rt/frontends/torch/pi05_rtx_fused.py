@@ -568,7 +568,10 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         schedule set_sampler_schedule's; `text_tokens` the text slots of a sample's prefix. Returns (actions, trace x,
         trace v) FP32 host arrays of the caller's own, (n, chunk, 32) and (num_steps, n, chunk, 32). A batch of
         `max_batch` (isomorphic_batch_size) observations is built on first use and kept; a call of more observations
-        runs it several times and leaves no prefix (isomorphic_batch_prefix refuses)."""
+        runs it several times and leaves no prefix (isomorphic_batch_prefix refuses). Any call, one that fails
+        before it runs (no schedule, a batch that cannot be built, refused inputs) as well, leaves no prefix of an
+        earlier call behind."""
+        self._iso_last_batch = None              # no prefix until a call of one pass has run
         if not self._iso_schedule_set:
             raise RuntimeError("the stochastic sampler has no schedule: set_sampler_schedule(times, a, b, sigma) first")
         from flash_rt.models.pi05.pipeline_rtx_iso_batch import Pi05IsoBatch
@@ -577,7 +580,6 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         if batch is None:
             batch = self._iso_batches[key] = Pi05IsoBatch(self, *key)
         n = len(images)
-        self._iso_last_batch = None              # no prefix until a call of one pass has run
         if n > batch.B:
             out = [batch.run(images[i:i + batch.B], prompts[i:i + batch.B], noise[i:i + batch.B],
                              step_noise[:, i:i + batch.B])
@@ -748,11 +750,20 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         return weights
 
     def _refresh_derived_weights(self, source) -> None:
+        # The pipelines' own copies of the position embedding, repeated over
+        # the views (and, in a batched pipeline, over its samples): taken at
+        # construction and read by every captured graph.
+        for pipe in self._live_pipelines():
+            if hasattr(pipe, "_build_pos_embed_expanded"):
+                pipe._build_pos_embed_expanded()
+            if hasattr(pipe, "_fill_pos_embed_b2"):
+                pipe._fill_pos_embed_b2()
+        torch.cuda.synchronize()
         if self._isomorphic:
             self._unfold_prefix(source)
             self._isomorphic_ends(source)
             for batch in self._iso_batches.values():
-                batch._text_cache.clear()        # the prompts' rows come from the embedding table
+                batch.refresh_derived()          # its copies: the position embedding, the prompts' rows
         if self._dec_gate_up is not None:
             with torch.no_grad():
                 self._dec_gate_up.copy_(self._merged_gate_up())

@@ -518,3 +518,82 @@ def test_the_expert_reload_and_the_whole_conversion_share_one_mapping(monkeypatc
         assert torch.equal(value, expected), (key, layer)
     assert {key for key, _ in streamed} == set(collected)
     assert all(key.startswith("decoder_") for key in collected)
+
+
+def test_a_failed_batched_call_leaves_no_earlier_prefix(monkeypatch):
+    import threading
+
+    import numpy as np
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+
+    class Batch:
+        B = 2
+
+        def run(self, images, prompts, noise, step_noise):
+            n = len(images)
+            return np.zeros((n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32)
+
+        def prefix(self):
+            return {"from": "the last call"}
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
+    fe._iso_schedule_set, fe._iso_batch_size = True, 2
+    fe._iso_batches = {(2, 40): Batch()}
+
+    def call(text_tokens=40):
+        return fe.infer_isomorphic_batch([None] * 2, ["p"] * 2, np.zeros((2, 10, 32), np.float32),
+                                         np.zeros((5, 2, 10, 32), np.float32), text_tokens=text_tokens)
+
+    call()
+    assert fe.isomorphic_batch_prefix() == {"from": "the last call"}
+    # a batch that cannot be built (another text width: a new batch)
+    def refuse(*args, **kwargs):
+        raise RuntimeError("out of memory")
+    monkeypatch.setattr(iso_batch, "Pi05IsoBatch", refuse)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        call(text_tokens=48)
+    with pytest.raises(RuntimeError, match="no prefix"):
+        fe.isomorphic_batch_prefix()
+    # no schedule
+    call()
+    fe._iso_schedule_set = False
+    with pytest.raises(RuntimeError, match="no schedule"):
+        call()
+    with pytest.raises(RuntimeError, match="no prefix"):
+        fe.isomorphic_batch_prefix()
+
+
+def test_a_whole_reload_refreshes_the_copies_of_the_batch_and_the_pipelines(monkeypatch):
+    """Inside the reload's guard: every live pipeline's repeated position embedding and every batch's copies."""
+    torch = pytest.importorskip("torch")
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+
+    refreshed = []
+
+    class Pipe:
+        def _build_pos_embed_expanded(self):
+            refreshed.append("pipeline position embedding")
+
+    class Batch:
+        def refresh_derived(self):
+            refreshed.append("batch copies")
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._isomorphic, fe._dec_gate_up = True, None
+    fe._iso_batches = {(16, 40): Batch()}
+    monkeypatch.setattr(fused.Pi05TorchFrontendRtxFused, "_live_pipelines", lambda self: [Pipe()])
+    monkeypatch.setattr(fused.Pi05TorchFrontendRtxFused, "_unfold_prefix", lambda self, source: None)
+    monkeypatch.setattr(fused.Pi05TorchFrontendRtxFused, "_isomorphic_ends", lambda self, source: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    fe._refresh_derived_weights("ckpt")
+    assert refreshed == ["pipeline position embedding", "batch copies"]
+
+    # the batch's own copies: the position embedding over its views, the prompts' rows dropped
+    batch, _ = _stand_in_batch(views=2)
+    pos = torch.randn(256, 1152).to(torch.bfloat16)
+    batch.fe._ckpt_bf16 = {"vision_position_embedding": pos}
+    batch._text_cache = {"prompt": "stale rows"}
+    batch.refresh_derived()
+    assert torch.equal(batch.buf["pos"], pos.repeat(2, 1)) and batch._text_cache == {}
