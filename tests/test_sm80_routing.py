@@ -259,9 +259,32 @@ def test_action_expert_reload_takes_exactly_the_expert():
     assert not fe._reload_failed            # refused before anything was touched
 
 
-def test_isomorphic_batch_prefix_only_after_a_call_of_one_pass():
+def _iso_frontend(monkeypatch, batches, batch_size=2):
+    """A stand-in frontend for the batched call's bookkeeping: two views, horizon 10, five steps; the prompts'
+    token count is their word count (no tokenizer)."""
+    import collections
     import threading
 
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+
+    monkeypatch.setattr(iso_batch, "prompt_token_ids", lambda prompt: tuple(range(len(prompt.split()))))
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
+    fe._iso_schedule_set, fe._iso_batch_size = True, batch_size
+    fe.num_views, fe.chunk_size, fe._num_steps = 2, 10, 5
+    fe._iso_batches = collections.OrderedDict(batches)
+    return fe
+
+
+def _iso_inputs(n, prompt="p"):
+    import numpy as np
+
+    frames = [[np.zeros((224, 224, 3), np.uint8)] * 2 for _ in range(n)]
+    return frames, [prompt] * n, np.zeros((n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32)
+
+
+def test_isomorphic_batch_prefix_only_after_a_call_of_one_pass(monkeypatch):
     import numpy as np
     from flash_rt.frontends.torch import pi05_rtx_fused as fused
 
@@ -279,17 +302,13 @@ def test_isomorphic_batch_prefix_only_after_a_call_of_one_pass():
         def prefix(self):
             return {"passes": self.passes}
 
-    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
-    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
-    fe._iso_schedule_set, fe._iso_batch_size = True, 2
     batch = Batch()
-    fe._iso_batches = {(2, 40): batch}
+    fe = _iso_frontend(monkeypatch, {(2, 40): batch})
     with pytest.raises(RuntimeError, match="no prefix"):
         fe.isomorphic_batch_prefix()
 
     def call(n):
-        return fe.infer_isomorphic_batch([None] * n, ["p"] * n, np.zeros((n, 10, 32), np.float32),
-                                         np.zeros((5, n, 10, 32), np.float32), text_tokens=40)
+        return fe.infer_isomorphic_batch(*_iso_inputs(n), text_tokens=40)
 
     actions, x, v = call(2)
     assert actions.shape == (2, 10, 32) and fe.isomorphic_batch_prefix() == {"passes": 1}
@@ -521,10 +540,7 @@ def test_the_expert_reload_and_the_whole_conversion_share_one_mapping(monkeypatc
 
 
 def test_a_failed_batched_call_leaves_no_earlier_prefix(monkeypatch):
-    import threading
-
     import numpy as np
-    from flash_rt.frontends.torch import pi05_rtx_fused as fused
     from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
 
     class Batch:
@@ -537,14 +553,10 @@ def test_a_failed_batched_call_leaves_no_earlier_prefix(monkeypatch):
         def prefix(self):
             return {"from": "the last call"}
 
-    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
-    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
-    fe._iso_schedule_set, fe._iso_batch_size = True, 2
-    fe._iso_batches = {(2, 40): Batch()}
+    fe = _iso_frontend(monkeypatch, {(2, 40): Batch()})
 
     def call(text_tokens=40):
-        return fe.infer_isomorphic_batch([None] * 2, ["p"] * 2, np.zeros((2, 10, 32), np.float32),
-                                         np.zeros((5, 2, 10, 32), np.float32), text_tokens=text_tokens)
+        return fe.infer_isomorphic_batch(*_iso_inputs(2), text_tokens=text_tokens)
 
     call()
     assert fe.isomorphic_batch_prefix() == {"from": "the last call"}
@@ -597,3 +609,84 @@ def test_a_whole_reload_refreshes_the_copies_of_the_batch_and_the_pipelines(monk
     batch._text_cache = {"prompt": "stale rows"}
     batch.refresh_derived()
     assert torch.equal(batch.buf["pos"], pos.repeat(2, 1)) and batch._text_cache == {}
+
+
+def test_a_refused_batched_call_builds_no_batch(monkeypatch):
+    """Inputs are checked on the host before a batch is chosen or built: a refused call allocates nothing."""
+    import numpy as np
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+
+    built = []
+    monkeypatch.setattr(iso_batch, "Pi05IsoBatch", lambda *args: built.append(args))
+    fe = _iso_frontend(monkeypatch, {})
+    frames, prompts, noise, eps = _iso_inputs(2)
+    bad_frame = np.zeros((224, 224, 3), np.float32)
+    refused = [
+        (dict(text_tokens=0), "text_tokens"),
+        (dict(text_tokens=True), "text_tokens"),
+        (dict(images=[], prompts=[]), "one or more observations"),
+        (dict(prompts=prompts[:1]), "one prompt each"),
+        (dict(images=[frames[0][:1], frames[1]]), "2 views a sample"),
+        (dict(images=[[bad_frame, bad_frame], frames[1]]), "uint8 frames"),
+        (dict(images=[[None, None], frames[1]]), "uint8 frames"),
+        (dict(noise=np.zeros((2, 10, 7), np.float32)), "noise is"),
+        (dict(step_noise=np.zeros((4, 2, 10, 32), np.float32)), "step_noise is"),
+        (dict(prompts=["one two three four five six"] * 2, text_tokens=5), "the prompt takes 6 tokens"),
+    ]
+    for change, message in refused:
+        args = dict(images=frames, prompts=prompts, noise=noise, step_noise=eps, text_tokens=40)
+        args.update(change)
+        with pytest.raises(ValueError, match=message):
+            fe.infer_isomorphic_batch(args.pop("images"), args.pop("prompts"), args.pop("noise"),
+                                      args.pop("step_noise"), **args)
+    assert built == [] and len(fe._iso_batches) == 0
+
+
+def test_the_batch_cache_keeps_a_bounded_number_of_shapes(monkeypatch):
+    """At most ISO_BATCH_SHAPES (batch size, text_tokens) batches are kept; the least recently used one releases its
+    memory when another shape is built."""
+    import numpy as np
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+
+    events = []
+
+    class Batch:
+        def __init__(self, fe, size, text_tokens):
+            self.B, self.key = size, (size, text_tokens)
+            events.append(("built", self.key))
+
+        def run(self, images, prompts, noise, step_noise):
+            n = len(images)
+            return np.zeros((n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32)
+
+        def release(self):
+            events.append(("released", self.key))
+
+    monkeypatch.setattr(iso_batch, "Pi05IsoBatch", Batch)
+    monkeypatch.setattr(fused.torch.cuda, "empty_cache", lambda: events.append(("empty_cache",)))
+    fe = _iso_frontend(monkeypatch, {})
+    assert fused.Pi05TorchFrontendRtxFused.ISO_BATCH_SHAPES == 2
+    for text_tokens in (40, 48, 40, 56, 64, 40):
+        fe.infer_isomorphic_batch(*_iso_inputs(2), text_tokens=text_tokens)
+        assert len(fe._iso_batches) <= 2
+    assert events == [("built", (2, 40)), ("built", (2, 48)),
+                      ("released", (2, 48)), ("empty_cache",), ("built", (2, 56)),     # 40 was used last: 48 goes
+                      ("released", (2, 40)), ("empty_cache",), ("built", (2, 64)),
+                      ("released", (2, 56)), ("empty_cache",), ("built", (2, 40))]
+    assert list(fe._iso_batches) == [(2, 64), (2, 40)]
+
+
+def test_a_batch_keeps_a_bounded_number_of_prompts(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+
+    monkeypatch.setattr(iso_batch, "prompt_token_ids", lambda prompt: (1, 2, 3))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: type("S", (), {"synchronize": lambda self: None})())
+    batch, _ = _stand_in_batch()
+    batch._text_cache = iso_batch.OrderedDict()
+    batch.fe.embedding_weight = torch.zeros(8, 16)
+    for k in range(iso_batch.TEXT_ROWS_KEPT + 10):
+        batch._text_rows(f"prompt {k}")
+    assert len(batch._text_cache) == iso_batch.TEXT_ROWS_KEPT
+    assert next(iter(batch._text_cache)) == "prompt 10"

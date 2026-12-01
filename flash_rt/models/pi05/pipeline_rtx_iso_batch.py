@@ -30,7 +30,9 @@ of the whole model refreshes (``refresh_derived``).
 
 from __future__ import annotations
 
+import functools
 import math
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -48,6 +50,46 @@ VIS_PATCH_FLAT = 588          # 14 x 14 x 3: a patch, flattened
 IMG_HW = 224
 EPS = 1e-6
 ISO_GEMM_SAMPLES = 8          # the trainer's reference width (FlashRT-Train's kGemmReferenceWidth, both targets)
+
+
+TEXT_ROWS_KEPT = 64           # prompts whose text rows a batch keeps (least recently used dropped first)
+
+
+@functools.lru_cache(maxsize=256)
+def prompt_token_ids(prompt: str) -> tuple:
+    """A prompt's token ids (host side), as the batch lays them in its text slots."""
+    from flash_rt.frontends.torch.pi05_rtx import _prompt_token_ids
+    return tuple(_prompt_token_ids(prompt))
+
+
+def check_batch_inputs(images, prompts, noise, step_noise, *, views: int, horizon: int, steps: int, text_tokens: int,
+                       max_observations=None) -> int:
+    """A batched call's inputs refused on the host, before a batch is chosen or built: `images` a list of `views`
+    uint8 (224, 224, 3) frames per observation, one prompt each, at most `text_tokens` tokens; `noise` (n, horizon,
+    32) and `step_noise` (steps, n, horizon, 32). Returns n."""
+    if isinstance(text_tokens, bool) or int(text_tokens) != text_tokens or text_tokens < 1:
+        raise ValueError(f"text_tokens is a positive number of text slots, got {text_tokens!r}")
+    n = len(images)
+    if n < 1 or len(prompts) != n:
+        raise ValueError(f"one or more observations, one prompt each (got {n} observations, {len(prompts)} prompts)")
+    if max_observations is not None and n > max_observations:
+        raise ValueError(f"1 to {max_observations} observations a pass, got {n}")
+    for j in range(n):
+        frames = images[j]
+        if len(frames) != views:
+            raise ValueError(f"{views} views a sample")
+        for f in frames:
+            if not isinstance(f, np.ndarray) or f.dtype != np.uint8 or f.shape != (IMG_HW, IMG_HW, 3):
+                raise ValueError("uint8 frames of 224 x 224 x 3")
+    if np.shape(noise) != (n, horizon, ACTION_DIM):
+        raise ValueError(f"noise is ({n}, {horizon}, {ACTION_DIM}), got {np.shape(noise)}")
+    if np.shape(step_noise) != (steps, n, horizon, ACTION_DIM):
+        raise ValueError(f"step_noise is ({steps}, {n}, {horizon}, {ACTION_DIM}), got {np.shape(step_noise)}")
+    for prompt in prompts:
+        length = len(prompt_token_ids(prompt))
+        if length > text_tokens:
+            raise ValueError(f"the prompt takes {length} tokens; the prefix has {text_tokens} text slots")
+    return n
 
 
 class Pi05IsoBatch(Pi05Loops):
@@ -124,7 +166,7 @@ class Pi05IsoBatch(Pi05Loops):
             "state": pin(rh, ACTION_DIM), "trace_x": pin(S, rh, ACTION_DIM), "trace_v": pin(S, rh, ACTION_DIM),
         }
         self.dev_index = {"prefix": e(rp, dtype=torch.int64), "dec": e(rh, dtype=torch.int64)}
-        self._text_cache = {}     # prompt -> (device [text_tokens, ENC_D] slot rows, valid tokens)
+        self._text_cache = OrderedDict()   # prompt -> (device [text_tokens, ENC_D] slot rows, valid tokens), bounded
         self.stream = torch.cuda.Stream()
         self.graphs = {}          # (observations, prefix rows) -> the pass's graph
         self.calls = self.served = 0
@@ -323,19 +365,31 @@ class Pi05IsoBatch(Pi05Loops):
     # ---- a call ---------------------------------------------------------------------------------------------------
     def _text_rows(self, prompt: str):
         hit = self._text_cache.get(prompt)
-        if hit is None:
-            from flash_rt.frontends.torch.pi05_rtx import _prompt_token_ids
-            ids = list(_prompt_token_ids(prompt))
-            if len(ids) > self.T:
-                raise ValueError(f"the prompt takes {len(ids)} tokens; the prefix has {self.T} text slots")
-            table = self.fe.embedding_weight
-            token_ids = torch.tensor(ids + [0] * (self.T - len(ids)), dtype=torch.long, device=table.device)
-            with torch.no_grad():
-                rows = F.embedding(token_ids, table)
-                rows = (rows * float(rows.shape[-1] ** 0.5)).contiguous()
-            torch.cuda.current_stream().synchronize()   # computed on this stream; a call's copies run on its own
-            hit = self._text_cache[prompt] = (rows, len(ids))
+        if hit is not None:
+            self._text_cache.move_to_end(prompt)
+            return hit
+        ids = list(prompt_token_ids(prompt))
+        if len(ids) > self.T:
+            raise ValueError(f"the prompt takes {len(ids)} tokens; the prefix has {self.T} text slots")
+        table = self.fe.embedding_weight
+        token_ids = torch.tensor(ids + [0] * (self.T - len(ids)), dtype=torch.long, device=table.device)
+        with torch.no_grad():
+            rows = F.embedding(token_ids, table)
+            rows = (rows * float(rows.shape[-1] ** 0.5)).contiguous()
+        torch.cuda.current_stream().synchronize()   # computed on this stream; a call's copies run on its own
+        hit = self._text_cache[prompt] = (rows, len(ids))
+        while len(self._text_cache) > TEXT_ROWS_KEPT:
+            self._text_cache.popitem(last=False)
         return hit
+
+    def release(self) -> None:
+        """Give the batch's device and page-locked memory back (its graphs, buffers and copies): the frontend drops a
+        batch it no longer keeps. The batch serves no call after it."""
+        if getattr(self, "stream", None) is not None:
+            self.stream.synchronize()
+        self.graphs, self.buf, self.host, self.dev_index = {}, {}, {}, {}
+        self._text_cache.clear()
+        self.rope_table = self.frame_table = None
 
     def run(self, images, prompts, noise, step_noise):
         """One graph replay of `n` observations (n at most the batch; a graph is captured for each count on its first
@@ -343,21 +397,15 @@ class Pi05IsoBatch(Pi05Loops):
         (n, horizon, 32) and `step_noise` (steps, n, horizon, 32) FP32. The schedule is the frontend's
         (set_sampler_schedule). Returns (actions (n, horizon, 32), trace x, trace v (steps, n, horizon, 32)), FP32 host
         arrays of the caller's own."""
-        n = len(images)
-        if not 1 <= n <= self.B or len(prompts) != n:
-            raise ValueError(f"1 to {self.B} observations, one prompt each")
+        n = check_batch_inputs(images, prompts, noise, step_noise, views=self.V, horizon=self.H, steps=self.S,
+                               text_tokens=self.T, max_observations=self.B)
         V, H, S, P = self.V, self.H, self.S, self.P
         hs = self.host
         frames = hs["frames"].numpy()
         valid = np.empty(n, np.int32)
         texts = []
         for j in range(n):
-            views = images[j]
-            if len(views) != V:
-                raise ValueError(f"{V} views a sample")
-            for v_i, f in enumerate(views):
-                if f.dtype != np.uint8 or f.shape != (IMG_HW, IMG_HW, 3):
-                    raise ValueError("uint8 frames of 224 x 224 x 3")
+            for v_i, f in enumerate(images[j]):
                 frames[j * V + v_i] = f
             rows, length = self._text_rows(prompts[j])
             texts.append(rows)

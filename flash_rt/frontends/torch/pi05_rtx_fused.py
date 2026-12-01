@@ -17,6 +17,7 @@ import math
 import os
 import pathlib
 import time
+from collections import OrderedDict
 from typing import Mapping, Optional, Union
 
 import numpy as np
@@ -330,7 +331,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         self._iso_trace = self._isomorphic and bool(denoise_trace)
         self._iso_times: Optional[np.ndarray] = None
         self._iso_params = None   # the FP32 parameters the two ends are computed from (host copies)
-        self._iso_batches = {}    # (batch, text slots) -> Pi05IsoBatch
+        self._iso_batches = OrderedDict()    # (batch, text slots) -> Pi05IsoBatch, the ISO_BATCH_SHAPES most recent
         self._iso_batch_size = 16
         self._iso_schedule_set = False
         self._dec_gate_up: Optional[torch.Tensor] = None
@@ -567,19 +568,32 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         of `num_views` uint8 frames, `noise` (n, chunk, 32) and `step_noise` (num_steps, n, chunk, 32) FP32, the
         schedule set_sampler_schedule's; `text_tokens` the text slots of a sample's prefix. Returns (actions, trace x,
         trace v) FP32 host arrays of the caller's own, (n, chunk, 32) and (num_steps, n, chunk, 32). A batch of
-        `max_batch` (isomorphic_batch_size) observations is built on first use and kept; a call of more observations
+        `max_batch` (isomorphic_batch_size) observations is built on first use and kept, the ISO_BATCH_SHAPES most
+        recently used (batch size, text_tokens) shapes at most (an older one gives its memory back); inputs are checked
+        before a batch is chosen or built, so a refused call allocates nothing; a call of more observations
         runs it several times and leaves no prefix (isomorphic_batch_prefix refuses). Any call, one that fails
         before it runs (no schedule, a batch that cannot be built, refused inputs) as well, leaves no prefix of an
         earlier call behind."""
         self._iso_last_batch = None              # no prefix until a call of one pass has run
         if not self._iso_schedule_set:
             raise RuntimeError("the stochastic sampler has no schedule: set_sampler_schedule(times, a, b, sigma) first")
-        from flash_rt.models.pi05.pipeline_rtx_iso_batch import Pi05IsoBatch
+        from flash_rt.models.pi05.pipeline_rtx_iso_batch import Pi05IsoBatch, check_batch_inputs
+        # the inputs first: a refused call builds nothing
+        n = check_batch_inputs(images, prompts, noise, step_noise, views=self.num_views, horizon=self.chunk_size,
+                               steps=self._num_steps, text_tokens=text_tokens)
+        noise, step_noise = np.asarray(noise), np.asarray(step_noise)
         key = (self._iso_batch_size, int(text_tokens))
         batch = self._iso_batches.get(key)
-        if batch is None:
+        if batch is not None:
+            self._iso_batches.move_to_end(key)
+        else:
+            # at most ISO_BATCH_SHAPES batches are kept: the least recently used one gives its memory back first
+            while len(self._iso_batches) >= self.ISO_BATCH_SHAPES:
+                _, old = self._iso_batches.popitem(last=False)
+                old.release()
+                del old
+                torch.cuda.empty_cache()
             batch = self._iso_batches[key] = Pi05IsoBatch(self, *key)
-        n = len(images)
         if n > batch.B:
             out = [batch.run(images[i:i + batch.B], prompts[i:i + batch.B], noise[i:i + batch.B],
                              step_noise[:, i:i + batch.B])
@@ -769,6 +783,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                 self._dec_gate_up.copy_(self._merged_gate_up())
 
     ACTION_EXPERT_NAMES = ACTION_EXPERT_NAMES
+    # batched train_isomorphic: the (batch size, text_tokens) shapes whose batches (buffers and graphs) are kept
+    ISO_BATCH_SHAPES = 2
 
     @reload_guard
     def reload_action_expert(self, source) -> float:
