@@ -10719,6 +10719,19 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
     }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
        py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
        py::arg("q_group"), py::arg("kv_group"), py::arg("pairs") = false, py::arg("stream") = 0);
+    m.def("shared_attention_launch_available", [](int spread, int block_rows) {
+        return flash_rt::shared_arith_kernels::attention_launch_available(spread, block_rows);
+    }, py::arg("spread"), py::arg("block_rows"));
+    m.def("shared_attention_form", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
+                                      int count, float scale, int groups, int minor, int rows, int head_dim,
+                                      long long q_group, long long kv_group, bool pairs, int form, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::attention_form(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<int>(counts), count, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs, form,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
+       py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
+       py::arg("q_group"), py::arg("kv_group"), py::arg("pairs"), py::arg("form"), py::arg("stream") = 0);
     m.def("shared_attention_view", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
                                       int count, float scale, int groups, int minor, int rows, int head_dim,
                                       long long q_group, long long kv_group, bool pairs, uintptr_t w, uintptr_t l,

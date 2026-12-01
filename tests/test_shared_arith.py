@@ -324,6 +324,13 @@ def _attention_view(fvk, q, k, v, counts, *, spread=0, block_rows=0, view=True, 
     return result
 
 
+def _launch_available(fvk, spread, block_rows):
+    """Whether the device runs this launch choice (clusters for a spread, shared memory for a block shape)."""
+    if hasattr(fvk, "shared_attention_launch_available"):
+        return bool(fvk.shared_attention_launch_available(spread, block_rows))
+    return torch.cuda.get_device_capability()[0] >= 9 or (spread <= 1 and block_rows == 0)
+
+
 ATTENTION_CASES = [(1, 400, 866, [866]), (3, 70, 1100, [1, 1025, 600]), (4, 40, 300, [31, 32, 33, 300]),
                    (3, 33, 260, [128, 129, 255])]
 
@@ -334,6 +341,8 @@ def test_attention_is_the_stated_definition(fvk, groups, rows, keys, counts, spr
     """From the kernel's own t: M, w, the l_j and l bit for bit; from its A_j: out bit for bit; t and the A_j
     within their accumulations' bounds; controls (no segments, segments of 64, the segments pairwise, the weights
     divided first) that are other bits."""
+    if not _launch_available(fvk, spread, block_rows):
+        pytest.skip(f"the device does not run spread {spread}, block_rows {block_rows}")
     q, k, v = _bf16(groups, rows, 256, seed=11), _bf16(groups, keys, 256, seed=12), _bf16(groups, keys, 256, seed=13)
     got = _attention_view(fvk, q, k, v, counts, spread=spread, block_rows=block_rows)
     c = np.float32(np.float64(np.float32(256 ** -0.5)) * 1.4426950408889634)
@@ -388,6 +397,8 @@ def test_attention_launch_choices_do_not_change_a_bit(fvk, groups, rows, keys, c
     assert (_attention_view(fvk, q, k, v, counts)["out"] == bits).all()
     for spread in (0, 1, 2, 3, 8):
         for block_rows in (0, 32, 64):
+            if not _launch_available(fvk, spread, block_rows):
+                continue
             assert (_attention_view(fvk, q, k, v, counts, spread=spread, block_rows=block_rows, view=False)["out"] == bits).all(), (spread, block_rows)
             assert (_attention_view(fvk, qp, kp, v, counts, spread=spread, block_rows=block_rows, view=False, pairs=True)["out"] == bits).all(), \
                 ("pairs", spread, block_rows)
@@ -395,6 +406,43 @@ def test_attention_launch_choices_do_not_change_a_bit(fvk, groups, rows, keys, c
     alone = _attention_view(fvk, q[last:].contiguous(), k[last:].contiguous(), v[last:].contiguous(), counts[last:],
                             view=False, host_count=counts[last])["out"]
     assert (alone == bits[last:]).all()
+
+
+SPLIT_CASES = [(1, 1, 80, 562, [562]),                    # an action expert's rows over one sample's keys
+               (1, 1, 4416, 552, [552]),                  # a prefix's rows, eight heads a key head
+               (16, 1, 80, 562, [562 - 7 * i for i in range(16)]),
+               (3, 2, 70, 1100, [1, 1025, 600]), (4, 1, 40, 300, [31, 32, 33, 300]), (2, 1, 900, 2100, [2100, 1500])]
+
+
+@pytest.mark.parametrize("groups, minor, rows, keys, counts", SPLIT_CASES)
+def test_attention_split_is_the_walk(fvk, groups, minor, rows, keys, counts):
+    """A device without clusters: a block a segment of a row tile, two launches (the split), gives the walk's bits,
+    q and k stored with their rotary pairs adjacent or not, a host count, launch after launch (each tile's ticket back
+    at zero); the launch's own choice is one of them. With counts on the device the host count is not a bound."""
+    if torch.cuda.get_device_capability()[0] >= 9:
+        pytest.skip("the split is a launch of devices without clusters")
+    if not hasattr(fvk, "shared_attention_form"):
+        pytest.skip("flash_rt_kernels without shared_attention_form")
+    q = _bf16(groups, rows, minor, 256, seed=31)
+    k, v = _bf16(groups, keys, minor, 256, seed=32), _bf16(groups, keys, minor, 256, seed=33)
+    def paired(x):
+        return torch.stack([x[..., :128], x[..., 128:]], dim=-1).reshape(x.shape).contiguous()
+    d = torch.tensor(counts, dtype=torch.int32, device="cuda")
+    def run(form, qq=q, kk=k, pairs=False, host=False):
+        out = torch.full_like(qq, float("nan"))
+        code = fvk.shared_attention_form(qq.data_ptr(), kk.data_ptr(), v.data_ptr(), out.data_ptr(),
+                                         0 if host else d.data_ptr(), counts[0] if host else 7, 0.0625, groups, minor,
+                                         rows, 256, rows * minor * 256, keys * minor * 256, pairs, form, 0)
+        torch.cuda.synchronize()
+        assert code == 0, (form, code)
+        return out.view(torch.int16)
+    walk = run(1)
+    for _ in range(3):
+        assert torch.equal(run(2), walk)
+    assert torch.equal(run(0), walk)
+    assert torch.equal(run(2, paired(q), paired(k), pairs=True), walk)
+    if len(set(counts)) == 1:
+        assert torch.equal(run(2, host=True), walk)
 
 
 def test_attention_refuses_what_it_does_not_take(fvk):

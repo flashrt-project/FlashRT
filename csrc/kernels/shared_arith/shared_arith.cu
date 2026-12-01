@@ -68,6 +68,25 @@ int attention_view(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint
     return static_cast<int>(cudaErrorInvalidValue);
 }
 
+bool attention_launch_available(int spread, int block_rows) {
+    return shared_arith::attention_launch_available<256>(spread, block_rows);
+}
+
+int attention_form(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int* counts,
+                   int count, float scale, int groups, int minor, int rows, int head_dim, long long q_group,
+                   long long kv_group, bool pairs, int form, cudaStream_t stream) {
+    shared_arith::AttentionArgs a;
+    a.pairs = pairs ? 1 : 0;
+    a.q = q, a.k = k, a.v = v, a.out = out, a.counts = counts, a.count = count;
+    a.q_group = q_group, a.kv_group = kv_group;
+    a.groups = groups, a.minor = minor, a.rows = rows, a.head_dim = head_dim;
+    a.c = shared_arith::scale_log2e(scale);
+    a.form = form;
+    if (head_dim > 80 && head_dim <= 256) return static_cast<int>(shared_arith::attention<256>(a, stream));
+    if (head_dim <= 80) return static_cast<int>(shared_arith::attention<80>(a, stream));
+    return static_cast<int>(cudaErrorInvalidValue);
+}
+
 int vision_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, float* row_m,
                      float* row_l, float scale, int batch, int tokens, int heads, int head_dim,
                      cudaStream_t stream) {
