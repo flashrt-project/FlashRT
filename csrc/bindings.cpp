@@ -874,6 +874,31 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
                                   to_stream(stream));
         }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
            py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("bf16_nn_matched", [](GemmRunner& self,
+                                    uintptr_t A, uintptr_t B, uintptr_t D,
+                                    int M, int N, int K, int ldb, int ldd, int select_rows,
+                                    uintptr_t stream) {
+            self.bf16_nn_matched(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, ldb, ldd, select_rows,
+                                 to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("bf16_nn_match", [](GemmRunner& self, int M, int N, int K, int ldb, int ldd, int select_rows) {
+            const GemmRunner::MatchReport r = self.bf16_nn_match(M, N, K, ldb, ldd, select_rows);
+            auto config = [](const GemmRunner::AlgoConfig& c) {
+                py::dict d;
+                d["id"] = c.id; d["tile"] = c.tile; d["stages"] = c.stages; d["split_k"] = c.split_k;
+                d["reduction"] = c.reduction; d["swizzle"] = c.swizzle; d["custom"] = c.custom;
+                return d;
+            };
+            py::dict report;
+            report["candidates"] = r.candidates;
+            report["equal"] = r.equal;
+            report["selected_us"] = r.selected_us;
+            report["matched_us"] = r.matched_us;
+            report["selected"] = config(r.selected);
+            report["matched"] = config(r.matched);
+            return report;
+        }, py::arg("M"), py::arg("N"), py::arg("K"), py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"))
         .def("bf16_nn_selected_config", [](GemmRunner& self, int M, int N, int K, int ldb, int ldd,
                                             int select_rows) {
             const GemmRunner::AlgoConfig c = self.bf16_nn_selected_config(M, N, K, ldb, ldd, select_rows);

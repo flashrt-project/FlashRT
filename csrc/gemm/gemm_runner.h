@@ -121,6 +121,25 @@ public:
                           cudaStream_t stream = 0);
     AlgoConfig bf16_nn_selected_config(int M, int N, int K, int ldb, int ldd,
                                        int select_rows);
+    // bf16_nn_selected's output bits, by the fastest algorithm that gives
+    // them for M rows. The candidates are the library's algorithms for M and
+    // for select_rows and every tile, stage count and swizzle of the selected
+    // algorithm's family, each with the selected algorithm's split of the
+    // inner dimension; a candidate is kept only when its output equals the
+    // selected algorithm's bit for bit on two inputs of the call's shape (an
+    // algorithm that orders an output's terms otherwise does not), and the
+    // fastest kept one is run. The match is made on a call outside stream
+    // capture (bf16_nn_match makes it ahead); until then, and when nothing is
+    // faster, the selected algorithm runs.
+    void bf16_nn_matched(void* A, void* B, void* D, int M, int N, int K,
+                         int ldb, int ldd, int select_rows,
+                         cudaStream_t stream = 0);
+    struct MatchReport {
+        int candidates, equal;
+        float selected_us, matched_us;
+        AlgoConfig selected, matched;
+    };
+    MatchReport bf16_nn_match(int M, int N, int K, int ldb, int ldd, int select_rows);
 
     // BF16 GEMM with a fused FP32 bias epilogue (PyTorch addmm equivalent).
     void bf16_nn_bias_f32(void* A, void* B, void* D, void* bias,
@@ -305,6 +324,9 @@ private:
     // bf16_nn_selected: (M, N, K, ldb, ldd, select_rows) -> descriptors, algorithm
     std::map<std::array<int, 6>, CachedGemm> selected_cache_;
     CachedGemm& get_or_create_selected(int M, int N, int K, int ldb, int ldd, int select_rows);
+    // bf16_nn_matched: the same key -> the algorithm run, and what the match found
+    std::map<std::array<int, 6>, cublasLtMatmulAlgo_t> matched_algo_;
+    std::map<std::array<int, 6>, MatchReport> matched_report_;
 
     // Setup descriptors for a given GEMM type and shape, store in cache
     CachedGemm& get_or_create_cached(GemmType type, int M, int N, int K);
