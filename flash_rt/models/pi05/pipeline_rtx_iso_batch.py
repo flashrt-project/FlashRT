@@ -38,7 +38,7 @@ from flash_rt.models.pi05.pipeline_rtx import (
     ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH, ENC_NKV,
     VIS_D, VIS_H, VIS_HD, VIS_NH, VIS_SEQ_PER_VIEW,
 )
-from flash_rt.models.pi05.pipeline_rtx_fused import _bf16_bits_rounded_once, selected_gemm_call
+from flash_rt.models.pi05.pipeline_rtx_fused import _bf16_bits_rounded_once
 
 VIS_PATCH_FLAT = 588          # 14 x 14 x 3: a patch, flattened
 IMG_HW = 224
@@ -67,7 +67,9 @@ class Pi05IsoBatch:
                                + ", ".join(missing + ([] if hasattr(frontend.gemm, "bf16_nn_selected")
                                                       else ["GemmRunner.bf16_nn_selected"])))
         self.fe, self.fvk, self.runner = frontend, fvk, frontend.gemm
-        self._gemm_call = selected_gemm_call(self.runner)
+        # the selected algorithm itself: at a batch's rows it is the fast one already, and a match a shape would be
+        # made again for every count of observations and prefix rows a rollout brings
+        self._gemm_call = self.runner.bf16_nn_selected
         self.B, self.V, self.H, self.S, self.T = batch, frontend.num_views, frontend.chunk_size, frontend._num_steps, text_tokens
         self.vision_layers = getattr(frontend.pipeline, "vision_num_layers", 27) if frontend.pipeline is not None else 27
         self.P = self.V * VIS_SEQ_PER_VIEW + text_tokens        # prefix rows a sample
