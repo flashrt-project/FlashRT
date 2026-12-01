@@ -276,7 +276,7 @@ class Pi05IsoBatch:
         call). `images`: per sample a list of `num_views` uint8 frames (224, 224, 3); `prompts`: per sample; `noise`
         (n, horizon, 32) and `step_noise` (steps, n, horizon, 32) FP32. The schedule is the frontend's
         (set_sampler_schedule). Returns (actions (n, horizon, 32), trace x, trace v (steps, n, horizon, 32)), FP32 host
-        arrays the next call rewrites."""
+        arrays of the caller's own."""
         n = len(images)
         if not 1 <= n <= self.B or len(prompts) != n:
             raise ValueError(f"1 to {self.B} observations, one prompt each")
@@ -338,6 +338,7 @@ class Pi05IsoBatch:
         self.stream.synchronize()
         self.calls += 1
         self.served, self.rows = n, R
-        return (hs["state"].numpy()[:rh].reshape(n, H, ACTION_DIM),
-                hs["trace_x"].numpy().reshape(-1)[:S * rh * ACTION_DIM].reshape(S, n, H, ACTION_DIM),
-                hs["trace_v"].numpy().reshape(-1)[:S * rh * ACTION_DIM].reshape(S, n, H, ACTION_DIM))
+        # copies: the staging buffers are the next call's, and a caller keeps its result past the frontend's lock
+        return (hs["state"].numpy()[:rh].reshape(n, H, ACTION_DIM).copy(),
+                hs["trace_x"].numpy().reshape(-1)[:S * rh * ACTION_DIM].reshape(S, n, H, ACTION_DIM).copy(),
+                hs["trace_v"].numpy().reshape(-1)[:S * rh * ACTION_DIM].reshape(S, n, H, ACTION_DIM).copy())

@@ -1295,13 +1295,14 @@ def test_train_isomorphic_keeps_the_library_s_gemm_algorithms(monkeypatch):
         pipeline.autotune_gemms()
 
 
-def test_train_isomorphic_is_the_single_sample_pipeline():
+def test_train_isomorphic_refuses_the_shared_batched_and_rl_modes():
     """Batched and RL modes build shared pipelines, which compute deploy's
-    arithmetic: asked for under this mode they raise."""
+    arithmetic: asked for under this mode they raise (the mode's batch is
+    infer_isomorphic_batch)."""
     Pi05TorchFrontendRtxSm90 = _binding().Pi05TorchFrontendRtxSm90
     frontend = object.__new__(Pi05TorchFrontendRtxSm90)
     frontend._isomorphic = True
-    with pytest.raises(NotImplementedError, match="batched inference"):
+    with pytest.raises(NotImplementedError, match="infer_isomorphic_batch"):
         frontend.set_batched_mode(enable=True, batch_size=4)
     with pytest.raises(NotImplementedError, match="RL / guidance mode"):
         frontend.set_rl_mode(cfg_enable=True)
