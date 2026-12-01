@@ -187,7 +187,7 @@ def test_sm90_resolves_to_a_binding_of_the_shared_frontend():
                           "_unfold_prefix", "_isomorphic_ends", "_pipeline_precision_kwargs",
                           "set_batched_mode", "set_rl_mode", "infer", "raw_actions",
                           # the mode's sampler
-                          "set_sampler_schedule", "_sampler_timesteps", "_fill_sde"}
+                          "set_sampler_schedule", "_sampler_timesteps", "_fill_sde", "_fill_noise"}
 
 
 def test_sm90_pipeline_lowers_the_shared_decoder_loop():
@@ -383,8 +383,8 @@ def test_sm90_pipeline_is_the_shared_pipeline_with_its_layers_lowered():
                           "_vision_layer", "_encoder_layer", "_decoder_step_in",
                           "_decoder_layer", "_decoder_step_out", "_ran", "_check",
                           "_check_isomorphic",
-                          # train_isomorphic's state and modulation
-                          "_decoder_begin", "_iso_modulation", "_iso_ada_norm"}
+                          # train_isomorphic's state and modulation, its rotary table
+                          "_decoder_begin", "_iso_modulation", "_iso_ada_norm", "_build_rope_table"}
 
 
 def test_other_rtx_targets_keep_the_shared_pipeline_class():
@@ -990,7 +990,7 @@ def test_train_isomorphic_expert_launches():
     layer = ["bf16_nn", "qkv_split_rope_devpos", "shared_attention", "bf16_nn", "pi05_dec_fused_residual_ada_norm_f32m",
              "bf16_nn", "gate_geglu_merged", "bf16_nn_unsplit", "pi05_dec_fused_residual_ada_norm_f32m"]
     step = ["pi05_dec_fused_action_in_norm_f32"] + layer * DEC_L + ["shared_linear_ordered", "shared_euler_step"]
-    assert launches.names == ["shared_widen_bf16"] + step * 2
+    assert launches.names == ["gpu_copy"] + step * 2
     # RoPE with the action rows' K and V behind the valid prefix rows (compact keys), then the attention of stated
     # arithmetic over prefix + action keys: by device count in a fixed-shape graph
     assert launches.arguments("qkv_split_rope_devpos", 3)[2:6] == ("attn:dec_Q", "K:3:0", "V:3:0", "ptr:devpos")
@@ -1011,7 +1011,8 @@ def test_train_isomorphic_expert_launches():
     def modulation(step_index, norm):
         return iso["modulation"] + (step_index * (2 * DEC_L + 1) + norm) * row
 
-    assert launches.arguments("shared_widen_bf16") == (noise, iso["state"], 50 * ACTION_DIM, 7)
+    # the FP32 state starts at the FP32 initial noise (iso["noise"]), not at its BF16 rounding
+    assert launches.arguments("gpu_copy") == (iso["state"], iso["noise"], 50 * ACTION_DIM * 4, 7)
     for index in (0, 1):
         assert launches.arguments("pi05_dec_fused_action_in_norm_f32", index) == (
             noise, iso["action_in_w"], iso["action_in_b"], x, modulation(index, 0), x_normed, gate, 50, 1e-6, 7)
@@ -1065,11 +1066,12 @@ def test_train_isomorphic_sampler_launches(sde, trace):
              "bf16_nn", "gate_geglu_merged", "bf16_nn_unsplit", "pi05_dec_fused_residual_ada_norm_f32m"]
     tail = ["shared_linear_ordered"] + (["gpu_copy", "gpu_copy"] if trace else []) + [
         "shared_affine_step" if sde else "shared_euler_step"]
-    assert launches.names == ["shared_widen_bf16"] + (["pi05_dec_fused_action_in_norm_f32"] + layer * DEC_L + tail) * 3
+    assert launches.names == ["gpu_copy"] + (["pi05_dec_fused_action_in_norm_f32"] + layer * DEC_L + tail) * 3
     rows = 50 * ACTION_DIM * 4                 # bytes of one FP32 state
     if trace:
         copies = [args for name, args, _ in launches.calls if name == "gpu_copy"]
-        assert copies[4:6] == [(iso["trace_x"] + 2 * rows, iso["state"], rows, 7),
+        assert copies[0] == (iso["state"], iso["noise"], rows, 7)
+        assert copies[5:7] == [(iso["trace_x"] + 2 * rows, iso["state"], rows, 7),
                                (iso["trace_v"] + 2 * rows, iso["velocity"], rows, 7)]
     if sde:
         coef = iso["schedule"] + 2 * 12        # step 2's [a, b, sigma]
