@@ -599,8 +599,9 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         training engine's prefix layout (flash_rt.models.pi05.pipeline_rtx_iso_batch): `images` per observation a list
         of `num_views` uint8 frames, `noise` (n, chunk, 32) and `step_noise` (num_steps, n, chunk, 32) FP32, the
         schedule set_sampler_schedule's; `text_tokens` the text slots of a sample's prefix. Returns (actions, trace x,
-        trace v) FP32 host arrays, (n, chunk, 32) and (num_steps, n, chunk, 32), valid until the next call. A batch of
-        `max_batch` (isomorphic_batch_size) observations is built on first use and kept."""
+        trace v) FP32 host arrays of the caller's own, (n, chunk, 32) and (num_steps, n, chunk, 32). A batch of
+        `max_batch` (isomorphic_batch_size) observations is built on first use and kept; a call of more observations
+        runs it several times and leaves no prefix (isomorphic_batch_prefix refuses)."""
         if not self._iso_schedule_set:
             raise RuntimeError("the stochastic sampler has no schedule: set_sampler_schedule(times, a, b, sigma) first")
         from flash_rt.models.pi05.pipeline_rtx_iso_batch import Pi05IsoBatch
@@ -609,24 +610,30 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         if batch is None:
             batch = self._iso_batches[key] = Pi05IsoBatch(self, *key)
         n = len(images)
+        self._iso_last_batch = None              # no prefix until a call of one pass has run
         if n > batch.B:
-            out = [self.infer_isomorphic_batch(images[i:i + batch.B], prompts[i:i + batch.B], noise[i:i + batch.B],
-                                               step_noise[:, i:i + batch.B], text_tokens=text_tokens)
+            out = [batch.run(images[i:i + batch.B], prompts[i:i + batch.B], noise[i:i + batch.B],
+                             step_noise[:, i:i + batch.B])
                    for i in range(0, n, batch.B)]
             return (np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out], axis=1),
                     np.concatenate([o[2] for o in out], axis=1))
+        result = batch.run(images, prompts, noise, step_noise)
         self._iso_last_batch = batch
-        return batch.run(images, prompts, noise, step_noise)
+        return result
 
     @serialized
     def isomorphic_batch_prefix(self) -> dict:
         """The last infer_isomorphic_batch call's prefix (Pi05IsoBatch.prefix): device pointers valid until the next
-        call. Read under the frontend's lock; a caller that hands them on does so before its next call."""
+        call. Read under the frontend's lock; a caller that hands them on does so before the frontend's next call
+        (callers sharing a frontend between threads order the two themselves). Refused when the last call failed or
+        ran in several passes (more observations than isomorphic_batch_size): no pass holds the whole call's prefix."""
         batch = getattr(self, "_iso_last_batch", None)
         if batch is None:
-            raise RuntimeError("no batched call yet")
+            raise RuntimeError("no prefix: no batched call of at most isomorphic_batch_size observations has completed "
+                               "since the last call")
         return batch.prefix()
 
+    @serialized
     def set_isomorphic_batch_size(self, size: int) -> None:
         """The batch infer_isomorphic_batch builds (its graph's): a call of fewer observations fills it, more runs
         it several times."""
@@ -749,8 +756,9 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
     def set_batched_mode(self, *args, **kwargs):
         if self._isomorphic:
             raise NotImplementedError(
-                f"arithmetic='train_isomorphic' is the single-sample {self.TARGET_NAME} pipeline; "
-                "batched inference runs the shared pipeline's arithmetic")
+                "arithmetic='train_isomorphic' serves several observations a call through infer_isomorphic_batch "
+                "(set_isomorphic_batch_size); set_batched_mode / infer_batch run the shared batched pipeline's "
+                "deploy arithmetic")
         return super().set_batched_mode(*args, **kwargs)
 
     def set_rl_mode(self, *args, **kwargs):

@@ -232,3 +232,59 @@ def test_action_expert_reload_takes_exactly_the_expert():
     with pytest.raises(ValueError, match="floating-point"):
         fe.reload_action_expert({**full, "time_mlp_in.bias": torch.zeros(1, dtype=torch.int32)})
     assert not fe._reload_failed            # refused before anything was touched
+
+
+def test_isomorphic_batch_prefix_only_after_a_call_of_one_pass():
+    import threading
+
+    import numpy as np
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+
+    class Batch:                                 # a stand-in for Pi05IsoBatch: two observations a pass
+        B = 2
+
+        def __init__(self):
+            self.passes = 0
+
+        def run(self, images, prompts, noise, step_noise):
+            self.passes += 1
+            n = len(images)
+            return np.zeros((n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32), np.zeros((5, n, 10, 32), np.float32)
+
+        def prefix(self):
+            return {"passes": self.passes}
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
+    fe._iso_schedule_set, fe._iso_batch_size = True, 2
+    batch = Batch()
+    fe._iso_batches = {(2, 40): batch}
+    with pytest.raises(RuntimeError, match="no prefix"):
+        fe.isomorphic_batch_prefix()
+
+    def call(n):
+        return fe.infer_isomorphic_batch([None] * n, ["p"] * n, np.zeros((n, 10, 32), np.float32),
+                                         np.zeros((5, n, 10, 32), np.float32), text_tokens=40)
+
+    actions, x, v = call(2)
+    assert actions.shape == (2, 10, 32) and fe.isomorphic_batch_prefix() == {"passes": 1}
+    actions, x, v = call(5)                      # three passes: no pass holds the call's prefix
+    assert actions.shape == (5, 10, 32) and x.shape == (5, 5, 10, 32) and batch.passes == 4
+    with pytest.raises(RuntimeError, match="no prefix"):
+        fe.isomorphic_batch_prefix()
+    call(1)
+    assert fe.isomorphic_batch_prefix() == {"passes": 5}
+    for name in ("infer_isomorphic_batch", "isomorphic_batch_prefix", "set_isomorphic_batch_size"):
+        assert hasattr(getattr(fused.Pi05TorchFrontendRtxFused, name), "__wrapped__"), name
+
+
+def test_isomorphic_mode_points_batched_callers_to_its_batch():
+    import threading
+
+    from flash_rt.frontends.torch import pi05_rtx_fused as fused
+
+    fe = object.__new__(fused.Pi05TorchFrontendRtxFused)
+    fe._lifecycle_lock, fe._reload_failed = threading.RLock(), False
+    fe._isomorphic = True
+    with pytest.raises(NotImplementedError, match="infer_isomorphic_batch"):
+        fe.set_batched_mode(batch_size=4)
