@@ -19,7 +19,7 @@ BINDING_ENV = (
     "FVK_PI05_RTX_INT8_VISION", "FLASHRT_PI05_STRICT_VISUAL",
     "FLASHRT_PI05_PREFIX_PRECISION", "FLASHRT_PI05_DECODER_PRECISION",
     "FLASHRT_PI05_DECODER_KERNEL", "FVK_RTX_FA2", "FVK_RTX_FA2_SITES",
-    "FLASHRT_PI05_SM90_GEMM_TIMING",
+    "FLASHRT_PI05_SM90_GEMM_TIMING", "FLASHRT_ISO_GEMM_MATCH",
 )
 
 
@@ -173,6 +173,31 @@ def test_selected_gemm_asks_at_the_sample_rows_and_splits_by_columns():
         (1000, 2000 + 2 * 2304, 3000 + 2 * 2304, 50, 256, 1024, 2560, 2560, 400, 7),
     ]
     assert gemm.other() == "runner's"
+
+
+class _MatchingRunner(_Runner):
+    def bf16_nn_matched(self, *args):
+        self.calls.append(("matched",) + args)
+
+
+def test_the_selected_algorithm_is_the_default_and_the_match_an_opt_in(monkeypatch):
+    """train_isomorphic runs the trainer's selected algorithm unless FLASHRT_ISO_GEMM_MATCH=1 asks for the match."""
+    _binding()
+    from flash_rt.models.pi05.pipeline_rtx_fused import _SelectedGemm, selected_gemm_call
+
+    runner = _MatchingRunner()
+    assert selected_gemm_call(runner, environ={}) == runner.bf16_nn_selected
+    assert selected_gemm_call(runner, environ={"FLASHRT_ISO_GEMM_MATCH": "0"}) == runner.bf16_nn_selected
+    assert selected_gemm_call(runner, environ={"FLASHRT_ISO_GEMM_MATCH": "1"}) == runner.bf16_nn_matched
+    plain = _Runner()                                                    # a build without the match
+    assert selected_gemm_call(plain, environ={"FLASHRT_ISO_GEMM_MATCH": "1"}) == plain.bf16_nn_selected
+    for value in ("yes", "true", "2"):
+        with pytest.raises(ValueError, match="FLASHRT_ISO_GEMM_MATCH"):
+            selected_gemm_call(runner, environ={"FLASHRT_ISO_GEMM_MATCH": value})
+    _SelectedGemm(runner, 8).bf16_nn(1, 2, 3, 50, 1024, 4096)          # the process environment: cleared, the default
+    monkeypatch.setenv("FLASHRT_ISO_GEMM_MATCH", "1")
+    _SelectedGemm(runner, 8).bf16_nn(1, 2, 3, 50, 1024, 4096)
+    assert [call[0] == "matched" for call in runner.calls] == [False, True]
 
 
 def test_selected_gemm_takes_the_trainers_prefix_rows():
