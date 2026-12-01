@@ -1,5 +1,5 @@
 """FlashRT -- Pi0.5 torch frontend on the fused BF16 lowerings, the base of
-the target bindings that run them (SM90: H100; SM80: A100 / A800).
+the target bindings that run them (SM90: H100).
 
 A binding, not a second model: the semantic pipeline, checkpoint loading,
 calibration entry points and graph capture are those of
@@ -8,7 +8,7 @@ subclass names its hardware tag and display name (``HARDWARE``,
 ``TARGET_NAME``); this class fixes what such a target runs and refuses what
 it does not. BF16 is the tier validated on these targets, so it is bound by
 construction and every request for another tier or kernel family is refused
-before a weight is read. See ``docs/pi05_sm90.md`` and ``docs/pi05_sm80.md``.
+before a weight is read. See ``docs/pi05_sm90.md``.
 """
 
 from __future__ import annotations
@@ -197,12 +197,21 @@ def decoder_passes_selected(decoder_kernel: Optional[str], *, kernels=None,
     return all(hasattr(kernels, name) for name in Pi05PipelineFused.DECODER_KERNELS)
 
 
-def frame_value_table() -> torch.Tensor:
-    """The BF16 value of every ``uint8`` pixel, as the shared frontend's host
-    staging computes it (``float32(pixel) / 127.5 - 1.0`` in NumPy, cast to
-    BF16 by PyTorch on the host). 256 entries, on the CPU."""
-    pixels = np.arange(256, dtype=np.uint8)
-    return torch.from_numpy(pixels.astype(np.float32) / 127.5 - 1.0).to(torch.bfloat16)
+def frame_value_table(arithmetic: str = "deploy") -> torch.Tensor:
+    """The BF16 value of every ``uint8`` pixel, 256 entries, on the CPU.
+
+    ``deploy``: as the shared frontend's host staging computes it
+    (``float32(pixel) / 127.5 - 1.0`` in NumPy, cast to BF16 by PyTorch on
+    the host). ``train_isomorphic``: as FlashRT-Train maps a pixel
+    (``frt_images_to_model``, the training host's ``pixel / 255 * 2 - 1`` on
+    the device: FP32 ``(pixel * float32(1 / 255)) * 2 - 1``, each operation
+    rounded, then rounded to BF16)."""
+    pixels = np.arange(256, dtype=np.uint8).astype(np.float32)
+    if arithmetic == "train_isomorphic":
+        reciprocal = np.float32(1.0) / np.float32(255.0)
+        values = (pixels * reciprocal) * np.float32(2.0) - np.float32(1.0)
+        return torch.from_numpy(values.astype(np.float32)).to(torch.bfloat16)
+    return torch.from_numpy(pixels / 127.5 - 1.0).to(torch.bfloat16)
 
 
 class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
@@ -253,7 +262,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                  arithmetic: str = "deploy"):
         if self.HARDWARE is None:
             raise TypeError("Pi05TorchFrontendRtxFused is a base: construct a target binding "
-                            "(Pi05TorchFrontendRtxSm90, Pi05TorchFrontendRtxSm80)")
+                            "(Pi05TorchFrontendRtxSm90)")
         check_fused_options(
             target=self.HARDWARE, target_name=self.TARGET_NAME, binding=type(self).__name__,
             use_fp8=use_fp8, hardware=hardware,
@@ -437,6 +446,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             }
             if self._iso is None:
                 fresh["state"] = torch.zeros(self.chunk_size, ACTION_DIM, dtype=f32, device=device)
+                fresh["noise"] = torch.zeros(self.chunk_size, ACTION_DIM, dtype=f32, device=device)  # the initial noise
                 fresh["velocity"] = torch.zeros(self.chunk_size, ACTION_DIM, dtype=f32, device=device)
                 # SigLIP attention's row maxima and sums (scratch): two FP32 [views * heads * tokens]
                 fresh["vision_stats"] = torch.zeros(2, self.num_views * VIS_NH * VIS_SEQ_PER_VIEW, dtype=f32, device=device)
@@ -456,6 +466,15 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                 for key, value in fresh.items():
                     self._iso[key].copy_(value)
         torch.cuda.synchronize()
+
+    def _fill_noise(self, buf: torch.Tensor, noise, generator) -> None:
+        """Train-isomorphic, the initial noise: FP32 as given (or drawn in FP32), the state's start; the BF16
+        staging buffer gets its rounding. Everything else: the shared frontend's."""
+        if not (self._isomorphic and self._iso is not None and buf is getattr(self, "_noise_buf", None)):
+            super()._fill_noise(buf, noise, generator)
+            return
+        super()._fill_noise(self._iso["noise"], noise, generator)
+        buf.copy_(self._iso["noise"].view(buf.shape))
 
     def raw_actions(self) -> np.ndarray:
         """The last call's actions in the model's normalized space,
@@ -619,10 +638,14 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         if len(frames) != self.num_views or any(
                 not isinstance(f, np.ndarray) or f.dtype != np.uint8 or f.shape != shape
                 for f in frames):
+            if self._isomorphic:
+                raise ValueError(
+                    f"arithmetic='train_isomorphic' stages {self.num_views} uint8 frames of {shape} "
+                    "(the trainer's pixel map); got other frames")
             super()._fill_img_buf(observation)
             return
         if self._frame_table is None:
-            self._frame_table = frame_value_table().to("cuda")
+            self._frame_table = frame_value_table(self.arithmetic).to("cuda")
             self._frame_bytes = torch.empty(
                 self.num_views, IMG_HW, IMG_HW, 3, dtype=torch.uint8, device="cuda")
             self._frame_index = torch.empty(

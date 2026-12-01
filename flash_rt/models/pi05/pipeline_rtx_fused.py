@@ -1,5 +1,5 @@
 """FlashRT -- Pi0.5 RTX pipeline on the fused BF16 lowerings, the pipeline of the
-target bindings that run them (SM90: H100; SM80: A100 / A800).
+target bindings that run them (SM90: H100).
 
 The semantic pipeline is :class:`~flash_rt.models.pi05.pipeline_rtx.Pi05Pipeline`
 on its BF16 path; nothing about the model is redefined here. The stages
@@ -83,9 +83,17 @@ from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.models.pi05.pipeline_rtx import (
     ACTION_DIM, DEC_D, DEC_H, DEC_HD, DEC_L, DEC_NH, DEC_NKV,
     ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH, ENC_NKV,
-    VIS_D, VIS_H, VIS_HD, VIS_NH, VIS_SEQ_PER_VIEW,
+    VIS_D, VIS_H, VIS_HD, VIS_NH, VIS_SEQ_PER_VIEW, BF16_NP,
     Pi05Pipeline,
 )
+
+
+def _bf16_bits_rounded_once(x: np.ndarray) -> np.ndarray:
+    """float64 values (finite, normal in BF16 or zero) as BF16 bit patterns, each rounded once to nearest, ties to
+    even: the 8 significant bits of the binary fraction, then scaled back (exact in float32)."""
+    mantissa, exponent = np.frexp(np.asarray(x, dtype=np.float64))
+    rounded = np.ldexp(np.round(mantissa * 256.0) / 256.0, exponent)   # np.round: half to even
+    return (rounded.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
 
 
 class Pi05PipelineFused(Pi05Pipeline):
@@ -124,7 +132,7 @@ class Pi05PipelineFused(Pi05Pipeline):
     ORDERED_LANES = 32
     # What the frontend supplies for the mode's two ends (weights["iso"]): FP32 device pointers.
     ISOMORPHIC_ENDS = ("modulation", "action_in_w", "action_in_b", "action_out_w", "action_out_b",
-                       "state", "velocity", "vision_stats")
+                       "state", "velocity", "vision_stats", "noise")
     # The mode's stochastic sampler (isomorphic_sde): its kernel and its FP32 buffers, per step [a, b, sigma] and the
     # noise; the trace (isomorphic_trace): every step's input state and velocity.
     ISOMORPHIC_SDE_KERNELS = ("shared_affine_step",)
@@ -165,6 +173,24 @@ class Pi05PipelineFused(Pi05Pipeline):
         if self._isomorphic:
             self._check_isomorphic()
             self._siglip_ln_eps = 1e-6
+            self._build_rope_table()  # again, in this mode's rounding
+
+    def _build_rope_table(self) -> None:
+        """train_isomorphic: the rotary table's cos and sin in float64, each rounded once to BF16 (to nearest, ties
+        to even), whatever the installed ml_dtypes does with a float64 (some versions round through float32, which
+        moves an entry that lies within float32 rounding of a BF16 tie). Deploy: the shared pipeline's table."""
+        if not self._isomorphic:
+            super()._build_rope_table()
+            return
+        max_pos = self.encoder_seq_len + self.chunk_size
+        inv_freq = 1.0 / (10000 ** (np.arange(0, 256, 2, dtype=np.float64) / 256))
+        phase = np.arange(max_pos, dtype=np.float64)[:, None] * inv_freq[None, :]
+        table = np.stack([_bf16_bits_rounded_once(np.cos(phase)), _bf16_bits_rounded_once(np.sin(phase))], axis=-1)
+        interleaved = table.reshape(max_pos, 256).view(BF16_NP)
+        self._rope_table_np = interleaved
+        self.bufs["encoder_rope_weights"] = CudaBuffer.from_numpy(np.ascontiguousarray(interleaved[:self.encoder_seq_len]))
+        self.bufs["decoder_rope_weights"] = CudaBuffer.from_numpy(np.ascontiguousarray(
+            interleaved[self.vision_seq_enc:self.vision_seq_enc + self.chunk_size]))
 
     def _check_isomorphic(self) -> None:
         """Everything the train-isomorphic arithmetic runs on, or an error
@@ -399,9 +425,9 @@ class Pi05PipelineFused(Pi05Pipeline):
             return
         if rtc_prefix_len:
             raise NotImplementedError("arithmetic='train_isomorphic' does not take an RTC prefix")
-        self._check(self.fvk.shared_widen_bf16(
-            self.bufs["diffusion_noise"].ptr.value, self.weights["iso"]["state"],
-            self.chunk_size * ACTION_DIM, stream), "state")
+        # the FP32 state starts at the FP32 initial noise as given (the BF16 staging buffer holds its rounding)
+        iso = self.weights["iso"]
+        self.fvk.gpu_copy(iso["state"], iso["noise"], self.chunk_size * ACTION_DIM * 4, stream)
 
     def _decoder_step_in(self, step: int, ds: int, stream: int):
         if not self._dec_fused:
