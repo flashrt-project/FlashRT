@@ -97,20 +97,30 @@ def _bf16_bits_rounded_once(x: np.ndarray) -> np.ndarray:
     return (rounded.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
 
 
+def selected_gemm_call(runner):
+    """The runner's call for a GEMM with the bits of the algorithm the library ranks first for a given row count:
+    bf16_nn_matched (the fastest algorithm with those bits for the call's rows) where the build has it, else
+    bf16_nn_selected (that algorithm). FLASHRT_ISO_GEMM_MATCH=0 takes bf16_nn_selected: the same bits."""
+    if os.environ.get("FLASHRT_ISO_GEMM_MATCH", "1") != "0" and hasattr(runner, "bf16_nn_matched"):
+        return runner.bf16_nn_matched
+    return runner.bf16_nn_selected
+
+
 class _SelectedGemm:
-    """The GEMM runner of train_isomorphic where ISOMORPHIC_GEMM_SAMPLES is set: every BF16 GEMM runs the algorithm
-    the library ranks first for `samples` times the call's rows (GemmRunner.bf16_nn_selected). The rest of the
+    """The GEMM runner of train_isomorphic where ISOMORPHIC_GEMM_SAMPLES is set: every BF16 GEMM gives the bits of the
+    algorithm the library ranks first for `samples` times the call's rows (selected_gemm_call). The rest of the
     runner is the runner's."""
 
     def __init__(self, runner, samples: int, units=None):
         self._runner, self._samples = runner, int(samples)
         self._units = dict(units or {})   # a call's rows -> the trainer's rows per sample at that site (else the rows)
+        self._call = selected_gemm_call(runner)
 
     def _select_rows(self, M):
         return self._samples * self._units.get(M, M)
 
     def bf16_nn(self, A, B, D, M, N, K, stream=0):
-        self._runner.bf16_nn_selected(A, B, D, M, N, K, N, N, self._select_rows(M), stream)
+        self._call(A, B, D, M, N, K, N, N, self._select_rows(M), stream)
 
     bf16_nn_unsplit = bf16_nn  # the down projection as well: the trainer's selection, not the unsplit one
 
@@ -118,7 +128,7 @@ class _SelectedGemm:
         """D (M, sum(parts)) = A @ B as one GEMM per consecutive column range `parts` of B and D."""
         N, col = sum(parts), 0
         for n in parts:
-            self._runner.bf16_nn_selected(A, B + 2 * col, D + 2 * col, M, n, K, N, N, self._select_rows(M), stream)
+            self._call(A, B + 2 * col, D + 2 * col, M, n, K, N, N, self._select_rows(M), stream)
             col += n
 
     def __getattr__(self, name):
