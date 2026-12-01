@@ -74,6 +74,18 @@ int attention_view(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint
                    long long kv_group, bool pairs, uint16_t* w, float* l, float* t, float* m, float* l_seg,
                    float* a_seg, int w_pitch, int seg_pitch, int spread, int block_rows, cudaStream_t stream);
 
+// The same attention in a launch form the caller names: form 1 the walk (a
+// block a row tile walks its segments), 2 the split (a device without
+// clusters: a block a segment of a row tile, two launches), 0 the launch's
+// own choice; out's bits are the same with any of them.
+// Whether this device runs a launch choice of the attention (spread,
+// block_rows as attention_view's; 0 the launch's own choice).
+bool attention_launch_available(int spread, int block_rows);
+
+int attention_form(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int* counts,
+                   int count, float scale, int groups, int minor, int rows, int head_dim, long long q_group,
+                   long long kv_group, bool pairs, int form, cudaStream_t stream);
+
 // Attention of a SigLIP tower (vision_attention.cuh): q, k, v, out [batch,
 // 256, heads, 72] BF16, the arithmetic of a training engine's fused vision
 // attention. row_m, row_l: FP32 scratch [batch * heads * 256] each.
