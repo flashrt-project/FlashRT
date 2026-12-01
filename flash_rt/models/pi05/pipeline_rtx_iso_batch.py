@@ -21,8 +21,10 @@ What the layout asks of the arithmetic, and how it keeps a sample's bits those o
 * the denoising state, the schedule and the time conditioning are the frontend's mode's: FP32 state, one schedule
   for the batch, step noise a sample.
 
-The frontend owns the weights (the pointers of its pipelines, rewritten in place by a reload) and the two ends'
-FP32 tensors; this object owns the batch's buffers and its graph.
+The layers and the denoising steps are the model's loops (``Pi05Loops``, the ones every pipeline runs); this pass
+supplies their pieces, its layout and launches around them. The frontend owns the weights (the pointers of its
+pipelines, rewritten in place by a reload) and the two ends' FP32 tensors; this object owns the batch's buffers and
+its graph.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from flash_rt.models.pi05.pipeline_rtx import (
     ACTION_DIM, DEC_D, DEC_H, DEC_HD, DEC_L, DEC_NH, DEC_NKV,
     ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH, ENC_NKV,
     VIS_D, VIS_H, VIS_HD, VIS_NH, VIS_SEQ_PER_VIEW,
+    Pi05Loops,
 )
 from flash_rt.models.pi05.pipeline_rtx_fused import _bf16_bits_rounded_once
 
@@ -46,7 +49,7 @@ EPS = 1e-6
 ISO_GEMM_SAMPLES = 8          # the trainer's reference width (FlashRT-Train's kGemmReferenceWidth, both targets)
 
 
-class Pi05IsoBatch:
+class Pi05IsoBatch(Pi05Loops):
     """`batch` observations a call through the frontend's `train_isomorphic` arithmetic (see the module).
 
     `frontend`: a fused binding built with ``arithmetic="train_isomorphic", sde=True`` (the schedule sampler).
@@ -71,9 +74,11 @@ class Pi05IsoBatch:
         # made again for every count of observations and prefix rows a rollout brings
         self._gemm_call = self.runner.bf16_nn_selected
         self.B, self.V, self.H, self.S, self.T = batch, frontend.num_views, frontend.chunk_size, frontend._num_steps, text_tokens
-        self.vision_layers = getattr(frontend.pipeline, "vision_num_layers", 27) if frontend.pipeline is not None else 27
+        self.vision_num_layers = getattr(frontend.pipeline, "vision_num_layers", 27) if frontend.pipeline is not None else 27
         self.P = self.V * VIS_SEQ_PER_VIEW + text_tokens        # prefix rows a sample
         self.slab = self.P + self.H                               # key / value rows a sample
+        # what the shared loops read (Pi05Loops)
+        self.num_steps, self.chunk_size, self.encoder_seq_len = self.S, self.H, self.P
         self.W = frontend._build_pipeline_weights()
         dev, bf, f32, i32 = torch.device("cuda"), torch.bfloat16, torch.float32, torch.int32
         B, V, H, S, P = self.B, self.V, self.H, self.S, self.P
@@ -138,114 +143,160 @@ class Pi05IsoBatch:
         if rc != 0:
             raise RuntimeError(f"batched train_isomorphic: {what} failed with status {rc}")
 
-    # ---- the pass ------------------------------------------------------------------------------------------------
+    # ---- the pass: the shared loops (Pi05Loops) over this batch's pieces ------------------------------------------
     def _run(self, stream: int, nb: int, R: int) -> None:
         """The pass over the first `nb` samples of the buffers, the first `R` rows of each sample's prefix computed (its
         image rows and the text slots up to the batch's longest prompt; the rows behind are padding, which no real row
-        reads): a graph a (count, rows). The GEMMs' algorithms are the whole layout's (P rows a sample) whatever R."""
-        fvk, W, b = self.fvk, self.W, {k: v.data_ptr() for k, v in self.buf.items()}
-        iso = self.fe._iso
-        B, V, H, S, P, T = nb, self.V, self.H, self.S, self.P, self.T
-        rv, rp, rh = B * V * VIS_SEQ_PER_VIEW, B * R, B * H
-        uv = V * VIS_SEQ_PER_VIEW
-        # frames -> BF16 images through the mode's pixel table
+        reads): a graph a (count, rows). The GEMMs' algorithms are the whole layout's (P rows a sample) whatever R.
+        The layers and the steps are the shared loops' (Pi05Loops); what is here is the batch's layout around them."""
+        self._nb, self._R = nb, R
+        self._ptr = {k: v.data_ptr() for k, v in self.buf.items()}
+        self._iso_ptr = {k: t.data_ptr() for k, t in self.fe._iso.items()}
+        self._vision_begin(stream)
+        self._vision_layers(nb * self.V * VIS_SEQ_PER_VIEW, False, stream)
+        self._vision_end(stream)
+        self._prefix_begin(stream)
+        self._encoder_layers(nb * R, False, stream)
+        self.transformer_decoder(stream)
+        # the prefix's keys in the model's column order, for a training engine's kept prefix (the values as they are)
+        b = self._ptr
+        self._check(self.fvk.pi05_iso_keys_model_order(b["kcache"], b["kmodel"], ENC_L * self.B * self.slab, ENC_NKV,
+                                                        ENC_HD, stream), "keys")
+
+    # SigLIP: frames -> images, the patch embedding and layer 0's norm; the layers; the final norm and the projector
+    def _vision_begin(self, stream: int) -> None:
+        fvk, W, b = self.fvk, self.W, self._ptr
+        B, V = self._nb, self.V
+        rv, uv = B * V * VIS_SEQ_PER_VIEW, V * VIS_SEQ_PER_VIEW
         pixels = B * V * IMG_HW * IMG_HW * 3
         torch.index_select(self.frame_table, 0, self.buf["frame_index"][:pixels], out=self.buf["images"].view(-1)[:pixels])
-        # SigLIP
         fvk.patch_im2col(b["images"], b["patches"], B * V, stream)
         self._gemm(b["patches"], W["vision_patch_embedding_w"], b["vx"], rv, (VIS_D,), VIS_PATCH_FLAT, uv, stream)
         fvk.bias_residual(b["vx"], b["pos"], W["vision_patch_embedding_b"], rv, VIS_D, stream=stream)
         fvk.layer_norm(b["vx"], W["vision_pre_attn_norm_w"][0], W["vision_pre_attn_norm_b"][0], b["vxn"], rv, VIS_D, EPS,
                        stream=stream)
-        last = self.vision_layers - 1
-        for i in range(self.vision_layers):
-            self._gemm(b["vxn"], W["vision_attn_qkv_w"][i], b["vqkv"], rv, (VIS_D, VIS_D, VIS_D), VIS_D, uv, stream)
-            rc = fvk.pi05_fused_bias_qkv_split(b["vqkv"], W["vision_attn_qkv_b"][i], b["vq"], b["vk"], b["vv"], rv, VIS_D, stream)
-            if rc != 0:
-                self._check(rc, "SigLIP QKV split")
-            self._check(fvk.shared_vision_attention(
-                b["vq"], b["vk"], b["vv"], b["vo"], b["vstats"], b["vstats"] + self.B * V * VIS_NH * VIS_SEQ_PER_VIEW * 4,
-                1.0 / math.sqrt(VIS_HD), B * V, VIS_SEQ_PER_VIEW, VIS_NH, VIS_HD, stream), "SigLIP attention")
-            self._gemm(b["vo"], W["vision_attn_o_w"][i], b["vxn"], rv, (VIS_D,), VIS_D, uv, stream)
-            fvk.bias_residual_layer_norm_bf16(b["vx"], b["vxn"], W["vision_attn_o_b"][i], W["vision_pre_ffn_norm_w"][i],
-                                              W["vision_pre_ffn_norm_b"][i], b["vxn"], rv, VIS_D, EPS, stream=stream)
-            self._gemm(b["vxn"], W["vision_ffn_up_w"][i], b["vhid"], rv, (VIS_H,), VIS_D, uv, stream)
-            fvk.bias_gelu_bf16_strict(b["vhid"], W["vision_ffn_up_b"][i], rv, VIS_H, stream=stream)
-            self._gemm(b["vhid"], W["vision_ffn_down_w"][i], b["vxn"], rv, (VIS_D,), VIS_H, uv, stream)
-            if i == last:
-                fvk.bias_residual(b["vx"], b["vxn"], W["vision_ffn_down_b"][i], rv, VIS_D, stream=stream)
-            else:
-                fvk.bias_residual_layer_norm_bf16(b["vx"], b["vxn"], W["vision_ffn_down_b"][i], W["vision_pre_attn_norm_w"][i + 1],
-                                                  W["vision_pre_attn_norm_b"][i + 1], b["vxn"], rv, VIS_D, EPS, stream=stream)
+
+    def _vision_layer(self, i: int, seq: int, use_fp8: bool, stream: int, is_last: bool = False) -> None:
+        fvk, W, b = self.fvk, self.W, self._ptr
+        B, V = self._nb, self.V
+        rv, uv = seq, V * VIS_SEQ_PER_VIEW
+        self._gemm(b["vxn"], W["vision_attn_qkv_w"][i], b["vqkv"], rv, (VIS_D, VIS_D, VIS_D), VIS_D, uv, stream)
+        rc = fvk.pi05_fused_bias_qkv_split(b["vqkv"], W["vision_attn_qkv_b"][i], b["vq"], b["vk"], b["vv"], rv, VIS_D, stream)
+        if rc != 0:
+            self._check(rc, "SigLIP QKV split")
+        self._check(fvk.shared_vision_attention(
+            b["vq"], b["vk"], b["vv"], b["vo"], b["vstats"], b["vstats"] + self.B * V * VIS_NH * VIS_SEQ_PER_VIEW * 4,
+            1.0 / math.sqrt(VIS_HD), B * V, VIS_SEQ_PER_VIEW, VIS_NH, VIS_HD, stream), "SigLIP attention")
+        self._gemm(b["vo"], W["vision_attn_o_w"][i], b["vxn"], rv, (VIS_D,), VIS_D, uv, stream)
+        fvk.bias_residual_layer_norm_bf16(b["vx"], b["vxn"], W["vision_attn_o_b"][i], W["vision_pre_ffn_norm_w"][i],
+                                          W["vision_pre_ffn_norm_b"][i], b["vxn"], rv, VIS_D, EPS, stream=stream)
+        self._gemm(b["vxn"], W["vision_ffn_up_w"][i], b["vhid"], rv, (VIS_H,), VIS_D, uv, stream)
+        fvk.bias_gelu_bf16_strict(b["vhid"], W["vision_ffn_up_b"][i], rv, VIS_H, stream=stream)
+        self._gemm(b["vhid"], W["vision_ffn_down_w"][i], b["vxn"], rv, (VIS_D,), VIS_H, uv, stream)
+        if is_last:
+            fvk.bias_residual(b["vx"], b["vxn"], W["vision_ffn_down_b"][i], rv, VIS_D, stream=stream)
+        else:
+            fvk.bias_residual_layer_norm_bf16(b["vx"], b["vxn"], W["vision_ffn_down_b"][i], W["vision_pre_attn_norm_w"][i + 1],
+                                              W["vision_pre_attn_norm_b"][i + 1], b["vxn"], rv, VIS_D, EPS, stream=stream)
+
+    def _vision_end(self, stream: int) -> None:
+        fvk, W, b = self.fvk, self.W, self._ptr
+        rv, uv = self._nb * self.V * VIS_SEQ_PER_VIEW, self.V * VIS_SEQ_PER_VIEW
         fvk.layer_norm(b["vx"], W["vision_final_norm_w"], W["vision_final_norm_b"], b["vxn"], rv, VIS_D, EPS, stream=stream)
         self._gemm(b["vxn"], W["encoder_multi_modal_projector_w"], b["proj"], rv, (ENC_D,), VIS_D, uv, stream)
         fvk.add_bias_bf16(b["proj"], W["encoder_multi_modal_projector_b"], rv, ENC_D, stream=stream)
-        # the prefix: a sample's image rows, then its text slots
+
+    # The prefix: a sample's image rows, then its text slots; layer 0's attention norm; the layers (a layer's keys and
+    # values: the buffers' whole batch of slabs)
+    def _prefix_begin(self, stream: int) -> None:
+        B, R, uv = self._nb, self._R, self.V * VIS_SEQ_PER_VIEW
+        rv, rp = B * uv, B * R
         prefix = self.buf["ex"][:rp].view(B, R, ENC_D)
         prefix[:, :uv].copy_(self.buf["proj"][:rv].view(B, uv, ENC_D))
         prefix[:, uv:].copy_(self.buf["text"][:B, :R - uv])
-        # Gemma prefix layers (a layer's keys and values: the buffers' whole batch of slabs)
+        b = self._ptr
+        self._check(self.fvk.pi05_fused_rms_norm_f32w(b["ex"], self.W["enc_norm_attn_f32"][0], b["exn"], rp, ENC_D, EPS,
+                                                      stream), "prefix attention norm")
+
+    def _kv_layer(self, i: int):
         kv_layer = self.B * self.slab * ENC_HD * 2
-        self._check(fvk.pi05_fused_rms_norm_f32w(b["ex"], W["enc_norm_attn_f32"][0], b["exn"], rp, ENC_D, EPS, stream),
-                    "prefix attention norm")
-        for i in range(ENC_L):
-            self._gemm(b["exn"], W["encoder_attn_qkv_w"][i], b["eqkv"], rp, (ENC_NH * ENC_HD, ENC_HD, ENC_HD), ENC_D, P, stream)
-            k_l, v_l = b["kcache"] + i * kv_layer, b["vcache"] + i * kv_layer
-            self._check(fvk.pi05_iso_qkv_split_rope_slab(b["eqkv"], b["erope"], b["eq"], k_l, v_l, 0, B, R, self.slab,
-                                                         ENC_NH, ENC_HD, stream), "prefix QKV split")
-            if i == ENC_L - 1:
-                break                                      # the last layer's output is its keys and values
-            self._check(fvk.shared_attention(b["eq"], k_l, v_l, b["eo"], b["prefix_counts"], R, 1.0 / math.sqrt(ENC_HD), B, 1,
-                                             R * ENC_NH, ENC_HD, R * ENC_NH * ENC_HD, self.slab * ENC_HD, True, stream),
-                        "prefix attention")
-            self._gemm(b["eo"], W["encoder_attn_o_w"][i], b["exn"], rp, (ENC_D,), ENC_D, P, stream)
-            self._check(fvk.pi05_fused_residual_rms_norm_f32w(b["exn"], b["ex"], W["enc_norm_ffn_f32"][i], b["exn"], rp, ENC_D,
-                                                               EPS, stream), "prefix FFN norm")
-            self._gemm(b["exn"], W["encoder_ffn_gate_w"][i], b["egate"], rp, (ENC_H,), ENC_D, P, stream)
-            self._gemm(b["exn"], W["encoder_ffn_up_w"][i], b["ehid"], rp, (ENC_H,), ENC_D, P, stream)
-            rc = fvk.pi05_fused_geglu(b["egate"], b["ehid"], b["ehid"], rp * ENC_H, stream)
-            if rc != 0:
-                self._check(rc, "prefix GeGLU")
-            self._gemm(b["ehid"], W["encoder_ffn_down_w"][i], b["exn"], rp, (ENC_D,), ENC_H, P, stream)
-            # residual += FFN; the next layer's attention norm (the last layer's keys and values are read from it)
-            self._check(fvk.pi05_fused_residual_rms_norm_f32w(b["exn"], b["ex"], W["enc_norm_attn_f32"][i + 1], b["exn"], rp,
-                                                               ENC_D, EPS, stream), "prefix attention norm")
-        # the action expert: the steps of the schedule
-        iso_ptr = {k: t.data_ptr() for k, t in iso.items()}
-        modulation = lambda step, norm: iso_ptr["modulation"] + ((step * (2 * DEC_L + 1) + norm) * 3 * DEC_D) * 4   # noqa: E731
+        return self._ptr["kcache"] + i * kv_layer, self._ptr["vcache"] + i * kv_layer
+
+    def _encoder_layer(self, i: int, seq: int, fuse_b1: bool, stream: int) -> None:
+        fvk, W, b = self.fvk, self.W, self._ptr
+        B, R, P, rp = self._nb, self._R, self.P, seq
+        self._gemm(b["exn"], W["encoder_attn_qkv_w"][i], b["eqkv"], rp, (ENC_NH * ENC_HD, ENC_HD, ENC_HD), ENC_D, P, stream)
+        k_l, v_l = self._kv_layer(i)
+        self._check(fvk.pi05_iso_qkv_split_rope_slab(b["eqkv"], b["erope"], b["eq"], k_l, v_l, 0, B, R, self.slab,
+                                                     ENC_NH, ENC_HD, stream), "prefix QKV split")
+        if i == ENC_L - 1:
+            return                                         # the last layer's output is its keys and values
+        self._check(fvk.shared_attention(b["eq"], k_l, v_l, b["eo"], b["prefix_counts"], R, 1.0 / math.sqrt(ENC_HD), B, 1,
+                                         R * ENC_NH, ENC_HD, R * ENC_NH * ENC_HD, self.slab * ENC_HD, True, stream),
+                    "prefix attention")
+        self._gemm(b["eo"], W["encoder_attn_o_w"][i], b["exn"], rp, (ENC_D,), ENC_D, P, stream)
+        self._check(fvk.pi05_fused_residual_rms_norm_f32w(b["exn"], b["ex"], W["enc_norm_ffn_f32"][i], b["exn"], rp, ENC_D,
+                                                           EPS, stream), "prefix FFN norm")
+        self._gemm(b["exn"], W["encoder_ffn_gate_w"][i], b["egate"], rp, (ENC_H,), ENC_D, P, stream)
+        self._gemm(b["exn"], W["encoder_ffn_up_w"][i], b["ehid"], rp, (ENC_H,), ENC_D, P, stream)
+        rc = fvk.pi05_fused_geglu(b["egate"], b["ehid"], b["ehid"], rp * ENC_H, stream)
+        if rc != 0:
+            self._check(rc, "prefix GeGLU")
+        self._gemm(b["ehid"], W["encoder_ffn_down_w"][i], b["exn"], rp, (ENC_D,), ENC_H, P, stream)
+        # residual += FFN; the next layer's attention norm (the last layer's keys and values are read from it)
+        self._check(fvk.pi05_fused_residual_rms_norm_f32w(b["exn"], b["ex"], W["enc_norm_attn_f32"][i + 1], b["exn"], rp,
+                                                           ENC_D, EPS, stream), "prefix attention norm")
+
+    # The action expert: the shared denoising loop (Pi05Loops.transformer_decoder) over the batch's action rows, nb *
+    # horizon of them (the loop's ds, the horizon, is a sample's)
+    def _modulation(self, step: int, norm: int) -> int:
+        return self._iso_ptr["modulation"] + ((step * (2 * DEC_L + 1) + norm) * 3 * DEC_D) * 4
+
+    def _decoder_begin(self, rtc_prefix_len: int, stream: int) -> None:
+        self._copy_rtc_prefix(rtc_prefix_len, stream)          # refuses one
+        b, rh = self._ptr, self._nb * self.H
         # the state's start: the FP32 noise, and its BF16 rounding (the steps rewrite both, so both are set here)
-        fvk.gpu_copy(b["state"], b["noise"], rh * ACTION_DIM * 4, stream)
+        self.fvk.gpu_copy(b["state"], b["noise"], rh * ACTION_DIM * 4, stream)
         self.buf["noise_bf16"].copy_(self.buf["noise"])
+
+    def _decoder_step_in(self, step: int, ds: int, stream: int):
+        b, iso, rh = self._ptr, self._iso_ptr, self._nb * self.H
+        self._check(self.fvk.pi05_dec_fused_action_in_norm_f32(b["noise_bf16"], iso["action_in_w"], iso["action_in_b"], b["dx"],
+                                                                self._modulation(step, 0), b["dxn"], b["dgate"], rh, EPS, stream),
+                    "action_in")
+        return lambda i: True              # every layer's attention norm comes from the launch before it
+
+    def _decoder_layer(self, i: int, step: int, enc_seq: int, ds: int, skip_c1: bool, stream: int) -> None:
+        fvk, W, b = self.fvk, self.W, self._ptr
+        B, H = self._nb, self.H
+        rh = B * H
+        self._gemm(b["dxn"], W["decoder_attn_qkv_w"][i], b["dqkv"], rh, (DEC_NH * DEC_HD, DEC_HD, DEC_HD), DEC_D, H, stream)
+        k_l, v_l = self._kv_layer(i)
+        self._check(fvk.pi05_iso_qkv_split_rope_slab(b["dqkv"], b["drope"], b["dq"], k_l, v_l, b["dec_offsets"], B, H,
+                                                     self.slab, DEC_NH, DEC_HD, stream), "action QKV split")
+        self._check(fvk.shared_attention(b["dq"], k_l, v_l, b["do"], b["dec_counts"], self.slab, 1.0 / math.sqrt(DEC_HD), B, 1,
+                                         H * DEC_NH, DEC_HD, H * DEC_NH * DEC_HD, self.slab * DEC_HD, True, stream),
+                    "attention")
+        self._gemm(b["do"], W["decoder_attn_o_w"][i], b["dxn"], rh, (DEC_D,), DEC_NH * DEC_HD, H, stream)
+        self._check(fvk.pi05_dec_fused_residual_ada_norm_f32m(b["dxn"], b["dx"], b["dgate"], self._modulation(step, 2 * i + 1),
+                                                               b["dxn"], b["dgate"], rh, DEC_D, EPS, stream), "o norm")
+        self._gemm(b["dxn"], W["dec_gate_up"][i], b["dmerged"], rh, (DEC_H, DEC_H), DEC_D, H, stream)
+        fvk.gate_geglu_merged(b["dmerged"], b["dhid"], rh, DEC_H, stream=stream)
+        self._gemm(b["dhid"], W["decoder_ffn_down_w"][i], b["dxn"], rh, (DEC_D,), DEC_H, H, stream)
+        self._check(fvk.pi05_dec_fused_residual_ada_norm_f32m(b["dxn"], b["dx"], b["dgate"], self._modulation(step, 2 * (i + 1)),
+                                                               b["dxn"], b["dgate"], rh, DEC_D, EPS, stream), "down norm")
+
+    def _decoder_step_out(self, step: int, ds: int, stream: int) -> None:
+        fvk, b, iso = self.fvk, self._ptr, self._iso_ptr
+        rh = self._nb * self.H
         state_bytes = rh * ACTION_DIM * 4
-        for step in range(S):
-            self._check(fvk.pi05_dec_fused_action_in_norm_f32(b["noise_bf16"], iso_ptr["action_in_w"], iso_ptr["action_in_b"], b["dx"],
-                                                               modulation(step, 0), b["dxn"], b["dgate"], rh, EPS, stream), "action_in")
-            for i in range(DEC_L):
-                self._gemm(b["dxn"], W["decoder_attn_qkv_w"][i], b["dqkv"], rh, (DEC_NH * DEC_HD, DEC_HD, DEC_HD), DEC_D, H, stream)
-                k_l, v_l = b["kcache"] + i * kv_layer, b["vcache"] + i * kv_layer
-                self._check(fvk.pi05_iso_qkv_split_rope_slab(b["dqkv"], b["drope"], b["dq"], k_l, v_l, b["dec_offsets"], B, H,
-                                                             self.slab, DEC_NH, DEC_HD, stream), "action QKV split")
-                self._check(fvk.shared_attention(b["dq"], k_l, v_l, b["do"], b["dec_counts"], self.slab, 1.0 / math.sqrt(DEC_HD), B, 1,
-                                                 H * DEC_NH, DEC_HD, H * DEC_NH * DEC_HD, self.slab * DEC_HD, True, stream),
-                            "attention")
-                self._gemm(b["do"], W["decoder_attn_o_w"][i], b["dxn"], rh, (DEC_D,), DEC_NH * DEC_HD, H, stream)
-                self._check(fvk.pi05_dec_fused_residual_ada_norm_f32m(b["dxn"], b["dx"], b["dgate"], modulation(step, 2 * i + 1),
-                                                                       b["dxn"], b["dgate"], rh, DEC_D, EPS, stream), "o norm")
-                self._gemm(b["dxn"], W["dec_gate_up"][i], b["dmerged"], rh, (DEC_H, DEC_H), DEC_D, H, stream)
-                fvk.gate_geglu_merged(b["dmerged"], b["dhid"], rh, DEC_H, stream=stream)
-                self._gemm(b["dhid"], W["decoder_ffn_down_w"][i], b["dxn"], rh, (DEC_D,), DEC_H, H, stream)
-                self._check(fvk.pi05_dec_fused_residual_ada_norm_f32m(b["dxn"], b["dx"], b["dgate"], modulation(step, 2 * (i + 1)),
-                                                                       b["dxn"], b["dgate"], rh, DEC_D, EPS, stream), "down norm")
-            self._check(fvk.shared_linear_ordered(b["dxn"], iso_ptr["action_out_w"], iso_ptr["action_out_b"], b["velocity"], rh, DEC_D,
-                                                  ACTION_DIM, 32, True, stream), "action_out")
-            fvk.gpu_copy(b["trace_x"] + step * state_bytes, b["state"], state_bytes, stream)
-            fvk.gpu_copy(b["trace_v"] + step * state_bytes, b["velocity"], state_bytes, stream)
-            coef = iso_ptr["schedule"] + step * 3 * 4
-            self._check(fvk.shared_affine_step(b["state"], b["velocity"], b["step_noise"] + step * state_bytes, coef, coef + 4, coef + 8,
-                                               b["state"], b["noise_bf16"], rh * ACTION_DIM, stream), "step")
-        # the prefix's keys in the model's column order, for a training engine's kept prefix (the values as they are)
-        self._check(fvk.pi05_iso_keys_model_order(b["kcache"], b["kmodel"], ENC_L * self.B * self.slab, ENC_NKV, ENC_HD, stream),
-                    "keys")
+        self._check(fvk.shared_linear_ordered(b["dxn"], iso["action_out_w"], iso["action_out_b"], b["velocity"], rh, DEC_D,
+                                              ACTION_DIM, 32, True, stream), "action_out")
+        fvk.gpu_copy(b["trace_x"] + step * state_bytes, b["state"], state_bytes, stream)
+        fvk.gpu_copy(b["trace_v"] + step * state_bytes, b["velocity"], state_bytes, stream)
+        coef = iso["schedule"] + step * 3 * 4
+        self._check(fvk.shared_affine_step(b["state"], b["velocity"], b["step_noise"] + step * state_bytes, coef, coef + 4, coef + 8,
+                                           b["state"], b["noise_bf16"], rh * ACTION_DIM, stream), "step")
 
     def prefix(self) -> dict:
         """The last call's prefix, for a training engine's kept prefix (FlashRT-Train's policy_prefix_given), valid

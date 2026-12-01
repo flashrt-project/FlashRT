@@ -25,8 +25,12 @@ import torch
 from flash_rt.frontends.torch.pi05_rtx import (
     _interleave_qk,
     _precompute_decoder_styles,
+    _SinkDict,
     _StateReader,
+    ACTION_EXPERT_MODEL,
+    ACTION_EXPERT_NAMES,
     CHUNK_SIZE,
+    convert_action_expert_tensors,
     IMG_HW,
     MAX_PROMPT_LEN_DEFAULT,
     NUM_STEPS_DEFAULT,
@@ -216,35 +220,19 @@ def frame_value_table(arithmetic: str = "deploy") -> torch.Tensor:
     return torch.from_numpy(pixels / 127.5 - 1.0).to(torch.bfloat16)
 
 
-_ISO_EXPERT = "paligemma_with_expert.gemma_expert.model"
+_ISO_EXPERT = ACTION_EXPERT_MODEL
 _ISO_PARAMS = (("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
                + tuple(f"{_ISO_EXPERT}.layers.{i}.{norm}.dense" for i in range(DEC_L)
                        for norm in ("input_layernorm", "post_attention_layernorm"))
                + (f"{_ISO_EXPERT}.norm.dense",))
 
-# The action expert's checkpoint parameters: the expert's layers and final
-# norm modulation, the time MLP and the two action projections. A policy
-# that trains these and keeps the vision tower and the language model
-# frozen changes nothing else the pipelines read.
-_EXPERT_LAYER_LEAVES = (
-    "input_layernorm.dense.weight", "input_layernorm.dense.bias",
-    "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
-    "post_attention_layernorm.dense.weight", "post_attention_layernorm.dense.bias",
-    "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
-ACTION_EXPERT_NAMES = (
-    tuple(f"{_ISO_EXPERT}.layers.{i}.{leaf}" for i in range(DEC_L) for leaf in _EXPERT_LAYER_LEAVES)
-    + (f"{_ISO_EXPERT}.norm.dense.weight", f"{_ISO_EXPERT}.norm.dense.bias")
-    + tuple(f"{name}.{leaf}" for name in ("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
-            for leaf in ("weight", "bias")))
-
 
 def convert_action_expert(source, sink) -> None:
-    """The action expert's part of ``convert_pi05_safetensors``: the same
-    converted tensors under the same keys (``decoder_*``, the time
-    embedding table aside, which no weight enters), streamed to
-    ``sink(key, tensor, layer)``. ``source`` is a mapping or a safetensors
-    path holding :data:`ACTION_EXPERT_NAMES`, with or without the
-    ``model.`` wrap."""
+    """The action expert's part of ``convert_pi05_safetensors``, streamed to
+    ``sink(key, tensor, layer)``: the shared mapping
+    (``convert_action_expert_tensors``) over ``source``, a mapping or a
+    safetensors path holding :data:`ACTION_EXPERT_NAMES`, with or without
+    the ``model.`` wrap."""
     from flash_rt.executors.torch_weights import _autodetect_strip_prefix
 
     reader = _StateReader(source)
@@ -254,28 +242,7 @@ def convert_action_expert(source, sink) -> None:
     def g(key: str) -> torch.Tensor:
         return reader.get_tensor((strip + key) if strip else key).to("cuda", bf16, non_blocking=True)
 
-    dp = f"{_ISO_EXPERT}.layers"
-    for i in range(DEC_L):
-        sink("decoder_pre_attn_norm_mod_w", g(f"{dp}.{i}.input_layernorm.dense.weight").t(), i)
-        sink("decoder_pre_attn_norm_mod_b", g(f"{dp}.{i}.input_layernorm.dense.bias"), i)
-        q_w = g(f"{dp}.{i}.self_attn.q_proj.weight")
-        k_w = g(f"{dp}.{i}.self_attn.k_proj.weight")
-        v_w = g(f"{dp}.{i}.self_attn.v_proj.weight")
-        q_w = _interleave_qk(q_w.float(), 8).to(q_w.dtype)
-        k_w = _interleave_qk(k_w.float(), 1).to(k_w.dtype)
-        sink("decoder_attn_qkv_w", torch.cat([q_w, k_w, v_w], dim=0).t(), i)
-        sink("decoder_attn_o_w", g(f"{dp}.{i}.self_attn.o_proj.weight").t(), i)
-        sink("decoder_pre_ffn_norm_mod_w", g(f"{dp}.{i}.post_attention_layernorm.dense.weight").t(), i)
-        sink("decoder_pre_ffn_norm_mod_b", g(f"{dp}.{i}.post_attention_layernorm.dense.bias"), i)
-        sink("decoder_ffn_gate_w", g(f"{dp}.{i}.mlp.gate_proj.weight").t(), i)
-        sink("decoder_ffn_up_w", g(f"{dp}.{i}.mlp.up_proj.weight").t(), i)
-        sink("decoder_ffn_down_w", g(f"{dp}.{i}.mlp.down_proj.weight").t(), i)
-    sink("decoder_final_norm_mod_w", g(f"{_ISO_EXPERT}.norm.dense.weight").t(), None)
-    sink("decoder_final_norm_mod_b", g(f"{_ISO_EXPERT}.norm.dense.bias"), None)
-    for name, key in (("time_mlp_in", "decoder_time_mlp_in"), ("time_mlp_out", "decoder_time_mlp_out"),
-                      ("action_in_proj", "decoder_action_in_proj"), ("action_out_proj", "decoder_action_out_proj")):
-        sink(f"{key}_w", g(f"{name}.weight").t(), None)
-        sink(f"{key}_b", g(f"{name}.bias"), None)
+    convert_action_expert_tensors(g, _SinkDict(sink))
 
 
 class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):

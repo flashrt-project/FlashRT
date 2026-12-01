@@ -399,3 +399,122 @@ def test_load_model_refuses_other_configs_on_sm80(monkeypatch, caplog, options):
         with pytest.raises(RuntimeError, match=r"SM80 \(A100 / A800\) supports"):
             load_model("unused", hardware="rtx_sm80", **options)
     assert not any("use_fp8" in r.getMessage() for r in caplog.records)
+
+
+# ── the batched pass: the shared loops, the one weight mapping, no stale state ──
+
+
+class _Recorder:
+    """A stand-in for the kernel module: records every launch, returns success."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        def launch(*args, **kwargs):
+            self.calls.append(name)
+            return 0
+        return launch
+
+
+class _AnyLayer(int):
+    """A weight pointer of a stand-in table: any layer index gives a pointer."""
+
+    def __getitem__(self, i):
+        return _AnyLayer(1)
+
+
+def _stand_in_batch(views=1, horizon=10, steps=5, text=8, layers=27):
+    torch = pytest.importorskip("torch")
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+
+    batch = object.__new__(iso_batch.Pi05IsoBatch)
+    batch.B, batch.V, batch.H, batch.S, batch.T = 1, views, horizon, steps, text
+    batch.P = views * iso_batch.VIS_SEQ_PER_VIEW + text
+    batch.slab = batch.P + horizon
+    batch.num_steps, batch.chunk_size, batch.encoder_seq_len = steps, horizon, batch.P
+    batch.vision_num_layers = layers
+    batch.fvk, batch.W = _Recorder(), type("W", (dict,), {"__missing__": lambda self, k: _AnyLayer(1)})()
+    gemms = []
+    batch._gemm_call = lambda *args: gemms.append(args)
+    bf, one = torch.bfloat16, lambda dtype=torch.bfloat16: torch.zeros(1, dtype=dtype)   # noqa: E731
+    pixels = views * 224 * 224 * 3
+    real = {
+        "frame_index": torch.zeros(pixels, dtype=torch.int32), "images": torch.zeros(pixels, dtype=bf),
+        "ex": torch.zeros(batch.P, iso_batch.ENC_D, dtype=bf), "proj": torch.zeros(views * 256, iso_batch.ENC_D, dtype=bf),
+        "text": torch.zeros(1, text, iso_batch.ENC_D, dtype=bf), "noise_bf16": torch.zeros(horizon, 32, dtype=bf),
+        "noise": torch.zeros(horizon, 32), "pos": torch.zeros(views * 256, iso_batch.VIS_D, dtype=bf),
+    }
+    names = ("patches vx vxn vqkv vq vk vv vo vhid vstats exn eqkv eq eo egate ehid erope kcache vcache kmodel prefix_counts "
+             "dx dxn dgate dqkv dq do dmerged dhid drope dec_counts dec_offsets state velocity step_noise trace_x trace_v")
+    batch.buf = {**{k: one() for k in names.split()}, **real}
+    batch.frame_table = torch.zeros(256, dtype=bf)
+    batch.fe = type("Fe", (), {})()
+    batch.fe._iso = {k: one(torch.float32) for k in ("modulation", "action_in_w", "action_in_b", "action_out_w",
+                                                      "action_out_b", "schedule")}
+    return batch, gemms
+
+
+def test_the_batched_pass_runs_the_shared_loops():
+    """Pi05IsoBatch supplies the pieces (its layout and its launches) and runs Pi05Pipeline's loops: no loop of its own."""
+    from flash_rt.models.pi05 import pipeline_rtx_iso_batch as iso_batch
+    from flash_rt.models.pi05.pipeline_rtx import DEC_L, ENC_L, Pi05Loops, Pi05Pipeline
+
+    cls = iso_batch.Pi05IsoBatch
+    assert issubclass(cls, Pi05Loops) and issubclass(Pi05Pipeline, Pi05Loops)
+    for loop in ("_vision_layers", "_encoder_layers", "transformer_decoder"):
+        assert loop not in vars(cls) and loop not in vars(Pi05Pipeline), loop
+    for piece in ("_vision_layer", "_encoder_layer", "_decoder_begin", "_decoder_step_in", "_decoder_layer",
+                  "_decoder_step_out"):
+        assert piece in vars(cls), piece
+
+    steps, layers = 5, 27
+    batch, gemms = _stand_in_batch(steps=steps, layers=layers)
+    batch._run(0, 1, batch.P)
+    calls = batch.fvk.calls
+    assert calls.count("shared_vision_attention") == layers
+    assert calls.count("shared_attention") == (ENC_L - 1) + steps * DEC_L
+    assert calls.count("pi05_iso_qkv_split_rope_slab") == ENC_L + steps * DEC_L
+    assert calls.count("pi05_dec_fused_action_in_norm_f32") == calls.count("shared_affine_step") == steps
+    assert calls[-1] == "pi05_iso_keys_model_order"
+    # every GEMM at the trainer's selection: 8 times a site's rows per sample
+    assert {g[8] for g in gemms} == {8 * 256, 8 * batch.P, 8 * batch.H}
+
+
+def test_the_expert_reload_and_the_whole_conversion_share_one_mapping(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from flash_rt.frontends.torch import pi05_rtx, pi05_rtx_fused
+
+    seen = []
+    monkeypatch.setattr(pi05_rtx_fused, "convert_action_expert_tensors", lambda g, ckpt: seen.append(type(ckpt)))
+    pi05_rtx_fused.convert_action_expert({name: torch.zeros(1) for name in pi05_rtx.ACTION_EXPERT_NAMES},
+                                         lambda key, value, layer: None)
+    assert seen == [pi05_rtx._SinkDict]
+    assert pi05_rtx_fused.ACTION_EXPERT_NAMES is pi05_rtx.ACTION_EXPERT_NAMES
+    assert pi05_rtx_fused.Pi05TorchFrontendRtxFused.ACTION_EXPERT_NAMES is pi05_rtx.ACTION_EXPERT_NAMES
+
+    # the mapping itself, collected and streamed: the same tensors under the same keys and layers
+    shapes = {"q_proj": (2048, 1024), "k_proj": (256, 1024), "v_proj": (256, 1024), "o_proj": (1024, 2048),
+              "gate_proj": (4096, 1024), "up_proj": (4096, 1024), "down_proj": (1024, 4096),
+              "dense.weight": (3072, 1024), "dense.bias": (3072,)}
+
+    def g(name):
+        shape = next((v for k, v in shapes.items() if k in name), None)
+        if shape is None:
+            shape = (32, 1024) if "action_in" in name or "action_out" in name else (1024, 1024)
+            shape = shape if name.endswith("weight") else shape[:1]
+        return torch.randn(shape, generator=torch.Generator().manual_seed(hash(name) % 2**31)).to(torch.bfloat16)
+
+    collected = {}
+    pi05_rtx.convert_action_expert_tensors(g, collected)
+    streamed = {}
+
+    def sink(key, value, layer):
+        streamed[(key, layer)] = value
+
+    pi05_rtx.convert_action_expert_tensors(g, pi05_rtx._SinkDict(sink))
+    for (key, layer), value in streamed.items():
+        expected = collected[key] if layer is None else collected[key][layer]
+        assert torch.equal(value, expected), (key, layer)
+    assert {key for key, _ in streamed} == set(collected)
+    assert all(key.startswith("decoder_") for key in collected)

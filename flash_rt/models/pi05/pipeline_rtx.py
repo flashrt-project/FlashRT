@@ -117,7 +117,64 @@ INT8 = np.int8
 INT32 = np.int32
 
 
-class Pi05Pipeline:
+class Pi05Loops:
+    """The model's loops, written once: SigLIP's layers, the prefix's layers,
+    and the denoising steps over the action expert's layers.
+
+    A pipeline (:class:`Pi05Pipeline` and the target lowerings that override
+    its pieces) and a pass over buffers of its own (the batched
+    ``train_isomorphic`` pass) run these loops and supply the pieces:
+    ``_vision_layer``, ``_encoder_layer``, and ``_decoder_begin``,
+    ``_decoder_step_in``, ``_decoder_layer``, ``_decoder_step_out``. They run
+    no loop of their own. The loops read ``vision_num_layers``,
+    ``num_steps``, ``chunk_size`` and ``encoder_seq_len``."""
+
+    def _vision_layers(self, seq: int, use_fp8: bool, stream: int) -> None:
+        """SigLIP's layers in order (``vision_num_layers`` of them)."""
+        last = self.vision_num_layers - 1
+        for i in range(self.vision_num_layers):
+            self._vision_layer(i, seq, use_fp8, stream, is_last=(i == last))
+
+    def _encoder_layers(self, seq: int, fused: bool, stream: int) -> None:
+        """The prefix's 18 layers in order; with ``fused``, every layer after
+        the first opens on the norm the layer before it closed with."""
+        for i in range(ENC_L):
+            self._encoder_layer(i, seq, fuse_b1=(i > 0 and fused), stream=stream)
+
+    def _copy_rtc_prefix(self, prefix_len: int, stream: int = 0) -> None:
+        """A pass without an RTC prefix: nothing to re-impose (a pipeline
+        overrides this with its own)."""
+        if prefix_len > 0:
+            raise NotImplementedError(f"{type(self).__name__} does not take an RTC prefix")
+
+    def transformer_decoder(self, stream: int = 0,
+                            rtc_prefix_len: int = 0) -> None:
+        """The denoising steps (``num_steps``) over the action expert's layers.
+
+        The one denoising loop of the model: per step the input projection
+        (:meth:`_decoder_step_in`), the decoder layers (:meth:`_decoder_layer`)
+        and the output projection with the state's update
+        (:meth:`_decoder_step_out`), the RTC prefix re-imposed around them. A
+        hardware binding overrides those three with its lowerings, and so
+        does a pass over buffers of its own; neither runs a loop of its own."""
+        enc_seq = self.encoder_seq_len
+        ds = self.chunk_size
+        self._decoder_begin(rtc_prefix_len, stream)
+        prev_decoder_step = getattr(self, "_fp8_current_decoder_step", -1)
+        try:
+            for step in range(self.num_steps):
+                self._fp8_current_decoder_step = step
+                self._copy_rtc_prefix(rtc_prefix_len, stream)
+                skip_c1 = self._decoder_step_in(step, ds, stream)
+                for i in range(DEC_L):
+                    self._decoder_layer(i, step, enc_seq, ds, skip_c1(i), stream)
+                self._decoder_step_out(step, ds, stream)
+                self._copy_rtc_prefix(rtc_prefix_len, stream)
+        finally:
+            self._fp8_current_decoder_step = prev_decoder_step
+
+
+class Pi05Pipeline(Pi05Loops):
     """Pi0.5 inference pipeline for RTX (Blackwell / Ada) consumer GPUs.
 
     The pipeline composes ``flash_rt_kernels`` kernels + ``GemmRunner``
@@ -1637,9 +1694,7 @@ class Pi05Pipeline:
                 B["vision_x_norm"].ptr.value,
                 seq, VIS_D, self._siglip_ln_eps, stream=stream)
 
-        last = self.vision_num_layers - 1
-        for i in range(self.vision_num_layers):
-            self._vision_layer(i, seq, use_fp8, stream, is_last=(i == last))
+        self._vision_layers(seq, use_fp8, stream)
 
         # A7 (optional): Spatial average pooling — reduce (nv*256, D) to (nv*64, D)
         # Runs only when vision_pool_factor > 1. vision_x_pooled is a separate
@@ -1938,9 +1993,7 @@ class Pi05Pipeline:
         # Language embeds have been written by frontend into encoder_x[vs_enc:vs_enc+lang_len]
 
         # B1-B5: 18 encoder layers. Fuse previous B5 residual into this B1's RMS→FP8
-        fused = use_fp8 and self.fp8_calibrated
-        for i in range(ENC_L):
-            self._encoder_layer(i, seq, fuse_b1=(i > 0 and fused), stream=stream)
+        self._encoder_layers(seq, use_fp8 and self.fp8_calibrated, stream)
 
     def _encoder_layer(self, i: int, seq: int, fuse_b1: bool, stream: int) -> None:
         """One Gemma-2B encoder layer."""
@@ -2212,32 +2265,6 @@ class Pi05Pipeline:
             nbytes,
             stream,
         )
-
-    def transformer_decoder(self, stream: int = 0,
-                            rtc_prefix_len: int = 0) -> None:
-        """Run 10-step diffusion denoise on ``bufs['diffusion_noise']``.
-
-        The one denoising loop of the model: per step the input projection
-        (:meth:`_decoder_step_in`), the decoder layers (:meth:`_decoder_layer`)
-        and the output projection with the state's update
-        (:meth:`_decoder_step_out`), the RTC prefix re-imposed around them. A
-        hardware binding overrides those three with its lowerings; it does
-        not run a loop of its own."""
-        enc_seq = self.encoder_seq_len
-        ds = self.chunk_size
-        self._decoder_begin(rtc_prefix_len, stream)
-        prev_decoder_step = getattr(self, "_fp8_current_decoder_step", -1)
-        try:
-            for step in range(self.num_steps):
-                self._fp8_current_decoder_step = step
-                self._copy_rtc_prefix(rtc_prefix_len, stream)
-                skip_c1 = self._decoder_step_in(step, ds, stream)
-                for i in range(DEC_L):
-                    self._decoder_layer(i, step, enc_seq, ds, skip_c1(i), stream)
-                self._decoder_step_out(step, ds, stream)
-                self._copy_rtc_prefix(rtc_prefix_len, stream)
-        finally:
-            self._fp8_current_decoder_step = prev_decoder_step
 
     def _decoder_begin(self, rtc_prefix_len: int, stream: int) -> None:
         """Before the first step of a call: a binding whose denoising state
