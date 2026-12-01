@@ -246,7 +246,8 @@ struct AttentionArgs {
   float c = 0.0f;               // scale * log2 e (scale_log2e)
   int pairs = 0;                // 1: q and k are stored with their rotary pairs adjacent (head_dim must be HD)
   // The launch's choices (0: the launch picks); none changes a bit. spread: the blocks a row tile's segments are spread
-  // over, 1 .. 8; block_rows: query rows a block, 32 or 64; form: 1 the walk, 2 the split (a device without clusters).
+  // over, 1 .. 8; block_rows: query rows a block, 32 or 64; form: 1 the walk, 2 the split, 3 the streamed walk (a
+  // device without clusters; block_rows 32 or 64 its rows a block).
   int spread = 0, block_rows = 0, form = 0;
 };
 
@@ -711,9 +712,10 @@ __global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, NS>::kThreads, NS == 0 ?
 }
 
 // ---- the split: a block a (row tile, segment), no cluster, three launches ----
-// The cluster's two exchanges through device memory. The first launch leaves each segment's row maxima; the second
-// takes M from them, then its segment's weights, l_j and A_j as a cluster's block does, and leaves l_j and A_j; the
-// third adds them in the stated order, a thread four output elements, and writes O. No block waits for another, so the
+// The cluster's two exchanges through device memory. The first launch leaves each segment's row maxima and its scaled
+// scores; the second takes M from the maxima, then from the scores and the values its segment's weights, l_j and A_j as
+// a cluster's block does, and leaves l_j and A_j; the third adds them in the stated order, a thread four output
+// elements, and writes O. No block waits for another, so the
 // blocks need not be resident together. Staged segments, 32 rows a block (Plan<HD, SEG, 2, W2, 0>); without w_out.
 template <int HD, int SEG, int WR, int W2, int kPhase>
 __global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, 0>::kThreads, 1) k_attention_split(AttentionArgs a, float* scratch) {
@@ -737,6 +739,7 @@ __global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, 0>::kThreads, 1) k_atten
   float* const seg_max = scratch;                                    // [tiles][J][kRows]
   float* const l_part = seg_max + tiles * J * kRows;                 // [tiles][J][kRows]
   float* const a_part = l_part + tiles * J * kRows;                  // [tiles][J][kRows][HD]
+  float* const t_part = a_part + tiles * J * kRows * HD;             // [tiles][J][thread][kNT * 4]: the scaled scores
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wr = warp % WR, wk = warp / WR;
   const int count = a.counts ? a.counts[group] : a.count;
@@ -797,24 +800,36 @@ __global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, 0>::kThreads, 1) k_atten
     }
   };
 
+  // the first launch's scaled scores of this thread, kept for the second
+  float* const t_mine = t_part + ((tile * J + j) * kThreads + threadIdx.x) * (kNT * 4);
   if (mine) {
-    load_rows(q_smem, qb, row0, kRows, a.rows);
-    load_rows(k_smem, kb, seg0, SEG, count);
-    cp_async_commit();
-    if constexpr (kPhase == 1) {
-      load_rows(v_smem, vb, seg0, SEG, count);
+    if constexpr (kPhase == 0) {
+      load_rows(q_smem, qb, row0, kRows, a.rows);
+      load_rows(k_smem, kb, seg0, SEG, count);
       cp_async_commit();
-      cp_async_wait<1>();  // q and k
-    } else {
       cp_async_wait<0>();
-    }
-    __syncthreads();
-    if (a.pairs) {
-      order_pairs(q_smem, kRows);
-      order_pairs(k_smem, SEG);
       __syncthreads();
+      if (a.pairs) {
+        order_pairs(q_smem, kRows);
+        order_pairs(k_smem, SEG);
+        __syncthreads();
+      }
+      scores();
+#pragma unroll
+      for (int n = 0; n < kNT; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[n][i] = mul_rn(s[n][i], a.c);
+#pragma unroll
+      for (int n = 0; n < kNT; ++n) __stcg(reinterpret_cast<float4*>(t_mine) + n, make_float4(s[n][0], s[n][1], s[n][2], s[n][3]));
+    } else {
+      load_rows(v_smem, vb, seg0, SEG, count);  // the values: the scores are the first launch's
+      cp_async_commit();
+#pragma unroll
+      for (int n = 0; n < kNT; ++n) {
+        const float4 v = __ldcg(reinterpret_cast<const float4*>(t_mine) + n);
+        s[n][0] = v.x, s[n][1] = v.y, s[n][2] = v.z, s[n][3] = v.w;
+      }
     }
-    scores();
   }
 
   if constexpr (kPhase == 0) {
@@ -826,7 +841,7 @@ __global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, 0>::kThreads, 1) k_atten
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int key = key0 + n * 8 + 2 * t + (i & 1);
-        const float v = round_int(mul_rn(s[n][i], a.c));
+        const float v = round_int(s[n][i]);  // s holds the scaled scores
         if (key < count) m[i >> 1] = fmaxf(m[i >> 1], v);
       }
 #pragma unroll
@@ -863,8 +878,7 @@ __global__ void __launch_bounds__(Plan<HD, SEG, WR, W2, 0>::kThreads, 1) k_atten
 #pragma unroll
           for (int i = 0; i < 4; ++i) {
             const int key = key0 + n * 8 + 2 * t + (i & 1), h = i >> 1;
-            const float scaled = mul_rn(s[n][i], a.c);
-            s[n][i] = key < count ? attention_weight(scaled, h == 0 ? m_lo : m_hi) : 0.0f;
+            s[n][i] = key < count ? attention_weight(s[n][i], h == 0 ? m_lo : m_hi) : 0.0f;  // s: the scaled scores
           }
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -1021,7 +1035,7 @@ inline cudaError_t launch_split(const AttentionArgs& a, long long segments, cuda
   if (smem > kSmemLimit || smem > device_block_smem() || segments < 1 || segments > 65535) return cudaErrorInvalidValue;
   const dim3 grid(static_cast<unsigned>((a.rows + P::kRows - 1) / P::kRows), static_cast<unsigned>(segments), static_cast<unsigned>(a.groups * a.minor));
   const size_t tiles = static_cast<size_t>(grid.x) * grid.z;
-  float* const scratch = split_scratch(tiles * segments * P::kRows * (2 + HD), stream);
+  float* const scratch = split_scratch(tiles * segments * (P::kRows * (2 + HD) + static_cast<size_t>(P::kThreads) * P::kNT * 4), stream);
   if (!scratch) return cudaErrorNotReady;
   void (*first)(AttentionArgs, float*) = k_attention_split<HD, SEG, WR, W2, 0>;
   void (*second)(AttentionArgs, float*) = k_attention_split<HD, SEG, WR, W2, 1>;
@@ -1089,6 +1103,8 @@ inline bool walk_alone_on_multiprocessor(const void* kernel, int threads, size_t
 // device shared in time with another context), where a slot named by the multiprocessor would be another block's too.
 // Null when the kernel is not alone on its multiprocessor (`alone`), when the memory cannot be had, and while a capture
 // is in progress before it exists: the walk then takes the products again (the same bits), and the launch is counted.
+// kPool: a walk kernel's own pool (its slots are of its own size).
+template <int kPool = 0>
 inline float* walk_stash(size_t slot_floats, bool alone, int* slots, int** flags, cudaStream_t stream) {
   static float* stash[64] = {};
   static int* taken[64] = {};
@@ -1602,6 +1618,366 @@ inline cudaError_t launch_walk(const AttentionArgs& a, cudaStream_t stream) {
 }
 
 
+// A walk with each segment staged in pieces of PARTS chunks (a warp a chunk of its row group's piece), double
+// buffered: a block needs less shared memory than with whole segments, so it takes more rows where a block's shared
+// memory is small (64 rows on an A100-class device, half the keys and values read a row of the 32-row walk). The scores
+// once for M (the scaled scores kept in device memory for the second walk where a slot can be had, else taken again),
+// then a segment at a time, a piece at a time, its weights, l_j (the segment's chunks in ascending order) and A_j (its
+// steps of 16 keys in ascending order from +0, over the pieces) onto the running sums l and A. The definition's
+// arithmetic, so the walk's bits. Without w_out.
+template <int HD, int SEG, int WR, int PARTS>
+struct StreamPlan {
+  static constexpr int kSub = PARTS * kChunk, kPieces = SEG / kSub, kChunks = SEG / kChunk;
+  static constexpr int kRows = 16 * WR, kWarps = WR * PARTS, kThreads = 32 * kWarps, kStride = HD + 8;
+  static constexpr int kCols = HD / PARTS, kOT = kCols / 8, kSteps = kSub / 16;  // a warp's columns; a piece's steps
+  static_assert(SEG % kSub == 0 && kCols % 16 == 0, "whole pieces a segment and column steps a warp");
+  static constexpr size_t kOffB0 = static_cast<size_t>(kRows) * kStride * 2;  // q, then two buffers of a piece
+  static constexpr size_t kOffB1 = kOffB0 + static_cast<size_t>(kSub) * kStride * 2;
+  static constexpr size_t kOffP = kOffB1 + static_cast<size_t>(kSub) * kStride * 2;  // the piece's weight fragments
+  static constexpr size_t kOffStat = kOffP + static_cast<size_t>(WR) * kSteps * 128 * 4;
+  static constexpr size_t kBytes = kOffStat + (static_cast<size_t>(kRows) * (kChunks + PARTS) + 2 * kRows) * 4;
+  // the kept scaled scores of a block: [piece of the walk][warp][n * 4 + i][lane]
+  static constexpr size_t kSlotFloats = static_cast<size_t>(kStashSegments) * kPieces * kWarps * 16 * 32;
+};
+
+template <int HD, int SEG, int WR, int PARTS>
+__global__ void __launch_bounds__(StreamPlan<HD, SEG, WR, PARTS>::kThreads, 1) k_attention_stream(AttentionArgs a, float* stash, int* flags, int slots) {
+  using P = StreamPlan<HD, SEG, WR, PARTS>;
+  constexpr int kRows = P::kRows, kThreads = P::kThreads, kWarps = P::kWarps, kStride = P::kStride, kSub = P::kSub, kPieces = P::kPieces;
+  constexpr int kChunks = P::kChunks, kCols = P::kCols, kOT = P::kOT, kSteps = P::kSteps;
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  uint16_t* const q_smem = reinterpret_cast<uint16_t*>(smem_raw);
+  uint16_t* const buf[2] = {reinterpret_cast<uint16_t*>(smem_raw + P::kOffB0), reinterpret_cast<uint16_t*>(smem_raw + P::kOffB1)};
+  uint32_t* const p_smem = reinterpret_cast<uint32_t*>(smem_raw + P::kOffP);
+  float* const chunk_sum = reinterpret_cast<float*>(smem_raw + P::kOffStat);  // [kRows][kChunks]
+  float* const m_part = chunk_sum + kRows * kChunks;                           // [PARTS][kRows]
+  float* const m_row = m_part + PARTS * kRows;
+  float* const l_row = m_row + kRows;
+
+  const int group = blockIdx.z / a.minor, head = blockIdx.z % a.minor;
+  const int row0 = blockIdx.x * kRows;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int wr = warp % WR, wk = warp / WR;  // the warp's row group; its chunk of a piece and its columns
+  const int count = a.counts ? a.counts[group] : a.count;
+  const int segments = count > 0 ? (count + SEG - 1) / SEG : 0;
+  const int pieces = segments * kPieces;
+  const size_t row_pitch = static_cast<size_t>(a.minor) * a.head_dim;
+  const uint16_t* qb = a.q + static_cast<size_t>(group) * a.q_group + static_cast<size_t>(head) * a.head_dim;
+  const uint16_t* kb = a.k + static_cast<size_t>(group) * a.kv_group + static_cast<size_t>(head) * a.head_dim;
+  const uint16_t* vb = a.v + static_cast<size_t>(group) * a.kv_group + static_cast<size_t>(head) * a.head_dim;
+  const int columns = a.head_dim / 8;
+  const int r_lo = wr * 16 + g, r_hi = r_lo + 8;
+  // the kept scores: a slot the block takes (as the walk's), and gives back at its end
+  __shared__ int taken_slot;
+  if (threadIdx.x == 0) {
+    int mine = -1;
+    if (stash != nullptr && flags != nullptr && slots > 0 && segments <= kStashSegments) {
+      uint32_t smid;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+      for (int k = 0; k < slots && mine < 0; ++k) {
+        const int c = static_cast<int>((smid + static_cast<uint32_t>(k)) % static_cast<uint32_t>(slots));
+        if (atomicCAS(flags + c, 0, 1) == 0) mine = c;
+      }
+      __threadfence();
+    }
+    taken_slot = mine;
+  }
+  __syncthreads();
+  const int slot_index = taken_slot;
+  const bool stashed = slot_index >= 0;
+  float* const slot = stashed ? stash + static_cast<size_t>(slot_index) * P::kSlotFloats + static_cast<size_t>(warp) * 16 * 32 + lane : nullptr;
+  const auto stashed_at = [&](int piece, int n, int i) -> size_t { return (static_cast<size_t>(piece) * kWarps * 16 + n * 4 + i) * 32; };
+
+  const auto load_rows = [&](uint16_t* smem, const uint16_t* base, int first, int n, int limit) {
+    for (int c = threadIdx.x; c < n * (HD / 8); c += kThreads) {
+      const int r = c / (HD / 8), piece = c % (HD / 8);
+      const bool valid = first + r < limit && piece < columns;
+      const uint16_t* src = valid ? base + static_cast<size_t>(first + r) * row_pitch + piece * 8 : base;
+      cp_async_16(smem + r * kStride + piece * 8, src, valid);
+    }
+    cp_async_commit();
+  };
+  const auto order_pairs = [&](uint16_t* smem, int n) {
+    for (int r = warp; r < n; r += kWarps) {
+      uint4 src = make_uint4(0u, 0u, 0u, 0u);
+      if (lane < HD / 8) src = *reinterpret_cast<const uint4*>(smem + r * kStride + lane * 8);
+      __syncwarp();
+      if (lane < HD / 8) {
+        const unsigned long long lo = static_cast<unsigned long long>(src.x & 0xffffu) | (static_cast<unsigned long long>(src.y & 0xffffu) << 16) |
+                                      (static_cast<unsigned long long>(src.z & 0xffffu) << 32) | (static_cast<unsigned long long>(src.w & 0xffffu) << 48);
+        const unsigned long long hi = static_cast<unsigned long long>(src.x >> 16) | (static_cast<unsigned long long>(src.y >> 16) << 16) |
+                                      (static_cast<unsigned long long>(src.z >> 16) << 32) | (static_cast<unsigned long long>(src.w >> 16) << 48);
+        *reinterpret_cast<unsigned long long*>(smem + r * kStride + lane * 4) = lo;
+        *reinterpret_cast<unsigned long long*>(smem + r * kStride + HD / 2 + lane * 4) = hi;
+      }
+      __syncwarp();
+    }
+  };
+  // S[the warp's 16 rows, its chunk of the piece in `keys`] = Q K^T
+  float s[4][4];
+  const auto scores = [&](const uint16_t* keys) {
+    const uint16_t* a_base = q_smem + (wr * 16 + (lane & 15)) * kStride + (lane >> 4) * 8;
+    const uint16_t* b_base = keys + (wk * kChunk + (lane & 7) + ((lane >> 4) << 3)) * kStride + ((lane >> 3) & 1) * 8;
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < HD / 16; ++kk) {
+      uint32_t af[4], bf[2][4];
+      ldmatrix_x4(af, a_base + kk * 16);
+      ldmatrix_x4(bf[0], b_base + kk * 16);
+      ldmatrix_x4(bf[1], b_base + 16 * kStride + kk * 16);
+#pragma unroll
+      for (int n2 = 0; n2 < 2; ++n2) {
+        mma_bf16(s[2 * n2], af, bf[n2][0], bf[n2][1]);
+        mma_bf16(s[2 * n2 + 1], af, bf[n2][2], bf[n2][3]);
+      }
+    }
+  };
+
+  load_rows(q_smem, qb, row0, kRows, a.rows);
+
+  // ---- the scores' walk: M (q's fragments held in registers through it) ----
+  uint32_t qf[HD / 16][4];
+  float m[2] = {kLowest, kLowest};
+  if (pieces > 0) load_rows(buf[0], kb, 0, kSub, count);
+  for (int x = 0; x < pieces; ++x) {
+    uint16_t* const keys = buf[x & 1];
+    cp_async_wait<0>();
+    __syncthreads();  // the piece has landed; the other buffer is read everywhere
+    if (x + 1 < pieces) load_rows(buf[(x + 1) & 1], kb, (x + 1) * kSub, kSub, count);
+    if (a.pairs) {
+      if (x == 0) order_pairs(q_smem, kRows);
+      order_pairs(keys, kSub);
+      __syncthreads();
+    }
+    if (x == 0) {
+      const uint16_t* a_base = q_smem + (wr * 16 + (lane & 15)) * kStride + (lane >> 4) * 8;
+#pragma unroll
+      for (int kk = 0; kk < HD / 16; ++kk) ldmatrix_x4(qf[kk], a_base + kk * 16);
+    }
+    {
+      const uint16_t* b_base = keys + (wk * kChunk + (lane & 7) + ((lane >> 4) << 3)) * kStride + ((lane >> 3) & 1) * 8;
+#pragma unroll
+      for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
+#pragma unroll
+      for (int kk = 0; kk < HD / 16; ++kk) {
+        uint32_t bf[2][4];
+        ldmatrix_x4(bf[0], b_base + kk * 16);
+        ldmatrix_x4(bf[1], b_base + 16 * kStride + kk * 16);
+#pragma unroll
+        for (int n2 = 0; n2 < 2; ++n2) {
+          mma_bf16(s[2 * n2], qf[kk], bf[n2][0], bf[n2][1]);
+          mma_bf16(s[2 * n2 + 1], qf[kk], bf[n2][2], bf[n2][3]);
+        }
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int key = x * kSub + wk * kChunk + n * 8 + 2 * t + (i & 1);
+        const float scaled = mul_rn(s[n][i], a.c);
+        if (stashed) slot[stashed_at(x, n, i)] = scaled;
+        if (key < count) m[i >> 1] = fmaxf(m[i >> 1], round_int(scaled));
+      }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float v = m[h];
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    if (t == 0) m_part[wk * kRows + r_lo + 8 * h] = v;
+  }
+  __syncthreads();  // also: the walk's buffers are read everywhere
+  if (threadIdx.x < kRows) {
+    float v = m_part[threadIdx.x];
+#pragma unroll
+    for (int w = 1; w < PARTS; ++w) v = fmaxf(v, m_part[w * kRows + threadIdx.x]);
+    m_row[threadIdx.x] = v;
+    l_row[threadIdx.x] = 0.0f;
+  }
+  if (pieces > 0) {
+    if (stashed) {  // the values only, the two buffers in turn
+      load_rows(buf[0], vb, 0, kSub, count);
+    } else {        // the keys and the values of a piece
+      load_rows(buf[0], kb, 0, kSub, count);
+      load_rows(buf[1], vb, 0, kSub, count);
+    }
+  }
+  __syncthreads();
+  const float m_lo = m_row[r_lo], m_hi = m_row[r_hi];
+
+  // ---- the segments in ascending order, a piece at a time: weights, l_j, A_j; l and A from +0 ----
+  float acc[kOT][4], o[kOT][4];
+#pragma unroll
+  for (int n = 0; n < kOT; ++n)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
+  const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
+  // the kept scores of a piece are loaded during the previous piece's products with the values
+  float kept[4][4];
+  if (stashed && pieces > 0) {
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) kept[n][i] = slot[stashed_at(0, n, i)];
+  }
+  for (int x = 0; x < pieces; ++x) {
+    const int j = x / kPieces, p = x % kPieces;
+    const bool more = x + 1 < pieces;
+    const uint16_t* vals;
+    if (stashed) {
+#pragma unroll
+      for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[n][i] = kept[n][i];
+      cp_async_wait<0>();  // the values
+      __syncthreads();     // and the previous piece's buffer and fragments are read everywhere
+      if (more) load_rows(buf[(x + 1) & 1], vb, (x + 1) * kSub, kSub, count);
+      vals = buf[x & 1];
+    } else {
+      cp_async_wait<0>();  // the keys and the values
+      __syncthreads();
+      if (a.pairs) {
+        order_pairs(buf[0], kSub);
+        __syncthreads();
+      }
+      scores(buf[0]);
+      vals = buf[1];
+    }
+    if (p == 0) {
+#pragma unroll
+      for (int n = 0; n < kOT; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[n][i] = 0.0f;
+    }
+    // the warp's chunk: its weights, their sum ((a0 + a1) + (a2 + a3), lane t over (k mod 8) in {2 t, 2 t + 1}), the
+    // fragments of the products with the values
+    const int c = p * PARTS + wk, key0 = j * SEG + c * kChunk;
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int key = key0 + n * 8 + 2 * t + (i & 1), h = i >> 1;
+        const float scaled = stashed ? s[n][i] : mul_rn(s[n][i], a.c);
+        s[n][i] = key < count ? attention_weight(scaled, h == 0 ? m_lo : m_hi) : 0.0f;
+      }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        sum = add_rn(sum, s[n][2 * h]);
+        sum = add_rn(sum, s[n][2 * h + 1]);
+      }
+      sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
+      sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+      if (t == 0) chunk_sum[(h == 0 ? r_lo : r_hi) * kChunks + c] = sum;
+    }
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      const uint32_t f[4] = {bf16x2_rn(s[2 * kk][0], s[2 * kk][1]), bf16x2_rn(s[2 * kk][2], s[2 * kk][3]), bf16x2_rn(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                             bf16x2_rn(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+      uint32_t* dst = p_smem + (wr * kSteps + 2 * wk + kk) * 128 + lane;
+      dst[0] = f[0], dst[32] = f[1], dst[64] = f[2], dst[96] = f[3];
+    }
+    __syncthreads();  // the fragments and the chunks' sums are in place
+    if (p == kPieces - 1 && threadIdx.x < kRows) {  // l_j: the segment's chunks in ascending order from +0; l = l + l_j
+      float l = 0.0f;
+#pragma unroll
+      for (int cc = 0; cc < kChunks; ++cc) l = add_rn(l, chunk_sum[threadIdx.x * kChunks + cc]);
+      l_row[threadIdx.x] = add_rn(l_row[threadIdx.x], l);
+    }
+    if (stashed && more) {
+#pragma unroll
+      for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kept[n][i] = slot[stashed_at(x + 1, n, i)];
+    }
+    // A_j: the piece's steps of 16 keys, after the segment's earlier pieces, onto o; this warp's columns
+    const uint16_t* v_base = vals + v_row0 * kStride + wk * kCols + v_col0;
+#pragma unroll
+    for (int kk = 0; kk < kSteps; ++kk) {
+      const uint32_t* src = p_smem + (wr * kSteps + kk) * 128 + lane;
+      const uint32_t f[4] = {src[0], src[32], src[64], src[96]};
+#pragma unroll
+      for (int n2 = 0; n2 < kOT / 2; ++n2) {
+        uint32_t vf[4];
+        ldmatrix_x4_trans(vf, v_base + kk * 16 * kStride + n2 * 16);
+        mma_bf16(o[2 * n2], f, vf[0], vf[1]);
+        mma_bf16(o[2 * n2 + 1], f, vf[2], vf[3]);
+      }
+    }
+    if (p == kPieces - 1) {
+#pragma unroll
+      for (int n = 0; n < kOT; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[n][i] = add_rn(acc[n][i], o[n][i]);
+    }
+    if (!stashed) {
+      __syncthreads();  // the keys, the values and the fragments are read everywhere
+      if (more) {
+        load_rows(buf[0], kb, (x + 1) * kSub, kSub, count);
+        load_rows(buf[1], vb, (x + 1) * kSub, kSub, count);
+      }
+    }
+  }
+  __syncthreads();  // l
+
+  // ---- O = bf16(A / l) ----
+  uint16_t* ob = a.out + static_cast<size_t>(group) * a.q_group + static_cast<size_t>(head) * a.head_dim;
+  const float l_lo = l_row[r_lo], l_hi = l_row[r_hi];
+#pragma unroll
+  for (int n = 0; n < kOT; ++n) {
+    const int d = wk * kCols + n * 8 + 2 * t;
+    if (d >= a.head_dim) continue;
+    if (row0 + r_lo < a.rows) {
+      *reinterpret_cast<uint32_t*>(ob + static_cast<size_t>(row0 + r_lo) * row_pitch + d) =
+          pack2(bf16_round(div_rn(acc[n][0], l_lo)), bf16_round(div_rn(acc[n][1], l_lo)));
+    }
+    if (row0 + r_hi < a.rows) {
+      *reinterpret_cast<uint32_t*>(ob + static_cast<size_t>(row0 + r_hi) * row_pitch + d) =
+          pack2(bf16_round(div_rn(acc[n][2], l_hi)), bf16_round(div_rn(acc[n][3], l_hi)));
+    }
+  }
+  cp_async_wait<0>();
+  if (stashed) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      __threadfence();
+      atomicExch(flags + slot_index, 0);
+    }
+  }
+}
+
+// Launches the streamed walk: a block a row tile of 16 WR rows, every group and head.
+template <int HD, int SEG, int WR, int PARTS>
+inline cudaError_t launch_stream(const AttentionArgs& a, cudaStream_t stream) {
+  using P = StreamPlan<HD, SEG, WR, PARTS>;
+  if (P::kBytes > kSmemLimit || P::kBytes > device_block_smem()) return cudaErrorInvalidValue;
+  void (*kernel)(AttentionArgs, float*, int*, int) = k_attention_stream<HD, SEG, WR, PARTS>;
+  static bool reserved = false;
+  if (!reserved) {
+    const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(P::kBytes));
+    if (err != cudaSuccess) return err;
+    reserved = true;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) device = 0;
+  static signed char alone[64] = {};
+  if (alone[device] == 0) alone[device] = walk_alone_on_multiprocessor(reinterpret_cast<const void*>(kernel), P::kThreads, P::kBytes, device) ? 1 : -1;
+  int slots = 0;
+  int* flags = nullptr;
+  float* const stash = walk_stash<1>(P::kSlotFloats, alone[device] == 1, &slots, &flags, stream);
+  const dim3 grid(static_cast<unsigned>((a.rows + P::kRows - 1) / P::kRows), 1, static_cast<unsigned>(a.groups * a.minor));
+  kernel<<<grid, P::kThreads, P::kBytes, stream>>>(a, stash, flags, slots);
+  return cudaGetLastError();
+}
+
 // Launches the kernel of one block shape: spread blocks a row tile (a cluster), every group and head.
 template <int HD, int SEG, int WR, int W2, int NS>
 inline cudaError_t launch_plan(const AttentionArgs& a, int spread, cudaStream_t stream) {
@@ -1647,8 +2023,8 @@ inline cudaError_t attention(const AttentionArgs& a, cudaStream_t stream) {
   if (a.minor <= 0 || a.head_dim <= 0 || a.head_dim > HD || (a.head_dim & 7) || (a.pairs && a.head_dim != HD) || (!a.counts && a.count <= 0) || !a.q || !a.k || !a.v || !a.out ||
       static_cast<long long>(a.groups) * a.minor > 65535 || (a.w_out && (!a.l_out || (a.w_pitch & 1) || a.w_pitch <= 0)) ||
       (a.w_out && (a.ls_out || a.a_out) && a.seg_pitch <= 0) || a.spread < 0 || a.spread > kMaxSpread ||
-      (a.block_rows != 0 && a.block_rows != 32 && a.block_rows != 64) || a.form < 0 || a.form > 2 ||
-      (a.form != 0 && (a.spread != 0 || a.block_rows != 0)) || (a.form == 2 && (a.w_out || device_has_clusters()))) {
+      (a.block_rows != 0 && a.block_rows != 32 && a.block_rows != 64) || a.form < 0 || a.form > 3 ||
+      (a.form != 0 && (a.spread != 0 || (a.block_rows != 0 && a.form != 3))) || (a.form >= 2 && (a.w_out || device_has_clusters()))) {
     return cudaErrorInvalidValue;
   }
   // the keys a group may hold: the count, else the room of a group's keys; the blocks a row tile's segments go to
@@ -1673,6 +2049,14 @@ inline cudaError_t attention(const AttentionArgs& a, cudaStream_t stream) {
     const cudaError_t err = room > 0 ? launch_split<HD, kSegmentKeys, 2, kSplitW2>(a, (room + kSegmentKeys - 1) / kSegmentKeys, stream)
                                      : cudaErrorInvalidValue;
     if (err != cudaErrorNotReady) return err;
+  }
+  // without clusters and without w_out, a launch whose walk would fill the multiprocessors: the walk streamed in
+  // pieces, 64 rows a block (half the keys and values read a row of the 32-row walk, half the blocks)
+  if constexpr ((HD / 2) % 16 == 0) {
+    if (a.form == 3 || (a.form == 0 && a.spread == 0 && a.block_rows == 0 && !a.w_out && !device_has_clusters() && walk_blocks >= sms)) {
+      const cudaError_t err = a.block_rows == 32 ? launch_stream<HD, kSegmentKeys, 2, 2>(a, stream) : launch_stream<HD, kSegmentKeys, 4, 2>(a, stream);
+      if (err != cudaErrorInvalidValue || a.form == 3) return err;
+    }
   }
   const long long tiles64 = (a.rows + 63) / 64 * static_cast<long long>(a.groups) * a.minor;
   const long long staged_blocks = (a.rows + 31) / 32 * static_cast<long long>(spread) * a.groups * a.minor;
