@@ -9,6 +9,7 @@
 <p align="center">
   | <a href="https://arxiv.org/abs/2610.24349"><b>Paper</b></a>
   | <a href="https://github.com/flashrt-project/FlashRT-HF-kernels"><b>HF Kernels</b></a>
+  | <a href="https://github.com/LiangSu8899/FlashRT-Train"><b>FlashRT-Train</b></a>
   | <a href="https://github.com/LiangSu8899/FlashRT-Nexus"><b>Nexus</b></a>
   | <a href="docs/demos.md"><b>Demos</b></a> |
 </p>
@@ -44,15 +45,32 @@ timeline, the task completes at **5.4 s** versus 23.5 s; all four arms succeed.
 
 More recordings and setup details: [demo gallery](docs/demos.md).
 
-## Community highlights
-
-**Congratulations to the [MindOn](https://www.mindon.tech/) team on [Mind-1](https://www.mindon.tech/blog/mind-1/index.html).** Their work spans the model, training, control stack and real-robot deployment. Physical deployment is a full-system effort; we are happy to see FlashRT contribute one part of Mind-1's inference stack. Thank you to MindOn for supporting the FlashRT open-source community and helping move the project forward.
-
-**Thanks to the [Cybernetic Physics](https://cyberneticphysics.com/) team** for extending FlashRT's AMD backend from MI350X/CDNA4 to MI300X/CDNA3, including CDNA3-specific kernel optimizations. Read our joint [technical write-up](https://cyberneticphysics.com/blog/real-time-vla-inference-on-amd-hardware), or start with the [AMD deployment guide](docs/deployment_amd.md).
-
-**[EagleVLA-Edge](https://github.com/PKU-SEC-Lab/EagleVLA-Edge) from PKU-SEC-Lab** integrates a C API provider that lets FlashRT call its llama.cpp-based PI0/PI0.5 GGUF runtime directly from Python. Their work combines an onboard inference engine with EagleVLA's asynchronous robot-control framework; see their [README](https://github.com/PKU-SEC-Lab/EagleVLA-Edge#readme) for the integration and deployment details.
-
 ## News
+
+🎉 **[FlashRT-Train](https://github.com/LiangSu8899/FlashRT-Train)** is our native C++ engine for fast training and bitwise-consistent RL replay.
+
+**Dec 2026** — The [π0.5 training-aligned branch](https://github.com/flashrt-project/FlashRT/tree/0d14f3dc6f23572c9b5e24fa2f9387e03c6ed7f2) supports bitwise-consistent RL replay on SM80 and SM90. [#272](https://github.com/flashrt-project/FlashRT/pull/272) · [#273](https://github.com/flashrt-project/FlashRT/pull/273) · [#274](https://github.com/flashrt-project/FlashRT/pull/274)
+
+**October–November 2026**
+
+- **Robot policies.** RTX gains [MolmoAct2](docs/molmoact2_usage.md), [VLA-JEPA](docs/vla_jepa_rtx.md), [X-VLA](docs/xvla_rtx_sm120.md), [LaWAM](docs/lawam_rtx.md) and [DM05](docs/dm05_sm120.md) paths. Two-camera [π0.5 on RTX 5090](docs/pi05_prefix_nvfp4.md#latest-verified-modes-2026-10-16) reaches **8.75 ms** with NVFP4. Thanks to [@xym808](https://github.com/xym808) for MolmoAct2 and LaWAM, [@tlitdc](https://github.com/tlitdc) for VLA-JEPA and X-VLA, and [@shideqin](https://github.com/shideqin) for DM05.
+- **Language models.** [Inkling 2 Mini](docs/inkling2_rtx_usage.md) reaches **381 tok/s** on RTX 5090 with DFlash 2 and a 512-token prompt. RTX also gains [Flint NVFP4](docs/flint_usage.md), and [Qwen3-4B](docs/qwen3_4b_bf16.md) gains BF16 prefill on RTX and Thor. Thanks to [@gitarya](https://github.com/gitarya) and [wangxixi06](https://github.com/flashrt-project/FlashRT/pull/234) for the Qwen prefill path.
+- **Apple Silicon.** Native Metal inference now covers [Flint](docs/flint_apple_usage.md), [Qwen3.6-35B-A3B](docs/qwen36_moe_apple_usage.md) and [Inkling 2 Mini](docs/inkling2_apple_usage.md). Experimental [π0.5](docs/deployment_apple.md) adds a fixed-shape Metal pipeline and an INT8 option. Thanks to [@Goo-Leo](https://github.com/Goo-Leo) and [lio](https://github.com/flashrt-project/FlashRT/pull/247) for the π0.5 port and its Metal and INT8 paths.
+- **AMD Radeon.** Thanks to [@alexhegit](https://github.com/alexhegit) for [π0.5 on the R9700](https://github.com/flashrt-project/FlashRT/pull/237), [@LZ-QWQ](https://github.com/LZ-QWQ) for [π0.5 on gfx1100](docs/deployment_amd_pi05.md), [GR00T N1.7](docs/deployment_amd_groot_n17.md) and [Higgs Audio v3](docs/deployment_amd_higgs_audio_v3.md), and [@tangzzycc](https://github.com/tangzzycc) for [LingBot-VLA-v2](docs/deployment_amd_lingbot_vla_v2.md).
+- **Jetson and driving.** Thanks to [@kikuchanjace](https://github.com/kikuchanjace) for [π0.5 BF16 on Thor](docs/pi05_thor_bf16.md), [@DXICM](https://github.com/DXICM) for [GR00T N1.7 on Orin](docs/groot_n17_orin_sm87.md), and [@cuihengrui35](https://github.com/cuihengrui35) for [π0.5 vision fusion](docs/pi05_sm87_strict_visual.md) and [INT8 gated GEMM](docs/pi05_sm87_gated_tile.md) on Orin. Thor also gains [Alpamayo 1.5 with FlashDrive streaming](docs/alpamayo15_flashdrive_thor.md).
+
+<details>
+<summary>More model, kernel and project updates</summary>
+
+- **RTX models.** Thanks to [@limezc](https://github.com/limezc) for [GR00T N1.5 on SM89](docs/groot_n15_rtx_sm89.md) and [@shideqin](https://github.com/shideqin) for [LingBot-VA on SM89](docs/fa2_lingbot_slim.md) and [BF16 GEMM with fused bias](https://github.com/flashrt-project/FlashRT/pull/228). [GR00T N1.7](docs/groot_n17_rtx_nvfp4.md) also gains an NVFP4 tier on SM120.
+- **Kernels and compatibility.** Thanks to [@Martin-Tx](https://github.com/Martin-Tx) for [FP8 GEMM tile selection](https://github.com/flashrt-project/FlashRT/pull/235), [@ZaneZhang-67](https://github.com/ZaneZhang-67) for [π0.5 JAX initialization](https://github.com/flashrt-project/FlashRT/pull/227), and [@Xgogu](https://github.com/Xgogu) for [Qwen3-VL image processing and EOS fixes](https://github.com/flashrt-project/FlashRT/pull/264).
+- **Builds and docs.** Thanks to [@senlyu163](https://github.com/senlyu163) for the [π0.5 BF16 attention build fix](https://github.com/flashrt-project/FlashRT/pull/256) and [@XMZhangAI](https://github.com/XMZhangAI) for improving [README navigation](https://github.com/flashrt-project/FlashRT/pull/263).
+- The [FlashRT-PAI paper](https://arxiv.org/abs/2610.24349) describes the pipeline design. Community sponsorship is open on [Open Collective](https://opencollective.com/flashrt).
+
+</details>
+
+<details>
+<summary>Earlier news</summary>
 
 - **Oct 2026** — Thor reproduction guides now cover [OpenPI π0.5](docs/thor/pi05.md), [GR00T N1.7](docs/thor/groot-n17.md), native builds and the [official Thor Docker image](docker/README.md#thor).
 - **Oct 2026** — [AMD MI300X support](https://github.com/flashrt-project/FlashRT/pull/214) is merged. Thanks to [Yiannis](https://github.com/yiannisha) and Cybernetic Physics; see the [porting story](https://cyberneticphysics.com/blog/real-time-vla-inference-on-amd-hardware).
@@ -63,9 +81,6 @@ More recordings and setup details: [demo gallery](docs/demos.md).
 - **Jul 2026** — **Cosmos3-Edge on Jetson AGX Thor** reaches **6.60x** no-cache AV denoise speedup; its NVFP4 Reasoner decodes text/image/video at **104.3 / 112.6 / 108.7 tok/s**. The earlier **Cosmos3-Nano RTX 5090** path reaches **4.8 s E2E** with FP8 for a 480p, 49-frame, 10-step workload. See [Cosmos3-Edge](docs/cosmos3_edge_thor.md) and [Cosmos3-Nano](docs/cosmos3_video_usage.md).
 - **Jul 2026** — **Native C++ PI0.5** now owns checkpoint loading, preprocessing, graph capture, FP8 calibration, and action postprocessing behind `frt_model_runtime_v1`. [FlashRT Nexus](https://github.com/LiangSu8899/FlashRT-Nexus) adopts that ABI for embedded robot loops, HTTP serving, and execution-state capsules.
 - **Jun 2026** — **Qwen3-VL-8B on RTX 5090** adds an NVFP4 language stack, FP8 ViT, whole-prefill CUDA Graph, image/multi-image/video inputs, **~100 ms** full-resolution TTFT, and **~150 tok/s** decode. At 0.5 MP, TTFT is **~32 ms**. See [Qwen3-VL RTX 5090](docs/qwen3_vl_nvfp4.md).
-
-<details>
-<summary><strong>More</strong></summary>
 
 - **Jun 2026** — **FlashRT HF Kernels** are published through the Hugging Face Kernel Hub under the `flashrt` namespace. See [source packages](https://github.com/flashrt-project/FlashRT-HF-kernels) and [huggingface.co/flashrt](https://huggingface.co/flashrt).
 - **Jul 2026** — Thanks to [@chenping9999](https://github.com/chenping9999) for the [MiniMax-Remover FP8/NVFP4 pipeline](docs/minimax_remover_usage.md), including fused transformer and VAE kernels.
@@ -84,6 +99,14 @@ More recordings and setup details: [demo gallery](docs/demos.md).
 - **May 2026** — Thanks to [@gugudeshubao](https://github.com/gugudeshubao) for the Pi0.5 Jetson AGX Orin INT8 port, kernels, frame-cache inference, deployment guide, and benchmarks; thanks to [@strayberry](https://github.com/strayberry) for Orin BF16 validation. See [Orin deployment](docs/deployment_orin.md).
 
 </details>
+
+## Community highlights
+
+**Congratulations to the [MindOn](https://www.mindon.tech/) team on [Mind-1](https://www.mindon.tech/blog/mind-1/index.html).** Their work spans the model, training, control stack and real-robot deployment. Physical deployment is a full-system effort; we are happy to see FlashRT contribute one part of Mind-1's inference stack. Thank you to MindOn for supporting the FlashRT open-source community and helping move the project forward.
+
+**Thanks to the [Cybernetic Physics](https://cyberneticphysics.com/) team** for extending FlashRT's AMD backend from MI350X/CDNA4 to MI300X/CDNA3, including CDNA3-specific kernel optimizations. Read our joint [technical write-up](https://cyberneticphysics.com/blog/real-time-vla-inference-on-amd-hardware), or start with the [AMD deployment guide](docs/deployment_amd.md).
+
+**[EagleVLA-Edge](https://github.com/PKU-SEC-Lab/EagleVLA-Edge) from PKU-SEC-Lab** integrates a C API provider that lets FlashRT call its llama.cpp-based PI0/PI0.5 GGUF runtime directly from Python. Their work combines an onboard inference engine with EagleVLA's asynchronous robot-control framework; see their [README](https://github.com/PKU-SEC-Lab/EagleVLA-Edge#readme) for the integration and deployment details.
 
 <a name="performance"></a>
 
