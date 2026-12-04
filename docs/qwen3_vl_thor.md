@@ -138,9 +138,9 @@ leaves modest headroom. `set_prompt_text()` takes a plain string (plus optional
 `system=`) instead of a `messages` list; it wraps the string in a user message
 and applies the chat template, for text-only harnesses.
 
-Image options (`max_pixels`, the target device) reach the processor as
-`images_kwargs`. Transformers 4.57.1 ignores `processor_kwargs`, so before this
-change `max_pixels` had no effect there.
+The frontend applies `max_pixels` to the processor's resolution settings at
+startup. Each request passes the target device using the installed
+Transformers version's chat-template API.
 
 EOS stopping uses `eos_token_id` from the checkpoint's
 `generation_config.json`, falling back to the model config when the file or

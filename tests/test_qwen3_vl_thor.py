@@ -9,7 +9,6 @@ Run:
 """
 from __future__ import annotations
 
-import copy
 import importlib
 import json
 import unittest.mock as mock
@@ -478,11 +477,6 @@ def test_vit_cudnn_probe_failure_degrades_to_default_dispatcher(monkeypatch):
 
 # ── prompt preprocessing and EOS resolution (CPU, fake processor) ──
 #
-# Transformers drops `processor_kwargs` on apply_chat_template and pops keys out
-# of the nested `images_kwargs` dict while merging (#264 fixed the Orin BF16 and
-# SM89 FP8 frontends the same way), and generation stops on every EOS id the
-# checkpoint's generation_config.json lists.
-
 _IM_END, _ENDOFTEXT = 151645, 151643
 
 
@@ -492,20 +486,21 @@ class _FakeInputs(dict):
 
 
 class _FakeProcessor:
-    """Stands in for the Transformers Qwen3-VL processor: records what reached
-    apply_chat_template, then consumes image options the way Transformers does."""
-
     def __init__(self):
+        from types import SimpleNamespace
+
         self.calls = []
+        self.image_processor = SimpleNamespace(
+            size={'shortest_edge': 3136, 'longest_edge': 307200})
+        self.video_processor = SimpleNamespace(
+            size={'shortest_edge': 3136, 'longest_edge': 307200})
 
     def apply_chat_template(self, messages, **kwargs):
-        self.calls.append(copy.deepcopy(kwargs))
-        # Transformers pops from the caller's nested dict while merging.
-        (kwargs.get('images_kwargs') or {}).pop('size', None)
+        self.calls.append((kwargs, self.image_processor.size.copy()))
         return _FakeInputs(input_ids=torch.tensor([[10, 20, 30]]))
 
 
-def _frontend_with_fake_processor(max_pixels):
+def _frontend_with_fake_processor(max_pixels, processor_type=_FakeProcessor):
     """Bare frontend whose set_prompt() runs on CPU against a fake processor."""
     m = importlib.import_module(FRONTEND_MOD)
     fe = m.Qwen3VlTorchFrontendThor.__new__(m.Qwen3VlTorchFrontendThor)
@@ -516,47 +511,36 @@ def _frontend_with_fake_processor(max_pixels):
     fe._vision_start_token_id = -1
     fe._mrope_section = (2, 1, 1)
     fe._mrope_cos_cache = fe._mrope_sin_cache = torch.ones(4096, 128)
-    fe.processor = _FakeProcessor()
-    # Same dict __init__ builds for the image options.
-    fe._processor_kwargs = {'device': fe.device}
-    if max_pixels is not None:
-        fe._processor_kwargs['size'] = {
-            'shortest_edge': 65536, 'longest_edge': max_pixels}
+    fe.processor = processor_type()
+    from flash_rt.frontends.torch import _qwen3_vl_geometry as geo
+    geo.set_processor_max_pixels(fe.processor, max_pixels)
     return fe
 
 
-def test_set_prompt_passes_image_options_as_images_kwargs():
-    fe = _frontend_with_fake_processor(max_pixels=65536)
-    fe.set_prompt([{'role': 'user', 'content': 'describe'}])
-    call, = fe.processor.calls
-    assert 'processor_kwargs' not in call
-    assert call['images_kwargs'] == {
-        'device': 'cpu', 'size': {'shortest_edge': 65536,
-                                  'longest_edge': 65536}}
-    assert fe._prompt['S'] == 3
+class _FakeProcessorWithExplicitKwargs(_FakeProcessor):
+    def apply_chat_template(self, messages, *, processor_kwargs=None, **kwargs):
+        return super().apply_chat_template(
+            messages, processor_kwargs=processor_kwargs, **kwargs)
 
 
-def test_image_options_are_copied_per_request():
-    fe = _frontend_with_fake_processor(max_pixels=65536)
+@pytest.mark.parametrize('explicit_kwargs', [False, True])
+@pytest.mark.parametrize('max_pixels', [65536, None])
+def test_set_prompt_preserves_image_cap_and_device_across_requests(max_pixels, explicit_kwargs):
+    processor_type = _FakeProcessorWithExplicitKwargs if explicit_kwargs else _FakeProcessor
+    fe = _frontend_with_fake_processor(max_pixels, processor_type)
     for _ in range(2):
         fe.set_prompt([{'role': 'user', 'content': 'describe'}])
-    first, second = fe.processor.calls
-    assert first['images_kwargs'] == second['images_kwargs'] == {
-        'device': 'cpu', 'size': {'shortest_edge': 65536,
-                                  'longest_edge': 65536}}
-    assert first['images_kwargs'] is not second['images_kwargs']
-    # The stored options survive the processor consuming its copy.
-    assert fe._processor_kwargs == {
-        'device': 'cpu', 'size': {'shortest_edge': 65536,
-                                  'longest_edge': 65536}}
-
-
-def test_set_prompt_without_max_pixels_still_passes_the_device():
-    fe = _frontend_with_fake_processor(max_pixels=None)
-    fe.set_prompt([{'role': 'user', 'content': 'describe'}])
-    call, = fe.processor.calls
-    assert 'processor_kwargs' not in call
-    assert call['images_kwargs'] == {'device': 'cpu'}
+    assert len(fe.processor.calls) == 2
+    for call, size in fe.processor.calls:
+        if explicit_kwargs:
+            assert call['processor_kwargs'] == {'device': 'cpu'}
+            assert 'device' not in call
+        else:
+            assert call['device'] == 'cpu'
+            assert 'processor_kwargs' not in call
+        assert 'images_kwargs' not in call
+        assert size == {'shortest_edge': 3136, 'longest_edge': max_pixels or 307200}
+    assert fe._prompt['S'] == 3
 
 
 @pytest.mark.parametrize(

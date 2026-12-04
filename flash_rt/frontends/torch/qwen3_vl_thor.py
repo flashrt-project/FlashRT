@@ -23,8 +23,8 @@ See docs/qwen3_vl_thor.md.
 """
 from __future__ import annotations
 
+import inspect
 import collections
-import copy
 import json
 import os
 from typing import Any
@@ -227,14 +227,8 @@ class Qwen3VlTorchFrontendThor:
 
         self.processor = AutoProcessor.from_pretrained(self.checkpoint_path)
         self._tokenizer = self.processor.tokenizer
-        self._processor_kwargs: dict[str, Any] = {'device': self.device}
-        if max_pixels is not None:
-            size = getattr(getattr(self.processor, 'image_processor', None),
-                           'size', {}) or {}
-            self._processor_kwargs['size'] = {
-                'shortest_edge': int(size.get('shortest_edge', 65536)),
-                'longest_edge': int(max_pixels),
-            }
+        from flash_rt.frontends.torch import _qwen3_vl_geometry as geo
+        geo.set_processor_max_pixels(self.processor, max_pixels)
 
         self._vision = None  # lazily constructed on the first image prompt
         self._alloc_buffers()
@@ -421,11 +415,16 @@ class Qwen3VlTorchFrontendThor:
         import torch
         from flash_rt.frontends.torch import _qwen3_vl_geometry as geo
 
-        inputs = self.processor.apply_chat_template(
+        # Newer Transformers declares processor_kwargs explicitly. Older
+        # versions consume device from the top-level keyword arguments.
+        apply_template = self.processor.apply_chat_template
+        device_options = {'device': self.device}
+        if 'processor_kwargs' in inspect.signature(apply_template).parameters:
+            device_options = {'processor_kwargs': device_options}
+        inputs = apply_template(
             messages, add_generation_prompt=True, tokenize=True,
             return_dict=True, return_tensors='pt',
-            # Transformers consumes nested image options while merging them.
-            images_kwargs=copy.deepcopy(self._processor_kwargs)).to(self.device)
+            **device_options).to(self.device)
         input_ids = inputs['input_ids'][0]
         S = int(input_ids.shape[0])
         if S > self.max_seq:
