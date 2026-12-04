@@ -10,6 +10,7 @@ Run:
 from __future__ import annotations
 
 import importlib
+import json
 import unittest.mock as mock
 
 import pytest
@@ -472,3 +473,112 @@ def test_vit_cudnn_probe_failure_degrades_to_default_dispatcher(monkeypatch):
     v._kernels()  # must not raise
     assert v._vit_use_fa2 is False
     assert v._vit_sdpa_ctx is None
+
+
+# ── prompt preprocessing and EOS resolution (CPU, fake processor) ──
+#
+_IM_END, _ENDOFTEXT = 151645, 151643
+
+
+class _FakeInputs(dict):
+    def to(self, device):
+        return self
+
+
+class _FakeProcessor:
+    def __init__(self):
+        from types import SimpleNamespace
+
+        self.calls = []
+        self.image_processor = SimpleNamespace(
+            size={'shortest_edge': 3136, 'longest_edge': 307200})
+        self.video_processor = SimpleNamespace(
+            size={'shortest_edge': 3136, 'longest_edge': 307200})
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.calls.append((kwargs, self.image_processor.size.copy()))
+        return _FakeInputs(input_ids=torch.tensor([[10, 20, 30]]))
+
+
+def _frontend_with_fake_processor(max_pixels, processor_type=_FakeProcessor):
+    """Bare frontend whose set_prompt() runs on CPU against a fake processor."""
+    m = importlib.import_module(FRONTEND_MOD)
+    fe = m.Qwen3VlTorchFrontendThor.__new__(m.Qwen3VlTorchFrontendThor)
+    fe.device = 'cpu'
+    fe.max_seq = 4096
+    fe._merge = 2
+    fe._image_token_id = fe._video_token_id = -1
+    fe._vision_start_token_id = -1
+    fe._mrope_section = (2, 1, 1)
+    fe._mrope_cos_cache = fe._mrope_sin_cache = torch.ones(4096, 128)
+    fe.processor = processor_type()
+    from flash_rt.frontends.torch import _qwen3_vl_geometry as geo
+    geo.set_processor_max_pixels(fe.processor, max_pixels)
+    return fe
+
+
+class _FakeProcessorWithExplicitKwargs(_FakeProcessor):
+    def apply_chat_template(self, messages, *, processor_kwargs=None, **kwargs):
+        return super().apply_chat_template(
+            messages, processor_kwargs=processor_kwargs, **kwargs)
+
+
+@pytest.mark.parametrize('explicit_kwargs', [False, True])
+@pytest.mark.parametrize('max_pixels', [65536, None])
+def test_set_prompt_preserves_image_cap_and_device_across_requests(max_pixels, explicit_kwargs):
+    processor_type = _FakeProcessorWithExplicitKwargs if explicit_kwargs else _FakeProcessor
+    fe = _frontend_with_fake_processor(max_pixels, processor_type)
+    for _ in range(2):
+        fe.set_prompt([{'role': 'user', 'content': 'describe'}])
+    assert len(fe.processor.calls) == 2
+    for call, size in fe.processor.calls:
+        if explicit_kwargs:
+            assert call['processor_kwargs'] == {'device': 'cpu'}
+            assert 'device' not in call
+        else:
+            assert call['device'] == 'cpu'
+            assert 'processor_kwargs' not in call
+        assert 'images_kwargs' not in call
+        assert size == {'shortest_edge': 3136, 'longest_edge': max_pixels or 307200}
+    assert fe._prompt['S'] == 3
+
+
+@pytest.mark.parametrize(
+    'generation_config, expected',
+    [
+        # Official Qwen3-VL: the text config lists <|im_end|> only, while
+        # generation_config.json also stops on <|endoftext|>.
+        ({'eos_token_id': [_IM_END, _ENDOFTEXT]}, {_IM_END, _ENDOFTEXT}),
+        ({'eos_token_id': _ENDOFTEXT}, {_ENDOFTEXT}),
+        ({'do_sample': True}, {_IM_END}),          # key absent: config wins
+        ({'eos_token_id': None}, set()),           # explicit null: no stopping
+        (None, {_IM_END}),                         # no generation_config.json
+    ])
+def test_eos_ids_come_from_generation_config(tmp_path, generation_config,
+                                             expected):
+    m = importlib.import_module(FRONTEND_MOD)
+    cfg = {'text_config': {'eos_token_id': _IM_END}}
+    if generation_config is not None:
+        (tmp_path / 'generation_config.json').write_text(json.dumps(
+            generation_config))
+    assert m._resolve_eos_token_ids(str(tmp_path), cfg) == expected
+
+
+def test_eos_ids_fall_back_to_the_top_level_config(tmp_path):
+    m = importlib.import_module(FRONTEND_MOD)
+    cfg = {'eos_token_id': _ENDOFTEXT, 'text_config': {'eos_token_id': _IM_END}}
+    assert m._resolve_eos_token_ids(str(tmp_path), cfg) == {_ENDOFTEXT}
+
+
+def test_eos_ids_still_stop_generation(tmp_path):
+    m = importlib.import_module(FRONTEND_MOD)
+    (tmp_path / 'generation_config.json').write_text(json.dumps(
+        {'eos_token_id': [_IM_END, _ENDOFTEXT]}))
+    fe = m.Qwen3VlTorchFrontendThor.__new__(m.Qwen3VlTorchFrontendThor)
+    fe._eos_token_ids = m._resolve_eos_token_ids(
+        str(tmp_path), {'text_config': {'eos_token_id': _IM_END}})
+    fe._tokenizer = mock.Mock()
+    fe._tokenizer.decode.return_value = 'ok'
+    # <|endoftext|> is now a stop id, so the text is cut before it.
+    assert fe._finish_greedy([7, 8, _ENDOFTEXT, 9]) == 'ok'
+    fe._tokenizer.decode.assert_called_once_with([7, 8], skip_special_tokens=True)

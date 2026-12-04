@@ -23,6 +23,7 @@ See docs/qwen3_vl_thor.md.
 """
 from __future__ import annotations
 
+import inspect
 import collections
 import json
 import os
@@ -116,6 +117,21 @@ def _wq_active(mode: str, overrides: dict) -> bool:
     return mode != 'bf16' or any(v != 'bf16' for v in overrides.values())
 
 
+def _resolve_eos_token_ids(checkpoint_path: str, cfg: dict) -> set[int]:
+    """EOS ids generation stops on: ``generation_config.json`` wins when it
+    defines ``eos_token_id`` (an int or a list; explicit ``null`` disables EOS
+    stopping), otherwise the model config is used."""
+    eos = cfg.get('eos_token_id', cfg['text_config'].get('eos_token_id'))
+    generation_config_path = os.path.join(checkpoint_path,
+                                          'generation_config.json')
+    if os.path.isfile(generation_config_path):
+        with open(generation_config_path) as f:
+            eos = json.load(f).get('eos_token_id', eos)
+    if eos is None:
+        return set()
+    return set(eos if isinstance(eos, list) else [eos])
+
+
 class Qwen3VlTorchFrontendThor:
     """Batch-1 Qwen3-VL image+text inference (Thor SM110, BF16)."""
 
@@ -195,11 +211,7 @@ class Qwen3VlTorchFrontendThor:
             raise RuntimeError(
                 'Qwen3-VL config missing rope_scaling.mrope_section')
         self._mrope_section = tuple(rope_scaling['mrope_section'])
-        eos = cfg.get('eos_token_id', text_cfg.get('eos_token_id'))
-        if eos is None:
-            self._eos_token_ids: set[int] = set()
-        else:
-            self._eos_token_ids = set(eos if isinstance(eos, list) else [eos])
+        self._eos_token_ids = _resolve_eos_token_ids(self.checkpoint_path, cfg)
 
         self._weights = extract_weights_qwen3_vl_bf16(
             self.checkpoint_path, device=self.device)
@@ -215,14 +227,8 @@ class Qwen3VlTorchFrontendThor:
 
         self.processor = AutoProcessor.from_pretrained(self.checkpoint_path)
         self._tokenizer = self.processor.tokenizer
-        self._processor_kwargs: dict[str, Any] = {'device': self.device}
-        if max_pixels is not None:
-            size = getattr(getattr(self.processor, 'image_processor', None),
-                           'size', {}) or {}
-            self._processor_kwargs['size'] = {
-                'shortest_edge': int(size.get('shortest_edge', 65536)),
-                'longest_edge': int(max_pixels),
-            }
+        from flash_rt.frontends.torch import _qwen3_vl_geometry as geo
+        geo.set_processor_max_pixels(self.processor, max_pixels)
 
         self._vision = None  # lazily constructed on the first image prompt
         self._alloc_buffers()
@@ -409,10 +415,16 @@ class Qwen3VlTorchFrontendThor:
         import torch
         from flash_rt.frontends.torch import _qwen3_vl_geometry as geo
 
-        inputs = self.processor.apply_chat_template(
+        # Newer Transformers declares processor_kwargs explicitly. Older
+        # versions consume device from the top-level keyword arguments.
+        apply_template = self.processor.apply_chat_template
+        device_options = {'device': self.device}
+        if 'processor_kwargs' in inspect.signature(apply_template).parameters:
+            device_options = {'processor_kwargs': device_options}
+        inputs = apply_template(
             messages, add_generation_prompt=True, tokenize=True,
             return_dict=True, return_tensors='pt',
-            processor_kwargs=self._processor_kwargs).to(self.device)
+            **device_options).to(self.device)
         input_ids = inputs['input_ids'][0]
         S = int(input_ids.shape[0])
         if S > self.max_seq:
