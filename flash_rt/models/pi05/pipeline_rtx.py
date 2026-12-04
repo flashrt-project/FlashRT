@@ -1955,16 +1955,18 @@ class Pi05Pipeline:
             qkv_name = f"encoder_attn_qkv_w_{i}"
             layer_scale_qkv = self._int8_scale_buf(qkv_name, seq)
             act_i8_ptr = self._pick_enc_int8_scratch(seq * ENC_D)
+            rms_weight = W.get("encoder_smoothquant", {}).get(
+                (i, "qkv"), self._rms_ones_enc.ptr.value)
             if self._strict_visual_fusion and i == 0:
                 # Consume the pending projector bias only for visual tokens.
                 # Store BF16 back to encoder_x before the unchanged RMS/amax.
                 fvk.pi05_projector_bias_rms_norm_int8(
                     B["encoder_x"].ptr.value, W["encoder_multi_modal_projector_b"],
-                    self._rms_ones_enc.ptr.value, act_i8_ptr, layer_scale_qkv.ptr.value,
+                    rms_weight, act_i8_ptr, layer_scale_qkv.ptr.value,
                     seq, ENC_D, self.vision_seq_enc, 1e-6, stream=stream)
             else:
                 fvk.rms_norm_int8_rowwise(
-                    B["encoder_x"].ptr.value, self._rms_ones_enc.ptr.value,
+                    B["encoder_x"].ptr.value, rms_weight,
                     act_i8_ptr, layer_scale_qkv.ptr.value,
                     seq, ENC_D, 1e-6, stream=stream)
             self._int8_gemm_fused(
@@ -2081,9 +2083,11 @@ class Pi05Pipeline:
             up_name   = f"encoder_ffn_up_w_{i}"
             act_scale = self._int8_scale_buf(gate_name, seq)
             act_i8_ptr = self._pick_enc_int8_scratch(seq * ENC_D)
+            rms_weight = W.get("encoder_smoothquant", {}).get(
+                (i, "ffn"), self._rms_ones_enc.ptr.value)
             fvk.residual_add_rms_norm_int8_rowwise(
                 B["encoder_x"].ptr.value, B["encoder_x_norm"].ptr.value,
-                self._rms_ones_enc.ptr.value,
+                rms_weight,
                 act_i8_ptr, act_scale.ptr.value,
                 seq, ENC_D, 1e-6, stream=stream)
             # Gate GEMM → gate_buf (seq, ENC_H)

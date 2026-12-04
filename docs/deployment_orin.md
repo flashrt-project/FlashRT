@@ -185,3 +185,41 @@ not for measuring production latency. The benchmark prints
   codegen). q-len ≤ 16 decoder shapes are not optimal here; the realistic
   Orin lossless ceiling sits around 8.0-8.2 Hz with cache_frames=1, vs
   ~21 Hz on Jetson AGX Thor (SM110, FP8 native) with the same checkpoint.
+
+## Optional encoder SmoothQuant for Pi0.5 W8A8
+
+The SM87 Torch frontend accepts an activation calibration archive from the
+same checkpoint and observation preprocessing used at inference. Omit the
+archive to keep the standard INT8 path. This option applies to the encoder
+QKV and FFN gate/up projections and uses dynamic per-row INT8 activation
+scales. It supports the single-sample frontend and temporal KV reuse.
+
+```python
+import os
+
+from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+os.environ["FVK_PI05_RTX_FORCE_INT8"] = "1"
+frontend = Pi05TorchFrontendRtx(
+    "/path/to/pi05_libero_pytorch",
+    smoothquant_stats_path="/path/to/encoder_activation_amax.npz",
+    smoothquant_alpha=0.25,
+)
+```
+
+Call the usual prompt setup and warmup methods before inference. The archive
+is a NumPy `.npz` file with one floating-point vector of length 2048 per site:
+
+- `0_qkv` through `17_qkv` store the input-channel maxima after attention
+  RMSNorm and before activation quantization.
+- `0_ffn` through `16_ffn` store the input-channel maxima after FFN RMSNorm
+  and before activation quantization. Gate and up share the vector.
+
+Reduce absolute values across representative observations and valid token
+rows, excluding padding. Collect separate statistics when changing the model
+or its observation preprocessing. The frontend folds the inverse input scales
+into the existing RMSNorm kernels and compensates the corresponding weight
+columns before graph capture. Decoder quantization is unchanged.
+
+See the [SmoothQuant paper](https://proceedings.mlr.press/v202/xiao23c.html)
+for the channel-scaling method.
