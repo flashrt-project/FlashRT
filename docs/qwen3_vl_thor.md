@@ -138,6 +138,15 @@ leaves modest headroom. `set_prompt_text()` takes a plain string (plus optional
 `system=`) instead of a `messages` list; it wraps the string in a user message
 and applies the chat template, for text-only harnesses.
 
+Image options (`max_pixels`, the target device) reach the processor as
+`images_kwargs`. Transformers 4.57.1 ignores `processor_kwargs`, so before this
+change `max_pixels` had no effect there.
+
+EOS stopping uses `eos_token_id` from the checkpoint's
+`generation_config.json`, falling back to the model config when the file or
+field is absent. An integer or list is accepted; explicit `null` disables
+EOS stopping.
+
 Decode graphs are cached per `(cache_pos, rope_pos)` and the cache is capped at
 `max_seq` entries, so a graph is never evicted within a single generation.
 Prompts with different image geometries key different `(cache_pos, rope_pos)`

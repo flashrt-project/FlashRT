@@ -24,6 +24,7 @@ See docs/qwen3_vl_thor.md.
 from __future__ import annotations
 
 import collections
+import copy
 import json
 import os
 from typing import Any
@@ -116,6 +117,21 @@ def _wq_active(mode: str, overrides: dict) -> bool:
     return mode != 'bf16' or any(v != 'bf16' for v in overrides.values())
 
 
+def _resolve_eos_token_ids(checkpoint_path: str, cfg: dict) -> set[int]:
+    """EOS ids generation stops on: ``generation_config.json`` wins when it
+    defines ``eos_token_id`` (an int or a list; explicit ``null`` disables EOS
+    stopping), otherwise the model config is used."""
+    eos = cfg.get('eos_token_id', cfg['text_config'].get('eos_token_id'))
+    generation_config_path = os.path.join(checkpoint_path,
+                                          'generation_config.json')
+    if os.path.isfile(generation_config_path):
+        with open(generation_config_path) as f:
+            eos = json.load(f).get('eos_token_id', eos)
+    if eos is None:
+        return set()
+    return set(eos if isinstance(eos, list) else [eos])
+
+
 class Qwen3VlTorchFrontendThor:
     """Batch-1 Qwen3-VL image+text inference (Thor SM110, BF16)."""
 
@@ -195,11 +211,7 @@ class Qwen3VlTorchFrontendThor:
             raise RuntimeError(
                 'Qwen3-VL config missing rope_scaling.mrope_section')
         self._mrope_section = tuple(rope_scaling['mrope_section'])
-        eos = cfg.get('eos_token_id', text_cfg.get('eos_token_id'))
-        if eos is None:
-            self._eos_token_ids: set[int] = set()
-        else:
-            self._eos_token_ids = set(eos if isinstance(eos, list) else [eos])
+        self._eos_token_ids = _resolve_eos_token_ids(self.checkpoint_path, cfg)
 
         self._weights = extract_weights_qwen3_vl_bf16(
             self.checkpoint_path, device=self.device)
@@ -412,7 +424,8 @@ class Qwen3VlTorchFrontendThor:
         inputs = self.processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True,
             return_dict=True, return_tensors='pt',
-            processor_kwargs=self._processor_kwargs).to(self.device)
+            # Transformers consumes nested image options while merging them.
+            images_kwargs=copy.deepcopy(self._processor_kwargs)).to(self.device)
         input_ids = inputs['input_ids'][0]
         S = int(input_ids.shape[0])
         if S > self.max_seq:
