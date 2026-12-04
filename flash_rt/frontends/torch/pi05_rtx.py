@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
 from flash_rt.frontends._fp8_layout import select_fp8_layout
 from flash_rt.frontends.torch._pi05_smoothquant import (
+    calibration_identity,
     ENCODER_PROJECTIONS, inverse_input_scale, load_activation_max,
 )
 from flash_rt.models.pi05._lifecycle import serialized, reload_guard
@@ -640,7 +641,8 @@ class Pi05TorchFrontendRtx:
                  sde: bool = False,
                  decoder_precision: Optional[str] = None,
                  smoothquant_stats_path: Optional[Union[str, pathlib.Path]] = None,
-                 smoothquant_alpha: float = 0.25):
+                 smoothquant_alpha: float = 0.25,
+                 smoothquant_preprocessing_id: Optional[str] = None):
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         # Stochastic sampler: pipelines take a per-step noise scale and
         # per-step noise (infer(..., sde_sigma=, step_noise=)); with no
@@ -788,8 +790,6 @@ class Pi05TorchFrontendRtx:
                 raise ValueError("Pi0.5 encoder SmoothQuant requires the SM87 INT8 encoder")
             if os.environ.get("FVK_PI05_RTX_INT8_ENCODER_STATIC", "0") == "1":
                 raise ValueError("Pi0.5 SmoothQuant requires dynamic INT8 activation scales")
-            encoder_activation_max = load_activation_max(
-                smoothquant_stats_path, ENC_L, ENC_D, smoothquant_alpha)
 
         # ── Load norm_stats ──
         self._load_norm_stats(checkpoint_dir)
@@ -801,6 +801,10 @@ class Pi05TorchFrontendRtx:
                 f"safetensors not found at {safetensors_path} — "
                 "Pi05TorchFrontendRtx expects a HuggingFace-style PyTorch checkpoint")
         self._checkpoint_path = str(safetensors_path)
+        if smoothquant_stats_path is not None:
+            identity = self._smoothquant_identity(smoothquant_preprocessing_id)
+            encoder_activation_max = load_activation_max(
+                smoothquant_stats_path, ENC_L, ENC_D, smoothquant_alpha, identity=identity)
         raw_ckpt = convert_pi05_safetensors(safetensors_path)
 
         # Move all tensors to CUDA bf16 (retain as member attrs so their
@@ -964,6 +968,21 @@ class Pi05TorchFrontendRtx:
     # -----------------------------------------------------------------
     # Checkpoint helpers
     # -----------------------------------------------------------------
+
+    def _smoothquant_identity(self, preprocessing_id):
+        config = {
+            "num_views": self.num_views,
+            "max_prompt_len": self.max_prompt_len,
+            "state_prompt_mode": self._state_prompt_mode,
+            "vision_pool_factor": self._vision_pool_factor,
+            "vision_num_layers": self._vision_num_layers,
+            "int8_vision": self._use_int8_vision,
+            "strict_visual": os.environ.get("FLASHRT_PI05_STRICT_VISUAL", "0") == "1",
+            "prefix_features": self._prefix_features,
+        }
+        return calibration_identity(
+            self._checkpoint_path, _get_tokenizer(self.max_prompt_len), config=config,
+            norm_stats=self.norm_stats, preprocessing_id=preprocessing_id)
 
     def _load_norm_stats(self, checkpoint_dir: pathlib.Path) -> None:
         from flash_rt.core.utils.norm_stats import (
