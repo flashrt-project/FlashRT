@@ -36,6 +36,10 @@ import torch.nn.functional as F
 
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
 from flash_rt.frontends._fp8_layout import select_fp8_layout
+from flash_rt.frontends.torch._pi05_smoothquant import (
+    calibration_identity,
+    ENCODER_PROJECTIONS, inverse_input_scale, load_activation_max,
+)
 from flash_rt.models.pi05._lifecycle import serialized, reload_guard
 from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
 from flash_rt.models.pi05.pipeline_rtx import (
@@ -635,7 +639,10 @@ class Pi05TorchFrontendRtx:
                  decoder_kernel: Optional[str] = None,
                  prefix_precision: Optional[str] = None,
                  sde: bool = False,
-                 decoder_precision: Optional[str] = None):
+                 decoder_precision: Optional[str] = None,
+                 smoothquant_stats_path: Optional[Union[str, pathlib.Path]] = None,
+                 smoothquant_alpha: float = 0.25,
+                 smoothquant_preprocessing_id: Optional[str] = None):
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         # Stochastic sampler: pipelines take a per-step noise scale and
         # per-step noise (infer(..., sde_sigma=, step_noise=)); with no
@@ -776,6 +783,14 @@ class Pi05TorchFrontendRtx:
             not self._force_int8_decoder
         )
 
+        self._encoder_smoothquant_scales: dict[tuple[int, str], torch.Tensor] = {}
+        encoder_activation_max = {}
+        if smoothquant_stats_path is not None:
+            if not self._use_int8_encoder or torch.cuda.get_device_capability() != (8, 7):
+                raise ValueError("Pi0.5 encoder SmoothQuant requires the SM87 INT8 encoder")
+            if os.environ.get("FVK_PI05_RTX_INT8_ENCODER_STATIC", "0") == "1":
+                raise ValueError("Pi0.5 SmoothQuant requires dynamic INT8 activation scales")
+
         # ── Load norm_stats ──
         self._load_norm_stats(checkpoint_dir)
 
@@ -786,6 +801,10 @@ class Pi05TorchFrontendRtx:
                 f"safetensors not found at {safetensors_path} — "
                 "Pi05TorchFrontendRtx expects a HuggingFace-style PyTorch checkpoint")
         self._checkpoint_path = str(safetensors_path)
+        if smoothquant_stats_path is not None:
+            identity = self._smoothquant_identity(smoothquant_preprocessing_id)
+            encoder_activation_max = load_activation_max(
+                smoothquant_stats_path, ENC_L, ENC_D, smoothquant_alpha, identity=identity)
         raw_ckpt = convert_pi05_safetensors(safetensors_path)
 
         # Move all tensors to CUDA bf16 (retain as member attrs so their
@@ -828,7 +847,7 @@ class Pi05TorchFrontendRtx:
         if self._force_int8_decoder:
             self._quantize_decoder_int8()
         if self._use_int8_encoder:
-            self._quantize_encoder_int8()
+            self._quantize_encoder_int8(encoder_activation_max, smoothquant_alpha)
         if self._use_int8_vision:
             self._quantize_vision_int8()
         if self._use_int8_vision_static:
@@ -949,6 +968,21 @@ class Pi05TorchFrontendRtx:
     # -----------------------------------------------------------------
     # Checkpoint helpers
     # -----------------------------------------------------------------
+
+    def _smoothquant_identity(self, preprocessing_id):
+        config = {
+            "num_views": self.num_views,
+            "max_prompt_len": self.max_prompt_len,
+            "state_prompt_mode": self._state_prompt_mode,
+            "vision_pool_factor": self._vision_pool_factor,
+            "vision_num_layers": self._vision_num_layers,
+            "int8_vision": self._use_int8_vision,
+            "strict_visual": os.environ.get("FLASHRT_PI05_STRICT_VISUAL", "0") == "1",
+            "prefix_features": self._prefix_features,
+        }
+        return calibration_identity(
+            self._checkpoint_path, _get_tokenizer(self.max_prompt_len), config=config,
+            norm_stats=self.norm_stats, preprocessing_id=preprocessing_id)
 
     def _load_norm_stats(self, checkpoint_dir: pathlib.Path) -> None:
         from flash_rt.core.utils.norm_stats import (
@@ -1380,25 +1414,24 @@ class Pi05TorchFrontendRtx:
 
         logger.info("INT8 quantized %d decoder GEMM weights", len(int8_weights))
 
-    def _quantize_encoder_int8(self) -> None:
-        """Pre-quantize the Gemma-2B encoder GEMM weights to INT8.
-
-        Uses the same per-output-channel symmetric INT8 scheme as the
-        decoder path. The merged gate+up weight mirrors the FP8 path to
-        enable the single fused gate_geglu_merged → INT8 CUTLASS route.
-
-        Keys written into ``self._int8_weights`` (``encoder_`` prefix):
-            encoder_attn_qkv_w_{0..17}, encoder_attn_o_w_{0..17},
-            encoder_ffn_gate_up_w_{0..17}  (merged),
-            encoder_ffn_down_w_{0..17}
-        """
+    def _quantize_encoder_int8(self, activation_max, alpha: float) -> None:
+        """Quantize the encoder weights, optionally compensating input scales."""
         W = self._ckpt_bf16
         store = self._int8_store   # shared with decoder, keeps tensors alive
         int8_weights = self._int8_weights  # shared dict, encoder_ prefix avoids collision
 
-        def quant(name: str, w: torch.Tensor):
+        input_scales = self._encoder_smoothquant_scales
+        for (i, site), values in activation_max.items():
+            weights = [W[f"encoder_{p}_w"][i] for p in ENCODER_PROJECTIONS[site]]
+            maxima = torch.as_tensor(values, device=weights[0].device)
+            input_scales[i, site] = inverse_input_scale(maxima, weights, alpha)
+
+        def quant(name: str, w: torch.Tensor, input_scale=None):
+            w_f32 = w.float()
+            if input_scale is not None:
+                w_f32 = w_f32 / input_scale.float()[:, None]
             # CUTLASS rowwise INT8 expects B in [N, K] ColumnMajor layout.
-            w_f32 = w.float().transpose(0, 1).contiguous()
+            w_f32 = w_f32.transpose(0, 1).contiguous()
             scale_t = torch.clamp(
                 w_f32.abs().amax(dim=1) / 127.0, min=1e-12
             ).to(device=w.device, dtype=torch.float32).contiguous()
@@ -1411,14 +1444,12 @@ class Pi05TorchFrontendRtx:
             self._int8_weight_scales[name] = scale_t
 
         for i in range(ENC_L):
-            quant(f"encoder_attn_qkv_w_{i}", W["encoder_attn_qkv_w"][i])
+            quant(f"encoder_attn_qkv_w_{i}", W["encoder_attn_qkv_w"][i],
+                  input_scales.get((i, "qkv")))
             quant(f"encoder_attn_o_w_{i}", W["encoder_attn_o_w"][i])
-            # Keep gate and up SEPARATE for SiLU-gated EVT fusion.
-            # The new cutlass_int8_silu_gated_bf16out kernel reads gate_buf
-            # produced by the gate GEMM and fuses SiLU(gate)*up in the
-            # epilogue, eliminating the separate gate_geglu_merged kernel.
-            quant(f"encoder_ffn_gate_w_{i}", W["encoder_ffn_gate_w"][i])
-            quant(f"encoder_ffn_up_w_{i}", W["encoder_ffn_up_w"][i])
+            ffn_scale = input_scales.get((i, "ffn"))
+            quant(f"encoder_ffn_gate_w_{i}", W["encoder_ffn_gate_w"][i], ffn_scale)
+            quant(f"encoder_ffn_up_w_{i}", W["encoder_ffn_up_w"][i], ffn_scale)
             quant(f"encoder_ffn_down_w_{i}", W["encoder_ffn_down_w"][i])
 
         logger.info("INT8 quantized %d encoder GEMM weights", 5 * ENC_L)
@@ -1519,6 +1550,10 @@ class Pi05TorchFrontendRtx:
             "ffn_nvfp4": self._ffn_nvfp4_weights,
             "dec_nvfp4": self._dec_nvfp4_weights,
             "int8": self._int8_weights,
+            "encoder_smoothquant": {
+                site: tensor.data_ptr()
+                for site, tensor in getattr(self, "_encoder_smoothquant_scales", {}).items()
+            },
             "fp8_layout": self.fp8_layout,
             "hardware": self.hardware,
 
@@ -1563,6 +1598,8 @@ class Pi05TorchFrontendRtx:
                 positive advantage tag (the standard "select for high
                 advantage" use case). Set ``False`` only for debugging.
         """
+        if cfg_enable and getattr(self, "_encoder_smoothquant_scales", None):
+            raise NotImplementedError("Pi0.5 SmoothQuant supports single-sample inference only")
         if not cfg_enable:
             self._rl_config = None
             # If a CFG pipeline was previously built, drop it so the
@@ -2003,6 +2040,7 @@ class Pi05TorchFrontendRtx:
             # calibration with proper safety inflation makes the cosine
             # drop acceptable).
             if (self.pipeline.use_int8_encoder
+                    and not getattr(self, "_encoder_smoothquant_scales", None)
                     and os.environ.get(
                         "FVK_PI05_RTX_INT8_ENCODER_STATIC", "0") == "1"):
                 self.pipeline.int8_encoder_static_calibrated = True
@@ -2362,6 +2400,8 @@ class Pi05TorchFrontendRtx:
         Disabling rebuilds the standard single-sample pipeline on the
         next :meth:`set_prompt`.
         """
+        if enable and getattr(self, "_encoder_smoothquant_scales", None):
+            raise NotImplementedError("Pi0.5 SmoothQuant supports single-sample inference only")
         if not enable:
             if isinstance(self.pipeline, Pi05BatchedPipeline):
                 self.pipeline = None

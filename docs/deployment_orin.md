@@ -185,3 +185,79 @@ not for measuring production latency. The benchmark prints
   codegen). q-len ≤ 16 decoder shapes are not optimal here; the realistic
   Orin lossless ceiling sits around 8.0-8.2 Hz with cache_frames=1, vs
   ~21 Hz on Jetson AGX Thor (SM110, FP8 native) with the same checkpoint.
+
+## Optional encoder SmoothQuant for Pi0.5 W8A8
+
+The SM87 Torch frontend accepts an activation calibration archive from the
+same checkpoint and observation preprocessing used at inference. Omit the
+archive to keep the standard INT8 path. This option applies to the encoder
+QKV and FFN gate/up projections and uses dynamic per-row INT8 activation
+scales. It supports the single-sample frontend and temporal KV reuse.
+
+```python
+import os
+
+from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+os.environ["FVK_PI05_RTX_FORCE_INT8"] = "1"
+frontend = Pi05TorchFrontendRtx(
+    "/path/to/pi05_libero_pytorch",
+    smoothquant_stats_path="/path/to/encoder_activation_amax.npz",
+    smoothquant_alpha=0.25,
+    smoothquant_preprocessing_id="libero-cameras-v1",
+)
+```
+
+Call the usual prompt setup and warmup methods before inference. The archive
+is a NumPy `.npz` file with a versioned JSON identity and one floating-point
+vector of length 2048 per site:
+
+- `0_qkv` through `17_qkv` store the input-channel maxima after attention
+  RMSNorm and before activation quantization.
+- `0_ffn` through `16_ffn` store the input-channel maxima after FFN RMSNorm
+  and before activation quantization. Gate and up share the vector.
+
+### Collecting an archive
+
+1. Start the same frontend with the deployment checkpoint, tokenizer, view
+   count, prompt mode and vision options. Omit `smoothquant_stats_path`.
+   Set `use_cuda_graph=False` and `cache_frames=1` during collection so
+   every observation runs the encoder eagerly. Keep dynamic encoder INT8
+   enabled. Record the dataset revision, frame list, prompts and preprocessing
+   config. Use a stable ID for that preprocessing config (for example the
+   SHA-256 of a manifest of camera order, crop, resize and state transforms).
+2. On the baseline forward, record the inputs at `Pi05Pipeline._encoder_layer`
+   before the INT8 RMSNorm calls. At QKV use `encoder_x`; at FFN use the sum
+   of `encoder_x.float()` and `encoder_x_norm.float()` before the fused
+   residual update. If strict visual fusion is enabled, add the projector
+   bias to the visual rows at layer 0 and round those rows to BF16 before
+   computing RMSNorm, as in the fused kernel. Use the same CUDA stream to
+   read the buffers before the kernels overwrite them.
+3. Convert each input to FP32 and compute
+   `v = x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt()`.
+   The checkpoint's learned RMSNorm weights are already folded into the
+   projection weights. Reduce `v.abs().amax(dim=0)` over valid rows only
+   (visual prefix plus the actual prompt length), and take the elementwise
+   maximum across observations. Store the CPU FP32 vectors under the site
+   keys above.
+4. Write the vectors with the collector frontend's identity, using the
+   same preprocessing ID at deployment:
+
+   ```python
+   from flash_rt.frontends.torch._pi05_smoothquant import save_activation_max
+
+   save_activation_max(
+       "encoder_activation_amax.npz",
+       site_maxima,
+       collector_frontend._smoothquant_identity("libero-cameras-v1"),
+   )
+   ```
+
+The loader compares the full checkpoint and tokenizer content hashes,
+normalization statistics, target precision and frontend options before
+requantizing weights. Archives without identity must be recollected.
+Recollect when the checkpoint, tokenizer or preprocessing changes. The
+frontend folds the resulting scales before graph capture.
+
+See the [SmoothQuant paper](https://proceedings.mlr.press/v202/xiao23c.html)
+for the channel-scaling method.
