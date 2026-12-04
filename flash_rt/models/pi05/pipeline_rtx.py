@@ -409,9 +409,9 @@ class Pi05Pipeline:
         B["encoder_x_norm"] = CudaBuffer.device_empty(es * ENC_D, BF16)
         B["encoder_QKV"] = CudaBuffer.device_empty(es * (ENC_NH + 2 * ENC_NKV) * ENC_HD, BF16)
         B["encoder_hidden"] = CudaBuffer.device_empty(es * ENC_H, BF16)
-        # Merged gate+up output (legacy BF16 path) or gate-only buffer for SiLU-gated.
+        # Merged gate/up buffer, reused as up-projection scratch for INT8.
         B["encoder_gate_merged"] = CudaBuffer.device_empty(es * 2 * ENC_H, BF16)
-        # Gate buffer for SiLU-gated EVT fusion (encoder): (es, ENC_H) BF16
+        # Separate gate projection for INT8.
         B["encoder_gate_buf"] = CudaBuffer.device_empty(es * ENC_H, BF16)
 
         # ── Decoder (Gemma-300M) ──
@@ -430,8 +430,9 @@ class Pi05Pipeline:
         B["decoder_QKV"] = CudaBuffer.device_empty(
             ds * (DEC_NH + 2 * DEC_NKV) * DEC_HD, BF16)
         B["decoder_hidden"] = CudaBuffer.device_empty(ds * DEC_H, BF16)
+        # Merged gate/up buffer, reused as up-projection scratch for INT8.
         B["decoder_gate_merged"] = CudaBuffer.device_empty(ds * 2 * DEC_H, BF16)
-        # Gate buffer for SiLU-gated EVT fusion (decoder): (ds, DEC_H) BF16
+        # Separate gate projection for INT8.
         B["decoder_gate_buf"] = CudaBuffer.device_empty(ds * DEC_H, BF16)
         B["diffusion_noise"] = CudaBuffer.device_empty(ds * ACTION_DIM, BF16)
         # Optional RTC-prefix conditioning slot. It is only read by the
@@ -1541,19 +1542,15 @@ class Pi05Pipeline:
             act_i8_ptr, weight_name, out_bf16_ptr, M, N, K,
             layer_scale.ptr.value, stream)
 
-    def _int8_silu_gated_gemm_fused(self, act_i8_ptr: int, up_name: str,
-                                    gate_bf16_ptr: int, out_bf16_ptr: int,
-                                    M: int, N: int, K: int,
-                                    act_scale_ptr: int, stream: int) -> None:
-        """INT8 up GEMM fused with SiLU(gate) epilogue."""
-        w_i8_ptr, w_scale_ptr = self._weight_int8(up_name)
-        status = self.fvk.cutlass_int8_silu_gated_bf16out(
-            act_i8_ptr, w_i8_ptr, act_scale_ptr, w_scale_ptr,
-            gate_bf16_ptr, out_bf16_ptr, M, N, K, stream=stream)
-        if status != 0:
-            raise RuntimeError(
-                f"CUTLASS INT8 SiLU-gated GEMM failed for {up_name}: "
-                f"status={status} shape=({M},{N},{K})")
+    def _int8_geglu_gemm(self, act_i8_ptr: int, up_name: str,
+                         gate_bf16_ptr: int, up_bf16_ptr: int, out_bf16_ptr: int,
+                         M: int, N: int, K: int,
+                         act_scale_ptr: int, stream: int) -> None:
+        """Project up with W8A8 and apply the Pi0.5 GELU gate."""
+        self._int8_gemm_fused(
+            act_i8_ptr, up_name, up_bf16_ptr, M, N, K, act_scale_ptr, stream)
+        self.fvk.gate_geglu(gate_bf16_ptr, up_bf16_ptr, out_bf16_ptr, M * N,
+                            stream=stream)
 
     def _bias_add_bf16(self, x_ptr: int, bias_ptr: int,
                        seq: int, dim: int, stream: int) -> None:
@@ -2071,12 +2068,10 @@ class Pi05Pipeline:
             self._encoder_ffn_nvfp4(i, seq, B["encoder_x"].ptr.value, B["encoder_x_norm"].ptr.value, stream)
             return
 
-        # B4: (residual_add + RMSNorm) fused → INT8 gate GEMM + SiLU-gated up GEMM
+        # B4: (residual_add + RMSNorm) fused → INT8 gate and up GEMMs
         if use_int8_enc:
             # Fused: x += x_norm (attn_o); RMSNorm(x) → INT8.
             # Gate and up are quantized from the same activation (act_i8, act_scale).
-            # Gate GEMM writes gate_buf; up GEMM + SiLU-gated EVT writes hidden
-            # directly — eliminating the separate gate_geglu_merged kernel.
             gate_name = f"encoder_ffn_gate_w_{i}"
             up_name   = f"encoder_ffn_up_w_{i}"
             act_scale = self._int8_scale_buf(gate_name, seq)
@@ -2092,10 +2087,10 @@ class Pi05Pipeline:
                 B["encoder_gate_buf"].ptr.value,
                 seq, ENC_H, ENC_D,
                 act_scale.ptr.value, stream)
-            # Up GEMM + SiLU(gate)*up in EVT epilogue → encoder_hidden (seq, ENC_H)
-            self._int8_silu_gated_gemm_fused(
+            self._int8_geglu_gemm(
                 act_i8_ptr, up_name,
                 B["encoder_gate_buf"].ptr.value,
+                B["encoder_gate_merged"].ptr.value,
                 B["encoder_hidden"].ptr.value,
                 seq, ENC_H, ENC_D, act_scale.ptr.value, stream)
         elif fused:
@@ -2143,11 +2138,9 @@ class Pi05Pipeline:
                 B["encoder_hidden"].ptr.value,
                 seq, ENC_H, ENC_D, stream=stream)
 
-        # SiLU(gate) * up → hidden (already done by silu_gated EVT above for INT8),
-        # then FFN down GEMM.
+        # GELU(gate) * up → hidden, then FFN down GEMM.
         if use_int8_enc:
-            # encoder_hidden already has SiLU(gate)*up from the EVT kernel above.
-            # Just run the down projection.
+            # The INT8 gate/up path already filled encoder_hidden.
             self._enc_int8_gemm(
                 B["encoder_hidden"].ptr.value, seq * ENC_H,
                 f"encoder_ffn_down_w_{i}",
@@ -2442,7 +2435,7 @@ class Pi05Pipeline:
                 B["x_normed_buf"].ptr.value,
                 ds, DEC_D, DEC_NH * DEC_HD, stream=stream)
 
-        # C4→C5: gate*residual + AdaRMSNorm + FFN gate_up (fused SiLU-gated for INT8)
+        # C4→C5: gate*residual + AdaRMSNorm + FFN gate/up projections
         gu_name   = f"decoder_ffn_gate_up_w_{i}"    # FP8/BF16 merged name (legacy)
         gate_name = f"decoder_ffn_gate_w_{i}"       # INT8 separate gate
         up_name   = f"decoder_ffn_up_w_{i}"         # INT8 separate up
@@ -2486,9 +2479,6 @@ class Pi05Pipeline:
                     B["decoder_gate_merged"].ptr.value,
                     ds, 2 * DEC_H, DEC_D, stream)
             elif self.use_int8_decoder:
-                # INT8: separate gate GEMM → decoder_gate_buf,
-                #       up GEMM + SiLU-gated EVT → decoder_hidden.
-                #       Eliminates gate_geglu_merged (C6).
                 act_scale_gu_ptr = self._int8_scale_buf(gate_name, ds).ptr.value
                 act_i8 = B["dec_act_int8"].ptr.value
                 self._int8_gemm_fused(
@@ -2496,9 +2486,10 @@ class Pi05Pipeline:
                     B["decoder_gate_buf"].ptr.value,
                     ds, DEC_H, DEC_D,
                     act_scale_gu_ptr, stream)
-                self._int8_silu_gated_gemm_fused(
+                self._int8_geglu_gemm(
                     act_i8, up_name,
                     B["decoder_gate_buf"].ptr.value,
+                    B["decoder_gate_merged"].ptr.value,
                     B["decoder_hidden"].ptr.value,
                     ds, DEC_H, DEC_D, act_scale_gu_ptr, stream)
             else:
@@ -2511,7 +2502,7 @@ class Pi05Pipeline:
                     B["decoder_hidden"].ptr.value,
                     ds, DEC_H, DEC_D, stream=stream)
 
-        # C6: SiLU(gate) * up → FFN down
+        # C6: GELU(gate) * up → FFN down
         down_name = f"decoder_ffn_down_w_{i}"
         if fused:
             act_scale_down = self._fp8_static_scale_ptr(down_name)
@@ -2534,8 +2525,7 @@ class Pi05Pipeline:
                 B["x_normed_buf"].ptr.value,
                 ds, DEC_D, DEC_H, stream)
         elif self.use_int8_decoder:
-            # decoder_hidden already filled by SiLU-gated EVT in C4→C5.
-            # Skip gate_geglu_merged — go directly to down GEMM.
+            # C4→C5 already wrote the gated FFN result to decoder_hidden.
             self._int8_gemm(
                 B["decoder_hidden"].ptr.value, ds * DEC_H,
                 down_name,
