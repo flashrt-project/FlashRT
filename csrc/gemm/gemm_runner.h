@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <map>
+#include <array>
 #include <functional>
 
 // Check cuBLAS status
@@ -90,6 +92,54 @@ public:
     void bf16_nn(void* A, void* B, void* D,
                  int M, int N, int K,
                  cudaStream_t stream = 0);
+
+    // The same product on an algorithm that does not split the inner
+    // dimension (split-K 1): the library's first-ranked one, or, where every
+    // ranked algorithm splits, its default with the split removed. The
+    // library's default follows the shape and may split K for some row
+    // counts, which sums an output's terms in another order; this entry
+    // keeps one order whatever the row count. Throws when the library has
+    // no such algorithm for the shape.
+    void bf16_nn_unsplit(void* A, void* B, void* D,
+                         int M, int N, int K,
+                         cudaStream_t stream = 0);
+    // The configuration bf16_nn_unsplit runs for a shape, as the library
+    // reports it.
+    struct AlgoConfig {
+        int id, tile, stages, split_k, reduction, swizzle, custom, cluster;
+    };
+    AlgoConfig bf16_nn_unsplit_config(int M, int N, int K);
+    // BF16 no-transpose, D(M,N) = A(M,K) @ B(K,N) with B and D row-major at
+    // leading dimensions ldb and ldd (>= N), run with the algorithm the
+    // library ranks first for `select_rows` rows of the same operands rather
+    // than for M. An engine whose GEMMs run the algorithm chosen at a fixed
+    // row count (FlashRT-Train pins its algorithms at a reference row count)
+    // is matched by asking at that count. Throws when that algorithm cannot
+    // run M rows.
+    void bf16_nn_selected(void* A, void* B, void* D, int M, int N, int K,
+                          int ldb, int ldd, int select_rows,
+                          cudaStream_t stream = 0);
+    AlgoConfig bf16_nn_selected_config(int M, int N, int K, int ldb, int ldd,
+                                       int select_rows);
+    // bf16_nn_selected's output bits, by the fastest algorithm that gives
+    // them for M rows. The candidates are the library's algorithms for M and
+    // for select_rows and every tile, stage count and swizzle of the selected
+    // algorithm's family, each with the selected algorithm's split of the
+    // inner dimension; a candidate is kept only when its output equals the
+    // selected algorithm's bit for bit on two inputs of the call's shape (an
+    // algorithm that orders an output's terms otherwise does not), and the
+    // fastest kept one is run. The match is made on a call outside stream
+    // capture (bf16_nn_match makes it ahead); until then, and when nothing is
+    // faster, the selected algorithm runs.
+    void bf16_nn_matched(void* A, void* B, void* D, int M, int N, int K,
+                         int ldb, int ldd, int select_rows,
+                         cudaStream_t stream = 0);
+    struct MatchReport {
+        int candidates, equal;
+        float selected_us, matched_us;
+        AlgoConfig selected, matched;
+    };
+    MatchReport bf16_nn_match(int M, int N, int K, int ldb, int ldd, int select_rows);
 
     // BF16 GEMM with a fused FP32 bias epilogue (PyTorch addmm equivalent).
     void bf16_nn_bias_f32(void* A, void* B, void* D, void* bias,
@@ -240,7 +290,7 @@ private:
     // ── GEMM descriptor + algorithm cache ──
     enum GemmType { BF16_NN = 0, BF16_NN_RES = 1, FP8_NN_DEV = 2,
                     FP8_NT_DEV = 5, FP16_NN = 4, FP8_NN_DEV_FP16 = 6,
-                    BF16_NN_FP32 = 7
+                    BF16_NN_FP32 = 7, BF16_NN_UNSPLIT = 8
 #ifdef ENABLE_NVFP4
         , FP4_NN_DEV = 3
 #endif
@@ -271,6 +321,12 @@ private:
     };
 
     std::unordered_map<GemmKey, CachedGemm, GemmKeyHash> gemm_cache_;
+    // bf16_nn_selected: (M, N, K, ldb, ldd, select_rows) -> descriptors, algorithm
+    std::map<std::array<int, 6>, CachedGemm> selected_cache_;
+    CachedGemm& get_or_create_selected(int M, int N, int K, int ldb, int ldd, int select_rows);
+    // bf16_nn_matched: the same key -> the algorithm run, and what the match found
+    std::map<std::array<int, 6>, cublasLtMatmulAlgo_t> matched_algo_;
+    std::map<std::array<int, 6>, MatchReport> matched_report_;
 
     // Setup descriptors for a given GEMM type and shape, store in cache
     CachedGemm& get_or_create_cached(GemmType type, int M, int N, int K);
