@@ -144,7 +144,13 @@ class _LayerList(list):
 
 
 def _stack(layers: list):
-    return torch.stack(layers) if len(layers) else None
+    """The group's layers stacked; the per-layer tensors are released here,
+    so the conversion holds one copy of a group, not two, until it returns."""
+    if not len(layers):
+        return None
+    stacked = torch.stack(layers)
+    layers.clear()
+    return stacked
 
 
 # The action expert's checkpoint parameters: the expert's layers and final
