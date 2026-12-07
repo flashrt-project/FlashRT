@@ -1,4 +1,5 @@
 #include "gemm_runner.h"
+#include <algorithm>
 #include <iostream>
 #include <vector>
 
@@ -26,6 +27,13 @@ GemmRunner::~GemmRunner() {
         cublasLtMatmulDescDestroy(entry.matmul_desc);
     }
     gemm_cache_.clear();
+    for (auto& [key, entry] : selected_cache_) {
+        cublasLtMatrixLayoutDestroy(entry.A_desc);
+        cublasLtMatrixLayoutDestroy(entry.B_desc);
+        cublasLtMatrixLayoutDestroy(entry.D_desc);
+        cublasLtMatmulDescDestroy(entry.matmul_desc);
+    }
+    selected_cache_.clear();
     if (d_scale_b_) cudaFree(d_scale_b_);
     if (d_scale_a_) cudaFree(d_scale_a_);
     if (workspace_) cudaFree(workspace_);
@@ -147,6 +155,58 @@ GemmRunner::CachedGemm& GemmRunner::get_or_create_cached(GemmType type, int M, i
         throw std::runtime_error("cuBLASLt: no algorithm found for cached GEMM");
     }
     entry.algo = heuristic.algo;
+    if (type == BF16_NN_UNSPLIT) {
+        auto split_of = [](const cublasLtMatmulAlgo_t& algo) {
+            int split_k = 0;
+            size_t written = 0;
+            CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&algo,
+                CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k, sizeof(split_k), &written));
+            return split_k;
+        };
+        // The first of the library's ranked algorithms that keeps the inner
+        // dimension in one piece.
+        constexpr int kRanked = 32;
+        cublasLtMatmulHeuristicResult_t ranked[kRanked];
+        int found = 0;
+        cublasLtMatmulPreference_t pref;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref,
+            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size_, sizeof(workspace_size_)));
+        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(handle_, entry.matmul_desc,
+            entry.A_desc, entry.B_desc, C_layout, entry.D_desc,
+            pref, kRanked, ranked, &found));
+        cublasLtMatmulPreferenceDestroy(pref);
+        bool chosen = false;
+        for (int i = 0; i < found && !chosen; ++i) {
+            if (ranked[i].state != CUBLAS_STATUS_SUCCESS || split_of(ranked[i].algo) != 1) continue;
+            entry.algo = ranked[i].algo;
+            chosen = true;
+        }
+        if (!chosen) {
+            // Every ranked algorithm splits (a few rows of a wide inner
+            // dimension): the default with its split removed, if the
+            // library accepts that configuration for the shape.
+            cublasLtMatmulAlgo_t whole = heuristic.algo;
+            const int one = 1;
+            const uint32_t no_reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
+            CUBLAS_CHECK(cublasLtMatmulAlgoConfigSetAttribute(&whole,
+                CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &one, sizeof(one)));
+            CUBLAS_CHECK(cublasLtMatmulAlgoConfigSetAttribute(&whole,
+                CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &no_reduction, sizeof(no_reduction)));
+            cublasLtMatmulHeuristicResult_t checked;
+            const cublasStatus_t status = cublasLtMatmulAlgoCheck(handle_, entry.matmul_desc,
+                entry.A_desc, entry.B_desc, C_layout, entry.D_desc, &whole, &checked);
+            if (status == CUBLAS_STATUS_SUCCESS && checked.state == CUBLAS_STATUS_SUCCESS
+                    && checked.workspaceSize <= workspace_size_ && split_of(checked.algo) == 1) {
+                entry.algo = checked.algo;
+                chosen = true;
+            }
+        }
+        if (!chosen) {
+            throw std::runtime_error("cuBLASLt: no algorithm without a split of the inner dimension for "
+                                     + std::to_string(M) + "x" + std::to_string(N) + "x" + std::to_string(K));
+        }
+    }
 
     auto [inserted_it, _] = gemm_cache_.emplace(key, entry);
     return inserted_it->second;
@@ -741,6 +801,357 @@ void GemmRunner::bf16_nn(void* A, void* B, void* D,
         &alpha, A, entry.A_desc, B, entry.B_desc,
         &beta, D, entry.D_desc, D, entry.D_desc,
         &entry.algo, workspace_, workspace_size_, stream));
+}
+
+void GemmRunner::bf16_nn_unsplit(void* A, void* B, void* D,
+                                 int M, int N, int K, cudaStream_t stream) {
+    auto& entry = get_or_create_cached(BF16_NN_UNSPLIT, M, N, K);
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, entry.matmul_desc,
+        &alpha, A, entry.A_desc, B, entry.B_desc,
+        &beta, D, entry.D_desc, D, entry.D_desc,
+        &entry.algo, workspace_, workspace_size_, stream));
+}
+
+GemmRunner::AlgoConfig GemmRunner::bf16_nn_unsplit_config(int M, int N, int K) {
+    auto& entry = get_or_create_cached(BF16_NN_UNSPLIT, M, N, K);
+    auto read = [&](cublasLtMatmulAlgoConfigAttributes_t attribute) {
+        // Each attribute is an integer of the size the library reports.
+        uint64_t value = 0;
+        size_t size = 0;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, nullptr, 0, &size));
+        if (size == 0 || size > sizeof(value)) return -1;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, &value, size, &size));
+        return static_cast<int>(value);
+    };
+    return {read(CUBLASLT_ALGO_CONFIG_ID), read(CUBLASLT_ALGO_CONFIG_TILE_ID),
+            read(CUBLASLT_ALGO_CONFIG_STAGES_ID), read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM),
+            read(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), read(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
+            read(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), read(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID)};
+}
+
+GemmRunner::CachedGemm& GemmRunner::get_or_create_selected(int M, int N, int K, int ldb, int ldd,
+                                                           int select_rows) {
+    const std::array<int, 6> key{M, N, K, ldb, ldd, select_rows};
+    auto it = selected_cache_.find(key);
+    if (it != selected_cache_.end()) return it->second;
+    if (M <= 0 || N <= 0 || K <= 0 || ldb < N || ldd < N || select_rows <= 0) {
+        throw std::invalid_argument("bf16_nn_selected: positive M, N, K, select_rows and ldb, ldd >= N are required");
+    }
+    const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
+    const cublasOperation_t op_N = CUBLAS_OP_N;
+    auto layout = [&](int rows, int cols, int ld) {
+        cublasLtMatrixLayout_t l;
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&l, CUDA_R_16BF, rows, cols, ld));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+        return l;
+    };
+    CachedGemm entry;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&entry.matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_N, sizeof(op_N)));
+    entry.A_desc = layout(M, K, K);
+    entry.B_desc = layout(K, N, ldb);
+    entry.D_desc = layout(M, N, ldd);
+    auto release = [&]() {
+        cublasLtMatrixLayoutDestroy(entry.A_desc);
+        cublasLtMatrixLayoutDestroy(entry.B_desc);
+        cublasLtMatrixLayoutDestroy(entry.D_desc);
+        cublasLtMatmulDescDestroy(entry.matmul_desc);
+    };
+    // the library's first-ranked algorithm for select_rows rows
+    cublasLtMatrixLayout_t select_A = layout(select_rows, K, K);
+    cublasLtMatrixLayout_t select_D = layout(select_rows, N, ldd);
+    cublasLtMatmulPreference_t preference;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size_, sizeof(workspace_size_)));
+    int found = 0;
+    cublasLtMatmulHeuristicResult_t heuristic;
+    const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(handle_, entry.matmul_desc,
+        select_A, entry.B_desc, select_D, select_D, preference, 1, &heuristic, &found);
+    cublasLtMatmulPreferenceDestroy(preference);
+    cublasLtMatrixLayoutDestroy(select_A);
+    cublasLtMatrixLayoutDestroy(select_D);
+    if (status != CUBLAS_STATUS_SUCCESS || found == 0) {
+        release();
+        throw std::runtime_error("bf16_nn_selected: no algorithm for " + std::to_string(select_rows) + " rows");
+    }
+    // and that it runs M rows
+    cublasLtMatmulHeuristicResult_t checked;
+    const cublasStatus_t check = cublasLtMatmulAlgoCheck(handle_, entry.matmul_desc,
+        entry.A_desc, entry.B_desc, entry.D_desc, entry.D_desc, &heuristic.algo, &checked);
+    if (check != CUBLAS_STATUS_SUCCESS || checked.state != CUBLAS_STATUS_SUCCESS
+            || checked.workspaceSize > workspace_size_) {
+        release();
+        throw std::runtime_error("bf16_nn_selected: the algorithm chosen for " + std::to_string(select_rows)
+                                 + " rows cannot run " + std::to_string(M) + " rows (" + std::to_string(M) + "x"
+                                 + std::to_string(N) + "x" + std::to_string(K) + ")");
+    }
+    entry.algo = heuristic.algo;
+    return selected_cache_.emplace(key, entry).first->second;
+}
+
+void GemmRunner::bf16_nn_selected(void* A, void* B, void* D, int M, int N, int K,
+                                  int ldb, int ldd, int select_rows, cudaStream_t stream) {
+    auto& entry = get_or_create_selected(M, N, K, ldb, ldd, select_rows);
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, entry.matmul_desc,
+        &alpha, A, entry.A_desc, B, entry.B_desc,
+        &beta, D, entry.D_desc, D, entry.D_desc,
+        &entry.algo, workspace_, workspace_size_, stream));
+}
+
+GemmRunner::AlgoConfig GemmRunner::bf16_nn_selected_config(int M, int N, int K, int ldb, int ldd,
+                                                            int select_rows) {
+    auto& entry = get_or_create_selected(M, N, K, ldb, ldd, select_rows);
+    auto read = [&](cublasLtMatmulAlgoConfigAttributes_t attribute) {
+        uint64_t value = 0;
+        size_t size = 0;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, nullptr, 0, &size));
+        if (size == 0 || size > sizeof(value)) return -1;
+        CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, attribute, &value, size, &size));
+        return static_cast<int>(value);
+    };
+    return {read(CUBLASLT_ALGO_CONFIG_ID), read(CUBLASLT_ALGO_CONFIG_TILE_ID),
+            read(CUBLASLT_ALGO_CONFIG_STAGES_ID), read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM),
+            read(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), read(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
+            read(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), read(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID)};
+}
+
+// ================================================================
+//  bf16_nn_matched: bf16_nn_selected's bits by the fastest algorithm
+//  that gives them for the call's rows
+// ================================================================
+namespace {
+
+__global__ void match_fill_kernel(uint16_t* out, size_t count, uint32_t seed) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < count;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        uint32_t h = static_cast<uint32_t>(i) * 0x9E3779B1u ^ seed;
+        h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+        const float u = static_cast<float>(h >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f;   // [-1, 1)
+        out[i] = __bfloat16_as_ushort(__float2bfloat16(u));
+    }
+}
+
+__global__ void match_compare_kernel(const uint16_t* a, const uint16_t* b, int rows, int cols, int ld,
+                                     unsigned int* differ) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+         i < static_cast<size_t>(rows) * cols; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t at = (i / cols) * static_cast<size_t>(ld) + i % cols;
+        if (a[at] != b[at]) { atomicOr(differ, 1u); return; }
+    }
+}
+
+GemmRunner::AlgoConfig match_read_config(const cublasLtMatmulAlgo_t& algo) {
+    auto read = [&](cublasLtMatmulAlgoConfigAttributes_t attribute) {
+        uint64_t value = 0;
+        size_t size = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&algo, attribute, nullptr, 0, &size) != CUBLAS_STATUS_SUCCESS
+                || size == 0 || size > sizeof(value)) return -1;
+        cublasLtMatmulAlgoConfigGetAttribute(&algo, attribute, &value, size, &size);
+        return static_cast<int>(value);
+    };
+    return {read(CUBLASLT_ALGO_CONFIG_ID), read(CUBLASLT_ALGO_CONFIG_TILE_ID),
+            read(CUBLASLT_ALGO_CONFIG_STAGES_ID), read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM),
+            read(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), read(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
+            read(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), read(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID)};
+}
+
+}  // namespace
+
+GemmRunner::MatchReport GemmRunner::bf16_nn_match(int M, int N, int K, int ldb, int ldd, int select_rows) {
+    const std::array<int, 6> key{M, N, K, ldb, ldd, select_rows};
+    auto done = matched_report_.find(key);
+    if (done != matched_report_.end()) return done->second;
+    CachedGemm& entry = get_or_create_selected(M, N, K, ldb, ldd, select_rows);
+    const AlgoConfig selected = match_read_config(entry.algo);
+
+    // Two inputs of the call's shape, the selected algorithm's outputs, a candidate's output.
+    const size_t a_count = static_cast<size_t>(M) * K, b_count = static_cast<size_t>(K) * ldb;
+    const size_t d_count = static_cast<size_t>(M) * ldd;
+    uint16_t *a[2] = {nullptr, nullptr}, *b[2] = {nullptr, nullptr}, *ref[2] = {nullptr, nullptr}, *out = nullptr;
+    unsigned int* differ = nullptr;
+    cudaStream_t s = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    auto release = [&]() {
+        for (int i = 0; i < 2; ++i) { cudaFree(a[i]); cudaFree(b[i]); cudaFree(ref[i]); }
+        cudaFree(out); cudaFree(differ);
+        if (e0) cudaEventDestroy(e0);
+        if (e1) cudaEventDestroy(e1);
+        if (s) cudaStreamDestroy(s);
+    };
+    try {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        for (int i = 0; i < 2; ++i) {
+            CUDA_CHECK(cudaMalloc(&a[i], a_count * 2));
+            CUDA_CHECK(cudaMalloc(&b[i], b_count * 2));
+            CUDA_CHECK(cudaMalloc(&ref[i], d_count * 2));
+            match_fill_kernel<<<1024, 256, 0, s>>>(a[i], a_count, 0x1234567u + 2 * i);
+            match_fill_kernel<<<1024, 256, 0, s>>>(b[i], b_count, 0x7654321u + 2 * i);
+        }
+        CUDA_CHECK(cudaMalloc(&out, d_count * 2));
+        CUDA_CHECK(cudaMalloc(&differ, sizeof(unsigned int)));
+        CUDA_CHECK(cudaGetLastError());
+
+        const float alpha = 1.0f, beta = 0.0f;
+        auto run = [&](const cublasLtMatmulAlgo_t& algo, int input, void* d) {
+            return cublasLtMatmul(handle_, entry.matmul_desc, &alpha, a[input], entry.A_desc, b[input], entry.B_desc,
+                                  &beta, d, entry.D_desc, d, entry.D_desc, &algo, workspace_, workspace_size_, s);
+        };
+        for (int i = 0; i < 2; ++i) CUBLAS_CHECK(run(entry.algo, i, ref[i]));
+        auto equal = [&](const cublasLtMatmulAlgo_t& algo) {
+            for (int i = 0; i < 2; ++i) {
+                if (run(algo, i, out) != CUBLAS_STATUS_SUCCESS) return false;
+                CUDA_CHECK(cudaMemsetAsync(differ, 0, sizeof(unsigned int), s));
+                match_compare_kernel<<<512, 256, 0, s>>>(ref[i], out, M, N, ldd, differ);
+                unsigned int host = 1;
+                CUDA_CHECK(cudaMemcpyAsync(&host, differ, sizeof(host), cudaMemcpyDeviceToHost, s));
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                if (cudaGetLastError() != cudaSuccess || host != 0) return false;
+            }
+            return true;
+        };
+        auto time_us = [&](const cublasLtMatmulAlgo_t& algo) {
+            for (int i = 0; i < 3; ++i) run(algo, 0, out);
+            std::vector<float> t;
+            for (int i = 0; i < 11; ++i) {
+                CUDA_CHECK(cudaEventRecord(e0, s));
+                run(algo, 0, out);
+                CUDA_CHECK(cudaEventRecord(e1, s));
+                CUDA_CHECK(cudaEventSynchronize(e1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+                t.push_back(ms * 1000.0f);
+            }
+            std::sort(t.begin(), t.end());
+            return t[t.size() / 2];
+        };
+
+        // The candidates, each with the selected algorithm's split of the inner dimension.
+        std::vector<cublasLtMatmulAlgo_t> candidates;
+        std::vector<std::array<int, 7>> seen;
+        auto add = [&](cublasLtMatmulAlgo_t algo) {
+            const int32_t split = selected.split_k;
+            const uint32_t reduction = static_cast<uint32_t>(selected.reduction);
+            if (split >= 0)
+                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split, sizeof(split));
+            if (selected.reduction >= 0)
+                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &reduction,
+                                                     sizeof(reduction));
+            const AlgoConfig c = match_read_config(algo);
+            const std::array<int, 7> id{c.id, c.tile, c.stages, c.split_k, c.reduction, c.swizzle, c.custom};
+            if (std::find(seen.begin(), seen.end(), id) != seen.end()) return;
+            cublasLtMatmulHeuristicResult_t checked;
+            if (cublasLtMatmulAlgoCheck(handle_, entry.matmul_desc, entry.A_desc, entry.B_desc, entry.D_desc,
+                                        entry.D_desc, &algo, &checked) != CUBLAS_STATUS_SUCCESS
+                    || checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize > workspace_size_) return;
+            seen.push_back(id);
+            candidates.push_back(algo);
+        };
+        add(entry.algo);
+        cublasLtMatmulPreference_t preference;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                          &workspace_size_, sizeof(workspace_size_)));
+        const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
+        for (int rows : {M, select_rows}) {
+            cublasLtMatrixLayout_t la, ld;
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, rows, K, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&ld, CUDA_R_16BF, rows, N, ldd));
+            CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(ld, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+            cublasLtMatmulHeuristicResult_t results[64];
+            int found = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(handle_, entry.matmul_desc, la, entry.B_desc, ld, ld, preference, 64,
+                                               results, &found) == CUBLAS_STATUS_SUCCESS)
+                for (int i = 0; i < found; ++i) add(results[i].algo);
+            cublasLtMatrixLayoutDestroy(la);
+            cublasLtMatrixLayoutDestroy(ld);
+        }
+        cublasLtMatmulPreferenceDestroy(preference);
+        // every tile, stage count and swizzle of the selected algorithm's family
+        {
+            cublasLtMatmulAlgo_t family;
+            if (cublasLtMatmulAlgoInit(handle_, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
+                                       CUDA_R_16BF, selected.id, &family) == CUBLAS_STATUS_SUCCESS) {
+                auto caps = [&](cublasLtMatmulAlgoCapAttributes_t attribute) {
+                    size_t size = 0;
+                    std::vector<uint32_t> ids;
+                    if (cublasLtMatmulAlgoCapGetAttribute(&family, attribute, nullptr, 0, &size) == CUBLAS_STATUS_SUCCESS
+                            && size >= sizeof(uint32_t)) {
+                        ids.resize(size / sizeof(uint32_t));
+                        cublasLtMatmulAlgoCapGetAttribute(&family, attribute, ids.data(), size, &size);
+                    }
+                    return ids;
+                };
+                std::vector<uint32_t> tiles = caps(CUBLASLT_ALGO_CAP_TILE_IDS), stages = caps(CUBLASLT_ALGO_CAP_STAGES_IDS);
+                if (tiles.empty()) tiles.push_back(static_cast<uint32_t>(selected.tile));
+                if (stages.empty()) stages.push_back(static_cast<uint32_t>(selected.stages));
+                int32_t swizzle_support = 0;
+                size_t size = 0;
+                cublasLtMatmulAlgoCapGetAttribute(&family, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, &swizzle_support,
+                                                  sizeof(swizzle_support), &size);
+                for (uint32_t tile : tiles)
+                    for (uint32_t stage : stages)
+                        for (uint32_t swizzle = 0; swizzle <= (swizzle_support ? 1u : 0u); ++swizzle) {
+                            cublasLtMatmulAlgo_t algo = family;
+                            const uint32_t custom = static_cast<uint32_t>(selected.custom > 0 ? selected.custom : 0);
+                            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile));
+                            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stage, sizeof(stage));
+                            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swizzle,
+                                                                 sizeof(swizzle));
+                            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom,
+                                                                 sizeof(custom));
+                            add(algo);
+                        }
+            }
+        }
+
+        MatchReport report{static_cast<int>(candidates.size()), 0, 0.0f, 0.0f, selected, selected};
+        cublasLtMatmulAlgo_t best = entry.algo;
+        report.selected_us = report.matched_us = time_us(entry.algo);
+        for (size_t i = 1; i < candidates.size(); ++i) {
+            if (!equal(candidates[i])) continue;
+            ++report.equal;
+            const float us = time_us(candidates[i]);
+            if (us < report.matched_us) { report.matched_us = us; best = candidates[i]; }
+        }
+        report.equal += 1;                          // the selected algorithm itself
+        report.matched = match_read_config(best);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        release();
+        matched_algo_[key] = best;
+        return matched_report_.emplace(key, report).first->second;
+    } catch (...) {
+        cudaStreamSynchronize(s);
+        release();
+        throw;
+    }
+}
+
+void GemmRunner::bf16_nn_matched(void* A, void* B, void* D, int M, int N, int K,
+                                 int ldb, int ldd, int select_rows, cudaStream_t stream) {
+    const std::array<int, 6> key{M, N, K, ldb, ldd, select_rows};
+    auto& entry = get_or_create_selected(M, N, K, ldb, ldd, select_rows);
+    auto it = matched_algo_.find(key);
+    if (it == matched_algo_.end()) {
+        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capturing));
+        if (capturing == cudaStreamCaptureStatusNone) {
+            bf16_nn_match(M, N, K, ldb, ldd, select_rows);
+            it = matched_algo_.find(key);
+        }
+    }
+    const cublasLtMatmulAlgo_t& algo = it != matched_algo_.end() ? it->second : entry.algo;
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, entry.matmul_desc,
+        &alpha, A, entry.A_desc, B, entry.B_desc,
+        &beta, D, entry.D_desc, D, entry.D_desc,
+        &algo, workspace_, workspace_size_, stream));
 }
 
 // ================================================================

@@ -209,3 +209,61 @@ def test_reload_reaches_batched_pipeline(perturbed):
     for a, r, b in zip(after, ref, before):
         assert _cos(a, r) > 0.9999, _cos(a, r)
         assert (1 - _cos(a, r)) < 0.2 * (1 - _cos(b, r)), (_cos(a, r), _cos(b, r))
+
+
+def _routed_frontend_class():
+    """The frontend this card routes Pi0.5 Torch to (the SM90 binding on an
+    H100, the shared RTX frontend elsewhere)."""
+    from flash_rt.hardware import detect_arch, resolve_pipeline_class
+    return resolve_pipeline_class("pi05", "torch", detect_arch())
+
+
+@requires_gpu_ckpt
+def test_a_failed_derived_refresh_leaves_the_frontend_refusing(perturbed):
+    """A failure after the primary weights were copied (here: in the refresh
+    of the weights a binding derives from them) must not leave a frontend
+    that runs on a mix of old and new weights."""
+    cls = _routed_frontend_class()
+    gc.collect(); torch.cuda.empty_cache()
+    obs = _make_obs(0)
+    rt = cls(CKPT_PI05, num_views=2)
+    rt.set_prompt(PROMPT); rt.calibrate([obs])
+    rt.infer(obs)
+
+    def fail(source):
+        raise RuntimeError("injected: derived weight refresh")
+    rt._refresh_derived_weights = fail
+    with pytest.raises(RuntimeError, match="injected"):
+        rt.reload_weights(perturbed["state"])
+    with pytest.raises(RuntimeError, match="construct a new frontend"):
+        rt.infer(obs)
+    del rt; gc.collect(); torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not (_GPU_AVAILABLE and _CKPT_AVAILABLE) or torch.cuda.get_device_capability(0) != (9, 0),
+                    reason="the SM90 binding's fused gate/up projection: an H100 and the pi05 checkpoint")
+def test_sm90_reload_reaches_the_fused_gate_up(perturbed):
+    """The captured graph reads the fused gate/up projection the reload
+    refreshed: after reloading a checkpoint whose expert gate weights moved,
+    the frontend is the fresh build of that checkpoint, bit for bit."""
+    cls = _routed_frontend_class()
+    assert cls.__name__ == "Pi05TorchFrontendRtxSm90"
+    gc.collect(); torch.cuda.empty_cache()
+    obs = [_make_obs(s) for s in range(2)]
+    g = torch.Generator(device="cuda"); g.manual_seed(7)
+    noise = torch.randn(10, 32, generator=g, device="cuda", dtype=torch.bfloat16)
+
+    fresh = cls(perturbed["dir"], num_views=2)
+    fresh.set_prompt(PROMPT); fresh.calibrate(obs)
+    ref = [fresh.infer(o, noise=noise)["actions"] for o in obs]
+    del fresh; gc.collect(); torch.cuda.empty_cache()
+
+    rt = cls(CKPT_PI05, num_views=2)
+    rt.set_prompt(PROMPT); rt.calibrate(obs)
+    before = [rt.infer(o, noise=noise)["actions"] for o in obs]
+    rt.reload_weights(perturbed["state"])
+    after = [rt.infer(o, noise=noise)["actions"] for o in obs]
+    for a, r, b in zip(after, ref, before):
+        np.testing.assert_array_equal(a, r)
+        assert not np.array_equal(a, b)
+    del rt; gc.collect(); torch.cuda.empty_cache()

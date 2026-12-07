@@ -42,6 +42,20 @@ def test_failure_before_and_after_mutation(mutate):
         assert frontend.infer() == "action"
 
 
+def test_derived_weights_are_refreshed_inside_the_reload_guard():
+    """A binding's derived weights (_refresh_derived_weights) are refreshed by
+    the shared reload while it mutates: after the mutation starts and before
+    the new version is committed, so a failure there leaves the frontend
+    refusing to run."""
+    source = (Path(__file__).parents[1] / "flash_rt/frontends/torch/pi05_rtx.py").read_text()
+    body = source[source.index("    def reload_weights(self, source) -> float:"):]
+    body = body[:body.index("\n    def ", 1)]
+    mutating = body.index("self._reload_mutating = True")
+    refresh = body.index("self._refresh_derived_weights(source)")
+    committed = body.index("self._weight_version = self.weight_version + 1")
+    assert mutating < refresh < committed
+
+
 def test_reload_and_inference_are_serialized():
     frontend = Frontend()
     entered, release, attempted = threading.Event(), threading.Event(), threading.Event()

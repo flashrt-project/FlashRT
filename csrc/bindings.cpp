@@ -83,6 +83,16 @@
 #ifdef FLASHRT_PI05_DECODER_FP4_SM120
 #include "kernels/pi05/pi05_decoder_skinny_fp4_sm120.cuh"
 #endif
+#ifdef FLASHRT_PI05_DECODER_FUSED_BF16
+#include "kernels/pi05/pi05_decoder_fused_bf16.cuh"
+#include "kernels/pi05/pi05_iso_batch.cuh"
+#endif
+#ifdef FLASHRT_PI05_SM90
+#include "kernels/pi05/pi05_decoder_attn_cluster_bf16.cuh"
+#endif
+#ifdef FLASHRT_SHARED_ARITH
+#include "kernels/shared_arith/shared_arith.cuh"
+#endif
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
 #include "gemm/fp4/nvfp4_skinny_gemm_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_consumers_sm120.cuh"
@@ -850,6 +860,72 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             self.bf16_nn(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, to_stream(stream));
         }, py::arg("A"), py::arg("B"), py::arg("D"),
            py::arg("M"), py::arg("N"), py::arg("K"), py::arg("stream") = 0)
+        .def("bf16_nn_unsplit", [](GemmRunner& self,
+                                    uintptr_t A, uintptr_t B, uintptr_t D,
+                                    int M, int N, int K, uintptr_t stream) {
+            self.bf16_nn_unsplit(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"),
+           py::arg("M"), py::arg("N"), py::arg("K"), py::arg("stream") = 0)
+        .def("bf16_nn_selected", [](GemmRunner& self,
+                                     uintptr_t A, uintptr_t B, uintptr_t D,
+                                     int M, int N, int K, int ldb, int ldd, int select_rows,
+                                     uintptr_t stream) {
+            self.bf16_nn_selected(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, ldb, ldd, select_rows,
+                                  to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("bf16_nn_matched", [](GemmRunner& self,
+                                    uintptr_t A, uintptr_t B, uintptr_t D,
+                                    int M, int N, int K, int ldb, int ldd, int select_rows,
+                                    uintptr_t stream) {
+            self.bf16_nn_matched(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, ldb, ldd, select_rows,
+                                 to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("bf16_nn_match", [](GemmRunner& self, int M, int N, int K, int ldb, int ldd, int select_rows) {
+            const GemmRunner::MatchReport r = self.bf16_nn_match(M, N, K, ldb, ldd, select_rows);
+            auto config = [](const GemmRunner::AlgoConfig& c) {
+                py::dict d;
+                d["id"] = c.id; d["tile"] = c.tile; d["stages"] = c.stages; d["split_k"] = c.split_k;
+                d["reduction"] = c.reduction; d["swizzle"] = c.swizzle; d["custom"] = c.custom;
+                return d;
+            };
+            py::dict report;
+            report["candidates"] = r.candidates;
+            report["equal"] = r.equal;
+            report["selected_us"] = r.selected_us;
+            report["matched_us"] = r.matched_us;
+            report["selected"] = config(r.selected);
+            report["matched"] = config(r.matched);
+            return report;
+        }, py::arg("M"), py::arg("N"), py::arg("K"), py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"))
+        .def("bf16_nn_selected_config", [](GemmRunner& self, int M, int N, int K, int ldb, int ldd,
+                                            int select_rows) {
+            const GemmRunner::AlgoConfig c = self.bf16_nn_selected_config(M, N, K, ldb, ldd, select_rows);
+            py::dict config;
+            config["id"] = c.id;
+            config["tile"] = c.tile;
+            config["stages"] = c.stages;
+            config["split_k"] = c.split_k;
+            config["reduction"] = c.reduction;
+            config["swizzle"] = c.swizzle;
+            config["custom"] = c.custom;
+            config["cluster"] = c.cluster;
+            return config;
+        }, py::arg("M"), py::arg("N"), py::arg("K"), py::arg("ldb"), py::arg("ldd"), py::arg("select_rows"))
+        .def("bf16_nn_unsplit_config", [](GemmRunner& self, int M, int N, int K) {
+            const GemmRunner::AlgoConfig c = self.bf16_nn_unsplit_config(M, N, K);
+            py::dict config;
+            config["id"] = c.id;
+            config["tile"] = c.tile;
+            config["stages"] = c.stages;
+            config["split_k"] = c.split_k;
+            config["reduction"] = c.reduction;
+            config["swizzle"] = c.swizzle;
+            config["custom"] = c.custom;
+            config["cluster"] = c.cluster;
+            return config;
+        }, py::arg("M"), py::arg("N"), py::arg("K"))
         .def("bf16_nn_bias_f32", [](GemmRunner& self,
                                      uintptr_t A, uintptr_t B, uintptr_t D,
                                      uintptr_t bias, int M, int N, int K,
@@ -10454,6 +10530,235 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("pdl") = true, py::arg("stream") = 0);
 #endif  // ENABLE_PI05_SDE
 #endif  // FLASHRT_PI05_DECODER_SKINNY_SM120
+
+#ifdef FLASHRT_PI05_DECODER_FUSED_BF16
+    // Fused BF16 passes of the Pi0.5 action expert. See
+    // kernels/pi05/pi05_decoder_fused_bf16.cuh.
+    m.def("pi05_dec_fused_residual_ada_norm", [](uintptr_t x, uintptr_t residual, uintptr_t gate,
+                                                 uintptr_t weight, uintptr_t style, uintptr_t out,
+                                                 uintptr_t gate_out, int rows, int dim, float eps,
+                                                 uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_ada_norm(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(gate),
+            typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style), typed_ptr<__nv_bfloat16>(out),
+            typed_ptr<__nv_bfloat16>(gate_out), rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("gate"), py::arg("weight"), py::arg("style"),
+       py::arg("out"), py::arg("gate_out"), py::arg("rows"), py::arg("dim"), py::arg("eps") = 1e-6f,
+       py::arg("stream") = 0);
+    m.def("pi05_dec_fused_action_in_norm", [](uintptr_t noise, uintptr_t w_in, uintptr_t b_in,
+                                              uintptr_t x, uintptr_t weight, uintptr_t style,
+                                              uintptr_t out, uintptr_t gate_out, int rows, float eps,
+                                              uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::action_in_norm(
+            typed_ptr<__nv_bfloat16>(noise), typed_ptr<__nv_bfloat16>(w_in), typed_ptr<__nv_bfloat16>(b_in),
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style),
+            typed_ptr<__nv_bfloat16>(out), typed_ptr<__nv_bfloat16>(gate_out), rows, eps, to_stream(stream));
+    }, py::arg("noise"), py::arg("w_in"), py::arg("b_in"), py::arg("x"), py::arg("weight"), py::arg("style"),
+       py::arg("out"), py::arg("gate_out"), py::arg("rows"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_dec_fused_action_out_residual", [](uintptr_t x, uintptr_t w_out, uintptr_t b_out,
+                                                   uintptr_t action, uintptr_t noise, uintptr_t trace_x,
+                                                   uintptr_t trace_delta, int rows, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::action_out_residual(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(w_out), typed_ptr<__nv_bfloat16>(b_out),
+            typed_ptr<__nv_bfloat16>(action), typed_ptr<__nv_bfloat16>(noise),
+            typed_ptr<__nv_bfloat16>(trace_x), typed_ptr<__nv_bfloat16>(trace_delta), rows,
+            to_stream(stream));
+    }, py::arg("x"), py::arg("w_out"), py::arg("b_out"), py::arg("action"), py::arg("noise"),
+       py::arg("trace_x"), py::arg("trace_delta"), py::arg("rows"), py::arg("stream") = 0);
+    m.def("pi05_dec_fused_residual_ada_norm_f32m", [](uintptr_t x, uintptr_t residual, uintptr_t gate,
+                                                      uintptr_t modulation, uintptr_t out, uintptr_t gate_out,
+                                                      int rows, int dim, float eps, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_ada_norm_f32m(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(gate),
+            typed_ptr<float>(modulation), typed_ptr<__nv_bfloat16>(out), typed_ptr<__nv_bfloat16>(gate_out),
+            rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("gate"), py::arg("modulation"), py::arg("out"),
+       py::arg("gate_out"), py::arg("rows"), py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_dec_fused_action_in_norm_f32", [](uintptr_t noise, uintptr_t w_in, uintptr_t b_in, uintptr_t x,
+                                                  uintptr_t modulation, uintptr_t out, uintptr_t gate_out,
+                                                  int rows, float eps, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::action_in_norm_f32(
+            typed_ptr<__nv_bfloat16>(noise), typed_ptr<float>(w_in), typed_ptr<float>(b_in),
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<float>(modulation), typed_ptr<__nv_bfloat16>(out),
+            typed_ptr<__nv_bfloat16>(gate_out), rows, eps, to_stream(stream));
+    }, py::arg("noise"), py::arg("w_in"), py::arg("b_in"), py::arg("x"), py::arg("modulation"), py::arg("out"),
+       py::arg("gate_out"), py::arg("rows"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_residual_rms_norm", [](uintptr_t x, uintptr_t residual, uintptr_t weight,
+                                             uintptr_t out, int rows, int dim, float eps,
+                                             uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_rms_norm(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(weight),
+            typed_ptr<__nv_bfloat16>(out), rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("out"), py::arg("rows"),
+       py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_residual_rms_norm_f32w", [](uintptr_t x, uintptr_t residual, uintptr_t weight,
+                                                  uintptr_t out, int rows, int dim, float eps,
+                                                  uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::residual_rms_norm_f32w(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(residual), typed_ptr<float>(weight),
+            typed_ptr<__nv_bfloat16>(out), rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("out"), py::arg("rows"),
+       py::arg("dim"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_rms_norm_f32w", [](uintptr_t x, uintptr_t weight, uintptr_t out, int rows, int dim,
+                                         float eps, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::rms_norm_f32w(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<float>(weight), typed_ptr<__nv_bfloat16>(out),
+            rows, dim, eps, to_stream(stream));
+    }, py::arg("x"), py::arg("weight"), py::arg("out"), py::arg("rows"), py::arg("dim"),
+       py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("pi05_fused_geglu", [](uintptr_t gate, uintptr_t up, uintptr_t out, long long n,
+                                 uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::geglu(
+            typed_ptr<__nv_bfloat16>(gate), typed_ptr<__nv_bfloat16>(up), typed_ptr<__nv_bfloat16>(out),
+            n, to_stream(stream));
+    }, py::arg("gate"), py::arg("up"), py::arg("out"), py::arg("n"), py::arg("stream") = 0);
+    m.def("pi05_fused_qkv_split_rope", [](uintptr_t qkv, uintptr_t rope, uintptr_t Q, uintptr_t K,
+                                          uintptr_t V, int rows, int heads, int head_dim,
+                                          uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::qkv_split_rope(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(rope), typed_ptr<__nv_bfloat16>(Q),
+            typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V), rows, heads, head_dim,
+            to_stream(stream));
+    }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rows"),
+       py::arg("heads"), py::arg("head_dim"), py::arg("stream") = 0);
+    m.def("pi05_iso_keys_model_order", [](uintptr_t src, uintptr_t dst, long long rows, int heads, int head_dim,
+                                          uintptr_t stream) {
+        return flash_rt::pi05_iso_batch::keys_model_order(typed_ptr<__nv_bfloat16>(src), typed_ptr<__nv_bfloat16>(dst),
+                                                          rows, heads, head_dim, to_stream(stream));
+    }, py::arg("src"), py::arg("dst"), py::arg("rows"), py::arg("heads"), py::arg("head_dim"), py::arg("stream") = 0);
+    m.def("pi05_iso_qkv_split_rope_slab", [](uintptr_t qkv, uintptr_t rope, uintptr_t Q, uintptr_t K,
+                                             uintptr_t V, uintptr_t offsets, int samples, int rows_per_sample,
+                                             int slab, int heads, int head_dim, uintptr_t stream) {
+        return flash_rt::pi05_iso_batch::qkv_split_rope_slab(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(rope), typed_ptr<__nv_bfloat16>(Q),
+            typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V), typed_ptr<int>(offsets), samples,
+            rows_per_sample, slab, heads, head_dim, to_stream(stream));
+    }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("offsets"),
+       py::arg("samples"), py::arg("rows_per_sample"), py::arg("slab"), py::arg("heads"), py::arg("head_dim"),
+       py::arg("stream") = 0);
+    m.def("pi05_fused_bias_qkv_split", [](uintptr_t qkv, uintptr_t bias, uintptr_t Q, uintptr_t K,
+                                          uintptr_t V, int rows, int dim, uintptr_t stream) {
+        return flash_rt::pi05_dec_fused_bf16::bias_qkv_split(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(bias), typed_ptr<__nv_bfloat16>(Q),
+            typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V), rows, dim, to_stream(stream));
+    }, py::arg("qkv"), py::arg("bias"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rows"),
+       py::arg("dim"), py::arg("stream") = 0);
+#endif  // FLASHRT_PI05_DECODER_FUSED_BF16
+
+#ifdef FLASHRT_PI05_SM90
+    // Attention of the Pi0.5 action rows as one launch (SM90). See
+    // kernels/pi05/pi05_decoder_attn_cluster_bf16.cuh.
+    m.def("pi05_dec_attn_cluster_max_kv_len", []() {
+        return flash_rt::pi05_dec_attn_cluster::max_kv_len();
+    });
+    m.def("pi05_dec_attn_cluster_scratch_floats", [](int rows, int heads, int kv_len) {
+        return flash_rt::pi05_dec_attn_cluster::scratch_floats(rows, heads, kv_len);
+    }, py::arg("rows"), py::arg("heads"), py::arg("kv_len"));
+    m.def("pi05_dec_attn_cluster", [](uintptr_t Q, uintptr_t K, uintptr_t V, uintptr_t O, int rows,
+                                      int heads, int head_dim, int kv_len, uintptr_t seqused, float scale,
+                                      uintptr_t scratch, uintptr_t stream) {
+        return flash_rt::pi05_dec_attn_cluster::attn(
+            typed_ptr<__nv_bfloat16>(Q), typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V),
+            typed_ptr<__nv_bfloat16>(O), rows, heads, head_dim, kv_len, typed_ptr<int>(seqused), scale,
+            typed_ptr<float>(scratch), to_stream(stream));
+    }, py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("rows"), py::arg("heads"),
+       py::arg("head_dim"), py::arg("kv_len"), py::arg("seqused"), py::arg("scale"), py::arg("scratch"),
+       py::arg("stream") = 0);
+    m.def("pi05_dec_attn_cluster_qkv", [](uintptr_t qkv, uintptr_t rope, uintptr_t K, uintptr_t V,
+                                          uintptr_t O, int rows, int heads, int head_dim, int kv_len,
+                                          uintptr_t prefix, int prefix_len, float scale,
+                                          uintptr_t scratch, uintptr_t stream) {
+        return flash_rt::pi05_dec_attn_cluster::attn_qkv(
+            typed_ptr<__nv_bfloat16>(qkv), typed_ptr<__nv_bfloat16>(rope), typed_ptr<__nv_bfloat16>(K),
+            typed_ptr<__nv_bfloat16>(V), typed_ptr<__nv_bfloat16>(O), rows, heads, head_dim, kv_len,
+            typed_ptr<int>(prefix), prefix_len, scale, typed_ptr<float>(scratch), to_stream(stream));
+    }, py::arg("qkv"), py::arg("rope"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("rows"),
+       py::arg("heads"), py::arg("head_dim"), py::arg("kv_len"), py::arg("prefix"),
+       py::arg("prefix_len"), py::arg("scale"), py::arg("scratch"), py::arg("stream") = 0);
+#endif  // FLASHRT_PI05_SM90
+
+#ifdef FLASHRT_SHARED_ARITH
+    // Kernels of stated arithmetic (the same source a training engine
+    // compiles): kernels/shared_arith/shared_arith.cuh.
+    m.def("shared_linear_ordered", [](uintptr_t x, uintptr_t w, uintptr_t bias, uintptr_t out, long long rows,
+                                      int in_features, int out_features, int lanes, bool x_bf16,
+                                      uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::linear_ordered(
+            reinterpret_cast<const void*>(x), x_bf16, typed_ptr<float>(w), typed_ptr<float>(bias),
+            typed_ptr<float>(out), rows, in_features, out_features, lanes, to_stream(stream));
+    }, py::arg("x"), py::arg("w"), py::arg("bias"), py::arg("out"), py::arg("rows"), py::arg("in_features"),
+       py::arg("out_features"), py::arg("lanes"), py::arg("x_bf16") = false, py::arg("stream") = 0);
+    m.def("shared_silu", [](uintptr_t in, uintptr_t out, long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::silu(typed_ptr<float>(in), typed_ptr<float>(out), n, to_stream(stream));
+    }, py::arg("in"), py::arg("out"), py::arg("n"), py::arg("stream") = 0);
+    m.def("shared_euler_step", [](uintptr_t x, uintptr_t v, float dt, uintptr_t out, uintptr_t out_bf16,
+                                  long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::euler_step(
+            typed_ptr<float>(x), typed_ptr<float>(v), dt, typed_ptr<float>(out), typed_ptr<uint16_t>(out_bf16), n,
+            to_stream(stream));
+    }, py::arg("x"), py::arg("v"), py::arg("dt"), py::arg("out"), py::arg("out_bf16"), py::arg("n"),
+       py::arg("stream") = 0);
+    m.def("shared_affine_step", [](uintptr_t x, uintptr_t v, uintptr_t eps, uintptr_t a, uintptr_t b, uintptr_t sigma,
+                                   uintptr_t out, uintptr_t out_bf16, long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::affine_step(
+            typed_ptr<float>(x), typed_ptr<float>(v), typed_ptr<float>(eps), typed_ptr<float>(a), typed_ptr<float>(b),
+            typed_ptr<float>(sigma), typed_ptr<float>(out), typed_ptr<uint16_t>(out_bf16), n, to_stream(stream));
+    }, py::arg("x"), py::arg("v"), py::arg("eps"), py::arg("a"), py::arg("b"), py::arg("sigma"), py::arg("out"),
+       py::arg("out_bf16"), py::arg("n"), py::arg("stream") = 0);
+    m.def("shared_widen_bf16", [](uintptr_t in, uintptr_t out, long long n, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::widen_bf16(typed_ptr<uint16_t>(in), typed_ptr<float>(out), n,
+                                                          to_stream(stream));
+    }, py::arg("in"), py::arg("out"), py::arg("n"), py::arg("stream") = 0);
+    m.def("shared_attention", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
+                                 int count, float scale, int groups, int minor, int rows, int head_dim,
+                                 long long q_group, long long kv_group, bool pairs, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::attention(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<int>(counts), count, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
+       py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
+       py::arg("q_group"), py::arg("kv_group"), py::arg("pairs") = false, py::arg("stream") = 0);
+    m.def("shared_attention_launch_available", [](int spread, int block_rows) {
+        return flash_rt::shared_arith_kernels::attention_launch_available(spread, block_rows);
+    }, py::arg("spread"), py::arg("block_rows"));
+    m.def("shared_attention_form", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
+                                      int count, float scale, int groups, int minor, int rows, int head_dim,
+                                      long long q_group, long long kv_group, bool pairs, int form, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::attention_form(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<int>(counts), count, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs, form,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
+       py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
+       py::arg("q_group"), py::arg("kv_group"), py::arg("pairs"), py::arg("form"), py::arg("stream") = 0);
+    m.def("shared_attention_view", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t counts,
+                                      int count, float scale, int groups, int minor, int rows, int head_dim,
+                                      long long q_group, long long kv_group, bool pairs, uintptr_t w, uintptr_t l,
+                                      uintptr_t t, uintptr_t m, uintptr_t l_seg, uintptr_t a_seg, int w_pitch,
+                                      int seg_pitch, int spread, int block_rows, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::attention_view(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<int>(counts), count, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs,
+            typed_ptr<uint16_t>(w), typed_ptr<float>(l), typed_ptr<float>(t), typed_ptr<float>(m),
+            typed_ptr<float>(l_seg), typed_ptr<float>(a_seg), w_pitch, seg_pitch, spread, block_rows,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("counts"), py::arg("count"),
+       py::arg("scale"), py::arg("groups"), py::arg("minor"), py::arg("rows"), py::arg("head_dim"),
+       py::arg("q_group"), py::arg("kv_group"), py::arg("pairs"), py::arg("w"), py::arg("l"), py::arg("t"),
+       py::arg("m"), py::arg("l_seg"), py::arg("a_seg"), py::arg("w_pitch"), py::arg("seg_pitch"),
+       py::arg("spread") = 0, py::arg("block_rows") = 0, py::arg("stream") = 0);
+    m.def("shared_vision_attention", [](uintptr_t q, uintptr_t k, uintptr_t v, uintptr_t out, uintptr_t row_m,
+                                        uintptr_t row_l, float scale, int batch, int tokens, int heads,
+                                        int head_dim, uintptr_t stream) {
+        return flash_rt::shared_arith_kernels::vision_attention(
+            typed_ptr<uint16_t>(q), typed_ptr<uint16_t>(k), typed_ptr<uint16_t>(v), typed_ptr<uint16_t>(out),
+            typed_ptr<float>(row_m), typed_ptr<float>(row_l), scale, batch, tokens, heads, head_dim,
+            to_stream(stream));
+    }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("row_m"), py::arg("row_l"),
+       py::arg("scale"), py::arg("batch"), py::arg("tokens"), py::arg("heads"), py::arg("head_dim"),
+       py::arg("stream") = 0);
+#endif  // FLASHRT_SHARED_ARITH
 
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
     // Skinny NVFP4 (W4A4) GEMM family (sm_120a): fragment-major packed weights

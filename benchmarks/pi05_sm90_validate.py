@@ -1,6 +1,7 @@
-"""Reproduce the Pi0.5 SM90 (H100) readings: latency, repeatability, reference.
+"""Reproduce the Pi0.5 readings of the fused BF16 bindings, SM90 (H100) and
+SM80 (A100 / A800): latency, repeatability, reference.
 
-One process builds the SM90 frontend through the routing table, captures
+One process builds the card's frontend through the routing table, captures
 its graph and reports:
 
   latency        the whole ``infer`` call (host uint8 frames and pinned noise
@@ -11,7 +12,14 @@ its graph and reports:
                  across two processes;
   reference      with ``--reference``, the actions against independent
                  OpenPI fixtures (benchmarks/pi05_openpi_reference.py) on
-                 the robot's action dimensions, with the same initial noise.
+                 the robot's action dimensions, with the same initial noise;
+  sampler        with ``--sampler-check`` (``--arithmetic train_isomorphic``),
+                 the mode's stochastic sampler and trace (``sde=True``,
+                 ``denoise_trace=True``) in a second frontend: on the
+                 deterministic schedule with zero noise it gives the
+                 deterministic sampler's actions (a zero's sign aside), and
+                 on a stochastic schedule its trace recomposes every step and
+                 the actions on the host, bit for bit, and repeats.
 
     python benchmarks/pi05_sm90_validate.py \
         --checkpoint <checkpoint-dir> --observations <observations.npz> \
@@ -36,7 +44,7 @@ import time
 import numpy as np
 
 FIXTURE_KEYS = ("img", "wrist", "wrist_right")
-ARCH = "rtx_sm90"
+ARCHES = ("rtx_sm90", "rtx_sm80")   # the targets of the fused BF16 bindings
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -105,6 +113,58 @@ def reference_fixtures(path) -> list[pathlib.Path]:
     return fixtures
 
 
+def sampler_check(frontend_cls, args, prompt, observations, noise, deterministic) -> dict:
+    """The mode's stochastic sampler and trace in a second frontend (see the
+    module's docstring); ``deterministic`` are the first frontend's actions of
+    ``observations``."""
+    steps, horizon = args.steps, args.horizon
+    sampler = frontend_cls(args.checkpoint, num_views=args.num_views, chunk_size=horizon, num_steps=steps,
+                           decoder_kernel=args.decoder_kernel, arithmetic="train_isomorphic",
+                           sde=True, denoise_trace=True)
+    sampler.set_prompt(prompt)
+    sampler.calibrate([observations[0]])
+    times = np.empty(steps, dtype=np.float32)
+    dt, t = np.float32(-1.0) / np.float32(steps), np.float32(1.0)
+    for step in range(steps):
+        times[step], t = t, np.float32(t + dt)
+    ones, dts, zeros = np.ones(steps, np.float32), np.full(steps, dt, np.float32), np.zeros(steps, np.float32)
+    # the deterministic schedule with zero noise: x <- (1 x + dt v) + 0 * 0
+    sampler.set_sampler_schedule(times, ones, dts, zeros)
+    eps0 = np.zeros((steps, horizon, 32), dtype=np.float32)
+    same_values, signed_zeros = True, 0
+    for observation, expected in zip(observations, deterministic):
+        sampler.infer(observation, noise=noise, step_noise=eps0)
+        raw = sampler.raw_actions()
+        same_values = same_values and bool(np.array_equal(raw, expected))
+        differ = raw.view(np.uint32) != expected.view(np.uint32)
+        signed_zeros += int(differ.sum())
+        same_values = same_values and bool((raw[differ] == 0).all())
+    # a stochastic schedule: the trace recomposes every step on the host in FP32
+    rng = np.random.default_rng(args.noise_seed + 1)
+    a = (1.0 - 0.02 * rng.random(steps)).astype(np.float32)
+    b = (dt * (1.0 + 0.1 * rng.random(steps))).astype(np.float32)
+    sigma = (0.1 * rng.random(steps)).astype(np.float32)
+    eps = rng.standard_normal((steps, horizon, 32)).astype(np.float32)
+    sampler.set_sampler_schedule(times, a, b, sigma)
+    first = sampler.infer(observations[0], noise=noise, step_noise=eps)
+    x, v = first["denoise_trace"]["x"], first["denoise_trace"]["v"]
+    raw = sampler.raw_actions()
+    recomposed = np.empty_like(x)
+    recomposed[0] = noise
+    for step in range(steps - 1):
+        recomposed[step + 1] = (a[step] * x[step] + b[step] * v[step]) + sigma[step] * eps[step]
+    final = (a[-1] * x[-1] + b[-1] * v[-1]) + sigma[-1] * eps[-1]
+    again = sampler.infer(observations[0], noise=noise, step_noise=eps)
+    return {
+        "deterministic_schedule_values_equal": same_values,
+        "deterministic_schedule_bit_differences": signed_zeros,
+        "trace_recomposes": bool(recomposed.tobytes() == x.tobytes()),
+        "actions_recompose": bool(final.tobytes() == raw.tobytes() == first["raw_actions"].tobytes()),
+        "repeat_bit_equal": bool(np.array_equal(again["denoise_trace"]["x"], x) and np.array_equal(sampler.raw_actions(), raw)),
+        "timesteps": first["denoise_trace"]["timesteps"] == [float(t) for t in times],
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -124,9 +184,20 @@ def main() -> None:
     ap.add_argument("--save-actions", type=pathlib.Path)
     ap.add_argument("--compare-actions", type=pathlib.Path,
                     help="actions saved by another process, compared bit for bit")
-    ap.add_argument("--no-gemm-autotune", action="store_true",
-                    help="keep the library's default GEMM algorithms instead "
-                         "of timing candidates per process")
+    ap.add_argument("--gemm-timing", action="store_true",
+                    help="time the library's candidate GEMM algorithms per "
+                         "process (FLASHRT_PI05_SM90_GEMM_TIMING=1) instead "
+                         "of keeping its defaults")
+    ap.add_argument("--decoder-kernel", choices=("auto", "cublaslt"), default="auto",
+                    help="auto: the fused action-expert passes when built; "
+                         "cublaslt: the shared BF16 kernels")
+    ap.add_argument("--arithmetic", choices=("deploy", "train_isomorphic"), default="deploy",
+                    help="deploy: the binding's default arithmetic; "
+                         "train_isomorphic: the definitions a trainer can "
+                         "compute (docs/pi05_sm90.md)")
+    ap.add_argument("--sampler-check", action="store_true",
+                    help="train_isomorphic: check the mode's stochastic sampler and trace "
+                         "against the deterministic sampler and the host")
     ap.add_argument("--torch-threads", type=int, default=4,
                     help="PyTorch CPU threads for the host-side staging; the "
                          "default thread count is the machine's core count, "
@@ -136,17 +207,18 @@ def main() -> None:
     args = ap.parse_args()
     if min(args.warmup, args.iterations, args.repeats) < 1:
         ap.error("warmup, iterations and repeats must be positive")
+    if args.sampler_check and args.arithmetic != "train_isomorphic":
+        ap.error("--sampler-check is the train_isomorphic sampler's")
 
     import torch
 
     from flash_rt.hardware import detect_arch, resolve_pipeline_class
 
     torch.set_num_threads(args.torch_threads)
-    if detect_arch() != ARCH:
-        raise RuntimeError("This reproduction targets the validated SM90 path")
-    if args.no_gemm_autotune:
-        from flash_rt.models.pi05.pipeline_rtx import Pi05Pipeline
-        Pi05Pipeline.autotune_gemms = lambda self: None
+    arch = detect_arch()
+    if arch not in ARCHES:
+        raise RuntimeError(f"This reproduction targets the fused BF16 bindings ({', '.join(ARCHES)}); this card is {arch}")
+    os.environ["FLASHRT_PI05_SM90_GEMM_TIMING"] = "1" if args.gemm_timing else "0"
 
     fixtures = reference_fixtures(args.reference)
     prompt = args.prompt
@@ -156,29 +228,34 @@ def main() -> None:
     observations = load_observations(args.observations, args.num_views)
     noise = pinned_noise(args.noise_seed, args.horizon)
 
-    frontend_cls = resolve_pipeline_class("pi05", "torch", ARCH)
+    frontend_cls = resolve_pipeline_class("pi05", "torch", arch)
     frontend = frontend_cls(args.checkpoint, num_views=args.num_views,
-                            chunk_size=args.horizon, num_steps=args.steps)
+                            chunk_size=args.horizon, num_steps=args.steps,
+                            decoder_kernel=args.decoder_kernel,
+                            arithmetic=args.arithmetic)
     frontend.set_prompt(prompt)
     frontend.calibrate([observations[0]])
 
     def infer(observation: dict, sample_noise: np.ndarray):
         out = frontend.infer(observation, noise=sample_noise)
-        raw = frontend._noise_out.float().cpu().numpy().copy()
+        raw = frontend.raw_actions().copy()
         if not np.isfinite(raw).all():
             raise RuntimeError("non-finite actions")
         return raw, np.asarray(out["actions"]).copy()
 
     report = {
         "frontend": frontend_cls.__name__,
-        "arch": ARCH, "gpu": torch.cuda.get_device_name(0),
+        "arch": arch, "gpu": torch.cuda.get_device_name(0),
         "torch": torch.__version__, "torch_cuda": torch.version.cuda,
         "precision": "FP8" if frontend.pipeline.use_fp8 else "BF16",
         "shape": {"batch": 1, "views": args.num_views, "image": [224, 224, 3],
                   "horizon": args.horizon, "steps": args.steps,
                   "prompt_tokens": frontend.current_prompt_len},
         "observations": "real frames" if args.observations else "seeded random frames",
-        "gemm_autotune": not args.no_gemm_autotune,
+        "gemm_timing": args.gemm_timing,
+        "arithmetic": args.arithmetic,
+        "action_expert": ("fused passes" if getattr(frontend.pipeline, "_dec_fused", False)
+                          else "shared kernels"),
         "torch_threads": args.torch_threads,
     }
 
@@ -292,6 +369,9 @@ def main() -> None:
             "replay of the captured graph with images and noise already in "
             "its device buffers, one stream synchronize")),
     }
+
+    if args.sampler_check:
+        report["sampler"] = sampler_check(frontend_cls, args, prompt, observations, noise, outputs)
 
     text = json.dumps(report, indent=2)
     print(text)

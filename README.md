@@ -49,7 +49,7 @@ More recordings and setup details: [demo gallery](docs/demos.md).
 
 🎉 **[FlashRT-Train](https://github.com/LiangSu8899/FlashRT-Train)** is our native C++ engine for fast training and bitwise-consistent RL replay.
 
-**Dec 2026** — The [π0.5 training-aligned branch](https://github.com/flashrt-project/FlashRT/tree/0d14f3dc6f23572c9b5e24fa2f9387e03c6ed7f2) supports bitwise-consistent RL replay on SM80 and SM90. [#272](https://github.com/flashrt-project/FlashRT/pull/272) · [#273](https://github.com/flashrt-project/FlashRT/pull/273) · [#274](https://github.com/flashrt-project/FlashRT/pull/274)
+**Dec 2026** — π0.5 now supports bitwise-consistent RL replay on SM80 and SM90. [#272](https://github.com/flashrt-project/FlashRT/pull/272) · [#273](https://github.com/flashrt-project/FlashRT/pull/273) · [#274](https://github.com/flashrt-project/FlashRT/pull/274)
 
 **October–November 2026**
 
@@ -155,8 +155,8 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 | RTX 5090 | FP8, 2-view | **13.10 ms** | **76 Hz** | [Blackwell VLA](examples/blackwell/README.md#vla-latency-rtx-5090) |
 | RTX 5090 | FP4, 2-view | **8.75 ms** | **114 Hz** | [Pi0.5 NVFP4](docs/pi05_prefix_nvfp4.md#latest-verified-modes-2026-10-16) |
 | AMD Instinct MI350X | FP8, CDNA4 | **16.4 ms** | **61 Hz** | [AMD Pi0.5](docs/deployment_amd_pi05.md) |
-| NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **27.2 ms** | **37 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
-| NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **22.2 ms** | **45 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
+| NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **23.8 ms** | **42 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
+| NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **19.0 ms** | **53 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
 
 The Thor rows use OpenPI `pi05_libero`, two cameras and 10 denoising steps.
 These are steady-state medians from the public Thor image after 200 warmups and
