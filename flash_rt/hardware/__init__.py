@@ -316,6 +316,13 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("motus", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.motus_rtx", "MotusTorchFrontendRtx"),
 
+    # ── OpenWAM-alpha (Wan2.2-TI2V-5B + ActionDiT, MoT joint self-attn) ──
+    # H100 BF16 only: the joint denoise loop is a native pointer pipeline
+    # with 10 per-step CUDA graphs; the deploy mask decomposes into two
+    # unmasked FA2 calls per layer. See docs/openwam_sm90.md.
+    ("openwam", "torch", "rtx_sm90"):
+        ("flash_rt.frontends.torch.openwam_sm90", "OpenwamTorchFrontendRtxSm90"),
+
     # ── Wan2.2 TI2V-5B official pipeline baseline ──
     ("wan22_ti2v_5b", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.wan22_rtx", "Wan22TorchFrontendRtx"),
@@ -459,6 +466,7 @@ _SM87_ALLOWED = {
 # pipeline validated on SM90 resolve.
 _SM90_ALLOWED = {
     ("pi05", "torch", "rtx_sm90"),
+    ("openwam", "torch", "rtx_sm90"),
 }
 
 # SM80 (A100 / A800): the same rule, the frontends with a pipeline validated
