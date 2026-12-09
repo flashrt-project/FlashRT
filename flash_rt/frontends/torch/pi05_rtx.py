@@ -1182,7 +1182,16 @@ class Pi05TorchFrontendRtx:
         weights, and keeps in tensors of its own. Called by
         :meth:`reload_weights` while it mutates, inside its guard: an
         exception here leaves the frontend refusing to run, as a failed
-        reload of the primary weights does. The base pipeline derives none."""
+        reload of the primary weights does. The base pipeline's own copy is
+        the position embedding repeated over the views (and, in a batched
+        pipeline, over its samples), taken at construction and read by every
+        captured graph."""
+        for pipe in self._live_pipelines():
+            if hasattr(pipe, "_build_pos_embed_expanded"):
+                pipe._build_pos_embed_expanded()
+            if hasattr(pipe, "_fill_pos_embed_b2"):
+                pipe._fill_pos_embed_b2()
+        torch.cuda.synchronize()
 
     @reload_guard
     def reload_weights(self, source) -> float:
