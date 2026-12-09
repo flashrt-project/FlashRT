@@ -1,0 +1,1 @@
+"""FlashRT — OpenWAM-alpha joint video+action DiT (SM90 BF16 pipeline)."""

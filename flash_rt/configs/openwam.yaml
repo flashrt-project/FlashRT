@@ -1,0 +1,32 @@
+name: openwam
+family: openwam
+frameworks: ["torch"]
+hardware: ["rtx_sm90"]
+
+model:
+  backbone: OpenWAM-alpha (Wan2.2-TI2V-5B video DiT + ActionDiT)
+  source: OpenWAM-Official/OpenWAM (Apache-2.0)
+  checkpoint: OpenWAM-Alpha-Sim-LIBERO
+  video_dim: 3072
+  video_ffn_dim: 14336
+  action_dim: 1024
+  action_ffn_dim: 4096
+  num_layers: 30
+  num_heads: 24
+  head_dim: 128
+  unified_action_dim: 80
+  active_action_dims: 10
+  text_len: 512
+  vae_stride: [4, 16, 16]
+  patch_size: [1, 2, 2]
+
+defaults:
+  height: 384
+  width: 320
+  frames: 33
+  steps: 10
+  shift: 5.0
+  seed: 42
+  denoise_mode: sync
+  attention_mask_mode: mutual
+  video_attention_mask_mode: first_frame_causal
