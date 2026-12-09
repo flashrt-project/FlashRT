@@ -99,7 +99,7 @@ first-frame clamp, and the split active/inactive action Euler.
 
 ## Readings
 
-H100 80GB HBM3 (h100-4, GPU 0), CUDA 12.8, torch 2.8.0+cu128, driver
+H100 80GB HBM3, CUDA 12.8, torch 2.8.0+cu128, driver
 570.124.06, checkpoint `checkpoint_step_10690.safetensors` (2089
 tensors; the spec covers all 1651 DiT tensors). Batch 1, LIBERO
 384x320 two-camera composite, 33 frames -> 32-action horizon, 10 sync
