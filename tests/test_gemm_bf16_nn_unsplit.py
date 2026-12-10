@@ -6,7 +6,10 @@ Needs a CUDA GPU and a ``flash_rt_kernels`` build; skips otherwise.
   * the configuration it reports has split-K 1 for every shape;
   * a row's bits do not depend on how many rows are multiplied with it (the
     library's default may change the order of a row's sum with the row
-    count; this entry does not);
+    count; this entry does not). Not on SM80: there the library ranks
+    unsplit algorithms of different families first for different row counts
+    and they sum a row in different orders, so the SM80 binding runs
+    ``bf16_nn_selected`` instead (docs/pi05_sm80.md) and the check skips;
   * where the library's default does not split either, the two entries give
     the same bits;
   * the product is the FP32 product within the rounding of the output.
@@ -61,6 +64,9 @@ def test_the_configuration_does_not_split_the_inner_dimension(gemm, inner, outpu
 
 @pytest.mark.parametrize("inner, outputs", SHAPES)
 def test_a_row_does_not_depend_on_the_row_count(gemm, inner, outputs):
+    if torch.cuda.get_device_capability(0) == (8, 0):
+        pytest.skip("SM80: the library's unsplit algorithms differ by row count and sum a row in different "
+                    "orders; the SM80 binding runs bf16_nn_selected instead")
     a = _rand(max(ROWS), inner, seed=1)
     b = (_rand(inner, outputs, seed=2).float() * inner ** -0.5).to(BF16).contiguous()
     whole = _product(gemm.bf16_nn_unsplit, a, b)
