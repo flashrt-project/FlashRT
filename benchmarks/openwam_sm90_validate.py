@@ -244,10 +244,54 @@ def latency(ckpt: str, n: int = 20) -> dict:
     return out
 
 
+def stream_order(ckpt: str) -> dict:
+    """Check context refresh on the caller's stream without timing inference."""
+    from flash_rt.hardware import resolve_pipeline_class
+
+    cls = resolve_pipeline_class("openwam", "torch", "rtx_sm90")
+    fe = cls(ckpt, use_cuda_graph=False)
+    fe.set_prompt(PROMPT)
+    obs_a = make_obs()
+    obs_b = dict(obs_a, state=-obs_a["state"])
+    observations = (obs_a, obs_b)
+    default = torch.cuda.default_stream(fe.device)
+    side = torch.cuda.Stream(device=fe.device)
+
+    def run(stream, case):
+        with torch.cuda.stream(stream):
+            return fe.infer(observations[case], seed=42, return_metadata=True)
+
+    baselines = [run(default, case) for case in (0, 1)]
+    if np.array_equal(baselines[0]["actions"], baselines[1]["actions"]):
+        raise AssertionError("Different proprio contexts must yield distinct actions")
+    for case in (0, 1, 0):
+        np.testing.assert_array_equal(run(side, case)["actions"], baselines[case]["actions"])
+
+    fe.use_cuda_graph = True
+    graph_a = run(default, 0)
+    graphs = fe._graphs
+    if not graphs:
+        raise AssertionError("Expected denoise graph capture")
+    graph_b = run(default, 1)
+    for eager_result, graph_result in zip(baselines, (graph_a, graph_b)):
+        np.testing.assert_array_equal(graph_result["actions"], eager_result["actions"])
+    for case in (0, 1, 0):
+        got = run(side, case)
+        assert fe._graphs is graphs, "Expected reuse of the original graph capture"
+        assert got["ctx_len"] == graph_a["ctx_len"]
+        expected = (graph_a, graph_b)[case]["actions"]
+        np.testing.assert_array_equal(got["actions"], expected)
+
+    result = {"eager": "bit-exact", "graph_replay": "bit-exact",
+              "ctx_len": graph_a["ctx_len"], **env_report()}
+    print(json.dumps(result, indent=2))
+    return result
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", required=True)
-    ap.add_argument("--mode", choices=("first-light", "numerics", "latency", "all"),
+    ap.add_argument("--mode", choices=("first-light", "numerics", "latency", "stream-order", "all"),
                     default="all")
     ap.add_argument("--repeats", type=int, default=20)
     ap.add_argument("--out", default=None, help="write the JSON report here")
@@ -260,6 +304,8 @@ def main():
         report["numerics"] = numerics(args.checkpoint)
     if args.mode in ("latency", "all"):
         report["latency"] = latency(args.checkpoint, args.repeats)
+    if args.mode == "stream-order":
+        report["stream_order"] = stream_order(args.checkpoint)
     if args.out:
         with open(args.out, "w") as f:
             json.dump(report, f, indent=2)
