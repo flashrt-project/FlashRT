@@ -2023,6 +2023,7 @@ def test_frontend_fp8_layout_selection():
     from flash_rt.frontends._fp8_layout import select_fp8_layout
 
     assert select_fp8_layout("rtx_sm89", None) == "nk"
+    assert select_fp8_layout("rtx_sm90", None) == "nk"
     assert select_fp8_layout("rtx_sm120", None) == "kn"
     assert select_fp8_layout("rtx_sm120", "nk") == "nk"
 
