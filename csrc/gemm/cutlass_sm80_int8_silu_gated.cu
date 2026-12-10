@@ -36,7 +36,7 @@ namespace cutlass_int8_silu_gated {
 using namespace cute;
 
 // Keep one numerical implementation; only the CTA/warp shapes vary.
-template <int TileM>
+template <int TileM, bool Gelu>
 struct KernelConfig {
     // ── Type aliases ──
     using ElementA = int8_t;
@@ -93,12 +93,24 @@ struct KernelConfig {
         }
 
     private:
+        __device__ static float gated(float up, float g) {
+            if constexpr (Gelu) {
+                // Match the BF16 store between the unfused up GEMM and GEGLU.
+                const float rounded_up = float(ElementOutput(up));
+                const float gelu = g / (1.0f + expf(-1.5957691216057308f * g *
+                                                   (1.0f + 0.044715f * g * g)));
+                return gelu * rounded_up;
+            } else {
+                return up * g / (1.0f + expf(-g));
+            }
+        }
+
         // Scalar path: T = float / double
         template <class S>
         __device__ S impl(S up, S gate,
                           cutlass::platform::true_type) const {
             float g = float(gate);
-            return S(float(up) * g / (1.0f + expf(-g)));
+            return S(gated(float(up), g));
         }
 
         // Array path: T = cutlass::Array<ElementT, N, Align>
@@ -109,7 +121,7 @@ struct KernelConfig {
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < Arr::kElements; ++i) {
                 float g = float(gate[i]);
-                result[i] = typename Arr::Element(float(up[i]) * g / (1.0f + expf(-g)));
+                result[i] = typename Arr::Element(gated(float(up[i]), g));
             }
             return result;
         }
@@ -253,6 +265,7 @@ struct KernelConfig {
 // This opt-in is deliberately narrower than the generic rowwise tile rule.
 // Only SM87 and the measured Pi0.5 15-token decoder up projection are routed
 // to the 64-row tile; encoder/other action lengths keep the existing path.
+template <bool Gelu>
 static int run(
         void const* act_i8, void const* up_w_i8,
         void const* act_scale, void const* wt_scale,
@@ -260,11 +273,11 @@ static int run(
         int M, int N, int K, cudaStream_t stream) {
 #ifdef FLASHRT_PI05_GATED_TILE_SM87
     if (M == 15 && N == 4096 && K == 1024) {
-        return KernelConfig<64>::run(
+        return KernelConfig<64, Gelu>::run(
             act_i8, up_w_i8, act_scale, wt_scale, gate_buf, D, M, N, K, stream);
     }
 #endif
-    return KernelConfig<128>::run(
+    return KernelConfig<128, Gelu>::run(
         act_i8, up_w_i8, act_scale, wt_scale, gate_buf, D, M, N, K, stream);
 }
 
@@ -283,7 +296,20 @@ extern "C" int cutlass_int8_silu_gated_bf16out(
         void* D,
         int M, int N, int K,
         cudaStream_t stream) {
-    return flash_rt::gemm::cutlass_int8_silu_gated::run(
+    return flash_rt::gemm::cutlass_int8_silu_gated::run<false>(
+        act_i8, up_w_i8, act_scale, wt_scale, gate_buf, D,
+        M, N, K, stream);
+}
+extern "C" int cutlass_int8_geglu_bf16out(
+        void const* act_i8,
+        void const* up_w_i8,
+        void const* act_scale,
+        void const* wt_scale,
+        void const* gate_buf,
+        void* D,
+        int M, int N, int K,
+        cudaStream_t stream) {
+    return flash_rt::gemm::cutlass_int8_silu_gated::run<true>(
         act_i8, up_w_i8, act_scale, wt_scale, gate_buf, D,
         M, N, K, stream);
 }

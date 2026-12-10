@@ -1607,6 +1607,18 @@ class Pi05Pipeline(Pi05Loops):
                          M: int, N: int, K: int,
                          act_scale_ptr: int, stream: int) -> None:
         """Project up with W8A8 and apply the Pi0.5 GELU gate."""
+        if self.hardware == "rtx_sm87" and up_name.startswith("encoder_"):
+            fused_geglu = getattr(self.fvk, "cutlass_int8_geglu_bf16out", None)
+            if fused_geglu is not None:
+                w_i8_ptr, w_scale_ptr = self._weight_int8(up_name)
+                status = fused_geglu(
+                    act_i8_ptr, w_i8_ptr, act_scale_ptr, w_scale_ptr,
+                    gate_bf16_ptr, out_bf16_ptr, M, N, K, stream=stream)
+                if status != 0:
+                    raise RuntimeError(
+                        f"CUTLASS INT8 fused GEGLU failed for {up_name}: "
+                        f"status={status} shape=({M},{N},{K})")
+                return
         self._int8_gemm_fused(
             act_i8_ptr, up_name, up_bf16_ptr, M, N, K, act_scale_ptr, stream)
         self.fvk.gate_geglu(gate_bf16_ptr, up_bf16_ptr, out_bf16_ptr, M * N,
