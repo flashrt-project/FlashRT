@@ -358,3 +358,78 @@ def test_config_gate_refuses_drift(path, value):
     OmegaConf.update(cfg, path, value)
     with pytest.raises(ValueError):
         OpenwamTorchFrontendRtxSm90._validate_config(cfg, _stub_arch())
+
+
+def test_prompt_cache_reencodes_evicted_prompt(monkeypatch):
+    import sys
+    import weakref
+
+    from flash_rt.frontends.torch.openwam_sm90 import OpenwamTorchFrontendRtxSm90
+
+    calls = []
+
+    def encode(prompt, **kwargs):
+        calls.append(prompt)
+        return [torch.full((1, 4), len(prompt), dtype=torch.bfloat16)], [1]
+
+    wan = types.ModuleType("openwam.model.video_backbone.wan")
+    wan.encode = types.SimpleNamespace(encode_text_for_inference=encode)
+    monkeypatch.setitem(sys.modules, wan.__name__, wan)
+    stream = types.SimpleNamespace(wait_event=lambda event: None, record_event=object)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    frontend = OpenwamTorchFrontendRtxSm90.__new__(OpenwamTorchFrontendRtxSm90)
+    frontend.device = torch.device("cpu")
+    frontend.prompt = frontend._text_ctx = None
+    frontend._init_ready = object()
+    frontend._arch = types.SimpleNamespace(
+        video_backbone=types.SimpleNamespace(_tokenizer=None, text_encoder=None))
+
+    refs = []
+    for prompt in ("first", "second", "third", "fourth", "fifth", "sixth"):
+        frontend.set_prompt(prompt)
+        refs.append(weakref.ref(frontend._text_ctx))
+        assert sum(ref() is not None for ref in refs) == 1
+    frontend.set_prompt("sixth")
+    frontend.set_prompt("first")
+    assert calls == ["first", "second", "third", "fourth", "fifth", "sixth", "first"]
+    assert all(ref() is None for ref in refs)
+    torch.testing.assert_close(frontend._text_ctx, torch.full((1, 4), 5, dtype=torch.bfloat16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA stream")
+def test_encode_context_projects_staged_values_on_current_stream(monkeypatch):
+    from flash_rt.frontends.torch import openwam_sm90 as binding
+
+    frontend = binding.OpenwamTorchFrontendRtxSm90.__new__(
+        binding.OpenwamTorchFrontendRtxSm90)
+    frontend.device = torch.device("cuda")
+    frontend._seq_len = 1
+    frontend.max_ctx = 2
+    frontend._arch = types.SimpleNamespace(normalize_deploy_proprio=lambda state: state)
+    opts = {"device": frontend.device, "dtype": torch.bfloat16}
+    frontend._text_ctx = torch.zeros((1, 4), **opts)
+    frontend._proprio_w = torch.zeros((4, ACT_UNIFIED), **opts)
+    frontend._proprio_w[:, 0] = 1
+    frontend._proprio_b = torch.zeros(4, **opts)
+    for name in ("vctx1", "vctx2", "actx1", "actx2"):
+        setattr(frontend, f"_{name}_w", torch.eye(4, **opts))
+        setattr(frontend, f"_{name}_b", torch.zeros(4, **opts))
+    frontend._vctx = torch.empty((2, 4), **opts)
+    frontend._actx = torch.empty((2, 4), **opts)
+    frontend._fvk = frontend._gemm = frontend._bufs = frontend._w = frontend.attn = None
+    projected = torch.empty_like(frontend._vctx)
+
+    def project(*args, ctx_len, stream):
+        assert stream == torch.cuda.current_stream(frontend.device).cuda_stream
+        assert ctx_len == 2
+        projected.copy_(frontend._vctx)
+
+    monkeypatch.setattr(binding, "openwam_context_forward", project)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for value in (1, 2, 1):
+            state = torch.full((ACT_UNIFIED,), value, **opts)
+            frontend._encode_context(state)
+            expected = torch.nn.functional.gelu(state[:4], approximate="tanh")
+            torch.testing.assert_close(projected[1], expected, rtol=0, atol=0)

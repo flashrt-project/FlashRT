@@ -53,6 +53,9 @@ sentencepiece, omegaconf, safetensors, ...) are listed in its
 
 ## Use
 
+Construct OpenWAM through the pipeline resolver below.
+`load_model(config="openwam")` is not wired up yet.
+
 ```python
 from flash_rt.hardware import resolve_pipeline_class
 
@@ -72,6 +75,19 @@ upstream decoder; `use_cuda_graph=False` runs the identical pointer
 pipeline eagerly. `calibrate(observation)` warms the kernels and
 captures the graphs. Graphs are keyed by the compact context length
 (text prefix + 1 proprio token) and evicted when it changes.
+Each frontend retains only the most recent prompt embedding. Sequential
+calls may use a non-default CUDA stream. A single frontend owns mutable
+buffers and does not support concurrent requests.
+
+To check stream ordering on H100 with the same checkpoint:
+
+```bash
+python benchmarks/openwam_sm90_validate.py --checkpoint /path/to/checkpoint --mode stream-order
+```
+
+The check alternates two different proprio contexts at a fixed prompt,
+image and seed. It compares default-stream and non-default-stream actions
+for eager and graph execution and checks that the captured graphs are reused.
 
 ## What the binding lowers
 

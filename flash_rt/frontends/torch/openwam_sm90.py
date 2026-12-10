@@ -200,7 +200,7 @@ class OpenwamTorchFrontendRtxSm90:
         self.prompt: Optional[str] = None
         self._text_ctx: Optional[torch.Tensor] = None
         self._seq_len: int = 0
-        self._prompt_cache: dict[str, tuple[torch.Tensor, int]] = {}
+        self._prompt_ready: Optional[torch.cuda.Event] = None
         self._graphs: list = []
         self._graph_ctx_len: Optional[int] = None
         self._timing: dict[str, float] = {}
@@ -246,6 +246,7 @@ class OpenwamTorchFrontendRtxSm90:
             del vb.dit.blocks
             del arch.action_backbone.blocks
             torch.cuda.empty_cache()
+        self._init_ready = torch.cuda.current_stream(self.device).record_event()
         self._load_seconds = time.perf_counter() - t0
         logger.info("OpenwamTorchFrontendRtxSm90 ready in %.1fs "
                     "(steps=%d shift=%.1f seed=%d graphs=%s)",
@@ -474,23 +475,27 @@ class OpenwamTorchFrontendRtxSm90:
 
     @torch.no_grad()
     def set_prompt(self, prompt: str) -> None:
-        """Encode the prompt with the upstream umT5 (cached per prompt)."""
+        """Encode the prompt with upstream umT5, retaining only the latest."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
+        if prompt == self.prompt and self._text_ctx is not None:
+            return
+
+        from openwam.model.video_backbone.wan import encode as wan_encode
+
+        stream = torch.cuda.current_stream(self.device)
+        stream.wait_event(self._init_ready)
+        vb = self._arch.video_backbone
+        context, seq_lens = wan_encode.encode_text_for_inference(
+            prompt, vace_cache=None, prompt_embed_cache=None,
+            tokenizer=vb._tokenizer, text_encoder=vb.text_encoder,
+            device=self.device)
+        ctx = context[0].to(dtype=_BF16, device=self.device)
+        seq_len = int(seq_lens[0])
+        ready = stream.record_event()
         self.prompt = prompt
-        hit = self._prompt_cache.get(prompt)
-        if hit is None:
-            from openwam.model.video_backbone.wan import encode as wan_encode
-            vb = self._arch.video_backbone
-            context, seq_lens = wan_encode.encode_text_for_inference(
-                prompt, vace_cache=None, prompt_embed_cache=None,
-                tokenizer=vb._tokenizer, text_encoder=vb.text_encoder,
-                device=self.device)
-            ctx = context[0].to(dtype=_BF16, device=self.device)
-            seq_len = int(seq_lens[0])
-            hit = (ctx, seq_len)
-            self._prompt_cache[prompt] = hit
-        self._text_ctx, self._seq_len = hit
+        self._text_ctx, self._seq_len = ctx, seq_len
+        self._prompt_ready = ready
 
     def _require_prompt(self) -> None:
         if self._text_ctx is None:
@@ -521,7 +526,8 @@ class OpenwamTorchFrontendRtxSm90:
         self._vctx[:ctx_len].copy_(v)
         self._actx[:ctx_len].copy_(a)
         openwam_context_forward(self._fvk, self._gemm, self._bufs, self._w,
-                                self.attn, ctx_len=ctx_len, stream=0)
+                                self.attn, ctx_len=ctx_len,
+                                stream=torch.cuda.current_stream(self.device).cuda_stream)
         return ctx_len
 
     # ------------------------------------------------------------------
@@ -597,6 +603,8 @@ class OpenwamTorchFrontendRtxSm90:
         if obs.get("prompt"):
             if obs["prompt"] != self.prompt:
                 self.set_prompt(obs["prompt"])
+        request_stream = torch.cuda.current_stream(self.device)
+        request_stream.wait_event(self._prompt_ready)
         t0 = time.perf_counter()
         self._obs.preprocess(obs)
         if "state" not in obs or obs["state"] is None:
@@ -634,11 +642,12 @@ class OpenwamTorchFrontendRtxSm90:
         self._act_i.copy_(act[0, :, ACT_RAW:])
         # sigma_0 == 1 exactly: inactive noise = initial inactive latents.
         self._act_noise_i.copy_(self._act_i)
-        torch.cuda.synchronize()
+        request_stream.synchronize()
         t3 = time.perf_counter()
 
         # ── the hot loop: 10 graph replays (or eager) ──
         if self._graphs:
+            # Replay launches on the current stream, after this call's inputs.
             for g in self._graphs:
                 g.replay()
         else:
@@ -647,8 +656,8 @@ class OpenwamTorchFrontendRtxSm90:
                 openwam_step_forward(
                     self._fvk, self._gemm, self._step_bufs(k), self._w,
                     self.attn, dt=c["dt"], sigma_next=c["sigma_next"],
-                    ctx_len=ctx_len, stream=0)
-        torch.cuda.synchronize()
+                    ctx_len=ctx_len, stream=request_stream.cuda_stream)
+        request_stream.synchronize()
         t4 = time.perf_counter()
 
         # Upstream readout: unified (32,80) -> gather raw 10 -> unnormalize.
