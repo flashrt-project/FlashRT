@@ -11,10 +11,10 @@ def test_tile_option_is_opt_in_and_requires_sm87():
 
 def test_only_measured_shape_selects_small_tile():
     source = (ROOT / "csrc/gemm/cutlass_sm80_int8_silu_gated.cu").read_text()
-    assert "M == 15 && N == 4096 && K == 1024" in source
-    assert "KernelConfig<64>::run" in source
-    assert "KernelConfig<128>::run" in source
-    assert "#ifdef FLASHRT_PI05_GATED_TILE_SM87" in source
+    gated, fallback = source.split("#ifdef FLASHRT_PI05_GATED_TILE_SM87", 1)[1].split("#endif", 1)
+    assert "if (M == 15 && N == 4096 && K == 1024) {\n        return KernelConfig<64, Gelu>::run(" in gated
+    assert "return KernelConfig<128, Gelu>::run(" in fallback
+    assert source.count("KernelConfig<64, Gelu>::run(") == 1
 
 @pytest.mark.parametrize("shape", [(1,128,256), (15,4096,1024), (31,256,256)])
 def test_gated_gemm_math_and_mutable_graph(shape):
