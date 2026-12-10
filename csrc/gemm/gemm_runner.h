@@ -98,8 +98,11 @@ public:
     // ranked algorithm splits, its default with the split removed. The
     // library's default follows the shape and may split K for some row
     // counts, which sums an output's terms in another order; this entry
-    // keeps one order whatever the row count. Throws when the library has
-    // no such algorithm for the shape.
+    // keeps one order whatever the row count where the library's unsplit
+    // algorithms for the shape agree (SM90: one family for every row count).
+    // On SM80 the first-ranked unsplit algorithm changes family with the row
+    // count and the families do not sum in one order: use bf16_nn_selected
+    // there. Throws when the library has no such algorithm for the shape.
     void bf16_nn_unsplit(void* A, void* B, void* D,
                          int M, int N, int K,
                          cudaStream_t stream = 0);
