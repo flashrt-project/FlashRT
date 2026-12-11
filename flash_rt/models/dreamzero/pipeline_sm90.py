@@ -115,10 +115,11 @@ def dreamzero_step_forward(
     act_off = vid_rows * _ROW
     st_off = (vid_rows + ACT) * _ROW
 
+    # Self-attn Q/O slabs are SHARED across layers (attention is sequential
+    # within the layer loop); only K/V are per-layer cache slabs, so their
+    # pointers must be recomputed for each li below.
     ps = attn.get_slot_ptrs("dz_self", 0, branch=branch)
     q_ptr, o_ptr = ps["Q"], ps["O"]
-    k_ptr = ps["K"] + kv_off
-    v_ptr = ps["V"] + kv_off
 
     x = bufs["x"]                    # (1809, 5120) residual
     tmp = bufs["tmp"]                # (1809, 5120) norm scratch
@@ -132,6 +133,9 @@ def dreamzero_step_forward(
                       vid_rows, DIM, PATCH_FLAT, stream)
 
     for li in range(attn.num_layers):
+        psl = attn.get_slot_ptrs("dz_self", li, branch=branch)
+        k_ptr = psl["K"] + kv_off
+        v_ptr = psl["V"] + kv_off
         m = bufs["mod"][li]          # (3, 6, 5120): video/action/state rows
         r0, r1, r2 = m, m + 6 * _ROW, m + 12 * _ROW
         # chunk order: shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
