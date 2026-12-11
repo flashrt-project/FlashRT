@@ -282,11 +282,17 @@ def numerics(ckpt: str, tokenizer: str, work_dir: str) -> dict:
     orig_step = fm.dreamzero_step_forward
 
     def rec_step(fvk, gemm, bufs, w, attn, **kw):
-        orig_step(fvk, gemm, bufs, w, attn, **kw)
         b, vr = kw["branch"], kw["vid_rows"]
+        # Capture the register rows BEFORE the forward: they hold the raw
+        # action/state encoder output here (``_stage_register`` runs
+        # eagerly just before ``_run_forward``). After the forward those
+        # same rows are the *transformed* register, which is not what the
+        # upstream encoder hooks (``enc_a``/``enc_s``) produce.
+        a_in = (fe._x[vr:vr + kw["reg_rows"]].clone()
+                if kw["reg_rows"] else None)
+        orig_step(fvk, gemm, bufs, w, attn, **kw)
         snaps.append({"x_in": fe._x_tok[:vr].clone(),
-                      "a_in": fe._x[vr:vr + kw["reg_rows"]].clone()
-                      if kw["reg_rows"] else None,
+                      "a_in": a_in,
                       "v": fe._vel_v[b].clone(),
                       "a": fe._vel_a[b].clone() if kw["reg_rows"] else None})
 

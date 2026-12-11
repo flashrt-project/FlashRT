@@ -711,11 +711,18 @@ class DreamzeroTorchFrontendRtxSm90:
                 videos = torch.cat([videos[:, :, 0:1], videos], dim=2)
             ref = self._vae.encode(videos, tiled=False)   # (1,16,3,44,80)
         sd = self.seed if seed is None else int(seed)
-        gen = torch.Generator(self.device).manual_seed(sd)
-        noise_obs = torch.randn(1, _ZDIM, 2, _LAT_H, _LAT_W,
-                                generator=gen, device=self.device, dtype=_BF16)
-        noise_action = torch.randn(1, ACT, 32, generator=gen,
-                                   device=self.device, dtype=_BF16)
+        # Upstream generate_noise() seeds a FRESH generator per tensor, so
+        # the video and action noise both start from the same RNG state.
+        # A single shared generator would instead continue the stream, so
+        # noise_action would differ from upstream and the action register
+        # (and everything attending to it) would diverge.
+        noise_obs = torch.randn(
+            1, _ZDIM, 2, _LAT_H, _LAT_W,
+            generator=torch.Generator(self.device).manual_seed(sd),
+            device=self.device, dtype=_BF16)
+        noise_action = torch.randn(
+            1, ACT, 32, generator=torch.Generator(self.device).manual_seed(sd),
+            device=self.device, dtype=_BF16)
 
         # ── prefills (eager, both branches; cache grows in the slab) ──
         if start == 0:
@@ -752,8 +759,14 @@ class DreamzeroTorchFrontendRtxSm90:
             if mask[index]:
                 self._x_tok.copy_(noisy[0])
                 self._stage_constants(vt, at, start, VT, REG)
-                self._stage_register(noisy_a[0], state[0], at, VT)
+                # The action/state register rows live in the shared ``_x``
+                # residual slab, and each branch's forward overwrites them
+                # in place (the transformer transforms the register too).
+                # Upstream re-encodes the register inside every
+                # ``_forward_inference`` call, so each CFG branch sees the
+                # RAW encoder output; re-stage it before every branch.
                 for branch in (0, 1):
+                    self._stage_register(noisy_a[0], state[0], at, VT)
                     self._run_forward(VT, _ar_cache_rows(start), REG, branch,
                                       graph=graphs[branch] if graphs else None)
                 cond_v = self._vel_v[0].unsqueeze(0)

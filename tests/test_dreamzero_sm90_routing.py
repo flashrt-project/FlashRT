@@ -158,18 +158,33 @@ def test_cslinear_transform_matches_bmm():
 
 
 def test_patchify_layout_matches_conv3d():
-    """The permuted-weight token GEMM IS the upstream Conv3d patchify."""
-    from flash_rt.frontends.torch._dreamzero_sm90_spec import _PatchifyLayout
+    """The permuted-weight token GEMM IS the upstream Conv3d patchify.
+
+    Exercises the real pipeline path: the noisy (16ch) and conditioning
+    (20ch) latents are tokenized separately and concatenated as
+    ``[noise | cond]`` (``concat2_bf16``), which is NOT the same feature
+    order as tokenizing the pre-concatenated 36-channel latent.
+    """
+    from flash_rt.frontends.torch._dreamzero_sm90_spec import (
+        NOISE_IN,
+        COND_IN,
+        _PatchifyLayout,
+    )
     from flash_rt.frontends.torch.dreamzero_sm90 import _latent_to_tokens
 
     torch.manual_seed(0)
-    w = torch.randn(DIM, 36, 1, 2, 2)
+    w = torch.randn(DIM, NOISE_IN + COND_IN, 1, 2, 2)
     b = torch.randn(DIM)
-    x = torch.randn(1, 36, 2, 44, 80)
-    ref = torch.nn.functional.conv3d(x, w, b, stride=(1, 2, 2))
+    x_noise = torch.randn(1, NOISE_IN, 2, 44, 80)
+    y_cond = torch.randn(1, COND_IN, 2, 44, 80)
+    ref = torch.nn.functional.conv3d(
+        torch.cat([x_noise, y_cond], dim=1), w, b, stride=(1, 2, 2))
     ref = ref.reshape(1, DIM, -1).transpose(1, 2)        # (1,1760,5120)
     wp = _PatchifyLayout().apply(w, None)
-    got = _latent_to_tokens(x) @ wp.t() + b
+    # pipeline: tokenize separately, then concat2_bf16([x_tok | y_tok])
+    vid_in = torch.cat([_latent_to_tokens(x_noise),
+                        _latent_to_tokens(y_cond)], dim=-1)
+    got = vid_in @ wp.t() + b
     assert torch.allclose(got, ref, atol=2e-3, rtol=2e-3)
 
 

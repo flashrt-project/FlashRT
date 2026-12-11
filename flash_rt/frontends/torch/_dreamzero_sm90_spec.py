@@ -39,6 +39,8 @@ and ``groot/vla/model/dreamzero/modules/wan2_1_submodule.py``.
 
 from __future__ import annotations
 
+import torch
+
 from flash_rt.executors.weight_loader import Item, LayerBlock, ModelWeightSpec
 from flash_rt.executors.torch_weights import Attr, TensorList, ToBf16
 
@@ -46,22 +48,31 @@ NUM_LAYERS = 40
 DIM = 5120
 FFN_DIM = 13824
 IN_DIM = 36
+NOISE_IN = 16                  # noisy video latent channels (x)
+COND_IN = 20                   # 4 mask + 16 first-frame channels (y)
 PATCH_FLAT = IN_DIM * 1 * 2 * 2  # 144
 
 
 class _PatchifyLayout:
-    """Conv3d patch weight -> token-GEMM weight in ``(ph, pw, c)`` order.
+    """Conv3d patch weight -> token-GEMM weight matching ``concat2_bf16``.
 
-    ``(5120,36,1,2,2) -> (5120,1,2,2,36) -> (5120,144)``: the video latent
-    tokens carry the head/unpatchify feature order ``(x y z c)``, so the
-    conv's ``(c, kt, kh, kw)`` axes are permuted to ``(kt, kh, kw, c)``.
+    The pipeline concatenates the noise tokens (``_latent_to_tokens(x)``,
+    16 channels -> 64 features) and the conditioning tokens (``y``, 20
+    channels -> 80 features) as ``[noise | cond]``. Each half carries the
+    head/unpatchify feature order ``(x y z c)`` = ``(kt, kh, kw, c)``, so
+    the conv's ``(c, kt, kh, kw)`` axes are permuted per channel block:
+
+    ``(5120,36,1,2,2) -> [ (5120,16,1,2,2)->(5120,1,2,2,16)->(5120,64)
+                          | (5120,20,1,2,2)->(5120,1,2,2,20)->(5120,80) ]
+                       -> (5120,144)``
     """
 
     def apply(self, x, ctx):
-        return (x.reshape(DIM, IN_DIM, 1, 2, 2)
-                .permute(0, 2, 3, 4, 1)
-                .reshape(DIM, PATCH_FLAT)
-                .contiguous())
+        noise = (x[:, :NOISE_IN].permute(0, 2, 3, 4, 1)
+                 .reshape(DIM, NOISE_IN * 4).contiguous())
+        cond = (x[:, NOISE_IN:].permute(0, 2, 3, 4, 1)
+                .reshape(DIM, COND_IN * 4).contiguous())
+        return torch.cat([noise, cond], dim=1)
 
 
 class _CSLinearW:
@@ -160,4 +171,5 @@ def build_spec() -> ModelWeightSpec:
 
 
 __all__ = ["build_spec", "NUM_LAYERS", "DIM", "FFN_DIM", "IN_DIM",
-           "PATCH_FLAT", "_PatchifyLayout", "_CSLinearW", "_CSLinearB"]
+           "NOISE_IN", "COND_IN", "PATCH_FLAT", "_PatchifyLayout",
+           "_CSLinearW", "_CSLinearB"]
