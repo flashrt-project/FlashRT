@@ -113,6 +113,7 @@ class Rdna35AttentionBackend:
             raise ValueError(
                 f"invalid padded KV layout: capacity={prefix_capacity} "
                 f"kv={k.shape[0]}")
+        suffix_start = valid_prefix if compact_kv else prefix_capacity
         if (
             self.hip_encoder_gqa
             and q.shape[0] > 16
@@ -132,6 +133,7 @@ class Rdna35AttentionBackend:
             and k.is_contiguous()
             and v.is_contiguous()
             and (out is None or out.is_contiguous())
+            and self._gqa_inputs_aligned(q, k, v, valid_prefix, suffix_start)
         ):
             if out is None:
                 out = torch.empty(
@@ -145,41 +147,65 @@ class Rdna35AttentionBackend:
             self.hip_gqa
             and q.shape[0] <= 16
             and k.shape[0] <= 2048
-            and (self.hip_gqa_split_key or k.shape[0] <= 1024)
+            and self._decoder_gqa_handles(q, k, valid_prefix, suffix_start)
             and q.is_contiguous()
             and k.is_contiguous()
             and v.is_contiguous()
             and (out is None or out.is_contiguous())
+            and self._gqa_inputs_aligned(q, k, v, valid_prefix, suffix_start)
         ):
             if out is None:
                 out = torch.empty(
                     q.shape[0], q.shape[1] * 256,
                     dtype=q.dtype, device=q.device)
-            arguments = (
-                out.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(),
-                q.shape[0], k.shape[0], q.shape[1], 256, valid_prefix,
-                valid_prefix if compact_kv else prefix_capacity, 0.0625,
-            )
-            if self.hip_gqa_split_key:
-                self.fvk.attention_decoder_gqa_splitkey_rdna(
-                    *arguments, self.hip_gqa_keys, self._stream(q))
-            else:
-                self.fvk.attention_decoder_gqa_rdna(
-                    *arguments, self._stream(q))
+            self._decoder_gqa(out, q, k, v, valid_prefix, suffix_start)
             return out
-        mask = None
-        if not compact_kv:
-            mask = torch.zeros(
-                q.shape[0], k.shape[0], dtype=torch.bool, device=q.device)
-            mask[:, :valid_prefix] = True
-            mask[:, prefix_capacity:] = True
-        value = sdpa(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), mask=mask)
-        value = value.squeeze(0).reshape(
-            q.shape[0], q.shape[1] * 256)
+        value = self._masked_sdpa(q, k, v, valid_prefix, suffix_start)
         if out is None:
             return value
         out.copy_(value)
         return out
+
+    @staticmethod
+    def _masked_sdpa(q, k, v, valid_prefix, suffix_start):
+        mask = None
+        if k.shape[0] not in (valid_prefix, valid_prefix + q.shape[0]):
+            mask = torch.zeros(
+                q.shape[0], k.shape[0], dtype=torch.bool, device=q.device)
+            mask[:, :valid_prefix] = True
+            mask[:, suffix_start:] = True
+        value = sdpa(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), mask=mask)
+        return value.squeeze(0).reshape(q.shape[0], q.shape[1] * q.shape[2])
+
+    def _gqa_inputs_aligned(self, q, k, v, valid_prefix, suffix_start):
+        return True
+
+    def _decoder_gqa_handles(self, q, k, valid_prefix, suffix_start):
+        """Whether ``_decoder_gqa`` serves a call with this many K/V rows.
+
+        The row-owned kernel covers at most 1024 rows, the split-key kernel
+        2048. Architecture backends with other kernels extend this.
+        """
+        return self.hip_gqa_split_key or k.shape[0] <= 1024
+
+    def _decoder_gqa(self, out, q, k, v, valid_prefix, suffix_start):
+        """Launch the native decoder GQA on validated, contiguous tensors.
+
+        The valid keys are ``[0, valid_prefix)`` and ``[suffix_start, Skv)``.
+        ``out`` may alias ``q`` exactly. Architecture backends override this
+        hook to select a specialized kernel.
+        """
+        arguments = (
+            out.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(),
+            q.shape[0], k.shape[0], q.shape[1], 256, valid_prefix,
+            suffix_start, 0.0625,
+        )
+        if self.hip_gqa_split_key:
+            self.fvk.attention_decoder_gqa_splitkey_rdna(
+                *arguments, self.hip_gqa_keys, self._stream(q))
+        else:
+            self.fvk.attention_decoder_gqa_rdna(
+                *arguments, self._stream(q))
 
 
 class RdnaKvCache(dict):
