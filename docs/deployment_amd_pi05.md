@@ -367,6 +367,14 @@ Native decoder GQA, normalization, RoPE, activation and residual fusions
 remain enabled.
 The gfx1151 and gfx1201 dispatch policies are preserved.
 
+On gfx1100, BF16 decoder GQA uses a split-KV WMMA kernel for head dimension
+256, up to 128 query/head rows and at least 256 valid keys within the native
+2048-row KV limit. One kernel computes FP32 partial results over valid KV
+blocks and a second kernel merges them into the BF16 output, which can share
+storage with Q. The backend uses the existing decoder path when a workspace
+is unavailable. To compare with that path on the same workload, set
+`FLASHRT_RDNA3_HIP_GQA_FAST=0` before loading the model.
+
 The performance validation workload uses `Fisher-Wang/pi05-libero-pytorch` revision
 `ab107fbe6661e8abfec0f13dc27bfd3fafe24c69`, batch 1, two 224x224 RGB views,
 10 denoising steps, horizon 10, action dimension 7, `cache_frames=1`,
@@ -544,6 +552,7 @@ same-process parity and performance comparisons:
 | `FLASHRT_RDNA35_HIP_ROPE` | `1` | BF16x2 QKV/RoPE kernel |
 | `FLASHRT_RDNA35_HIP_DECODER` | `1` | decoder normalization, activation, and residual fusions |
 | `FLASHRT_RDNA35_HIP_GQA` | `1` | wave32 decoder GQA for queries up to 16 rows; row-owned K/V up to 1024 |
+| `FLASHRT_RDNA3_HIP_GQA_FAST` | `1` | enable split-KV WMMA for eligible gfx1100 BF16 decoder GQA calls |
 | `FLASHRT_RDNA35_HIP_GQA_SPLIT_KEY` | `1` | split-key decoder GQA with K/V up to 2048 |
 | `FLASHRT_RDNA35_HIP_ENCODER_ATTN` | `1` | native encoder GQA up to 4096 rows and 16 query heads; dense inputs above 1024 use SDPA when faster, and gfx1100/gfx1201 keep dense prefixes on SDPA |
 | `FLASHRT_RDNA35_HIP_SMALLM` | `1` | WMMA action projection for M up to 48; on gfx1100/gfx1201 with `chunk_size <= 16`, also the decoder QKV, output, gate/up, and down projections |
