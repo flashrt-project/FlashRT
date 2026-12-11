@@ -1,0 +1,38 @@
+name: dreamzero
+family: dreamzero
+frameworks: ["torch"]
+hardware: ["rtx_sm90"]
+
+model:
+  backbone: DreamZero-AgiBot (causal Wan2.1-I2V 14B joint video+action WAM)
+  source: dreamzero0/dreamzero (Apache-2.0)
+  checkpoint: GEAR-Dreams/DreamZero-AgiBot (Apache-2.0)
+  # The DROID checkpoint is CC-BY-NC-4.0 (non-commercial) and is REFUSED
+  # by the frontend checkpoint gate; see docs/dreamzero_sm90.md.
+  dim: 5120
+  ffn_dim: 13824
+  num_layers: 40
+  num_heads: 40
+  head_dim: 128
+  in_dim: 36
+  out_dim: 16
+  frame_seqlen: 880
+  num_frame_per_block: 2
+  action_dim: 32
+  action_horizon: 48
+  max_state_dim: 64
+  text_len: 512
+  clip_len: 257
+  vae_stride: [4, 8, 8]
+  patch_size: [1, 2, 2]
+
+defaults:
+  height: 352
+  width: 640
+  frames: 33
+  steps: 16
+  dit_steps: 8
+  shift: 5.0
+  cfg_scale: 5.0
+  seed: 1140
+  local_attn_frames: 9

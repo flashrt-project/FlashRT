@@ -1,0 +1,1 @@
+"""FlashRT — DreamZero causal video+action WAM (SM90 BF16 pipeline)."""

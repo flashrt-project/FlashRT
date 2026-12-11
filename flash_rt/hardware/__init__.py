@@ -323,6 +323,15 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("openwam", "torch", "rtx_sm90"):
         ("flash_rt.frontends.torch.openwam_sm90", "OpenwamTorchFrontendRtxSm90"),
 
+    # ── DreamZero-AgiBot (causal Wan2.1-I2V 14B joint video+action WAM) ──
+    # H100 BF16 only: autoregressive chunked denoising with a KV-cache
+    # self-attention (ONE unmasked FA2 call per layer) + two I2V cross
+    # attentions; 8 CUDA graphs (4 cache positions x 2 CFG branches).
+    # Apache-2.0 AgiBot checkpoint only (DROID is CC-BY-NC, gated off).
+    # See docs/dreamzero_sm90.md.
+    ("dreamzero", "torch", "rtx_sm90"):
+        ("flash_rt.frontends.torch.dreamzero_sm90", "DreamzeroTorchFrontendRtxSm90"),
+
     # ── Wan2.2 TI2V-5B official pipeline baseline ──
     ("wan22_ti2v_5b", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.wan22_rtx", "Wan22TorchFrontendRtx"),
@@ -467,6 +476,7 @@ _SM87_ALLOWED = {
 _SM90_ALLOWED = {
     ("pi05", "torch", "rtx_sm90"),
     ("openwam", "torch", "rtx_sm90"),
+    ("dreamzero", "torch", "rtx_sm90"),
 }
 
 # SM80 (A100 / A800): the same rule, the frontends with a pipeline validated
