@@ -1,0 +1,30 @@
+name: rdt2
+family: rdt2
+frameworks: ["torch"]
+hardware: ["rtx_sm90"]
+
+model:
+  backbone: RDT2-FM (Qwen2.5-VL-7B + flow-matching action expert)
+  source: thu-ml/RDT2 (Apache-2.0)
+  checkpoint: robotics-diffusion-transformer/RDT2-FM
+  vlm_checkpoint: robotics-diffusion-transformer/RDT2-VQ
+  normalizer: robotics-diffusion-transformer/RVQActionTokenizer
+  hidden_size: 1024
+  ffn_dim: 2816
+  num_layers: 14
+  num_q_heads: 8
+  num_kv_heads: 4
+  head_dim: 128
+  action_chunk_size: 24
+  num_register_tokens: 4
+  action_dim: 20
+  state_dim: 20
+  num_cameras: 2
+  selected_layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+
+defaults:
+  steps: 5
+  seed: 42
+  max_ctx: 2048
+  denoise_mode: flow-matching-euler
+  variant: fm-only  # RDT2-VQ (RVQ tokenizer + AR decode) is a follow-up
