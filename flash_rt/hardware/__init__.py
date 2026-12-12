@@ -323,6 +323,13 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("openwam", "torch", "rtx_sm90"):
         ("flash_rt.frontends.torch.openwam_sm90", "OpenwamTorchFrontendRtxSm90"),
 
+    # ── RDT2-FM (Qwen2.5-VL-7B + flow-matching action expert) ──
+    # H100 BF16 only: the 5-step Euler denoise loop is a native pointer
+    # pipeline with 5 per-step CUDA graphs; cross-attention reads the
+    # staged Qwen2.5-VL per-layer K/V cache. See docs/rdt2_sm90.md.
+    ("rdt2", "torch", "rtx_sm90"):
+        ("flash_rt.frontends.torch.rdt2_sm90", "Rdt2TorchFrontendRtxSm90"),
+
     # ── Wan2.2 TI2V-5B official pipeline baseline ──
     ("wan22_ti2v_5b", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.wan22_rtx", "Wan22TorchFrontendRtx"),
@@ -467,6 +474,7 @@ _SM87_ALLOWED = {
 _SM90_ALLOWED = {
     ("pi05", "torch", "rtx_sm90"),
     ("openwam", "torch", "rtx_sm90"),
+    ("rdt2", "torch", "rtx_sm90"),
 }
 
 # SM80 (A100 / A800): the same rule, the frontends with a pipeline validated

@@ -118,11 +118,15 @@ def test_pipeline_map_has_exactly_the_validated_sm90_entries():
     openwam_key = ("openwam", "torch", "rtx_sm90")
     openwam_target = ("flash_rt.frontends.torch.openwam_sm90",
                       "OpenwamTorchFrontendRtxSm90")
+    rdt2_key = ("rdt2", "torch", "rtx_sm90")
+    rdt2_target = ("flash_rt.frontends.torch.rdt2_sm90",
+                   "Rdt2TorchFrontendRtxSm90")
     assert _PIPELINE_MAP[SM90_KEY] == SM90_TARGET
     assert _PIPELINE_MAP[openwam_key] == openwam_target
+    assert _PIPELINE_MAP[rdt2_key] == rdt2_target
     assert {key for key in _PIPELINE_MAP if key[2] == "rtx_sm90"} == {
-        SM90_KEY, openwam_key}
-    assert _SM90_ALLOWED == {SM90_KEY, openwam_key}
+        SM90_KEY, openwam_key, rdt2_key}
+    assert _SM90_ALLOWED == {SM90_KEY, openwam_key, rdt2_key}
 
 
 def test_other_rtx_targets_keep_the_shared_frontend():
@@ -149,7 +153,7 @@ def test_sm90_refusal_names_what_is_supported():
 
     with pytest.raises(RuntimeError) as excinfo:
         resolve_pipeline_class("groot", "torch", "rtx_sm90")
-    assert "['openwam', 'pi05']" in str(excinfo.value)
+    assert "['openwam', 'pi05', 'rdt2']" in str(excinfo.value)
     assert "config='groot' is not supported yet" in str(excinfo.value)
 
 
