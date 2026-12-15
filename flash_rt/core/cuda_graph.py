@@ -22,10 +22,12 @@ Usage:
 import ctypes
 import logging
 
+from flash_rt.runtime.cuda_libraries import load_cudart
+
 logger = logging.getLogger(__name__)
 
 # Load CUDA runtime
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 
 def _check(status, msg=""):

@@ -28,6 +28,7 @@ import os
 
 import numpy as np
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.core.cuda_graph import CUDAGraph
 
@@ -137,7 +138,7 @@ class MolmoAct2Pipeline:
         self.vis_ffn = (VIS_FFN_PAD if weights.get("vis_w2_pad")
                         else VIS_FFN)
 
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
         self._cudart.cudaMemcpyAsync.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
             ctypes.c_int, ctypes.c_void_p]

@@ -27,6 +27,7 @@ import time as _time
 
 import numpy as np
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     siglip_forward,
     postln_project,
@@ -658,8 +659,7 @@ class Pi0JaxFrontendThor:
 
         # Capture SigLIP graph
         self._capture_siglip_graph()
-        import ctypes as _ct
-        _ct.CDLL('libcudart.so').cudaDeviceSynchronize()
+        load_cudart().cudaDeviceSynchronize()
 
         # Calibrate
         self._calibrate()
@@ -891,7 +891,7 @@ class Pi0JaxFrontendThor:
         from flash_rt.core.cuda_graph import CUDAGraph
         S, D, H, NH, HD, L = self.sig_dims
 
-        _cudart = ctypes.CDLL("libcudart.so")
+        _cudart = load_cudart()
         stream = ctypes.c_void_p()
         _cudart.cudaStreamCreate(ctypes.byref(stream))
         self._stream = stream

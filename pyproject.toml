@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-torch = ["torch", "safetensors", "sentencepiece"]
+torch = ["torch", "safetensors", "sentencepiece", "ml_dtypes"]
 flint = ["flash-rt[torch]", "tokenizers>=0.21", "jinja2>=3.1"]
 apple = ["torch>=2.5", "safetensors", "sentencepiece"]
 # X-VLA RTX frontend: the BART tokenizer (facebook/bart-large) is loaded

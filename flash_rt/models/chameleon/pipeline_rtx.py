@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import ctypes
 
+from flash_rt.runtime.cuda_libraries import load_cudart
+
 _CUDART = None
 
 
@@ -39,7 +41,7 @@ def _gpu_copy(dst_ptr: int, src_ptr: int, nbytes: int, stream: int) -> None:
     """Async D2D copy — the in-graph layer-probe mechanism."""
     global _CUDART
     if _CUDART is None:
-        _CUDART = ctypes.CDLL("libcudart.so")
+        _CUDART = load_cudart()
     _CUDART.cudaMemcpyAsync(
         ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr),
         ctypes.c_size_t(nbytes), 3, ctypes.c_void_p(stream))

@@ -13,6 +13,7 @@ import ctypes
 
 import numpy as np
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.core.cuda_buffer import CudaBuffer
 
 _NPF = 12
@@ -47,7 +48,7 @@ class _Params(ctypes.Structure):
 
 def _f32(buf_ptr: int) -> float:
     out = np.zeros(1, np.float32)
-    cudart = ctypes.CDLL("libcudart.so")
+    cudart = load_cudart()
     cudart.cudaDeviceSynchronize()
     rc = cudart.cudaMemcpy(ctypes.c_void_p(out.ctypes.data),
                            ctypes.c_void_p(buf_ptr), 4, 2)

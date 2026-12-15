@@ -23,9 +23,9 @@ Classes:
     Pi05ThorPipeline           — B=1 facade for SigLIP + enc_ae replay
 """
 
-import ctypes
 import math
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     _measure_scale_gpu,
     _gpu_copy,
@@ -1183,7 +1183,7 @@ class Pi05ThorPipeline:
         self.use_int8_decoder = False
         self.tensor_dtype = str(tensor_dtype)
         self.hardware = str(hardware)
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
         from flash_rt.subgraphs.capture import run_capture_hooks
         run_capture_hooks(
             self, self._graph_stream,

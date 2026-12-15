@@ -44,6 +44,7 @@ import ml_dtypes
 import numpy as np
 import torch
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.models.pi0.pipeline_rtx import (
     ACTION_DIM,
     DEC_D,
@@ -364,7 +365,6 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
     ):
         # Don't chain to Pi0TorchFrontendRtx.__init__ — it expects a
         # safetensors file. We replicate the body and swap the loader.
-        import ctypes
         from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
         from flash_rt import flash_rt_kernels as fvk
         from flash_rt.frontends.torch.pi0_rtx import _precompute_time_proj_all
@@ -446,7 +446,7 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
         self._state_buf_host = torch.empty(
             1, ACTION_DIM, dtype=fp16, device="cuda"
         )
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
 
         logger.info(
             "Pi0JaxFrontendRtx initialised (num_views=%d, Sa=%d)",

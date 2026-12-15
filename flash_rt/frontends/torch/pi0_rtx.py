@@ -34,6 +34,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
 from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
 from flash_rt.models.pi0.pipeline_rtx import (
@@ -412,7 +413,7 @@ class Pi0TorchFrontendRtx:
             self.chunk_size, ACTION_DIM, dtype=fp16, device="cuda")
         self._state_buf_host = torch.empty(
             1, ACTION_DIM, dtype=fp16, device="cuda")
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
 
         logger.info("Pi0TorchFrontendRtx initialised (num_views=%d, Sa=%d)",
                     self.num_views, self.chunk_size)

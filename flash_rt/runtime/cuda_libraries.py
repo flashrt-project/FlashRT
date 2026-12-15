@@ -8,6 +8,51 @@ import pathlib
 import sys
 
 
+def load_cudart() -> ctypes.CDLL:
+    """Keep toolkit installs working and support versioned runtime-only libraries.
+
+    Return a fresh wrapper per caller: ctypes function signatures are mutable
+    and some callers configure different argtypes for the same CUDA function.
+    """
+    try:
+        return ctypes.CDLL("libcudart.so")
+    except OSError as exc:
+        errors = [str(exc)]
+
+    sonames = ("libcudart.so.13", "libcudart.so.12")
+    # Prefer the runtime already loaded by e.g. PyTorch on mixed installations.
+    if hasattr(os, "RTLD_NOLOAD"):
+        for name in sonames:
+            try:
+                return ctypes.CDLL(name, mode=os.RTLD_NOLOAD)
+            except OSError:
+                pass
+
+    for name in sonames:
+        try:
+            return ctypes.CDLL(name)
+        except OSError as exc:
+            errors.append(str(exc))
+
+    # The pip wheels may be installed but not yet loaded or on the linker path.
+    for entry in sys.path:
+        if not entry:
+            continue
+        for subdir, name in zip(("cu13", "cuda_runtime"), sonames):
+            path = pathlib.Path(entry) / "nvidia" / subdir / "lib" / name
+            if path.is_file():
+                try:
+                    return ctypes.CDLL(str(path))
+                except OSError as exc:
+                    errors.append(str(exc))
+
+    raise OSError(
+        "Cannot load the CUDA runtime. Install the CUDA runtime matching your "
+        "build or add its library directory to LD_LIBRARY_PATH. Tried: "
+        + "; ".join(errors)
+    )
+
+
 def _format_cublas_version(version: int) -> str:
     return (
         f"{version // 10000}."
@@ -105,4 +150,4 @@ def require_cublas13(
     )
 
 
-__all__ = ["require_cublas13"]
+__all__ = ["load_cudart", "require_cublas13"]
