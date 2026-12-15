@@ -24,8 +24,8 @@ __global__ void gate_geglu_kernel(const T* __restrict__ gate,
     }
 }
 
-template __global__ void gate_geglu_kernel<__half>(const __half*, const __half*, __half*, int);
-template __global__ void gate_geglu_kernel<__nv_bfloat16>(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_kernel<__half>(const __half*, const __half*, __half*, int))
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_kernel<__nv_bfloat16>(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int))
 
 void gate_geglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                    __nv_bfloat16* out, int n, cudaStream_t stream) {
@@ -54,8 +54,8 @@ __global__ void gelu_kernel(T* __restrict__ x, int n) {
     }
 }
 
-template __global__ void gelu_kernel<__half>(__half*, int);
-template __global__ void gelu_kernel<__nv_bfloat16>(__nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void gelu_kernel<__half>(__half*, int))
+FVK_KERNEL_INSTANTIATE(__global__ void gelu_kernel<__nv_bfloat16>(__nv_bfloat16*, int))
 
 void gelu_inplace(__nv_bfloat16* x, int n, cudaStream_t stream) {
     int n2 = n >> 1;
@@ -157,8 +157,8 @@ __global__ void gate_geglu_merged_kernel(const T* __restrict__ merged,
     }
 }
 
-template __global__ void gate_geglu_merged_kernel<__half>(const __half*, __half*, int, int);
-template __global__ void gate_geglu_merged_kernel<__nv_bfloat16>(const __nv_bfloat16*, __nv_bfloat16*, int, int);
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_merged_kernel<__half>(const __half*, __half*, int, int))
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_merged_kernel<__nv_bfloat16>(const __nv_bfloat16*, __nv_bfloat16*, int, int))
 
 void gate_geglu_merged(const __nv_bfloat16* merged, __nv_bfloat16* out,
                            int seq, int half_dim, cudaStream_t stream) {
@@ -268,8 +268,8 @@ __global__ void gate_geglu_merged_fp8_kernel(const T* __restrict__ merged,
     }
 }
 
-template __global__ void gate_geglu_merged_fp8_kernel<__half>(const __half*, __nv_fp8_e4m3*, int, int, const float*);
-template __global__ void gate_geglu_merged_fp8_kernel<__nv_bfloat16>(const __nv_bfloat16*, __nv_fp8_e4m3*, int, int, const float*);
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_merged_fp8_kernel<__half>(const __half*, __nv_fp8_e4m3*, int, int, const float*))
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_merged_fp8_kernel<__nv_bfloat16>(const __nv_bfloat16*, __nv_fp8_e4m3*, int, int, const float*))
 
 void gate_geglu_merged_fp8(const __nv_bfloat16* merged, __nv_fp8_e4m3* out,
                                int seq, int half_dim,
@@ -306,8 +306,8 @@ __global__ void silu_mul_split_fp8_kernel(const T* __restrict__ gate,
     out[idx] = __nv_fp8_e4m3(fminf(fmaxf(val, -448.0f), 448.0f));
 }
 
-template __global__ void silu_mul_split_fp8_kernel<__half>(const __half*, const __half*, __nv_fp8_e4m3*, int, const float*);
-template __global__ void silu_mul_split_fp8_kernel<__nv_bfloat16>(const __nv_bfloat16*, const __nv_bfloat16*, __nv_fp8_e4m3*, int, const float*);
+FVK_KERNEL_INSTANTIATE(__global__ void silu_mul_split_fp8_kernel<__half>(const __half*, const __half*, __nv_fp8_e4m3*, int, const float*))
+FVK_KERNEL_INSTANTIATE(__global__ void silu_mul_split_fp8_kernel<__nv_bfloat16>(const __nv_bfloat16*, const __nv_bfloat16*, __nv_fp8_e4m3*, int, const float*))
 
 void silu_mul_split_fp8_fp16(const __half* gate, const __half* up,
                               __nv_fp8_e4m3* out, int n,
@@ -332,7 +332,7 @@ __global__ void silu_inplace_kernel(T* __restrict__ x, int n) {
     }
 }
 
-template __global__ void silu_inplace_kernel<__half>(__half*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void silu_inplace_kernel<__half>(__half*, int))
 
 void silu_inplace_fp16(__half* x, int n, cudaStream_t stream) {
     int n2 = n >> 1;
@@ -358,8 +358,8 @@ __global__ void fused_add_silu_kernel(T* __restrict__ a,
     }
 }
 
-template __global__ void fused_add_silu_kernel<__half>(__half*, const __half*, int);
-template __global__ void fused_add_silu_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void fused_add_silu_kernel<__half>(__half*, const __half*, int))
+FVK_KERNEL_INSTANTIATE(__global__ void fused_add_silu_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, int))
 
 void fused_add_silu_fp16(__half* a, const __half* b, int n, cudaStream_t stream) {
     int n2 = n >> 1;
@@ -386,14 +386,14 @@ __global__ void relu_inplace_kernel(T* __restrict__ x, int n) {
     }
 }
 
-template __global__ void relu_inplace_kernel<__half>(__half*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void relu_inplace_kernel<__half>(__half*, int))
 
 void relu_inplace_fp16(__half* x, int n, cudaStream_t stream) {
     int n2 = n >> 1;
     relu_inplace_kernel<__half><<<(n2 + 255) / 256, 256, 0, stream>>>(x, n);
 }
 
-template __global__ void relu_inplace_kernel<__nv_bfloat16>(__nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void relu_inplace_kernel<__nv_bfloat16>(__nv_bfloat16*, int))
 
 void relu_inplace_bf16(__nv_bfloat16* x, int n, cudaStream_t stream) {
     int n2 = n >> 1;
@@ -420,7 +420,7 @@ __global__ void relu2_inplace_kernel(T* __restrict__ x, int n) {
     }
 }
 
-template __global__ void relu2_inplace_kernel<__nv_bfloat16>(__nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void relu2_inplace_kernel<__nv_bfloat16>(__nv_bfloat16*, int))
 
 void relu2_inplace_bf16(__nv_bfloat16* x, int n, cudaStream_t stream) {
     if (n <= 0) {
@@ -461,7 +461,7 @@ __global__ void gate_geglu_amax_kernel(const T* __restrict__ gate,
     if (threadIdx.x == 0) atomicMax((int*)max_val, __float_as_int(block_max));
 }
 
-template __global__ void gate_geglu_amax_kernel<__half>(const __half*, const __half*, __half*, float*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void gate_geglu_amax_kernel<__half>(const __half*, const __half*, __half*, float*, int))
 
 void gate_geglu_amax_fp16(const __half* gate, const __half* up, __half* out,
                           float* d_amax, int n, cudaStream_t stream) {

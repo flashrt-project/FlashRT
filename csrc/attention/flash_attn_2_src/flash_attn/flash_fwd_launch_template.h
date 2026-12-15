@@ -223,6 +223,34 @@ void run_mha_fwd_hdim32(Flash_fwd_params &params, cudaStream_t stream) {
     });
 }
 
+// FLASHRT_FA2_SM12X_SHORT_TILES opt-in tiles, selected outside the
+// DROPOUT_SWITCH macro argument: a preprocessor directive inside a macro
+// argument is undefined behaviour that GCC accepts and MSVC rejects. With the
+// flag off these return false and instantiate nothing, as before.
+template<typename T, bool Is_dropout, bool Is_causal>
+inline bool run_mha_fwd_hdim64_sm12x_short_tiles(Flash_fwd_params &params, cudaStream_t stream, int cc_major) {
+#if defined(FLASHRT_FA2_SM12X_SHORT_TILES)
+    if (params.lawam_short_tiles && cc_major == 12 && !Is_causal && params.seqlen_q <= 512) {
+        run_flash_fwd<Flash_fwd_kernel_traits<64, 64, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+        return true;
+    }
+#endif
+    return false;
+}
+
+template<typename T, bool Is_dropout, bool Is_causal>
+inline bool run_mha_fwd_hdim128_sm12x_short_tiles(Flash_fwd_params &params, cudaStream_t stream, int cc_major) {
+#if defined(FLASHRT_FA2_SM12X_SHORT_TILES)
+    if (params.lawam_short_tiles && cc_major == 12 && Is_causal && params.seqlen_q <= 512) {
+        // short causal prefixes on sm12x (LaWAM's Qwen3-VL LLM, ~220 tokens): 64-row tiles
+        // double the CTAs over the same 64-key blocks (bit-identical output)
+        run_flash_fwd<Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+        return true;
+    }
+#endif
+    return false;
+}
+
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 64;
@@ -249,10 +277,7 @@ void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
             // keep the upstream tiling.
             if (is_sm8x && !Is_causal) {
                 run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
-#if defined(FLASHRT_FA2_SM12X_SHORT_TILES)
-            } else if (params.lawam_short_tiles && cc_major == 12 && !Is_causal && params.seqlen_q <= 512) {
-                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
-#endif
+            } else if (run_mha_fwd_hdim64_sm12x_short_tiles<T, Is_dropout, Is_causal>(params, stream, cc_major)) {
             } else {
                 run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
             }
@@ -301,12 +326,7 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
                 } else {
                     run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
                 }
-#if defined(FLASHRT_FA2_SM12X_SHORT_TILES)
-            } else if (params.lawam_short_tiles && cc_major == 12 && Is_causal && params.seqlen_q <= 512) {
-                // short causal prefixes on sm12x (LaWAM's Qwen3-VL LLM, ~220 tokens): 64-row tiles
-                // double the CTAs over the same 64-key blocks (bit-identical output)
-                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
-#endif
+            } else if (run_mha_fwd_hdim128_sm12x_short_tiles<T, Is_dropout, Is_causal>(params, stream, cc_major)) {
             } else {
                 run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
             }

@@ -17,6 +17,7 @@ enables which kernels), read the "Build" section of the top-level
 | **Build Docker yourself** | Custom GPU arch / pinned commit / vetting the recipe | [README §Option B](../README.md) |
 | **Native Linux** | Existing venv on a CUDA host, no Docker | [README §Option C](../README.md) + this doc below |
 | **Native Jetson Thor** | SM110, ARM64, JetPack — Docker not recommended on Jetson | this doc below + [`docs/deployment_rtx4090.md`](deployment_rtx4090.md) for cross-ref |
+| **Native Windows** | Windows 10/11 x64 + MSVC + CUDA, no WSL | [`docs/BUILDING_WINDOWS.md`](BUILDING_WINDOWS.md) |
 
 Both paths end at the same verification step — `import flash_rt;
 flash_rt.__version__` returns the installed version, and
