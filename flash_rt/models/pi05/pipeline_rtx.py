@@ -768,14 +768,15 @@ class Pi05Pipeline(Pi05Loops):
             self.fp8_act_scales[name] = buf
         return buf
 
-    def _fp8_decoder_step_scale_name(self, weight_name: str) -> str:
-        step = getattr(self, "_fp8_current_decoder_step", -1)
+    def _fp8_decoder_step_scale_name(self, weight_name: str, step: int | None = None) -> str:
+        if step is None:
+            step = getattr(self, "_fp8_current_decoder_step", -1)
         if step >= 0 and weight_name.startswith("decoder_"):
             return f"{weight_name}__step_{step}"
         return weight_name
 
-    def _fp8_static_scale_ptr(self, weight_name: str) -> int:
-        step_name = self._fp8_decoder_step_scale_name(weight_name)
+    def _fp8_static_scale_ptr(self, weight_name: str, *, step: int | None = None) -> int:
+        step_name = self._fp8_decoder_step_scale_name(weight_name, step)
         buf = self.fp8_act_scales.get(step_name)
         if buf is None:
             buf = self.fp8_act_scales[weight_name]
@@ -1235,10 +1236,10 @@ class Pi05Pipeline(Pi05Loops):
         o_name = f"decoder_attn_o_w_{i}"
         gu_name = f"decoder_ffn_gate_up_w_{i}"
         down_name = f"decoder_ffn_down_w_{i}"
-        gs_qkv = self._fp8_static_scale_ptr(qkv_name)
-        gs_o = self._fp8_static_scale_ptr(o_name)
-        gs_gu = self._fp8_static_scale_ptr(gu_name)
-        gs_down = self._fp8_static_scale_ptr(down_name)
+        gs_qkv = self._fp8_static_scale_ptr(qkv_name, step=step)
+        gs_o = self._fp8_static_scale_ptr(o_name, step=step)
+        gs_gu = self._fp8_static_scale_ptr(gu_name, step=step)
+        gs_down = self._fp8_static_scale_ptr(down_name, step=step)
 
         def _check(rc: int, what: str) -> None:
             if rc != 0:
@@ -1302,7 +1303,7 @@ class Pi05Pipeline(Pi05Loops):
         _check(fvk.nvfp4_skinny_gemm(act_large, act_sf_large, w, wsf, part, m, DEC_D, DEC_H, cfg, pdl, stream),
                "down gemm")
         if i < DEC_L - 1:
-            next_gs = self._fp8_static_scale_ptr(f"decoder_attn_qkv_w_{i + 1}")
+            next_gs = self._fp8_static_scale_ptr(f"decoder_attn_qkv_w_{i + 1}", step=step)
             _check(fvk.pi05_dec_fp4_residual_ada_norm(
                 part, splits, gs_down, wgs, x_ptr, gate, ones,
                 self._style_slice_ptr("decoder_style_attn", step, i + 1),
@@ -2280,6 +2281,23 @@ class Pi05Pipeline(Pi05Loops):
         is not ``diffusion_noise`` itself prepares it here. The base pipeline
         denoises ``diffusion_noise`` in place."""
 
+    def _decoder_action_in_nvfp4(self, step: int, rows: int, stream: int,
+                                 suffix: str = "") -> None:
+        B = self.bufs
+        W = self.weights
+        # C0 + C1 of layer 0 in one launch, the norm emitting NVFP4.
+        rc = self.fvk.pi05_dec_fp4_action_in_norm(
+            B["diffusion_noise" + suffix].ptr.value,
+            W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
+            B["decoder_x" + suffix].ptr.value, self._rms_ones_dec.ptr.value,
+            self._style_slice_ptr("decoder_style_attn", step, 0),
+            B["dec_act_fp8" + suffix].ptr.value, B["dec_act_sf" + suffix].ptr.value,
+            B["gate_buf" + suffix].ptr.value,
+            self._fp8_static_scale_ptr("decoder_attn_qkv_w_0", step=step),
+            rows, 1e-6, self._skinny_pdl, stream)
+        if rc != 0:
+            raise RuntimeError(f"NVFP4 decoder action_in failed: cudaError {rc}")
+
     def _decoder_step_in(self, step: int, ds: int, stream: int):
         """C0 of a denoising step: the action input projection into
         ``decoder_x`` (and, on the fused routes, layer 0's attention norm).
@@ -2292,17 +2310,7 @@ class Pi05Pipeline(Pi05Loops):
         fused = self.use_fp8_decoder and self.fp8_calibrated
         skinny_step = fused and self._skinny
         if skinny_step and self._dec_fp4:
-            # C0 + C1 of layer 0 in one launch, the norm emitting NVFP4.
-            rc = fvk.pi05_dec_fp4_action_in_norm(
-                B["diffusion_noise"].ptr.value,
-                W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
-                B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
-                self._style_slice_ptr("decoder_style_attn", step, 0),
-                B["dec_act_fp8"].ptr.value, B["dec_act_sf"].ptr.value, B["gate_buf"].ptr.value,
-                self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
-                ds, 1e-6, self._skinny_pdl, stream)
-            if rc != 0:
-                raise RuntimeError(f"NVFP4 decoder action_in failed: cudaError {rc}")
+            self._decoder_action_in_nvfp4(step, ds, stream)
         elif skinny_step:
             # C0 + C1 of layer 0 in one launch: action input
             # projection with bias into the residual stream, then

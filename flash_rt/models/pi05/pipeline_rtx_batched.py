@@ -82,6 +82,8 @@ class Pi05BatchedPipeline(Pi05Pipeline):
             self._ffn_fp4_ensure(self.B * max(self.vision_seq, self.encoder_seq_len))
         if self._skinny:
             self._skinny_ensure_partials(self.B * self.chunk_size)
+            if self._dec_fp4:
+                self._dec_fp4_ensure_sf("_b2", self.B * self.chunk_size)
             if self._skinny_attn:
                 self._skinny_attn = bool(self._attn_ptrs_b2.get("dec_O", 0))
             if self._skinny_attn:
@@ -877,7 +879,9 @@ class Pi05BatchedPipeline(Pi05Pipeline):
 
         for step in range(self.num_steps):
             skinny_step = fused and self._skinny
-            if skinny_step:
+            if skinny_step and self._dec_fp4:
+                self._decoder_action_in_nvfp4(step, m, stream, suffix="_b2")
+            elif skinny_step:
                 rc = fvk.pi05_dec_skinny_action_in_norm(
                     Bb["diffusion_noise_b2"].ptr.value,
                     W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
