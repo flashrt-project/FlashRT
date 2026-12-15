@@ -98,3 +98,10 @@ def test_legacy_path_raises_clear_error_without_flash_attn(monkeypatch):
     msg = str(excinfo.value)
     assert "FVK_RTX_FA2" in msg
     assert "flash-attention/releases" in msg
+
+
+def test_torch_extra_installs_pi05_bf16_dtype():
+    tomllib = pytest.importorskip("tomllib")
+    project = pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml"
+    extras = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    assert "ml_dtypes" in extras["torch"]
