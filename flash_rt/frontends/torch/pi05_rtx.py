@@ -2291,6 +2291,11 @@ class Pi05TorchFrontendRtx:
         """
         if self.pipeline is None:
             raise RuntimeError("set_prompt must be called before infer")
+        if not self.calibrated and (self.pipeline.use_fp8 or self.pipeline.use_fp8_decoder):
+            raise RuntimeError(
+                f"Pi0.5 is not calibrated for prompt length {self.current_prompt_len}. "
+                "Call calibrate([observation]) after set_prompt() or use "
+                "VLAModel.predict() for automatic calibration.")
 
         if isinstance(self.pipeline, Pi05CFGBatchedPipeline):
             return self._infer_cfg_batched(

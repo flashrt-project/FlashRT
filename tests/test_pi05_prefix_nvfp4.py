@@ -215,26 +215,43 @@ def test_nvfp4_decoder_matches_fp8():
 
 
 @requires
-def test_nvfp4_prefix_batched():
+@pytest.mark.parametrize("decoder_precision,B", [
+    ("fp8", 4), ("nvfp4", 1), ("nvfp4", 2), ("nvfp4", 4), ("nvfp4", 8),
+])
+def test_nvfp4_prefix_batched(decoder_precision, B):
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     gc.collect(); torch.cuda.empty_cache()
-    B = 4
+    kwargs = dict(num_views=2, prefix_precision="nvfp4", decoder_precision=decoder_precision)
     obs = [_make_obs(s) for s in range(B)]
     g = torch.Generator(device="cuda"); g.manual_seed(5)
     noise = torch.randn(B, 10, 32, generator=g, device="cuda", dtype=torch.bfloat16)
 
-    single = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, prefix_precision="nvfp4")
-    single.set_prompt(PROMPT); single.calibrate(obs)
+    single = Pi05TorchFrontendRtx(CKPT_PI05, **kwargs)
+    single.set_prompt(PROMPT)
+    # calibrate_batch uses only the first observation and a single noise draw.
+    torch.manual_seed(17)
+    single.calibrate(obs[:1])
     ref = [single.infer(o, noise=noise[b])["actions"] for b, o in enumerate(obs)]
     del single; gc.collect(); torch.cuda.empty_cache()
 
-    rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, prefix_precision="nvfp4")
+    rt = Pi05TorchFrontendRtx(CKPT_PI05, **kwargs)
     rt.set_batched_mode(enable=True, batch_size=B)
-    rt.set_prompt_batch([PROMPT] * B); rt.calibrate_batch(obs)
+    rt.set_prompt_batch([PROMPT] * B)
+    torch.manual_seed(17)
+    rt.calibrate_batch(obs)
+    assert rt.pipeline._dec_fp4 == (decoder_precision == "nvfp4")
+    assert rt.graph_recorded
     out = [r["actions"] for r in rt.infer_batch(obs, noise=noise)]
+    repeat = rt.infer_batch(obs, noise=noise)
+    for slot, action in enumerate(out):
+        assert np.isfinite(action).all()
+        np.testing.assert_array_equal(repeat[slot]["actions"], action)
     cs = [_cos(a, r) for a, r in zip(out, ref)]
     tb = _median_ms(lambda: rt.infer_batch(obs, noise=noise), n=10)
     print(f"\nnvfp4 batched B={B}: cos vs single {[round(c, 5) for c in cs]}, {tb / B:.2f} ms per environment")
+    if decoder_precision == "nvfp4":
+        assert min(cs) > 0.995, cs
+        return
     # Batched vs single on synthetic frames: 4-bit operands and the batched
     # decoder's per-layer FP8 scales stack up to 0.97-0.999 here; on real
     # LIBERO frames the slots agree to 0.998-0.9995 (docs). Smoke gate.
