@@ -521,6 +521,41 @@ class _PromptEmbedCache:
         return len(self._d)
 
 
+def _host_image_bf16(im: np.ndarray) -> torch.Tensor:
+    """Host image normalization: ``[0, 255]`` pixels to BF16 in ``[-1, 1]``
+    (FP32 ``pixel / 127.5 - 1.0`` in NumPy, rounded to BF16 by PyTorch)."""
+    return torch.from_numpy(im.astype(np.float32) / 127.5 - 1.0).to(bf16)
+
+
+class _Uint8FrameStaging:
+    """Normalizes ``uint8`` frames on the device instead of the host.
+
+    The bytes are copied into a pinned buffer, uploaded asynchronously and
+    mapped through the 256-entry table of :func:`_host_image_bf16`, so the
+    BF16 values are the host path's bit for bit. All work is enqueued on the
+    current stream and nothing synchronizes the host.
+    """
+
+    def __init__(self, shape):
+        self.table = _host_image_bf16(np.arange(256, dtype=np.uint8)).to("cuda")
+        self.host = torch.empty(shape, dtype=torch.uint8, pin_memory=True)
+        self._host_np = self.host.numpy()
+        self.dev = torch.empty(shape, dtype=torch.uint8, device="cuda")
+        self.index = torch.empty(self.dev.numel(), dtype=torch.int32, device="cuda")
+        self.uploaded = torch.cuda.Event()  # the upload has read the pinned bytes
+        self.ready = torch.cuda.Event()     # frames complete, for another stream
+
+    def stage(self, frames, out: torch.Tensor) -> None:
+        """Enqueue ``frames`` (``uint8``, ``shape[1:]`` each) into ``out``."""
+        self.uploaded.synchronize()  # reuse the pinned bytes only once uploaded
+        for v, frame in enumerate(frames):
+            np.copyto(self._host_np[v], frame)
+        self.dev.copy_(self.host, non_blocking=True)
+        self.uploaded.record()
+        self.index.copy_(self.dev.view(-1))
+        torch.index_select(self.table, 0, self.index, out=out.view(-1))
+
+
 # ════════════════════════════════════════════════════════════════════
 #   Weight FP8 quantization + precomputed decoder styles
 # ════════════════════════════════════════════════════════════════════
@@ -2317,9 +2352,11 @@ class Pi05TorchFrontendRtx:
             sde_used = self._fill_sde(step_noise, sde_sigma, generator, stream_int)
 
             if use_full:
-                self._fill_img_buf(observation)
+                on_device = self._fill_img_buf(observation)
                 self._copy_tensor_to_pipeline_buf_stream(
                     self._img_buf, self.pipeline.input_images_buf, stream_int)
+                if on_device:
+                    self._order_before_replay(self._graph_torch_stream)
                 out_ptr = self.pipeline.forward(stream=stream_int)
             else:
                 # Decode-only: skip vision+encoder, reuse cached K/V
@@ -2788,17 +2825,53 @@ class Pi05TorchFrontendRtx:
                 torch.from_numpy(im.astype(np.float32) / 127.5 - 1.0).to("cuda", bf16))
         return torch.stack(tensors)
 
-    def _fill_img_buf(self, observation: dict) -> None:
-        """Fill ``self._img_buf`` in place without allocating new tensors."""
+    def _fill_img_buf(self, observation: dict) -> bool:
+        """Fill ``self._img_buf`` in place without allocating new tensors.
+
+        ``num_views`` ``uint8`` frames of ``(224, 224, 3)`` are normalized on
+        the device, enqueued on the current stream without a host
+        synchronization (:class:`_Uint8FrameStaging`, allocated on first
+        use); returns ``True`` then. Other inputs are normalized on the host
+        and uploaded synchronously as before; returns ``False``.
+        """
         if "images" in observation:
             img_list = observation["images"]
         else:
             img_list = [observation["image"], observation["wrist_image"]]
             if self.num_views >= 3 and "wrist_image_right" in observation:
                 img_list.append(observation["wrist_image_right"])
-        for v, im in enumerate(img_list[:self.num_views]):
-            norm = torch.from_numpy(im.astype(np.float32) / 127.5 - 1.0)
-            self._img_buf[v].copy_(norm.to(bf16))
+        frames = img_list[:self.num_views]
+        if len(frames) == self.num_views and all(
+                isinstance(im, np.ndarray) and im.dtype == np.uint8
+                and im.shape == (IMG_HW, IMG_HW, 3) for im in frames):
+            staging = getattr(self, "_uint8_staging", None)
+            if staging is None:
+                staging = self._uint8_staging = _Uint8FrameStaging(self._img_buf.shape)
+            staging.stage(frames, self._img_buf)
+            return True
+        for v, im in enumerate(frames):
+            self._img_buf[v].copy_(_host_image_bf16(im))
+        return False
+
+    def _order_before_replay(self, stream: torch.cuda.Stream) -> None:
+        """Make the active pipeline's graph replay wait for ``stream``'s work.
+
+        A captured graph replays on its capture stream, and each
+        ``calibrate()`` creates a new stream, so with one pipeline per prompt
+        length the active pipeline need not replay on ``stream``. The host
+        path's blocking upload drains ``stream`` (noise included) before the
+        replay is launched; frames staged on the device leave that work
+        queued, so the replay waits for it on this event instead.
+        """
+        replay = getattr(self.pipeline, "_graph_stream", None)
+        if getattr(self.pipeline, "_graph", None) is None or replay is None:
+            return  # forward() runs on ``stream`` itself
+        handle = getattr(replay, "value", replay) or 0
+        if handle == stream.cuda_stream:
+            return
+        ready = self._uint8_staging.ready
+        ready.record(stream)
+        torch.cuda.ExternalStream(handle).wait_event(ready)
 
     def _copy_tensor_to_pipeline_buf(self, src: torch.Tensor, dst_buf) -> None:
         """D2D cudaMemcpyAsync from a torch tensor into a CudaBuffer slot.
