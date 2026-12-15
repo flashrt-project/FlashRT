@@ -42,6 +42,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.rtx.attn_backend_groot import RtxFlashAttnBackendGroot
 from flash_rt.models.groot.pipeline_rtx_fp16 import (
     GrootDiTFP16 as GrootDiT,
@@ -155,7 +156,7 @@ class GrootTorchFrontendRtxFP16:
         from flash_rt import flash_rt_kernels as fvk
         self._fvk = fvk
         self._gemm = fvk.GemmRunner()
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
 
         # ── Load checkpoint into memory ──
         self._load_checkpoint()

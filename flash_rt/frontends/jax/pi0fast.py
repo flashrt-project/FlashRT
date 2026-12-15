@@ -16,7 +16,6 @@ Usage:
     actions = result["actions"]
 """
 
-import ctypes
 import json
 import math
 import logging
@@ -25,6 +24,7 @@ import pathlib
 import time
 from typing import Optional, Union
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     siglip_forward,
     postln_project,
@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 fp16 = torch.float16
 fp8 = torch.float8_e4m3fn
 
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 PALIGEMMA_EOS_TOKEN = 1
 PALIGEMMA_PIPE_TOKEN = 235371  # "|" — Pi0-FAST action sequence end marker

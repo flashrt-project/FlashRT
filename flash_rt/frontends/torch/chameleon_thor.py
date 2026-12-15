@@ -27,6 +27,7 @@ except ModuleNotFoundError as exc:
     if exc.name != "flash_rt.flash_rt_fp4":
         raise
     fvk_fp4 = None
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.attn_backend_chameleon import (
     ThorChameleonAttnBackend,
     make_chameleon_attention_spec,
@@ -42,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 fp16 = torch.float16
 fp8 = torch.float8_e4m3fn
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 D_LLM = 4096
 NH_LLM = 32

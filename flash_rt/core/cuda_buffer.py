@@ -4,9 +4,11 @@ import ctypes
 import logging
 import numpy as np
 
+from flash_rt.runtime.cuda_libraries import load_cudart
+
 logger = logging.getLogger(__name__)
 
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 
 def _configure_cudart_signatures() -> None:

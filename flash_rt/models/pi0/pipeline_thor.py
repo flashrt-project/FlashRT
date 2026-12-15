@@ -15,6 +15,7 @@ import math
 import ctypes
 import numpy as np
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     _gpu_copy, _gpu_zero, _gpu_sync,
     _d2h_float, _d2h_floats,
@@ -22,7 +23,7 @@ from flash_rt.hardware.thor.shared_primitives import (
     _gpu_alloc, _gpu_free,
 )
 
-_crt = ctypes.CDLL('libcudart.so')
+_crt = load_cudart()
 
 
 # ==================================================================

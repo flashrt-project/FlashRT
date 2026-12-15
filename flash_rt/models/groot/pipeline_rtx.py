@@ -78,6 +78,7 @@ import math
 
 import numpy as np
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.core.cuda_graph import CUDAGraph
 
@@ -171,7 +172,7 @@ class GrootSigLIP2:
         self.S_raw = self.num_views * VIS_SPV_RAW       # 512 for 2 views
         self.S_img = self.num_views * VIS_SPV           # 128 for 2 views
 
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
         self._attn_ptrs = attn_backend.get_ptrs()
 
         self.bufs = self._allocate_buffers()
@@ -447,7 +448,7 @@ class GrootQwen3:
         self.weights = weights
         self.Se_max = int(encoder_seq_max)
         self._attn_ptrs = attn_backend.get_ptrs()
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
 
         # Per-layer FP8 activation scales (L * 3 floats)
         # [layer][0]=QKV input, [layer][1]=Gate+Up input, [layer][2]=Down input
@@ -729,7 +730,7 @@ class GrootDiT:
         self.Sa = 1 + self.T              # 1 state + T actions
         self.Se = int(encoder_seq)        # backbone seq len (for cross-attn KV)
         self._attn_ptrs = attn_backend.get_ptrs()
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
         # Argtypes for cudaMemcpy2DAsync — used to build the interleaved
         # (T, 2D) action-encoder concat in _run_step. The naive two-block
         # byte-copy pattern (a_emb flat | time_emb flat) does NOT produce
@@ -1167,7 +1168,7 @@ class GrootDiT:
 
 # ── Helper for reading a single fp32 from device pointer ──
 
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 
 def _read_scalar_fp32(ptr_int: int) -> float:

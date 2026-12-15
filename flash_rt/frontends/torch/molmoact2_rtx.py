@@ -82,6 +82,7 @@ def _require_kernels(module=fvk) -> None:
             f"({len(missing)} missing, e.g. {missing[0]!r}). Rebuild on "
             "GPU_ARCH=120/121 with -DFLASHRT_ENABLE_MOLMOACT2=ON; see "
             "docs/molmoact2_usage.md.")
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.frontends._fp8_layout import select_fp8_layout
 from flash_rt.models.molmoact2.pipeline_rtx import (
@@ -234,7 +235,7 @@ class MolmoAct2TorchFrontendRtx:
             raise ValueError(
                 "MolmoAct2 RTX pipeline currently ships the 'kn' weight layout "
                 f"(bf16_nn/fp8_nn_dev), got {self.fp8_layout!r}")
-        self._cudart = ctypes.CDLL("libcudart.so")
+        self._cudart = load_cudart()
         self._cudart.cudaMemcpyAsync.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
             ctypes.c_void_p]

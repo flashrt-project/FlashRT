@@ -21,6 +21,7 @@ import pathlib
 import time
 from typing import Optional, Union
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     siglip_forward,
     postln_project,
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 fp16 = torch.float16
 fp8 = torch.float8_e4m3fn
 
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 
 # ---------------------------------------------------------------------------
@@ -842,7 +843,7 @@ class Pi0TorchFrontendThor:
 
     def _autotune_enc_ae(self, n_trials=5, n_bench=10):
         import ctypes
-        _crt = ctypes.CDLL("libcudart.so")
+        _crt = load_cudart()
 
         def _make_ev():
             e = ctypes.c_void_p()

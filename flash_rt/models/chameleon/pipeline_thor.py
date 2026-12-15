@@ -20,6 +20,7 @@ import math
 import flash_rt.flash_rt_kernels as _fvk
 import torch
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     _measure_scale_gpu,
     _gpu_copy,
@@ -898,7 +899,7 @@ def _d2h_float(d_ptr: int) -> float:
     """Read a single float32 from device to host."""
     t = torch.empty(1, dtype=torch.float32, device='cuda')
     import ctypes
-    ctypes.CDLL('libcudart.so').cudaMemcpy(
+    load_cudart().cudaMemcpy(
         ctypes.c_void_p(t.data_ptr()),
         ctypes.c_void_p(d_ptr),
         4, 2,  # cudaMemcpyDeviceToDevice is 3, D2H is 2
@@ -910,7 +911,7 @@ def _d2h_floats(d_ptr: int, n: int) -> list:
     """Read n float32 values from device to host."""
     t = torch.empty(n, dtype=torch.float32, device='cuda')
     import ctypes
-    ctypes.CDLL('libcudart.so').cudaMemcpy(
+    load_cudart().cudaMemcpy(
         ctypes.c_void_p(t.data_ptr()),
         ctypes.c_void_p(d_ptr),
         n * 4, 2,

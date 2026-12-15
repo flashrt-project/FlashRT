@@ -547,7 +547,9 @@ def encoder_forward(gemm, fvk, bufs, weights, dims, stream=0, *, attn=None,
 # ══════════════════════════════════════════════════════════════════
 
 import ctypes
-_crt = ctypes.CDLL('libcudart.so')
+
+from flash_rt.runtime.cuda_libraries import load_cudart
+_crt = load_cudart()
 
 
 def _gpu_alloc(nbytes):

@@ -18,6 +18,7 @@ import pathlib
 import time
 from typing import Optional, Union
 
+from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.hardware.thor.shared_primitives import (
     siglip_forward,
     postln_project,
@@ -53,7 +54,7 @@ _CALIBRATION_CACHE_METADATA = {
     "pi05_thor_action_update": "fp32_bias_unscaled_v1",
 }
 
-_cudart = ctypes.CDLL("libcudart.so")
+_cudart = load_cudart()
 
 
 # ---------------------------------------------------------------------------
@@ -2503,7 +2504,7 @@ class Pi05TorchFrontendThor:
         Called once per set_prompt(). Adds ~1-5s to startup.
         """
         import ctypes
-        _crt = ctypes.CDLL("libcudart.so")
+        _crt = load_cudart()
 
         def _make_ev():
             e = ctypes.c_void_p()

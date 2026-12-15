@@ -21,6 +21,8 @@ from typing import Any
 
 import torch
 
+from flash_rt.runtime.cuda_libraries import load_cudart
+
 
 _CUDART = None
 
@@ -28,7 +30,7 @@ _CUDART = None
 def _read_fp32_dev(ptr: int) -> float:
     global _CUDART
     if _CUDART is None:
-        _CUDART = ctypes.CDLL('libcudart.so')
+        _CUDART = load_cudart()
         _CUDART.cudaMemcpy.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         _CUDART.cudaMemcpy.restype = ctypes.c_int
