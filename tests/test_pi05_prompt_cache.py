@@ -223,3 +223,53 @@ def test_single_prompt_switch_hits_cache():
     a0b = np.asarray(fe.infer(obs, noise=noise)["actions"])
     assert np.array_equal(a0, a0b) and not np.array_equal(a0, a1)
     assert len(fe._prompt_embed_cache) == 2 and sw < 0.02
+
+
+def test_infer_rejects_new_uncalibrated_length_and_reuses_eager_cache():
+    from threading import RLock
+    from types import SimpleNamespace
+
+    from flash_rt.api import VLAModel
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    fe = Pi05TorchFrontendRtx.__new__(Pi05TorchFrontendRtx)
+    fe._lifecycle_lock = RLock()
+    fe._reload_failed = False
+    fe._ensure_prompt_capacity = lambda capacity: None
+    fe.pipeline = None
+    fe._prompt_pipeline_cache = {
+        length: SimpleNamespace(fp8_calibrated=ready, use_fp8=True,
+                                use_fp8_decoder=True, _graph=None)
+        for length, ready in ((8, True), (12, False))
+    }
+    fe._set_prompt_per_length(None, 8)
+    assert fe.calibrated and not fe.graph_recorded
+    model = VLAModel(fe, "torch")
+    fe._set_prompt_per_length(None, 12)
+    for infer in (fe.infer, model.infer):
+        with pytest.raises(RuntimeError, match=r"prompt length 12.*calibrate.*predict"):
+            infer({})
+    fe._set_prompt_per_length(None, 8)
+    assert fe.calibrated and not fe.graph_recorded
+
+
+@requires_gpu_ckpt
+def test_predict_calibrates_new_length_after_direct_infer_rejects_it():
+    from flash_rt.api import VLAModel
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    fe = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2)
+    model = VLAModel(fe, "torch")
+    obs = _make_obs(3)
+    first = "open drawer"
+    model.predict(obs, prompt=first)
+    cached = fe.pipeline
+    model.set_prompt("pick up the black bowl and place it on the plate")
+    assert fe.pipeline is not cached and not fe.calibrated
+    with pytest.raises(RuntimeError, match="prompt length"):
+        model.infer(obs)
+    assert np.isfinite(model.predict(obs)).all()
+    assert fe.calibrated
+    model.set_prompt(first)
+    assert fe.pipeline is cached and fe.calibrated
+    assert np.isfinite(model.infer(obs)["actions"]).all()

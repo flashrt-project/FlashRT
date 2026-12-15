@@ -144,6 +144,13 @@ Automatic invalidation conditions in [`load_calibration`](../flash_rt/core/quant
 - `ckpt_hash` mismatch (user swapped the checkpoint) → recalibrate.
 - `Se` mismatch (prompt length changed) → recalibrate.
 
+Pi0.5 RTX caches a separate pipeline per exact prompt length. For FP8 and
+NVFP4, `VLAModel.predict()` calibrates a new length on the current observation.
+When calling `infer()` directly, call `calibrate([observation])` after
+`set_prompt()` if the active pipeline is uncalibrated. Otherwise `infer()`
+raises before running the model. Returning to a cached, calibrated length
+does not require another calibration. This also applies with CUDA graphs off.
+
 Manual invalidation:
 ```bash
 rm ~/.flash_rt/calibration/{ckpt_hash}_Se{N}.json
