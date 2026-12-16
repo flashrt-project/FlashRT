@@ -253,6 +253,61 @@ def test_infer_rejects_new_uncalibrated_length_and_reuses_eager_cache():
     assert fe.calibrated and not fe.graph_recorded
 
 
+def test_set_prompt_retries_failed_exact_length_pipeline_build():
+    from threading import RLock
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
+
+    old_pipeline = SimpleNamespace(set_language_embeds=Mock())
+    new_pipeline = SimpleNamespace(
+        set_language_embeds=Mock(), use_int8_vision_static=False)
+    build_pipeline = Mock(side_effect=[
+        RuntimeError("pipeline construction failed"), new_pipeline])
+    embeds = np.zeros((16, 8), dtype=np.uint16)
+    frontend = Pi05TorchFrontendRtx.__new__(Pi05TorchFrontendRtx)
+    frontend._lifecycle_lock = RLock()
+    frontend._reload_failed = False
+    frontend._rl_config = None
+    frontend._state_prompt_mode = "exact"
+    frontend._embed_prompt_cached = Mock(return_value=(None, 16, embeds))
+    frontend.max_prompt_len = 32
+    frontend.pipeline = old_pipeline
+    frontend.current_prompt_len = 32
+    frontend._prompt_pipeline_cache = {32: old_pipeline}
+    frontend.graph_recorded = True
+    frontend.calibrated = True
+    frontend._pipeline_cls = build_pipeline
+    frontend._build_pipeline_weights = lambda: {}
+    frontend._pipeline_precision_kwargs = lambda: {}
+    frontend.attn_backend = SimpleNamespace(set_fixed_shape=Mock())
+    frontend.gemm = frontend.fvk = None
+    frontend.num_views = 2
+    frontend.chunk_size = frontend._num_steps = 10
+    frontend._vision_pool_factor = 1
+    frontend._vision_num_layers = 27
+    frontend._denoise_trace = frontend._prefix_features = frontend._sde = None
+
+    with pytest.raises(RuntimeError, match="pipeline construction failed"):
+        frontend.set_prompt("short prompt")
+    state_after_failure = (
+        frontend.pipeline, frontend.current_prompt_len,
+        frontend.graph_recorded, frontend.calibrated,
+    )
+
+    frontend.set_prompt("short prompt")
+
+    assert [call.kwargs["max_prompt_len"] for call in build_pipeline.call_args_list] == [16, 16]
+    assert state_after_failure == (old_pipeline, 32, True, True)
+    assert frontend.pipeline is new_pipeline
+    assert frontend.current_prompt_len == 16
+    assert frontend._prompt_pipeline_cache == {32: old_pipeline, 16: new_pipeline}
+    assert not frontend.graph_recorded and not frontend.calibrated
+    old_pipeline.set_language_embeds.assert_not_called()
+    new_pipeline.set_language_embeds.assert_called_once_with(embeds)
+
+
 @requires_gpu_ckpt
 def test_predict_calibrates_new_length_after_direct_infer_rejects_it():
     from flash_rt.api import VLAModel
