@@ -174,6 +174,11 @@ class Pi05Loops:
             self._fp8_current_decoder_step = prev_decoder_step
 
 
+def _check_cuda(rc: int, what: str) -> None:
+    if rc != 0:
+        raise RuntimeError(f"Pi0.5 {what} failed: cudaError {rc}")
+
+
 class Pi05Pipeline(Pi05Loops):
     """Pi0.5 inference pipeline for RTX (Blackwell / Ada) consumer GPUs.
 
@@ -389,6 +394,9 @@ class Pi05Pipeline(Pi05Loops):
         # FP8 activation scratch buffers + per-layer static scales
         self.fp8_act_scales = {}  # name -> CudaBuffer(1, fp32)
         self.fp8_calibrated = False
+        # Device-side prompt embedding (set_language_tokens), allocated on first use.
+        self._lang_ids_buf = None
+        self._lang_text_rows = None
         # Set once autotune_gemms() has benchmarked this pipeline's (fixed) GEMM
         # shapes, so repeat calls (frontend + record_infer_graph) are no-ops.
         self._gemms_autotuned = False
@@ -3159,6 +3167,53 @@ class Pi05Pipeline(Pi05Loops):
         # Initial copy into encoder_x (so the FIRST calibration pass sees
         # the correct lang embeds without needing a prior forward() call).
         self._copy_lang_embeds_to_encoder_x()
+
+    def set_language_tokens(self, token_ids: np.ndarray, embedding_ptr: int,
+                            scale: float) -> None:
+        """Embed the next prompt on the device; needs a captured graph.
+
+        Writes ``bf16(embedding[id] * scale)`` for each token id into the
+        language buffer the graph reads: the rows :meth:`set_language_embeds`
+        uploads, without moving them through host memory. The work is queued on
+        the graph's replay stream, so the next replay reads the new prompt and
+        the host does not wait for it.
+
+        ``token_ids`` is an ``int64`` array in ordinary (pageable) memory: the
+        driver has staged it when the call returns. ``embedding_ptr`` is the
+        BF16 table, ``(vocab, ENC_D)``. The rows equal torch's
+        ``F.embedding(ids, table) * scale`` bit for bit, except that the kernel
+        flushes subnormal table entries to zero.
+        """
+        if self._graph is None:
+            raise RuntimeError("set_language_tokens() needs a captured graph; use set_language_embeds() first")
+        token_ids = np.ascontiguousarray(token_ids)
+        n = int(token_ids.shape[0])
+        row_bytes = ENC_D * 2
+        rows = self._lang_embeds_buf.nbytes // row_bytes  # max_prompt_len in fixed-shape mode
+        if token_ids.dtype != np.int64 or not (n == rows or (self._fixed_shape and 0 < n < rows)):
+            raise ValueError(f"expected {rows} int64 token ids, got {n} ({token_ids.dtype})")
+        if self._lang_ids_buf is None:
+            self._lang_ids_buf = CudaBuffer.device_empty(rows, np.int64)
+            # embedding_lookup_merge_bf16 copies image rows where this index is
+            # non-negative; a prompt has text rows only.
+            self._lang_text_rows = CudaBuffer.from_numpy(np.full(rows, -1, dtype=np.int32))
+            self._cudart.cudaDeviceSynchronize()  # that upload is not on the replay stream
+        stream = self._graph_stream
+        _check_cuda(self._cudart.cudaMemcpyAsync(
+            self._lang_ids_buf.ptr, ctypes.c_void_p(token_ids.ctypes.data), n * 8, 1, stream), "prompt id upload")
+        self.fvk.embedding_lookup_merge_bf16(
+            self._lang_ids_buf.ptr.value, self._lang_text_rows.ptr.value, embedding_ptr, embedding_ptr,
+            self._lang_embeds_buf.ptr.value, n, ENC_D, scale, stream.value or 0)
+        prev = self._current_prompt_len
+        if prev > n:  # rows past the longest prompt so far are zero already
+            _check_cuda(self._cudart.cudaMemsetAsync(
+                ctypes.c_void_p(self._lang_embeds_buf.ptr.value + n * row_bytes), 0, (prev - n) * row_bytes,
+                stream), "prompt padding")
+        if n != prev:  # fixed-shape mode only: a per-length pipeline keeps its RoPE slice
+            self._set_decoder_rope_for_prompt(n)
+            self._current_prompt_len = n
+        if self._fixed_shape:  # synchronizes, which also completes the RoPE upload
+            self.attn.set_fixed_valid_len(self.vision_seq_enc + n)
 
     def _copy_lang_embeds_to_encoder_x(self, stream: int = 0) -> None:
         """D2D copy stored lang embeds into encoder_x[vs:vs+prompt_len]."""
