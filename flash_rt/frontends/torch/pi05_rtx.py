@@ -1834,7 +1834,6 @@ class Pi05TorchFrontendRtx:
 
         if self.pipeline is None or prompt_len != self.current_prompt_len:
             cached = self._prompt_pipeline_cache.get(prompt_len)
-            self.current_prompt_len = prompt_len
             if cached is not None:
                 self.pipeline = cached
                 self.graph_recorded = getattr(cached, "_graph", None) is not None
@@ -1846,11 +1845,8 @@ class Pi05TorchFrontendRtx:
             else:
                 logger.info("Building Pi05Pipeline for prompt_len=%d...",
                             prompt_len)
-                self.graph_recorded = False
-                self.calibrated = False
-
                 pipeline_weights = self._build_pipeline_weights()
-                self.pipeline = self._pipeline_cls(
+                pipeline = self._pipeline_cls(
                     gemm=self.gemm, fvk=self.fvk, attn_backend=self.attn_backend,
                     weights=pipeline_weights,
                     num_views=self.num_views,
@@ -1863,11 +1859,15 @@ class Pi05TorchFrontendRtx:
                     prefix_export=self._prefix_features,
                     sde=self._sde,
                     **self._pipeline_precision_kwargs())
-                self._prompt_pipeline_cache[prompt_len] = self.pipeline
                 # Static INT8 vision scales are per-pipeline-instance.
-                if self.pipeline.use_int8_vision_static:
-                    self.pipeline.vis_int8_static_calibrated = False
-                    self.pipeline.vis_int8_static_scales = {}
+                if pipeline.use_int8_vision_static:
+                    pipeline.vis_int8_static_calibrated = False
+                    pipeline.vis_int8_static_scales = {}
+                self._prompt_pipeline_cache[prompt_len] = pipeline
+                self.pipeline = pipeline
+                self.graph_recorded = False
+                self.calibrated = False
+            self.current_prompt_len = prompt_len
 
     def warm_state_prompt_buckets(self, prompt_text: str, states,
                                   sample_observation: dict) -> list[int]:
