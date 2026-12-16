@@ -1755,6 +1755,8 @@ class Pi05TorchFrontendRtx:
 
         max_len = (PI05_STATE_PROMPT_MAX_LEN if state is not None
                    else MAX_PROMPT_LEN_DEFAULT)
+        if self._set_prompt_on_device(prompt_text, state, max_len):
+            return
         embeds, prompt_len, embeds_np = self._embed_prompt_cached(
             prompt_text, max_len, state=state)
         self._last_prompt_len = int(prompt_len)
@@ -1779,6 +1781,50 @@ class Pi05TorchFrontendRtx:
         logger.info("Set prompt: '%s' (%d tokens, state=%s, mode=%s)",
                     prompt_text, prompt_len, state is not None,
                     self._state_prompt_mode)
+
+    def _set_prompt_on_device(self, prompt_text: str, state, max_len: int) -> bool:
+        """Update a captured pipeline's language rows on its replay stream.
+
+        The language rows are written on the pipeline's replay stream: from the
+        token ids for a state prompt, from the cached device rows for a
+        task-only prompt (those repeat). Returns False when the prompt has no
+        captured pipeline yet; :meth:`set_prompt` then takes the host path,
+        which builds one.
+        """
+        # Leave eager and specialized pipelines on the host path without
+        # touching their weights or tokenizing the same prompt twice.
+        if self._pipeline_cls is not Pi05Pipeline or not self.use_cuda_graph:
+            return False
+        table = self.embedding_weight
+        if not isinstance(table, torch.Tensor) or table.device.type != "cuda" or table.dtype != bf16:
+            return False
+        fixed = self._state_prompt_mode == "fixed" and state is not None
+        if state is None:
+            embeds, prompt_len, _ = self._embed_prompt_cached(prompt_text, max_len)
+        else:
+            token_ids = np.asarray(
+                _prompt_token_ids(prompt_text, max_len=max_len, state=state), dtype=np.int64)
+            prompt_len = int(token_ids.shape[0])
+        pipe = self._fixed_pipeline if fixed else self._prompt_pipeline_cache.get(prompt_len)
+        if type(pipe) is not Pi05Pipeline or getattr(pipe, "_graph", None) is None:
+            return False
+        if fixed:
+            self._set_prompt_fixed(prompt_len)
+        else:
+            self._set_prompt_per_length(state, prompt_len)
+        if self.pipeline is not pipe:
+            return False  # the prompt capacity grew, which drops captured pipelines
+        self._last_prompt_len = prompt_len
+        self.attn_backend.set_fixed_shape(bool(pipe._fixed_shape))
+        if state is None:
+            self._copy_tensor_to_pipeline_buf_stream(embeds, pipe._lang_embeds_buf, pipe._graph_stream)
+            pipe._lang_rows_src = embeds  # keep the rows alive until the queued copy has run
+        else:
+            pipe.set_language_tokens(token_ids, table.data_ptr(), float(table.shape[1] ** 0.5))
+        self._frame_count = 0
+        logger.info("Set prompt: '%s' (%d tokens, state=%s, mode=%s)",
+                    prompt_text, prompt_len, state is not None, self._state_prompt_mode)
+        return True
 
     def _set_prompt_fixed(self, prompt_len: int) -> None:
         """Fixed-shape mode: build ONE max-length pipeline + one graph; later
