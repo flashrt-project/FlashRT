@@ -247,11 +247,7 @@ class Pi05PipelineFused(Pi05Pipeline):
         inv_freq = 1.0 / (10000 ** (np.arange(0, 256, 2, dtype=np.float64) / 256))
         phase = np.arange(max_pos, dtype=np.float64)[:, None] * inv_freq[None, :]
         table = np.stack([_bf16_bits_rounded_once(np.cos(phase)), _bf16_bits_rounded_once(np.sin(phase))], axis=-1)
-        interleaved = table.reshape(max_pos, 256).view(BF16_NP)
-        self._rope_table_np = interleaved
-        self.bufs["encoder_rope_weights"] = CudaBuffer.from_numpy(np.ascontiguousarray(interleaved[:self.encoder_seq_len]))
-        self.bufs["decoder_rope_weights"] = CudaBuffer.from_numpy(np.ascontiguousarray(
-            interleaved[self.vision_seq_enc:self.vision_seq_enc + self.chunk_size]))
+        self._upload_rope_table(table.reshape(max_pos, 256).view(BF16_NP))
 
     def _check_isomorphic(self) -> None:
         """Everything the train-isomorphic arithmetic runs on, or an error

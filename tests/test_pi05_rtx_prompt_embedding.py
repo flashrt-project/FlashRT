@@ -78,8 +78,9 @@ def _pipeline(rows: int, fixed_shape: bool = False):
     pipe.replay = torch.cuda.Stream()
     pipe._graph, pipe._graph_stream = object(), ctypes.c_void_p(pipe.replay.cuda_stream)
     pipe.valid, pipe.rope, pipe.calls = [], [], []
-    pipe.attn = types.SimpleNamespace(set_fixed_valid_len=lambda n: (pipe.valid.append(n), pipe.calls.append("valid")))
-    pipe._set_decoder_rope_for_prompt = lambda n: (pipe.rope.append(n), pipe.calls.append("rope"))
+    pipe.attn = types.SimpleNamespace(
+        set_fixed_valid_len=lambda n, *, stream: (pipe.valid.append(n), pipe.calls.append("valid")))
+    pipe._set_decoder_rope_for_prompt = lambda n, *, stream: (pipe.rope.append(n), pipe.calls.append("rope"))
     return pipe
 
 
@@ -145,7 +146,7 @@ def test_work_queued_on_the_replay_stream_reads_the_new_rows():
     from flash_rt.core.cuda_buffer import _cudart
     table, pipe = _table(), _pipeline(147)
     ids = np.random.default_rng(3).integers(0, table.shape[0], 147)
-    # Allocate before making the stream busy. The first upload synchronizes.
+    # Allocate before making the stream busy.
     pipe.set_language_tokens(np.zeros_like(ids), table.data_ptr(), SCALE)
     seen = torch.zeros(147, DIM, dtype=torch.bfloat16, device="cuda")
     torch.cuda.synchronize()
@@ -174,8 +175,68 @@ def test_fixed_shape_buffer_keeps_zero_padding():
         changes += [n] if n != prev else []
         prev = n
     assert pipe.rope == changes                     # the RoPE slice follows the length ...
-    for i, call in enumerate(pipe.calls):           # ... and set_fixed_valid_len() completes its upload
+    for i, call in enumerate(pipe.calls):           # ... and precedes the valid-length update
         assert call != "rope" or pipe.calls[i + 1] == "valid"
+
+
+@requires_gpu
+def test_fixed_shape_prompt_replays_without_waiting_for_unrelated_stream():
+    from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
+
+    rows, chunk = 200, 4
+    table, pipe = _table(), _pipeline(rows, fixed_shape=True)
+    # Use the real length and RoPE updates with a graph that reads their buffers.
+    del pipe._set_decoder_rope_for_prompt
+    pipe.chunk_size = chunk
+    pipe.encoder_seq_len = VISION + rows
+    pipe.bufs = {}
+    pipe._build_rope_table()
+    pipe.attn = object.__new__(RtxFlashAttnBackend)
+    pipe.attn._chunk_size = chunk
+    pipe.attn.enc_seqused = torch.zeros(1, dtype=torch.int32, device="cuda")
+    pipe.attn.dec_seqused = torch.zeros_like(pipe.attn.enc_seqused)
+    pipe.attn.dec_devpos = torch.zeros_like(pipe.attn.enc_seqused)
+    pipe.set_language_tokens(np.zeros(rows, dtype=np.int64), table.data_ptr(), SCALE)
+
+    seen_rope = torch.empty((chunk, 256), dtype=torch.int16, device="cuda")
+    seen_lang = torch.empty((rows, DIM), dtype=torch.int16, device="cuda")
+    seen_lengths = torch.empty(3, dtype=torch.int32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=pipe.replay):
+        for out, buf in ((seen_rope, pipe.bufs["decoder_rope_weights"]),
+                         (seen_lang, pipe._lang_embeds_buf)):
+            rc = pipe._cudart.cudaMemcpyAsync(
+                ctypes.c_void_p(out.data_ptr()), buf.ptr, buf.nbytes, 3, pipe._graph_stream)
+            assert rc == 0
+        seen_lengths[:1].copy_(pipe.attn.enc_seqused)
+        seen_lengths[1:2].copy_(pipe.attn.dec_seqused)
+        seen_lengths[2:].copy_(pipe.attn.dec_devpos)
+    pipe._graph = graph
+
+    unrelated = torch.cuda.Stream()
+    rng = np.random.default_rng(5)
+    for n in (150, 120, 180):
+        ids = rng.integers(1, table.shape[0], n)
+        expected_lang = np.zeros((rows, DIM), dtype=np.int16)
+        expected_lang[:n] = _reference(ids, table)
+        expected_rope = pipe._rope_table_np[VISION + n:VISION + n + chunk].view(np.int16)
+        done = torch.cuda.Event()
+        with torch.cuda.stream(unrelated):
+            torch.cuda._sleep(200_000_000)
+            done.record()
+        try:
+            assert not done.query()
+            pipe.set_language_tokens(ids, table.data_ptr(), SCALE)
+            assert not done.query(), "prompt update waited for an unrelated CUDA stream"
+            ids[:] = 0
+            with torch.cuda.stream(pipe.replay):
+                graph.replay()
+            pipe.replay.synchronize()
+            assert seen_lengths.tolist() == [VISION + n, VISION + n + chunk, VISION + n]
+            np.testing.assert_array_equal(seen_rope.cpu().numpy(), expected_rope)
+            np.testing.assert_array_equal(seen_lang.cpu().numpy(), expected_lang)
+        finally:
+            unrelated.synchronize()
 
 
 @requires_gpu

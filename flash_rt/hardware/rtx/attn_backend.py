@@ -27,6 +27,7 @@ alias for external plugins; see the class docstring.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 from typing import Protocol
 
@@ -524,7 +525,7 @@ class RtxFlashAttnBackend:
                     "FA2 (unset FVK_RTX_FA2 / FVK_RTX_FA2_SITES).")
         self._fixed_shape = bool(enabled)
 
-    def set_fixed_valid_len(self, valid_prefix_len: int) -> None:
+    def set_fixed_valid_len(self, valid_prefix_len: int, *, stream: int | None = None) -> None:
         """Update the fixed-shape valid prefix length (host->device).
 
         ``valid_prefix_len`` = vision tokens + valid prompt tokens. Drives:
@@ -533,16 +534,20 @@ class RtxFlashAttnBackend:
           - decoder K/V append row offset (devpos) = valid_prefix_len
         Called once per prompt (outside the captured graph); the graph reads
         these device buffers at replay, so no recapture as the length drifts.
+        Pass the raw replay stream handle to order the writes with replay.
+        Without a stream, the writes complete before this method returns.
         """
         import torch
+
+        context = nullcontext() if stream is None else torch.cuda.stream(
+            torch.cuda.ExternalStream(stream, device=self.enc_seqused.device))
         v = int(valid_prefix_len)
-        self.enc_seqused.fill_(v)
-        self.dec_seqused.fill_(v + self._chunk_size)
-        self.dec_devpos.fill_(v)
-        # Cold path (once per prompt): make the device writes visible before
-        # the next graph replay reads them (the fills run on the current stream,
-        # the graph replays on its own captured stream).
-        torch.cuda.synchronize()
+        with context:
+            self.enc_seqused.fill_(v)
+            self.dec_seqused.fill_(v + self._chunk_size)
+            self.dec_devpos.fill_(v)
+        if stream is None:
+            torch.cuda.synchronize()
 
     def _call_fvk_fa2_seqused(self, q, k, v, o, lse, seqused, *,
                               stream: int = 0, softmax_scale=None):
