@@ -1,9 +1,12 @@
 # FlashRT on Jetson AGX Thor (SM110)
 
-End-to-end Pi0.5 evaluation on Jetson AGX Thor. For the full install
-guide (Docker / native, dependencies, CMake build of the kernel
-library) see [`docs/INSTALL.md`](../../docs/INSTALL.md). This page
-covers only the Thor-specific run path.
+For OpenPI π0.5 and Isaac GR00T N1.7 on LIBERO-10, start with the
+[Thor Docker guide](../../docker/README.md#thor). The
+[Jetson AI Lab tutorial](https://github.com/LiangSu8899/jetson-ai-lab/blob/docs/flashrt-on-thor/src/content/tutorials/vla/flashrt_on_thor.md)
+uses the [LIBERO-10 runners](libero/) to measure latency and task success.
+
+The example below runs π0.5 on LIBERO-Spatial from a
+[source installation](../../docs/INSTALL.md).
 
 ## Prerequisites
 

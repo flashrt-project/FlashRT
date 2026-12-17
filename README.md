@@ -565,9 +565,11 @@ The first call calibrates and captures the CUDA Graph (about 3 s); every later c
 
 ## Start here
 
-The **official FlashRT Thor image** is `ghcr.io/flashrt-project/flashrt-thor:thor-v0.2.0` — [pull, prepare weights and validate](docker/README.md#thor).
+The official Jetson Thor image is `ghcr.io/flashrt-project/flashrt-thor:thor-v0.2.0`.
 
-For Jetson Thor: [OpenPI π0.5](docs/thor/pi05.md) · [GR00T N1.7](docs/thor/groot-n17.md) · [Docker](docker/README.md#thor).
+[Jetson AI Lab](https://www.jetson-ai-lab.com/) publishes hands-on guides for deploying AI models on NVIDIA Jetson. The [FlashRT tutorial](https://github.com/LiangSu8899/jetson-ai-lab/blob/docs/flashrt-on-thor/src/content/tutorials/vla/flashrt_on_thor.md) walks through Docker setup, two-camera inference and LIBERO-10 evaluation for OpenPI π0.5 and Isaac GR00T N1.7 on Thor. [Jetson AI Lab PR #491](https://github.com/NVIDIA-AI-IOT/jetson-ai-lab/pull/491)
+
+[Thor Docker setup](docker/README.md#thor) · [OpenPI π0.5](docs/thor/pi05.md) · [GR00T N1.7](docs/thor/groot-n17.md) · [LIBERO evaluation scripts](examples/thor/libero)
 
 | If you want to … | Read |
 |---|---|
