@@ -11,6 +11,7 @@ dist/
 build/
 build*/
 *.so
+*.pyd
 *.o
 *.a
 

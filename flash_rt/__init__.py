@@ -35,17 +35,17 @@ __version__ = "0.2.0"
 # (security hardening). The compiled .pyd needs cudart64_*.dll,
 # cublas64_*.dll, cublasLt, cudnn — we add their canonical install
 # directories to the secure DLL loader so `import flash_rt` works
-# without the user pre-loading them. Linux is unaffected: this whole
-# block is skipped via the sys.platform guard.
+# without the user pre-loading them. CUDA 13 moved its DLLs to bin\x64;
+# every CUDA_PATH_V<major>_<minor> the installer exported is searched.
+# Linux is unaffected: this whole block is skipped via the sys.platform
+# guard.
 import os as _os
 import sys as _sys
 if _sys.platform == 'win32':
     _cuda_roots = [
         _os.environ.get('CUDA_PATH'),
-        _os.environ.get('CUDA_PATH_V13_0'),
-        _os.environ.get('CUDA_PATH_V12_9'),
-        _os.environ.get('CUDA_PATH_V12_8'),
-        _os.environ.get('CUDA_PATH_V12_4'),
+        *(_os.environ[_k] for _k in sorted(_os.environ, reverse=True)
+          if _k.upper().startswith('CUDA_PATH_V')),
         r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0',
         r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9',
         r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8',
@@ -53,7 +53,7 @@ if _sys.platform == 'win32':
     ]
     _seen = set()
     for _root in filter(None, _cuda_roots):
-        for _sub in ('bin', r'extras\CUPTI\lib64', ''):
+        for _sub in (r'bin\x64', 'bin', r'extras\CUPTI\lib64', ''):
             _p = _os.path.join(_root, _sub) if _sub else _root
             if _p in _seen:
                 continue

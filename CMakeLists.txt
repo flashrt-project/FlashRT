@@ -437,9 +437,12 @@ endif()
 #   /Zc:__cplusplus — make __cplusplus report the real value so feature
 #              detection (in CUTLASS, pybind11) doesn't see C++98.
 #   /EHsc    — standard C++ exception model (pybind11 expects it).
+#   _USE_MATH_DEFINES — MSVC's <cmath> only defines M_PI / M_LOG2E / ...
+#              with it (glibc always does); FA2's softmax uses M_LOG2E.
 # We push these globally for both CXX and the nvcc host pass via
 # -Xcompiler. nvcc-only flags stay where they are.
 if(MSVC)
+  add_compile_definitions(_USE_MATH_DEFINES)
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
     $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
@@ -1532,7 +1535,10 @@ if(ENABLE_FA2 AND
       # several codegen stages (front-end, PTXAS, fatbin-pack) through
       # up to 4 threads, cutting single-file compile time ~20% on
       # FA2's templating-heavy sources.
-      "SHELL:-t 4"
+      # Not under MSVC: with -t 4 the Windows cicc dies (0xC0000409) on
+      # flash_fwd_hdim96_fp16_sm80.cu when the five gencode targets compile
+      # in parallel; every target compiles cleanly one at a time.
+      $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:SHELL:-t 4>
     >
   )
 

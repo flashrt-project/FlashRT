@@ -29,8 +29,8 @@ __global__ void gate_mul_res_kernel(T* __restrict__ residual,
     }
 }
 
-template __global__ void gate_mul_res_kernel<__half>(__half*, const __half*, const __half*, int);
-template __global__ void gate_mul_res_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void gate_mul_res_kernel<__half>(__half*, const __half*, const __half*, int))
+FVK_KERNEL_INSTANTIATE(__global__ void gate_mul_res_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, int))
 
 void gate_mul_residual(__nv_bfloat16* residual, const __nv_bfloat16* x,
                        const __nv_bfloat16* gate, int n, cudaStream_t stream) {
@@ -94,9 +94,9 @@ __global__ void gate_mul_res_out_kernel(const T* __restrict__ residual,
     }
 }
 
-template __global__ void gate_mul_res_out_kernel<__nv_bfloat16>(
+FVK_KERNEL_INSTANTIATE(__global__ void gate_mul_res_out_kernel<__nv_bfloat16>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    __nv_bfloat16*, int);
+    __nv_bfloat16*, int))
 
 void gate_mul_residual_out_bf16(const __nv_bfloat16* residual,
                                 const __nv_bfloat16* x,
@@ -130,9 +130,9 @@ __global__ void gate_mul_res_out_g1d_kernel(
     }
 }
 
-template __global__ void gate_mul_res_out_g1d_kernel<__nv_bfloat16>(
+FVK_KERNEL_INSTANTIATE(__global__ void gate_mul_res_out_g1d_kernel<__nv_bfloat16>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    __nv_bfloat16*, int);
+    __nv_bfloat16*, int))
 
 void gate_mul_residual_out_bf16_g1d(const __nv_bfloat16* residual,
                                     const __nv_bfloat16* x,
@@ -202,8 +202,8 @@ __global__ void bias_res_kernel(T* __restrict__ residual,
     }
 }
 
-template __global__ void bias_res_kernel<__half>(__half*, const __half*, const __half*, int);
-template __global__ void bias_res_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void bias_res_kernel<__half>(__half*, const __half*, const __half*, int))
+FVK_KERNEL_INSTANTIATE(__global__ void bias_res_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, int))
 
 void bias_residual(__nv_bfloat16* residual, const __nv_bfloat16* x,
                    const __nv_bfloat16* bias, int seq_len, int dim,
@@ -266,9 +266,9 @@ __global__ void bias_res_out_kernel(const T* __restrict__ residual,
     }
 }
 
-template __global__ void bias_res_out_kernel<__nv_bfloat16>(
+FVK_KERNEL_INSTANTIATE(__global__ void bias_res_out_kernel<__nv_bfloat16>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    __nv_bfloat16*, int);
+    __nv_bfloat16*, int))
 
 void bias_residual_out_bf16(const __nv_bfloat16* residual,
                             const __nv_bfloat16* x,
@@ -303,8 +303,8 @@ __global__ void res_add_kernel(T* __restrict__ residual,
     }
 }
 
-template __global__ void res_add_kernel<__half>(__half*, const __half*, int, int);
-template __global__ void res_add_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, int, int);
+FVK_KERNEL_INSTANTIATE(__global__ void res_add_kernel<__half>(__half*, const __half*, int, int))
+FVK_KERNEL_INSTANTIATE(__global__ void res_add_kernel<__nv_bfloat16>(__nv_bfloat16*, const __nv_bfloat16*, int, int))
 
 void residual_add(__nv_bfloat16* residual, const __nv_bfloat16* x, int n,
                   cudaStream_t stream, bool include_tail) {
@@ -342,8 +342,8 @@ __global__ void add_out_kernel(const T* __restrict__ a,
     }
 }
 
-template __global__ void add_out_kernel<__nv_bfloat16>(
-    const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int);
+FVK_KERNEL_INSTANTIATE(__global__ void add_out_kernel<__nv_bfloat16>(
+    const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int))
 
 void add_bf16_out(const __nv_bfloat16* a, const __nv_bfloat16* b,
                   __nv_bfloat16* out, int n, cudaStream_t stream) {
@@ -1680,11 +1680,11 @@ __global__ void bias_gate_mul_residual_kernel(T* __restrict__ residual,
     }
 }
 
-template __global__ void bias_gate_mul_residual_kernel<__nv_bfloat16>(
+FVK_KERNEL_INSTANTIATE(__global__ void bias_gate_mul_residual_kernel<__nv_bfloat16>(
     __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    const __nv_bfloat16*, int);
-template __global__ void bias_gate_mul_residual_kernel<__half>(
-    __half*, const __half*, const __half*, const __half*, int);
+    const __nv_bfloat16*, int))
+FVK_KERNEL_INSTANTIATE(__global__ void bias_gate_mul_residual_kernel<__half>(
+    __half*, const __half*, const __half*, const __half*, int))
 
 void bias_gate_mul_residual_bf16(__nv_bfloat16* residual, const __nv_bfloat16* x,
                                  const __nv_bfloat16* bias,
@@ -1730,9 +1730,9 @@ __global__ void bias_gate_mul_residual_out_kernel(
     }
 }
 
-template __global__ void bias_gate_mul_residual_out_kernel<__nv_bfloat16>(
+FVK_KERNEL_INSTANTIATE(__global__ void bias_gate_mul_residual_out_kernel<__nv_bfloat16>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    const __nv_bfloat16*, __nv_bfloat16*, int);
+    const __nv_bfloat16*, __nv_bfloat16*, int))
 
 void bias_gate_mul_residual_out_bf16(const __nv_bfloat16* residual,
                                      const __nv_bfloat16* x,
@@ -1771,9 +1771,9 @@ __global__ void bias_gate_mul_residual_out_g1d_kernel(
     }
 }
 
-template __global__ void bias_gate_mul_residual_out_g1d_kernel<__nv_bfloat16>(
+FVK_KERNEL_INSTANTIATE(__global__ void bias_gate_mul_residual_out_g1d_kernel<__nv_bfloat16>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    const __nv_bfloat16*, __nv_bfloat16*, int);
+    const __nv_bfloat16*, __nv_bfloat16*, int))
 
 void bias_gate_mul_residual_out_bf16_g1d(const __nv_bfloat16* residual,
                                          const __nv_bfloat16* x,
@@ -2336,10 +2336,10 @@ __global__ void cfg_combine_kernel(T* __restrict__ residual,
     }
 }
 
-template __global__ void cfg_combine_kernel<__half>(
-    __half*, const __half*, const __half*, float, int);
-template __global__ void cfg_combine_kernel<__nv_bfloat16>(
-    __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float, int);
+FVK_KERNEL_INSTANTIATE(__global__ void cfg_combine_kernel<__half>(
+    __half*, const __half*, const __half*, float, int))
+FVK_KERNEL_INSTANTIATE(__global__ void cfg_combine_kernel<__nv_bfloat16>(
+    __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float, int))
 
 void cfg_combine_into_residual(__nv_bfloat16* residual,
                                const __nv_bfloat16* v_cond,
