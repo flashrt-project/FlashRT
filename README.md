@@ -47,6 +47,8 @@ More recordings and setup details: [demo gallery](docs/demos.md).
 
 ## News
 
+**Dec 2026** — [FlashRT on Jetson AGX Thor](https://www.jetson-ai-lab.com/tutorials/flashrt_on_thor/) at [JAL](https://www.jetson-ai-lab.com/). The tutorial covers Docker setup, two-camera inference and LIBERO-10 evaluation for OpenPI π0.5 and Isaac GR00T N1.7. Thanks to [@adsahu-nv](https://github.com/adsahu-nv) for leading the effort and testing GR00T on Thor!
+
 🎉 **[FlashRT-Train](https://github.com/LiangSu8899/FlashRT-Train)** is our native C++ engine for fast training and bitwise-consistent RL replay.
 
 **Dec 2026** — π0.5 now supports bitwise-consistent RL replay on SM80 and SM90. [#272](https://github.com/flashrt-project/FlashRT/pull/272) · [#273](https://github.com/flashrt-project/FlashRT/pull/273) · [#274](https://github.com/flashrt-project/FlashRT/pull/274)
@@ -101,6 +103,8 @@ More recordings and setup details: [demo gallery](docs/demos.md).
 </details>
 
 ## Community highlights
+
+**[NVIDIA Jetson AI Lab](https://www.jetson-ai-lab.com/)** publishes hands-on tutorials and benchmarks for running AI models on Jetson. Thanks to the Jetson AI Lab team for independently benchmarking FlashRT on GR00T N1.7 and helping refine the two-camera LIBERO-10 evaluation on Thor.
 
 **Congratulations to the [MindOn](https://www.mindon.tech/) team on [Mind-1](https://www.mindon.tech/blog/mind-1/index.html).** Their work spans the model, training, control stack and real-robot deployment. Physical deployment is a full-system effort; we are happy to see FlashRT contribute one part of Mind-1's inference stack. Thank you to MindOn for supporting the FlashRT open-source community and helping move the project forward.
 
@@ -566,8 +570,6 @@ The first call calibrates and captures the CUDA Graph (about 3 s); every later c
 ## Start here
 
 The official Jetson Thor image is `ghcr.io/flashrt-project/flashrt-thor:thor-v0.2.0`.
-
-[Jetson AI Lab](https://www.jetson-ai-lab.com/) publishes hands-on guides for deploying AI models on NVIDIA Jetson. The [FlashRT tutorial](https://github.com/LiangSu8899/jetson-ai-lab/blob/docs/flashrt-on-thor/src/content/tutorials/vla/flashrt_on_thor.md) walks through Docker setup, two-camera inference and LIBERO-10 evaluation for OpenPI π0.5 and Isaac GR00T N1.7 on Thor. [Jetson AI Lab PR #491](https://github.com/NVIDIA-AI-IOT/jetson-ai-lab/pull/491)
 
 [Thor Docker setup](docker/README.md#thor) · [OpenPI π0.5](docs/thor/pi05.md) · [GR00T N1.7](docs/thor/groot-n17.md) · [LIBERO evaluation scripts](examples/thor/libero)
 

@@ -2,7 +2,7 @@
 
 For OpenPI π0.5 and Isaac GR00T N1.7 on LIBERO-10, start with the
 [Thor Docker guide](../../docker/README.md#thor). The
-[Jetson AI Lab tutorial](https://github.com/LiangSu8899/jetson-ai-lab/blob/docs/flashrt-on-thor/src/content/tutorials/vla/flashrt_on_thor.md)
+[Jetson AI Lab tutorial](https://www.jetson-ai-lab.com/tutorials/flashrt_on_thor/)
 uses the [LIBERO-10 runners](libero/) to measure latency and task success.
 
 The example below runs π0.5 on LIBERO-Spatial from a
