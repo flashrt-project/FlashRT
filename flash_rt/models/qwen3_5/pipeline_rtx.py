@@ -166,10 +166,14 @@ class HybridDecoderRtx:
         lin(x, y, R, epi, s)
 
     # ------------------------------------------------------------------------------------------ programs
-    def rows(self, R: int, mode: int, pos3: bool = False, parity: int = 0, pending: torch.Tensor | None = None):
+    def rows(self, R: int, mode: int, pos3: bool = False, parity: int = 0, pending: torch.Tensor | None = None,
+             snaps=()):
         """Kernel calls appending R rows (embeddings in self.h[:R]). pos3: per-row (T, H, W) positions in
         self.pos3 (prompt rows with images); else text rows at self.pos + r. PEEK: the rows are kept in
-        verification set `parity`; pending (device int): first fold that many rows of the other set (lazy fold)."""
+        verification set `parity`; pending (device int): first fold that many rows of the other set (lazy fold).
+        snaps (COMMIT): [(r, views)], 0 < r < R: the DeltaNet states after the first r rows are copied into
+        views["deltanet_recurrent"][j] / views["deltanet_conv"][j] (a state capture inside the chunk)."""
+        snaps = sorted((r, v) for r, v in snaps if 0 < r < R) if mode == hy.COMMIT else []
         g, w, H = self.g, self.w, self.g.hidden
         if mode == hy.PEEK and R > VERIFY_ROWS:
             raise ValueError("PEEK rows are verification rows (<= 16)")
@@ -206,6 +210,20 @@ class HybridDecoderRtx:
                         hy.call("frt_hy_gdn_conv_lazy", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), R, g.lin_qkv, g.lin_k_heads, _p(pq), pq.stride(0),
                                 _p(pending), sh, 1)
+                    elif snaps:   # committed in segments, the states copied out at each snapshot row
+                        bounds = [r for r, _ in snaps] + [R]
+                        r0 = 0
+                        for r1 in bounds:
+                            n = r1 - r0
+                            hy.call("frt_hy_gdn_conv", _p(qkvz[r0:]), qkvz.stride(0), _p(L.conv_w),
+                                    _p(self.conv_state[j]), _p(qk[r0:]), _p(vb[r0:]), vb.stride(0), n, None,
+                                    g.lin_qkv, g.lin_k_heads, mode, sh, 1)
+                            self._recur_commit(L, j, qk[r0:], vb[r0:], ab[r0:], ab_lo, self.mix[r0:], n, sh)
+                            for r, views in snaps:
+                                if r == r1:
+                                    views["deltanet_conv"][j].copy_(self.conv_state[j])
+                                    views["deltanet_recurrent"][j].copy_(self.rec_state[j])
+                            r0 = r1
                     else:
                         hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
@@ -214,10 +232,10 @@ class HybridDecoderRtx:
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                 g.lin_k_heads, g.lin_v_heads, _p(ps["qk"][j]), _p(ps["v"][j]), p_ab, _p(pending),
                                 _p(pq), pq.stride(0), _p(self.conv_state[j]), g.lin_qkv, sh, 1)
-                    elif mode == hy.COMMIT and self.gdn_scratch is not None and R >= self.gdn_chunk_min:
-                        hy.call("frt_hy_gdn_chunked", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
-                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
-                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_scratch), self.gdn_scratch.numel(), sh, 1)
+                    elif snaps:
+                        pass   # committed segment by segment above
+                    elif mode == hy.COMMIT:
+                        self._recur_commit(L, j, qk, vb, ab, ab_lo, self.mix, R, sh)
                     else:
                         hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
@@ -256,6 +274,18 @@ class HybridDecoderRtx:
                     self.taps_buf[:R, self.taps.index(i)].copy_(self.h[:R])
             calls.append(layer)
         return calls
+
+    def _recur_commit(self, L, j, qk, vb, ab, ab_lo, out, R, sh):
+        """DeltaNet recurrence committing R rows: chunked (tensor cores) for long rows, else row by row."""
+        g = self.g
+        if self.gdn_scratch is not None and R >= self.gdn_chunk_min:
+            hy.call("frt_hy_gdn_chunked", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                    _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(out), R,
+                    g.lin_k_heads, g.lin_v_heads, _p(self.gdn_scratch), self.gdn_scratch.numel(), sh, 1)
+        else:
+            hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                    _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(out), R, None,
+                    g.lin_k_heads, g.lin_v_heads, hy.COMMIT, sh, 1)
 
     def head_rows(self, R: int, argmax: bool = True):
         """Final norm + LM head (FP32 logits) of rows 0..R-1 (R <= 16) and their argmax."""
@@ -307,9 +337,11 @@ class HybridDecoderRtx:
                 torch.cuda.current_stream().cuda_stream, 1)
 
     def append(self, embeds: torch.Tensor, pos3: torch.Tensor | None = None, want_logits: bool = True,
-               after_chunk=None):
+               after_chunk=None, snaps=()):
         """Prefill / decode: commit rows (embeddings [R, H], optional rope positions [R, 3]) in chunks.
-        Returns FP32 logits of the last row (and leaves taps / hn of the last chunk in place)."""
+        Returns FP32 logits of the last row (and leaves taps / hn of the last chunk in place). snaps: [(row, views)]
+        DeltaNet state captures after `row` rows, inside a chunk (see rows()); a row on a chunk boundary is left to
+        after_chunk (the live state)."""
         R_all = embeds.shape[0]
         out = None
         for a in range(0, R_all, self.chunk):
@@ -318,7 +350,8 @@ class HybridDecoderRtx:
             self.h[:R].copy_(embeds[a:b])
             if pos3 is not None:
                 self.pos3[:R].copy_(pos3[a:b].to(I32))
-            self.run(self.rows(R, hy.COMMIT, pos3=pos3 is not None))
+            self.run(self.rows(R, hy.COMMIT, pos3=pos3 is not None,
+                               snaps=[(r - a, v) for r, v in snaps if a < r < b]))
             if after_chunk is not None:
                 after_chunk(a, R)
             self.kv_len.add_(R)

@@ -473,9 +473,13 @@ class FastRuaTorchFrontendRtx:
 
     # ------------------------------------------------------------------------------------------ prefill / decode
     @torch.no_grad()
-    def prefill(self, prep: Prepared, start: int, cuts=(), at_cut=None, tm: "Timing | None" = None) -> int:
+    def prefill(self, prep: Prepared, start: int, cuts=(), at_cut=None, tm: "Timing | None" = None,
+                cut_sink=None) -> int:
         """Commit prompt rows start .. S-1 (the state must hold rows 0 .. start-1). cuts: rows where at_cut(row)
-        is called right after the rows before it are committed. Returns the first generated token."""
+        is called right after the rows before it are committed. Returns the first generated token.
+        cut_sink(row) -> sink | None (sink.views: state regions to fill, sink.commit()): the cuts before S are then
+        captured inside one prefill segment (the DeltaNet and drafter states copied out at those rows) instead of
+        splitting the prefill there (each split reads every weight once more); at_cut serves the cut at S."""
         t, d = self.target, self.drafter
         S = prep.ids.numel()
         if S + 16 > self.max_seq:
@@ -517,9 +521,17 @@ class FastRuaTorchFrontendRtx:
         pos3 = prep.pos3[start:].to(self.dev)
         window = d.window or (1 << 30)
         lo_ctx = S - window - d.B
-        bounds = sorted(set(c for c in cuts if start < c <= S)) or [S]
-        if bounds[-1] != S:
-            bounds.append(S)
+        sinks = []   # (row, sink): captures inside the segment
+        if cut_sink is not None:
+            for c in sorted(set(c for c in cuts if start < c < S)):
+                sk = cut_sink(c)
+                if sk is not None:
+                    sinks.append((c, sk))
+            bounds = [S]
+        else:
+            bounds = sorted(set(c for c in cuts if start < c <= S)) or [S]
+            if bounds[-1] != S:
+                bounds.append(S)
         a = start
         logits = None
         waited = set()
@@ -532,12 +544,27 @@ class FastRuaTorchFrontendRtx:
                     waited.add(n)
             def after_chunk(off, R, base=a):
                 first = base + off
-                lo = max(first, lo_ctx)
-                if lo < first + R:
-                    k = lo - first
-                    d.context(t.taps_buf[k:R].view(R - k, -1), R - k, torch.tensor([lo], device=self.dev, dtype=I64))
+                # drafter context of the chunk's rows, split at the captures inside it (their ring state)
+                seg = first
+                for c in [c for c, _ in sinks if first < c <= first + R] + [first + R]:
+                    lo = max(seg, lo_ctx)
+                    if lo < c:
+                        d.context(t.taps_buf[lo - first:c - first].view(c - lo, -1), c - lo,
+                                  torch.tensor([lo], device=self.dev, dtype=I64))
+                    for cc, sk in sinks:
+                        if cc == c:
+                            v = sk.views
+                            v["drafter_ring_k"].copy_(d.ring_k)
+                            v["drafter_ring_v"].copy_(d.ring_v)
+                            v["drafter_ring_pos"].copy_(d.ring_pos)
+                            if c == first + R:   # on the chunk boundary: the live DeltaNet states
+                                v["deltanet_recurrent"].copy_(t.rec_state)
+                                v["deltanet_conv"].copy_(t.conv_state)
+                            sk.commit()
+                    seg = c
             logits = t.append(emb[a - start:b - start], pos3[a - start:b - start], want_logits=(b == S),
-                              after_chunk=after_chunk)
+                              after_chunk=after_chunk,
+                              snaps=[(c - a, sk.views) for c, sk in sinks if a < c < b])
             t.pos.fill_(self.pos_at(prep, b))
             if at_cut is not None:
                 at_cut(b)
