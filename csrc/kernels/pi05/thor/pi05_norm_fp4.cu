@@ -632,6 +632,93 @@ void pi05_adarms_fp4_sfa_native_fp16(
 #endif
 }
 
+#if FV_HAVE_CUTLASS
+using LayoutSF = decltype(Cfg::tile_atom_to_shape_SFA(cute::make_shape(10,1,1024,1)));
+static_assert(sizeof(LayoutSF) == 20);
+static constexpr bool UseNativeFp4 = true;
+__global__ void pi05_next_norm_kernel(
+    const __half* __restrict__ x,
+    const __half* prev_gate,
+    __half* __restrict__ residual,
+    const __half* __restrict__ style,
+    uint8_t* __restrict__ packed,
+    uint8_t* __restrict__ dst_sfa,
+    __half* gate,
+    LayoutSF layout,
+    int runtime_D) {
+    constexpr int D = 1024;
+    flashrt_pdl_wait_and_trigger();
+    const int row_idx = blockIdx.x;
+    const __half* sc = style + row_idx * 3 * D;
+    const __half* sh = sc + D;
+    const __half* gt = sh + D;
+    uint8_t* packed_row = packed + row_idx * (D / 2);
+
+    float values[4];
+    float sum_sq = 0.f;
+    #pragma unroll
+    for (int segment = 0; segment < 4; ++segment) {
+        const int i = threadIdx.x + segment * 256;
+        const int elem = row_idx * D + i;
+        const float value = __half2float(residual[elem]) +
+            __half2float(x[elem]) * __half2float(prev_gate[elem]);
+        const __half rounded = __float2half(value);
+        residual[elem] = rounded;
+        values[segment] = __half2float(rounded);
+        sum_sq += value * value;
+    }
+
+    __shared__ float reduction[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, offset);
+    }
+    if (lane == 0) reduction[warp] = sum_sq;
+    __syncthreads();
+    {
+        sum_sq = lane < 8 ? reduction[lane] : 0.f;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, offset);
+        }
+    }
+    const float row_sum = __shfl_sync(0xffffffff, sum_sq, 0);
+    const float rstd = rsqrtf(row_sum / runtime_D + 1e-6f);
+    const int lane_in_block = threadIdx.x & 15;
+    const int block_group = threadIdx.x >> 4;
+    #pragma unroll
+    for (int segment = 0; segment < 4; ++segment) {
+        const int i = threadIdx.x + segment * 256;
+        const int elem = row_idx * D + i;
+        const float normed = values[segment] * rstd *
+            (1.f + __half2float(sc[i])) + __half2float(sh[i]);
+        const __half rounded = __float2half(normed);
+        gate[elem] = gt[i];
+        pi05_quantize_register_value<UseNativeFp4>(
+            __half2float(rounded), packed_row, dst_sfa, layout, row_idx,
+            segment * 16 + block_group, lane_in_block);
+    }
+}
+#endif
+void pi05_next_norm(
+    const __half* x, const __half* prev_gate, __half* residual,
+    const __half* style, uint8_t* packed, uint8_t* sfa, __half* gate,
+    int seq_len, int dim, cudaStream_t stream) {
+#if FV_HAVE_CUTLASS
+    auto shape = cute::make_shape(seq_len, 1, dim, 1);
+    auto layout = Cfg::tile_atom_to_shape_SFA(shape);
+    flash_rt::fp4::launch_maybe_pdl(pi05_next_norm_kernel,
+        dim3(seq_len), dim3(256), 0, stream, x, prev_gate, residual, style, packed, sfa, gate, layout, dim);
+    check_fp4_kernel_launch("pi05_next_norm");
+#else
+    (void)x; (void)prev_gate; (void)residual; (void)style;
+    (void)packed; (void)sfa; (void)gate;
+    (void)seq_len; (void)dim; (void)stream;
+#endif
+}
+
 void pi05_gate_res_adarms_fp4_sfa_native_fp16(
     const __half* x, const __half* prev_gate, __half* residual,
     const __half* style, uint8_t* packed, uint8_t* sfa, __half* gate,

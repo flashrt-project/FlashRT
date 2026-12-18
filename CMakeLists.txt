@@ -3147,6 +3147,11 @@ if(FLASHRT_ENABLE_PI05_THOR)
     message(FATAL_ERROR "FLASHRT_ENABLE_PI05_THOR requires GPU_ARCH=110 and SM100 CUTLASS")
   endif()
   add_library(pi05_thor_obj OBJECT
+    csrc/kernels/pi05/thor/pi05_siglip_resident.cu
+    csrc/kernels/pi05/thor/pi05_schedule.cu
+    csrc/kernels/pi05/thor/pi05_static_tiles.cu
+    csrc/kernels/pi05/thor/pi05_static_qkv.cu
+    csrc/kernels/pi05/thor/pi05_resident_gu.cu
     csrc/kernels/pi05/thor/pi05_rowops.cu
     csrc/kernels/pi05/thor/pi05_rowops_swizzled.cu
     csrc/kernels/pi05/thor/pi05_l2_prefetch.cu
@@ -3171,7 +3176,7 @@ if(FLASHRT_ENABLE_PI05_THOR)
   pybind11_add_module(flash_rt_pi05_thor csrc/kernels/pi05/thor/pi05_bindings.cpp)
   target_sources(flash_rt_pi05_thor PRIVATE $<TARGET_OBJECTS:pi05_thor_obj>)
   target_include_directories(flash_rt_pi05_thor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
-  target_link_libraries(flash_rt_pi05_thor PRIVATE CUDA::cudart)
+  target_link_libraries(flash_rt_pi05_thor PRIVATE CUDA::cudart CUDA::cublasLt)
   set_target_properties(flash_rt_pi05_thor PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
 endif()
 

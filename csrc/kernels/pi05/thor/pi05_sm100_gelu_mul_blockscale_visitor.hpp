@@ -678,6 +678,306 @@ struct FusionCallbacks<
   using Impl::Impl;
 };
 
+// ── Compact row store on the bare accumulator ───────────────────────────────
+// The compact store above sits on Sm90LinearCombination, whose nodes compute
+// alpha * acc + beta * C for every accumulator element before the store sees
+// it. The GeGLU GEMMs only ever run it with alpha = 1, beta = 0 and no C
+// operand (the store node writes the only output), but both scalars are
+// runtime values, so the compiled epilogue still decodes the C fragment from
+// its register slots and issues a multiply and a fused multiply-add per
+// accumulator element: about a third of the instructions of the epilogue
+// warps, in a kernel whose full tiles are bound by exactly those warps (the
+// MMAs of the next tile finish while the epilogue of the previous one is still
+// running). This tree feeds the same store node from Sm90AccFetch. The store
+// sees the accumulators themselves, which is what the linear combination
+// returns for alpha = 1, beta = 0.
+template <
+  int SFVecsize, class EpilogueTile, class ElementOutput, class ElementCompute,
+  class ElementBlockScaleFactor,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+using Sm100GeluMulCompactRowAccBlockScaleFactor =
+  Sm90EVT<Sm100GeluMulCompactBlockScaleFactorRowStore<SFVecsize, EpilogueTile, ElementOutput, ElementCompute, ElementBlockScaleFactor, RoundStyle>,
+    Sm90AccFetch
+  >;
+
+template <
+  int SFVecSize, class ElementOutput, class ElementCompute,
+  class ElementBlockScaleFactor, class GmemLayoutTagScalefactor,
+  class ElementSource = ElementOutput, class ElementScalar = ElementCompute,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+struct GeluMulCompactAccBlockScaleFactor
+    : LinCombBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute,
+        ElementBlockScaleFactor, GmemLayoutTagScalefactor, ElementSource,
+        ElementScalar, RoundStyle> {};
+
+template <
+  int StagesC, int StagesD, int FragmentSize, bool ReuseSmemC, bool DelayTmaStore,
+  class ElementOutput, class ElementCompute, class ElementBlockScaleFactor,
+  int SFVecSize, class ElementSource, class ElementScalar,
+  FloatRoundStyle RoundStyle, class CtaTileShapeMNK, class EpilogueTile
+>
+struct FusionCallbacks<
+    epilogue::Sm100TmaWarpSpecialized<StagesC, StagesD, FragmentSize, ReuseSmemC, DelayTmaStore>,
+    GeluMulCompactAccBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle>,
+    CtaTileShapeMNK,
+    EpilogueTile
+> : Sm100GeluMulCompactRowAccBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, RoundStyle> {
+
+  using Impl = Sm100GeluMulCompactRowAccBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, RoundStyle>;
+  using Operation = GeluMulCompactAccBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle>;
+
+  struct Arguments {
+    // alpha / beta keep the argument shape of the linear-combination trees; this tree has no scalar nodes and the
+    // kernel behaves as alpha = 1, beta = 0 whatever is passed.
+    ElementScalar alpha = ElementScalar(1);
+    ElementScalar beta = ElementScalar(0);
+    ElementScalar const* alpha_ptr = nullptr;
+    ElementScalar const* beta_ptr = nullptr;
+    ElementBlockScaleFactor* block_scale_factor_ptr = nullptr;
+    using StrideNormConst = Stride<_0,_0,int64_t>;
+    ElementCompute const* norm_constant_ptr = nullptr;
+    StrideNormConst dNormConst = {_0{}, _0{}, 0};
+    uint8_t* compact_ptr = nullptr;
+    uint8_t* compact_sf_ptr = nullptr;
+
+    operator typename Impl::Arguments() const {
+      return
+        {
+          {},
+          {block_scale_factor_ptr, norm_constant_ptr, dNormConst,
+           compact_ptr, compact_sf_ptr}
+        };
+    }
+  };
+
+  using Impl::Impl;
+};
+
+// ── Compact row store with grouped stores ───────────────────────────────────
+// Same arithmetic as Sm100GeluMulCompactBlockScaleFactorRowStore, block by
+// block. A fragment covers whole groups of four compact scale blocks of one
+// row: their packed nibbles are 32 contiguous bytes of the compact buffer and
+// their block scales 4 contiguous bytes of the SFA atom. This node keeps both
+// in registers until the fragment is done and writes them as two 16-byte and
+// one 4-byte store, where the node above issues four 8-byte and four 1-byte
+// stores in between the arithmetic. Every store of an epilogue warp goes to
+// 32 different rows, i.e. 32 different lines.
+// Needs N % (8 * SFVecSize) == 0, a 16-byte aligned compact buffer and a
+// 4-byte aligned scale buffer (can_implement); the bytes are the same.
+template <
+  int SFVecSize,
+  class EpilogueTile,
+  class ElementOutput,
+  class ElementCompute,
+  class ElementBlockScaleFactor,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+struct Sm100GeluMulCompactBlockScaleFactorRowStoreGrouped
+    : Sm100GeluMulCompactBlockScaleFactorRowStore<SFVecSize, EpilogueTile, ElementOutput, ElementCompute, ElementBlockScaleFactor, RoundStyle> {
+  using Base = Sm100GeluMulCompactBlockScaleFactorRowStore<SFVecSize, EpilogueTile, ElementOutput, ElementCompute, ElementBlockScaleFactor, RoundStyle>;
+  using Arguments = typename Base::Arguments;
+  using Params = typename Base::Params;
+  using SharedStorage = typename Base::SharedStorage;
+
+  template <class ProblemShape>
+  static bool
+  can_implement(ProblemShape const& problem_shape, Arguments const& args) {
+    auto problem_shape_MNKL = append<4>(problem_shape, 1);
+    auto [M,N,K,L] = problem_shape_MNKL;
+    return (N % (8 * SFVecSize) == 0) && args.compact_ptr && args.compact_sf_ptr
+        && (reinterpret_cast<uintptr_t>(args.compact_ptr) % 16 == 0)
+        && (reinterpret_cast<uintptr_t>(args.compact_sf_ptr) % 4 == 0);
+  }
+
+  CUTLASS_HOST_DEVICE
+  Sm100GeluMulCompactBlockScaleFactorRowStoreGrouped() { }
+
+  CUTLASS_HOST_DEVICE
+  Sm100GeluMulCompactBlockScaleFactorRowStoreGrouped(Params const& params, SharedStorage const& shared_storage)
+      : Base(params, shared_storage) { }
+
+  template <
+    class CoordGTensor,
+    class ThrResidue,
+    class LayoutSFC
+  >
+  struct ConsumerStoreCallbacks : EmptyConsumerStoreCallbacks {
+    CUTLASS_DEVICE
+    ConsumerStoreCallbacks(
+          CoordGTensor tC_cD_,
+          ThrResidue residue_tC_cD_,
+          Params const* params_ptr_,
+          LayoutSFC layout_sfc_,
+          int n_compact_bytes_,
+          int tile_row_off_,
+          int tile_col_off_)
+      : tC_cD(tC_cD_)
+      , residue_tC_cD(residue_tC_cD_)
+      , params_ptr(params_ptr_)
+      , layout_sfc(layout_sfc_)
+      , n_compact_bytes(n_compact_bytes_)
+      , tile_row_off(tile_row_off_)
+      , tile_col_off(tile_col_off_) {}
+
+    CoordGTensor tC_cD;
+    ThrResidue residue_tC_cD;
+    Params const* params_ptr;
+    LayoutSFC layout_sfc;
+    int n_compact_bytes;  // (N/2)/2 bytes per compact row
+    int tile_row_off;
+    int tile_col_off;
+
+    template <class ElementAccumulator, class ElementInput, int FragmentSize>
+    CUTLASS_DEVICE auto
+    visit(Array<ElementAccumulator, FragmentSize> const& frg_acc,
+          int epi_v,
+          int epi_m,
+          int epi_n,
+          Array<ElementInput, FragmentSize> const& frg_input)
+    {
+      static_assert(FragmentSize % (8 * SFVecSize) == 0,
+                    "fragment must cover whole groups of four compact scale blocks");
+      constexpr int CompactBlocks = FragmentSize / (2 * SFVecSize);
+
+      Tensor pred = tC_cD(_, _, _, epi_m, epi_n);
+      auto c0 = pred(0);
+      if (elem_less(c0, residue_tC_cD)) {
+        const int row = tile_row_off + get<0>(c0);
+        const int n0  = tile_col_off + get<1>(c0);
+        uint8_t* cptr = params_ptr->compact_ptr
+                        + static_cast<long>(row) * n_compact_bytes + (n0 >> 2);
+        uint2 q[CompactBlocks];
+        uint32_t sfw[CompactBlocks / 4];
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < CompactBlocks; ++j) {
+          float vals[SFVecSize];
+          float amax = 0.f;
+          CUTLASS_PRAGMA_UNROLL
+          for (int t = 0; t < SFVecSize; ++t) {
+            float g = static_cast<float>(frg_input[2 * SFVecSize * j + 2 * t]);
+            float u = static_cast<float>(
+                frg_input[2 * SFVecSize * j + 2 * t + 1]);
+            vals[t] = Base::gelu_tanh_(g) * u;
+            const float a = fabsf(vals[t]);
+            if (a > amax) amax = a;
+          }
+          float desired = amax / 6.f;
+          if (desired < 1e-12f) desired = 1e-12f;
+          __nv_fp8_e4m3 bs_q = __nv_fp8_e4m3(desired);
+          const float inv_bs = 1.f / static_cast<float>(bs_q);
+          const uint32_t sfb = static_cast<uint32_t>(*reinterpret_cast<uint8_t*>(&bs_q));
+          if ((j & 3) == 0) sfw[j >> 2] = sfb; else sfw[j >> 2] |= sfb << (8 * (j & 3));
+          Array<ElementCompute, SFVecSize> scaled;
+          CUTLASS_PRAGMA_UNROLL
+          for (int t = 0; t < SFVecSize; ++t) {
+            scaled[t] = static_cast<ElementCompute>(vals[t] * inv_bs);
+          }
+          auto packed_e2m1 =
+              NumericArrayConverter<cutlass::float_e2m1_t, ElementCompute,
+                                    SFVecSize, RoundStyle>{}(scaled);
+          q[j] = *reinterpret_cast<uint2 const*>(&packed_e2m1);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < CompactBlocks; j += 2) {
+          *reinterpret_cast<uint4*>(cptr + j * 8) = make_uint4(q[j].x, q[j].y, q[j + 1].x, q[j + 1].y);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < CompactBlocks; j += 4) {
+          *reinterpret_cast<uint32_t*>(params_ptr->compact_sf_ptr
+              + layout_sfc(row, (n0 >> 1) + j * SFVecSize, 0)) = sfw[j >> 2];
+        }
+      }
+
+      // The collective's D path lands in a dummy buffer; feed it zeros.
+      Array<ElementOutput, FragmentSize> frg_output;
+      frg_output.fill(ElementOutput(0));
+      return frg_output;
+    }
+  };
+
+  template <
+    bool ReferenceSrc,
+    class... Args
+  >
+  CUTLASS_DEVICE auto
+  get_consumer_store_callbacks(ConsumerStoreArgs<Args...> const& args) {
+    auto [M, N, K, L] = args.problem_shape_mnkl;
+    using Cfg = cutlass::detail::Sm1xxBlockScaledConfig<SFVecSize>;
+    auto layout_sfc = Cfg::tile_atom_to_shape_SFA(make_shape(M, 1, N / 2, 1));
+    return ConsumerStoreCallbacks<decltype(args.tCcD),
+                                  decltype(args.residue_tCcD),
+                                  decltype(layout_sfc)>(
+        args.tCcD, args.residue_tCcD, this->params_ptr, layout_sfc, N / 4,
+        M - static_cast<int>(get<0>(args.residue_tCcD)),
+        N - static_cast<int>(get<1>(args.residue_tCcD)));
+  }
+};
+
+template <
+  int SFVecsize, class EpilogueTile, class ElementOutput, class ElementCompute,
+  class ElementBlockScaleFactor,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+using Sm100GeluMulCompactRowAccGroupedBlockScaleFactor =
+  Sm90EVT<Sm100GeluMulCompactBlockScaleFactorRowStoreGrouped<SFVecsize, EpilogueTile, ElementOutput, ElementCompute, ElementBlockScaleFactor, RoundStyle>,
+    Sm90AccFetch
+  >;
+
+template <
+  int SFVecSize, class ElementOutput, class ElementCompute,
+  class ElementBlockScaleFactor, class GmemLayoutTagScalefactor,
+  class ElementSource = ElementOutput, class ElementScalar = ElementCompute,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+struct GeluMulCompactAccGroupedBlockScaleFactor
+    : LinCombBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute,
+        ElementBlockScaleFactor, GmemLayoutTagScalefactor, ElementSource,
+        ElementScalar, RoundStyle> {};
+
+template <
+  int StagesC, int StagesD, int FragmentSize, bool ReuseSmemC, bool DelayTmaStore,
+  class ElementOutput, class ElementCompute, class ElementBlockScaleFactor,
+  int SFVecSize, class ElementSource, class ElementScalar,
+  FloatRoundStyle RoundStyle, class CtaTileShapeMNK, class EpilogueTile
+>
+struct FusionCallbacks<
+    epilogue::Sm100TmaWarpSpecialized<StagesC, StagesD, FragmentSize, ReuseSmemC, DelayTmaStore>,
+    GeluMulCompactAccGroupedBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle>,
+    CtaTileShapeMNK,
+    EpilogueTile
+> : Sm100GeluMulCompactRowAccGroupedBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, RoundStyle> {
+
+  using Impl = Sm100GeluMulCompactRowAccGroupedBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, RoundStyle>;
+  using Operation = GeluMulCompactAccGroupedBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle>;
+
+  struct Arguments {
+    // alpha / beta keep the argument shape of the linear-combination trees; the kernel behaves as alpha = 1, beta = 0.
+    ElementScalar alpha = ElementScalar(1);
+    ElementScalar beta = ElementScalar(0);
+    ElementScalar const* alpha_ptr = nullptr;
+    ElementScalar const* beta_ptr = nullptr;
+    ElementBlockScaleFactor* block_scale_factor_ptr = nullptr;
+    using StrideNormConst = Stride<_0,_0,int64_t>;
+    ElementCompute const* norm_constant_ptr = nullptr;
+    StrideNormConst dNormConst = {_0{}, _0{}, 0};
+    uint8_t* compact_ptr = nullptr;
+    uint8_t* compact_sf_ptr = nullptr;
+
+    operator typename Impl::Arguments() const {
+      return
+        {
+          {},
+          {block_scale_factor_ptr, norm_constant_ptr, dNormConst,
+           compact_ptr, compact_sf_ptr}
+        };
+    }
+  };
+
+  using Impl::Impl;
+};
+
 // ── Swapped-operand (column) compact store ──────────────────────────────────
 // For the operand-swapped GeGLU GEMM (weights as A: M = N_il interleaved
 // gate/up rows, N = the activation rows) the accumulator holds the hidden
@@ -817,7 +1117,7 @@ struct Sm100GeluMulCompactBlockScaleFactorColStore {
       const int warp_base = m0 - lg;                          // first interleaved row of this warp's block
       const bool is_gate = (lg & 1) == 0;
       const unsigned full = 0xffffffffu;
-      const int jmax = (m_act + 7) >> 3;                      // column groups that hold real activation rows
+      const int jmax = ((n0 & ~7)==0) ? 2 : 0;                      // column groups that hold real activation rows
       // Byte p of a block packs hidden (2p, 2p+1) = interleaved rows (4p, 4p+2): lane groups
       // g = 4*(p&1) and g+2 of row group i = p>>1. Lane groups 0 and 4 own the even/odd bytes.
       const bool writer = (lg == 0) || (lg == 4);

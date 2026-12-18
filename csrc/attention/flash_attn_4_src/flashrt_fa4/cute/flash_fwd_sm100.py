@@ -766,6 +766,7 @@ class FlashAttentionForwardSm100:
             cluster=self.cluster_shape_mnk if cute.size(self.cluster_shape_mnk) > 1 else None,
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=bool(getattr(self, "use_pdl", False)),
         )
 
     #  GPU device kernel
@@ -991,6 +992,9 @@ class FlashAttentionForwardSm100:
 
         # Cluster arrive after barrier init
         pipeline_init_arrive(cluster_shape_mn=cta_layout_vmnk, is_relaxed=True)
+        if const_expr(bool(getattr(self, "use_pdl", False))):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
 
         #  Generate smem tensor Q/K/V/O
         # (MMA, MMA_Q, MMA_D, PIPE)

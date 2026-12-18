@@ -89,7 +89,8 @@ template <
   class CopyOpS2G_,
   class SmemLayoutAtomD_,
   class CopyOpR2S_,
-  class CopyOpR2R_
+  class CopyOpR2R_,
+  int DirectStore = 0
 >
 class CollectiveEpilogueNoD {
 public:
@@ -763,6 +764,17 @@ public:
 
       // The TMA store sequence for one epilogue loop iteration
       auto tma_store_fn = [&] (int epi_m, int epi_n) CUTLASS_LAMBDA_FUNC_INLINE {
+        // The two encoder visitors store packed values and scales directly.
+        // Keep the pipeline counter and synchronization, but skip empty TMA groups.
+        if constexpr (DirectStore != 0) {
+          static_assert(!StoreD && !ReuseSmemC && ThreadCount == 128);
+          if (!is_producer_load_needed && !is_C_load_needed) {
+            cst_callbacks.tma_store(epi_m, epi_n, store_pipe_producer_state.count(), issue_tma_store);
+            ++store_pipe_producer_state;
+            synchronize();
+            return;
+          }
+        }
         // Write the tile from smem to gmem with TMA
         cutlass::arch::fence_view_async_shared(); // ensure smem writes are visible to TMA
         synchronize(); // ensure all threads have issued their async fence
@@ -814,7 +826,10 @@ public:
       ConsumerToken acc_wait_token = acc_pipeline.consumer_try_wait(acc_pipe_consumer_state);
 
       // For each epilogue subtile within the CTA tile
-      constexpr int NumEpiSubtilesN = CUTE_STATIC_V(size<3>(gD_epi));
+      // The swapped 14-row tail fits in the first of two 32-row subtiles.
+      static_assert(DirectStore != 2 || (!ReuseTmem && !StoreD && !ReuseSmemC &&
+                    CUTE_STATIC_V(size<3>(gD_epi)) == 2 && CUTE_STATIC_V(size<1>(gD_epi)) == 32));
+      constexpr int NumEpiSubtilesN = DirectStore == 2 ? 1 : CUTE_STATIC_V(size<3>(gD_epi));
       constexpr int NumEpiSubtilesM = CUTE_STATIC_V(size<2>(gD_epi));
       #pragma unroll(UnrollEpiLoop ? NumEpiSubtilesN : 1)
       for (int iter_n = 0; iter_n < NumEpiSubtilesN; ++iter_n) {
@@ -822,7 +837,7 @@ public:
         for (int iter_m = 0; iter_m < NumEpiSubtilesM; ++iter_m) {
           int epi_m = iter_m, epi_n = iter_n;
           bool is_first_iteration = iter_m == 0 && iter_n == 0;
-          bool is_last_iteration = iter_m == size<2>(gD_epi)-1 && iter_n == size<3>(gD_epi)-1;
+          bool is_last_iteration = iter_m == size<2>(gD_epi)-1 && iter_n == NumEpiSubtilesN-1;
           bool do_acc_release = is_last_iteration;
 
           // Reverse subtile order for tmem reuse if necessary
