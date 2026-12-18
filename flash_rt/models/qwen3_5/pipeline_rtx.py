@@ -34,7 +34,7 @@ BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 VERIFY_ROWS = 16
 ATTN_CHUNK = 256
 # long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel (WY form) instead of row by row
-GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "1"))
+GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 
 
 def _p(t: torch.Tensor) -> int:
