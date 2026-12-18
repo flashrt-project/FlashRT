@@ -209,6 +209,22 @@ def rows_view(pw: PackedWeight, first_row: int) -> PackedWeight:
 _E2M1_MID = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)   # midpoints between E2M1 magnitudes 0 .5 1 1.5 2 3 4 6
 
 
+def pack_nvfp4_segments(ws: list) -> PackedWeight:
+    """BF16 weights [n_i, K] -> one NVFP4 weight, one global scale per part (segments; parts of 128-row multiples
+    so the tiled block scales concatenate)."""
+    packed = [pack_nvfp4(w) for w in ws]
+    K = packed[0].K
+    if any(p.K != K for p in packed) or any(p.N % 128 for p in packed[:-1]):
+        raise ValueError("pack_nvfp4_segments: same K, 128-row parts")
+    data = torch.cat([p.data for p in packed])
+    sf = to_blocked(torch.cat([from_blocked(p.sf, p.N, K // 16) for p in packed]))
+    segs, n = [], 0
+    for p in packed:
+        n += p.N
+        segs.append((n, p.segments[0][1]))
+    return PackedWeight(NVFP4, data, sf, n, K, segs)
+
+
 def pack_nvfp4(w: torch.Tensor) -> PackedWeight:
     """BF16 [N, K] -> NVFP4: global scale amax / (448 * 6), E4M3 scales per 16 elements, E2M1 codes rounded to
     nearest (ties to the even code, as cvt.rn.e2m1)."""
