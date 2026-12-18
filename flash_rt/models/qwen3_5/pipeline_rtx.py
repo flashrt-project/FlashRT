@@ -135,6 +135,14 @@ class HybridDecoderRtx:
                 d.update(qkv=mk(L.qkv), o=mk(L.o))
             self.gemms.append(d)
         self.head = mk(w.head)
+        # execution order on the rows path: each GEMM prefetches the start of the next one's weights into L2
+        seq = []
+        for d in self.gemms:
+            seq += [d["qkvz"]] + ([d["ab"]] if "ab" in d else []) + [d["out"]] if "qkvz" in d else [d["qkv"], d["o"]]
+            seq += [d["gu"], d["down"]]
+        seq.append(self.head)
+        for a, b in zip(seq, seq[1:]):
+            a.then(b)
         self.fa2 = None
         self.scale = g.head_dim ** -0.5
 

@@ -41,6 +41,10 @@ typedef struct {
   int pdl;               // launch with programmatic dependent launch
   const void* row_scale; // optional FP32 [N]: per-output-row scale (replaces the segment scales)
   int tpb;               // 16-row tiles per block (1, 2, 4; 0 = by shape)
+  const void* pf;        // optional: after its main loop the grid prefetches [pf, pf + pf_bytes) into L2 (evict_last),
+  long long pf_bytes;    //   e.g. the next GEMM's weights, so DRAM keeps streaming across the kernels in between
+  const void* pf2;
+  long long pf2_bytes;
 } frt_hy_rows_gemm_args;
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);

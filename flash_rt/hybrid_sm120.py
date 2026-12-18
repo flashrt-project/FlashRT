@@ -79,7 +79,8 @@ class RowsGemmArgs(ctypes.Structure):
                 ("ldx", ctypes.c_int), ("N", ctypes.c_int), ("K", ctypes.c_int), ("R", ctypes.c_int),
                 ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
-                ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int)]
+                ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int), ("pf", ctypes.c_void_p),
+                ("pf_bytes", ctypes.c_longlong), ("pf2", ctypes.c_void_p), ("pf2_bytes", ctypes.c_longlong)]
 
 
 class LtGemmArgs(ctypes.Structure):
@@ -232,6 +233,7 @@ def fp8_two_term(w: torch.Tensor):
 
 
 TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per block (1, 2, 4; 0 = by shape)
+PREFETCH_MB = float(os.environ.get("FRT_HY_PREFETCH_MB", "8"))   # rows GEMM: L2 prefetch of the next weight (0: off)
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
@@ -242,6 +244,7 @@ class RowsGemm:
 
     def __init__(self, w: PackedWeight):
         self.w = w
+        self.next = None   # PackedWeight read next (prefetched into L2 after this GEMM's main loop)
 
     def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1):
         a = RowsGemmArgs()
@@ -255,6 +258,12 @@ class RowsGemm:
         a.pdl = pdl if (PDL and GEMM_PDL) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
         a.tpb = TPB
+        nx = self.next
+        if nx is not None and PREFETCH_MB > 0:
+            nd = min(nx.data.numel() * nx.data.element_size(), int(PREFETCH_MB * (1 << 20)))
+            a.pf, a.pf_bytes = nx.data.data_ptr(), nd
+            if nx.sf is not None:   # the scales of the rows covered
+                a.pf2, a.pf2_bytes = nx.sf.data_ptr(), min(nx.sf.numel(), nd // 8 + 4096)
         rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
@@ -298,6 +307,13 @@ class Linear:
     @property
     def nbytes(self) -> int:
         return sum(g.w.nbytes for g in self.parts)
+
+    def then(self, nxt: "Linear | None"):
+        """Declare the Linear that runs next on the rows path: the start of its first weight is prefetched into L2
+        at the end of this one (parts inside a Linear chain the same way)."""
+        for a, b in zip(self.parts, self.parts[1:]):
+            a.next = b.w
+        self.parts[-1].next = nxt.parts[0].w if nxt is not None else None
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
         s = stream or torch.cuda.current_stream()

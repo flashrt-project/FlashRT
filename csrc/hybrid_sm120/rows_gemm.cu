@@ -16,6 +16,7 @@
 // read the same activations through L1). Partial sums meet in shared memory in warp order: deterministic.
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
+#include "hybrid_sm120/launch.cuh"
 
 namespace frt_hybrid {
 namespace {
@@ -40,7 +41,28 @@ struct Params {
   int N, K, R;
   int kb_tiles;  // NVFP4: ceil(K / 64), scale tiles per 128 rows
   Out out;
+  const uint8_t* pf;
+  long long pf_bytes;
+  const uint8_t* pf2;
+  long long pf2_bytes;
 };
+
+// This block's share of an L2 prefetch range (128-byte lines, evict_last), issued after its main loop: the next
+// GEMM starts on lines already in L2 while the kernels in between run (cycle -1.7% at 8 MB; larger ranges, every
+// block prefetching, a side-stream or an extra programmatic kernel were all worse, 2026-12-18).
+#ifndef FRT_HY_PF_LAST
+#define FRT_HY_PF_LAST 256   // only the grid's last blocks (its final wave) prefetch: the others still stream
+#endif
+__device__ __forceinline__ void prefetch_share(const uint8_t* base, long long bytes) {
+  if (!base || bytes <= 0) return;
+  const int nb = FRT_HY_PF_LAST > 0 ? min((int)gridDim.x, FRT_HY_PF_LAST) : (int)gridDim.x;
+  const int b = (int)blockIdx.x - ((int)gridDim.x - nb);
+  if (b < 0) return;
+  const long long per = ((bytes + nb - 1) / nb + 127) & ~127LL;
+  const long long lo = (long long)b * per, hi = min(bytes, lo + per);
+  for (long long o = lo + (long long)threadIdx.x * 128; o < hi; o += (long long)blockDim.x * 128)
+    asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(base + o));
+}
 
 __device__ __forceinline__ float seg_scale_of(const Out& p, int row) {
   if (p.row_scale) return p.row_scale[row];
@@ -121,10 +143,11 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   const uint8_t* pb = pa + 8 * rowbytes;
   uint4 wa[2], wb[2];
   uint32_t sa = 0, sb = 0;
+  auto ld = [&](const uint8_t* a) { return ldg_stream(a); };
   auto load_w = [&](int c, uint4 (&qa)[2], uint4 (&qb)[2], uint32_t& xa, uint32_t& xb) {
     const size_t o = (size_t)c * 128;
-    qa[0] = ldg_stream(pa + o); qa[1] = ldg_stream(pa + o + 16);
-    qb[0] = ldg_stream(pb + o); qb[1] = ldg_stream(pb + o + 16);
+    qa[0] = ld(pa + o); qa[1] = ld(pa + o + 16);
+    qb[0] = ld(pb + o); qb[1] = ld(pb + o + 16);
     if constexpr (FMT == FRT_HY_NVFP4) {
       const int kb = (c0 + c) * 16 + 4 * l;
       xa = __ldg(reinterpret_cast<const uint32_t*>(p.sf + sf_offset(r0, kb, p.kb_tiles)));
@@ -161,6 +184,8 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
     wa[0] = na[0]; wa[1] = na[1]; wb[0] = nb[0]; wb[1] = nb[1];
     sa = nsa; sb = nsb;
   }
+  prefetch_share(p.pf, p.pf_bytes);
+  prefetch_share(p.pf2, p.pf2_bytes);
 #pragma unroll
   for (int n = 0; n < NT; ++n)
 #pragma unroll
@@ -225,6 +250,8 @@ extern "C" int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t str
   p.out.y = a->y; p.out.ldy = a->ldy; p.out.epilogue = a->epilogue;
   for (int i = 0; i < 4; ++i) { p.out.seg_end[i] = a->seg_end[i]; p.out.seg_scale[i] = a->seg_scale[i]; }
   p.out.row_scale = static_cast<const float*>(a->row_scale);
+  p.pf = static_cast<const uint8_t*>(a->pf); p.pf_bytes = a->pf_bytes;
+  p.pf2 = static_cast<const uint8_t*>(a->pf2); p.pf2_bytes = a->pf2_bytes;
   // default: the most tiles per block that keeps the grid at >= 256 blocks and every warp at >= 5 chunks
   int tpb = a->tpb == 1 || a->tpb == 2 || a->tpb == 4 ? a->tpb : 0;
   if (!tpb) {
