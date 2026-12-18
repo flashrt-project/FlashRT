@@ -253,6 +253,167 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
   }
 }
 
+// B fragment (16 x 8) from row-major storage [k][n] (n contiguous) at (k0, n0): ldmatrix.x2.trans (rows of 16 bytes;
+// with the 8-element row pad the 8 rows of a matrix hit distinct bank groups)
+__device__ __forceinline__ void frag_bt(uint32_t& b0, uint32_t& b1, const __nv_bfloat16* base, int ld, int n0, int k0,
+                                        int lane) {
+  const uint32_t a = (uint32_t)__cvta_generic_to_shared(base + (size_t)(k0 + (lane & 15)) * ld + n0);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(a));
+}
+
+// prep without transposed staging: k and v stay row-major in shared memory and feed the w / u products through
+// ldmatrix.trans; beta e^gamma and beta scale the columns of T instead of the rows of K / V (w = bf16(T c) K,
+// u = bf16(T b) V: the same products, the BF16 rounding moved from c k / b v to T c / T b).
+__global__ void __launch_bounds__(256) gdn_wy_prep2_kernel(const __grid_constant__ WyArgs p) {
+  extern __shared__ __align__(16) uint8_t smem[];
+  __nv_bfloat16* sk = reinterpret_cast<__nv_bfloat16*>(smem);   // [C][kLdB] k rows
+  __nv_bfloat16* sv = sk + kC * kLdB;                            // [C][kLdB] v rows
+  __nv_bfloat16* sTw = sv + kC * kLdB;                           // [C][kLdT] T diag(beta e^gamma)
+  __nv_bfloat16* sTu = sTw + kC * kLdT;                          // [C][kLdT] T diag(beta)
+  float* sA = reinterpret_cast<float*>(sTu + kC * kLdT);         // [C][C + 1] A
+  float* sT = sA + kC * (kC + 1);                                // [C][C + 1] T
+  float* sg = sT + kC * (kC + 1);                                // [C] gamma
+  float* sb = sg + kC;                                           // [C] beta
+  float* sc = sb + kC;                                           // [C] beta e^gamma
+  float* sX = sc + kC;                                           // [3][16][17]
+  const int h = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+  const int khead = h / (p.vh / p.kh);
+  const int r0 = c * kC, n = min(kC, p.R - r0);
+  const WsPtr ws = ws_at(p, h, c);
+  pdl_wait();
+  for (int e = tid; e < kC * (kD / 8); e += 256) {
+    const int i = e / (kD / 8), d8 = (e % (kD / 8)) * 8;
+    if (i < n) cp_async16(sv + i * kLdB + d8, p.v + (size_t)(r0 + i) * p.ldv + h * kD + d8);
+    else *reinterpret_cast<uint4*>(sv + i * kLdB + d8) = make_uint4(0u, 0u, 0u, 0u);
+  }
+  cp_async_commit();
+  load_rows_bf16(p, r0, n, p.kh + khead, sk);
+  if (tid < kC) {
+    float gl = 0.f, b = 0.f;
+    if (tid < n) {
+      const __nv_bfloat16* abr = p.ab + (size_t)(r0 + tid) * p.lda;
+      float a = bf2f(abr[h]), bb = bf2f(abr[p.vh + h]);
+      if (p.ab_lo) { a += bf2f(abr[p.ab_lo + h]); bb += bf2f(abr[p.ab_lo + p.vh + h]); }
+      const float xa = a + p.dt_bias[h];
+      const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+      gl = p.neg_exp_a[h] * sp;
+      b = round_bf16(1.f / (1.f + expf(-bb)));
+    }
+    sg[tid] = gl;
+    sb[tid] = b;
+  }
+  for (int e = tid; e < kC * kC; e += 256) sT[(e / kC) * (kC + 1) + e % kC] = 0.f;
+  __syncthreads();
+  if (warp == 0) {
+    float a0 = sg[2 * lane], a1 = sg[2 * lane + 1], s = a0 + a1;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const float y = __shfl_up_sync(0xffffffffu, s, o);
+      if (lane >= o) s += y;
+    }
+    const float prev = s - (a0 + a1);
+    sg[2 * lane] = prev + a0;
+    sg[2 * lane + 1] = prev + a0 + a1;
+    sc[2 * lane] = sb[2 * lane] * expf(prev + a0);
+    sc[2 * lane + 1] = sb[2 * lane + 1] * expf(prev + a0 + a1);
+  }
+  // k^T to the workspace (the scan's B operand), row i fastest (coalesced global writes)
+  for (int e = tid; e < kD * (kC / 2); e += 256) {
+    const int d = e / (kC / 2), i = (e % (kC / 2)) * 2;
+    __nv_bfloat162 kk;
+    kk.x = sk[i * kLdB + d];
+    kk.y = sk[(i + 1) * kLdB + d];
+    *reinterpret_cast<__nv_bfloat162*>(ws.kT + d * kC + i) = kk;
+  }
+  {
+    const int mt = warp >> 1;
+    float acc[4][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      uint32_t a[4];
+      frag_a(a, sk, kLdB, mt * 16, ks * 16, g, tq);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        uint32_t b0, b1;
+        frag_b(b0, b1, sk, kLdB, ((warp & 1) * 4 + j) * 8, ks * 16, g, tq);
+        mma_bf16_16816(acc[j], a, b0, b1);
+      }
+    }
+    __syncthreads();   // sg / sb final (warp 0's scan) before the gating below
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int t = mt * 16 + g + (e >= 2 ? 8 : 0), i = ((warp & 1) * 4 + j) * 8 + 2 * tq + (e & 1);
+        sA[t * (kC + 1) + i] = (i < t && t < n) ? sb[t] * expf(sg[t] - sg[i]) * acc[j][e] : 0.f;
+      }
+  }
+  __syncthreads();
+  if (warp < 4 && lane < 16) {
+    const int b0 = warp * 16, j = b0 + lane;
+    sT[j * (kC + 1) + j] = 1.f;
+    for (int t = j + 1; t < b0 + 16; ++t) {
+      float s = 0.f;
+      for (int i = j; i < t; ++i) s = fmaf(sA[t * (kC + 1) + i], sT[i * (kC + 1) + j], s);
+      sT[t * (kC + 1) + j] = -s;
+    }
+  }
+  __syncthreads();
+  for (int I = 1; I < 4; ++I) {
+    for (int e = tid; e < I * 256; e += 256) {
+      const int J = e / 256, r = (e % 256) / 16, cc = e % 16;
+      float s = 0.f;
+      for (int m = J * 16; m < I * 16; ++m) s = fmaf(sA[(I * 16 + r) * (kC + 1) + m], sT[m * (kC + 1) + J * 16 + cc], s);
+      sX[(J * 16 + r) * 17 + cc] = s;
+    }
+    __syncthreads();
+    for (int e = tid; e < I * 256; e += 256) {
+      const int J = e / 256, r = (e % 256) / 16, cc = e % 16;
+      float s = 0.f;
+#pragma unroll
+      for (int m = 0; m < 16; ++m) s = fmaf(sT[(I * 16 + r) * (kC + 1) + I * 16 + m], sX[(J * 16 + m) * 17 + cc], s);
+      sT[(I * 16 + r) * (kC + 1) + J * 16 + cc] = -s;
+    }
+    __syncthreads();
+  }
+  for (int e = tid; e < kC * kC / 2; e += 256) {
+    const int t = e / (kC / 2), i = (e % (kC / 2)) * 2;
+    const float t0 = sT[t * (kC + 1) + i], t1 = sT[t * (kC + 1) + i + 1];
+    *reinterpret_cast<uint32_t*>(sTw + t * kLdT + i) = pack_bf16x2(t0 * sc[i], t1 * sc[i + 1]);
+    *reinterpret_cast<uint32_t*>(sTu + t * kLdT + i) = pack_bf16x2(t0 * sb[i], t1 * sb[i + 1]);
+  }
+  if (tid < kC) ws.gam[tid] = sg[tid];
+  cp_async_wait<0>();
+  __syncthreads();
+  {
+    const int mt = warp >> 1, nb = (warp & 1) * 8;
+    float aw[8][4] = {}, au[8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kC / 16; ++ks) {
+      uint32_t a_w[4], a_u[4];
+      frag_a(a_w, sTw, kLdT, mt * 16, ks * 16, g, tq);
+      frag_a(a_u, sTu, kLdT, mt * 16, ks * 16, g, tq);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        uint32_t b0, b1;
+        frag_bt(b0, b1, sk, kLdB, (nb + j) * 8, ks * 16, lane);
+        mma_bf16_16816(aw[j], a_w, b0, b1);
+        frag_bt(b0, b1, sv, kLdB, (nb + j) * 8, ks * 16, lane);
+        mma_bf16_16816(au[j], a_u, b0, b1);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) {
+        const int t = mt * 16 + g + 8 * hf, d = (nb + j) * 8 + 2 * tq;
+        *reinterpret_cast<uint32_t*>(ws.w + t * kD + d) = pack_bf16x2(aw[j][2 * hf], aw[j][2 * hf + 1]);
+        *reinterpret_cast<float2*>(ws.u + t * kD + d) = make_float2(au[j][2 * hf], au[j][2 * hf + 1]);
+      }
+  }
+}
+
 // ------------------------------------------------------------------------------------------------- scan
 __global__ void __launch_bounds__(256) gdn_wy_scan_kernel(const __grid_constant__ WyArgs p) {
   extern __shared__ __align__(16) uint8_t smem[];
@@ -480,7 +641,9 @@ __global__ void __launch_bounds__(256) gdn_wy_out_kernel(const __grid_constant__
 constexpr size_t kPrepSmem = (kC * kLdB + 2 * kD * kLdT + kC * kLdT) * 2 + (2 * kC * (kC + 1) + 3 * kC + 3 * 16 * 17) * 4;
 constexpr size_t kScanSmem = (kC * kLdB + kD * kLdT + 2 * kVb * kLdB + 2 * kVb * kLdT) * 2 + (kC * kLdU + kC) * 4;
 constexpr size_t kOutSmem = (2 * kC * kLdB + kD * kLdB + kD * kLdT + kC * kLdT) * 2 + kC * 4;
-static_assert(kPrepSmem <= 101376 && kScanSmem <= 101376 && kOutSmem <= 101376, "sm_120: <= 99 KB per block");
+constexpr size_t kPrep2Smem = (2 * kC * kLdB + 2 * kC * kLdT) * 2 + (2 * kC * (kC + 1) + 3 * kC + 3 * 16 * 17) * 4;
+static_assert(kPrepSmem <= 101376 && kScanSmem <= 101376 && kOutSmem <= 101376 && kPrep2Smem <= 101376,
+              "sm_120: <= 99 KB per block");
 
 }  // namespace
 }  // namespace frt_hybrid
@@ -498,13 +661,16 @@ static int recur_wy(const float* qk, const void* qk16, const void* v, int ldv, c
   static bool attr = false;
   if (!attr) {
     cudaFuncSetAttribute(gdn_wy_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPrepSmem);
+    cudaFuncSetAttribute(gdn_wy_prep2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPrep2Smem);
     cudaFuncSetAttribute(gdn_wy_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanSmem);
     cudaFuncSetAttribute(gdn_wy_out_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kOutSmem);
     attr = true;
   }
   WyArgs p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
            (__nv_bfloat16*)out, (uint8_t*)ws, R, kh, vh, (R + kC - 1) / kC, (const __nv_bfloat16*)qk16};
-  int rc = rc_of(launch_k(gdn_wy_prep_kernel, dim3(vh, p.nchunks), dim3(256), kPrepSmem, s, pdl, p));
+  static const int prep2 = getenv("FRT_HY_GDN_PREP2") ? atoi(getenv("FRT_HY_GDN_PREP2")) : 0;
+  int rc = prep2 ? rc_of(launch_k(gdn_wy_prep2_kernel, dim3(vh, p.nchunks), dim3(256), kPrep2Smem, s, pdl, p))
+                 : rc_of(launch_k(gdn_wy_prep_kernel, dim3(vh, p.nchunks), dim3(256), kPrepSmem, s, pdl, p));
   if (rc) return rc;
   rc = rc_of(launch_k(gdn_wy_scan_kernel, dim3(vh, kD / kVb), dim3(256), kScanSmem, s, pdl, p));
   if (rc) return rc;
