@@ -38,6 +38,7 @@ struct WyArgs {
   __nv_bfloat16* out;        // [R][vh][Dv]
   uint8_t* ws;               // workspace, see ws layout
   int R, kh, vh, nchunks;
+  const __nv_bfloat16* qk16;  // non-null: q / k given in BF16 [R][2 kh][128] (qk unused)
 };
 
 // workspace per (v-head h, chunk c): w bf16 [C][D] | u f32 [C][D] | kT bf16 [D][C] | gamma f32 [C] |
@@ -81,9 +82,15 @@ __device__ __forceinline__ void frag_b(uint32_t& b0, uint32_t& b1, const __nv_bf
 __device__ __forceinline__ void load_rows_bf16(const WyArgs& p, int r0, int n, int head, __nv_bfloat16* dst) {
   for (int e = threadIdx.x; e < kC * (kD / 4); e += blockDim.x) {
     const int t = e / (kD / 4), c4 = (e % (kD / 4)) * 4;
-    float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (t < n) x = *reinterpret_cast<const float4*>(p.qk + (size_t)(r0 + t) * 2 * p.kh * kD + (size_t)head * kD + c4);
-    *reinterpret_cast<uint2*>(dst + t * kLdB + c4) = make_uint2(pack_bf16x2(x.x, x.y), pack_bf16x2(x.z, x.w));
+    const size_t off = (size_t)(r0 + t) * 2 * p.kh * kD + (size_t)head * kD + c4;
+    uint2 b = make_uint2(0u, 0u);
+    if (p.qk16) {
+      if (t < n) b = *reinterpret_cast<const uint2*>(p.qk16 + off);
+    } else if (t < n) {
+      const float4 x = *reinterpret_cast<const float4*>(p.qk + off);
+      b = make_uint2(pack_bf16x2(x.x, x.y), pack_bf16x2(x.z, x.w));
+    }
+    *reinterpret_cast<uint2*>(dst + t * kLdB + c4) = b;
   }
 }
 
@@ -484,9 +491,9 @@ extern "C" size_t frt_hy_gdn_wy_ws_bytes(int R, int vh) {
   return (size_t)vh * ((R + kC - 1) / kC) * kWsChunk;
 }
 
-extern "C" int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
-                                   const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh,
-                                   int vh, void* ws, cudaStream_t s, int pdl) {
+static int recur_wy(const float* qk, const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                    const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                    void* ws, cudaStream_t s, int pdl) {
   if (R < 1 || vh % kh || !ws) return 1;
   static bool attr = false;
   if (!attr) {
@@ -496,10 +503,23 @@ extern "C" int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, cons
     attr = true;
   }
   WyArgs p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
-           (__nv_bfloat16*)out, (uint8_t*)ws, R, kh, vh, (R + kC - 1) / kC};
+           (__nv_bfloat16*)out, (uint8_t*)ws, R, kh, vh, (R + kC - 1) / kC, (const __nv_bfloat16*)qk16};
   int rc = rc_of(launch_k(gdn_wy_prep_kernel, dim3(vh, p.nchunks), dim3(256), kPrepSmem, s, pdl, p));
   if (rc) return rc;
   rc = rc_of(launch_k(gdn_wy_scan_kernel, dim3(vh, kD / kVb), dim3(256), kScanSmem, s, pdl, p));
   if (rc) return rc;
   return rc_of(launch_k(gdn_wy_out_kernel, dim3(vh, p.nchunks), dim3(256), kOutSmem, s, pdl, p));
+}
+
+extern "C" int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                                   const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh,
+                                   int vh, void* ws, cudaStream_t s, int pdl) {
+  return recur_wy(qk, nullptr, v, ldv, ab, lda, ab_lo, neg_exp_a, dt_bias, state, out, R, kh, vh, ws, s, pdl);
+}
+
+// q / k in BF16 (as gdn_conv_run writes them for this consumer): same results, half the q / k traffic.
+extern "C" int frt_hy_gdn_recur_wy16(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                                     const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R,
+                                     int kh, int vh, void* ws, cudaStream_t s, int pdl) {
+  return recur_wy(nullptr, qk16, v, ldv, ab, lda, ab_lo, neg_exp_a, dt_bias, state, out, R, kh, vh, ws, s, pdl);
 }

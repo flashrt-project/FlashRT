@@ -41,6 +41,8 @@ GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
 GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "1"))
 # long COMMIT runs as prep (parallel) / state scan (sequential) / output (parallel) kernels (gdn_wy.cu)
 GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "1"))
+# long COMMIT runs: conv by sliding row windows (bitwise the row conv); with GDN_WY q / k go out in BF16
+GDN_CONV_RUN = int(os.environ.get("FRT_HY_GDN_CONV_RUN", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -198,12 +200,19 @@ class HybridDecoderRtx:
                     else:
                         self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
                         ab_lo = 0
-                    hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
-                            _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    if GDN_WY and mode == hy.COMMIT and R > VERIFY_ROWS:
-                        hy.call("frt_hy_gdn_recur_wy", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
-                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
-                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_wy_ws), sh, 1)
+                    long = mode == hy.COMMIT and R > VERIFY_ROWS
+                    if GDN_CONV_RUN and long:
+                        hy.call("frt_hy_gdn_conv_run", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
+                                _p(qk), int(bool(GDN_WY)), _p(vb), vb.stride(0), R, g.lin_qkv, g.lin_k_heads, mode,
+                                sh, 1)
+                    else:
+                        hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
+                                _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
+                    if GDN_WY and long:
+                        hy.call("frt_hy_gdn_recur_wy16" if GDN_CONV_RUN else "frt_hy_gdn_recur_wy", _p(qk), _p(vb),
+                                vb.stride(0), _p(ab), ab.stride(0), ab_lo, _p(L.neg_exp_a), _p(L.dt_bias),
+                                _p(self.rec_state[j]), _p(self.mix), R, g.lin_k_heads, g.lin_v_heads,
+                                _p(self.gdn_wy_ws), sh, 1)
                     elif GDN_MMA and mode == hy.COMMIT and R > VERIFY_ROWS:
                         hy.call("frt_hy_gdn_recur_mma", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,

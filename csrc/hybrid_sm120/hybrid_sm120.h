@@ -124,6 +124,10 @@ int frt_hy_argmax(const float* x, int ldx, int R, int V, int* out, float* pv, in
 // first *nrows rows).
 int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int R,
                     const int* nrows, int C, int kh, int mode, cudaStream_t s, int pdl);
+// The same conv for long runs (warp per 8 consecutive rows, sliding window; bitwise frt_hy_gdn_conv): COMMIT / PEEK;
+// qk_bf16: q / k written as BF16 (rounded from the same FP32 values) for consumers that load them as BF16.
+int frt_hy_gdn_conv_run(const void* x, int ldx, const void* w, void* state, void* qk, int qk_bf16, void* v_out, int ldv,
+                        int R, int C, int kh, int mode, cudaStream_t s, int pdl);
 // DeltaNet recurrence over R rows (or *nrows in FOLD mode). State FP32 [vh][Dv][Dk]. ab: a (vh), b (vh) per row;
 // ab_lo > 0: a and b are sums of two parts (the second at ab + ab_lo).
 int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,
@@ -141,6 +145,10 @@ size_t frt_hy_gdn_wy_ws_bytes(int R, int vh);
 int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
                         const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                         void* ws, cudaStream_t s, int pdl);
+// The same with q / k given in BF16 [R][2 kh][128] (frt_hy_gdn_conv_run qk_bf16): identical results.
+int frt_hy_gdn_recur_wy16(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                          const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                          void* ws, cudaStream_t s, int pdl);
 // Chunked DeltaNet recurrence on the BF16 tensor cores (gdn_mma.cu): long COMMIT runs, q / k rounded to BF16, FP32
 // state; ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
 int frt_hy_gdn_recur_mma(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
