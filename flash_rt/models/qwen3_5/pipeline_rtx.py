@@ -61,7 +61,7 @@ PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
 PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an early-released dependent
 # decode-size programs (<= TAIL_ROWS rows): the residual-add GEMMs (out / o, down) normalise their output rows for the
 # next GEMM in their last block (frt_hy_rows_gemm_tn: the post norm, the next layer's input norm) -- no norm launches
-TAIL_NORM = int(os.environ.get("FRT_HY_TAIL_NORM", "1"))
+TAIL_NORM = int(os.environ.get("FRT_HY_TAIL_NORM", "0"))   # off: bitwise, but the serial tail + fences cost more (+0.11 ms / action turn)
 TAIL_ROWS = 4
 
 
