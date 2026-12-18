@@ -75,7 +75,10 @@ class SpecDecoderRtx:
         self.stat[0:1].copy_(n + 1)
         self.stat[1:2].copy_(self.done.to(I64))
         self.stat[2:].copy_(emitted)
-        self.host.copy_(self.stat, non_blocking=True)
+        # stored into the pinned buffer by a kernel: a copy-engine transfer would queue behind any large
+        # asynchronous device-to-host copy (a session capsule) and stall the cycle
+        hy.call("frt_hy_put_host", self.stat.data_ptr(), self.host.data_ptr(), self.stat.numel(),
+                torch.cuda.current_stream().cuda_stream, 1)
 
     def capture(self):
         """Capture the cycle (after a first eager run warmed every kernel)."""

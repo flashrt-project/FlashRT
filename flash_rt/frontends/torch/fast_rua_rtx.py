@@ -406,6 +406,8 @@ class FastRuaTorchFrontendRtx:
         self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
         self.max_seq = max_seq
         self._graph_ready = False
+        self._first_dev = torch.zeros(1, dtype=I64, device=self.dev)
+        self._first_host = torch.zeros(1, dtype=I64, pin_memory=True)
         self.renderer = FastRuaRenderer(self.proc, self.image_token, self.merge, device=self.dev)
 
     # ------------------------------------------------------------------------------------------ vision
@@ -530,13 +532,18 @@ class FastRuaTorchFrontendRtx:
             if at_cut is not None:
                 at_cut(b)
             a = b
+        # the first token through pinned memory stored by a kernel (a copy-engine read would queue behind a
+        # capsule's ~10 ms device-to-host copy); this stream only
+        self._first_dev.copy_(torch.argmax(logits).view(1))
+        hy.call("frt_hy_put_host", self._first_dev.data_ptr(), self._first_host.data_ptr(), 1,
+                torch.cuda.current_stream().cuda_stream, 1)
+        torch.cuda.current_stream().synchronize()
         if tm is not None:
-            torch.cuda.synchronize()
             tm.prefill_ms += (time.perf_counter() - t1) * 1e3   # includes the overlapped images
             tm.prefill_tokens += S - start
             if t_vis[0] is not None:
                 tm.vision_ms += t_vis[0].elapsed_time(t_vis[1])  # device time of the images (overlapped)
-        return int(torch.argmax(logits))
+        return int(self._first_host[0])
 
     @torch.no_grad()
     def decode(self, first: int, max_tokens: int, use_graph=True, tm: "Timing | None" = None) -> list:

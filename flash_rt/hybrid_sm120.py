@@ -34,6 +34,7 @@ def load(path: str) -> ctypes.CDLL:
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {
         "frt_hy_embed": [P, P, P, I, I, I, P, I],
+        "frt_hy_put_host": [P, P, I, P, I],
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],

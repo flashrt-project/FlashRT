@@ -83,6 +83,8 @@ int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y
 
 
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl);
+// n_words (<= 4096) 64-bit words from device memory to pinned host memory (its UVA pointer) with plain stores
+int frt_hy_put_host(const void* src, void* host_dst, int n_words, cudaStream_t s, int pdl);
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
                    cudaStream_t s, int pdl);
 int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, cudaStream_t s, int pdl);

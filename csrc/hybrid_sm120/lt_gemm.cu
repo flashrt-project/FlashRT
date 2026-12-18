@@ -62,15 +62,18 @@ __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __re
   __shared__ float red[8];
   pdl_wait_only();
   const int r = blockIdx.x;
-  float mx = 0.f;
-  for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
-  mx = warp_max(mx);
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
-  __syncthreads();
-  mx = 0.f;
+  float s = 1.f;   // MXFP8: no tensor scale (the block scales carry it all)
+  if constexpr (FMT == FRT_HY_NVFP4) {
+    float mx = 0.f;
+    for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
+    mx = warp_max(mx);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = 0.f;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) mx = fmaxf(mx, red[i]);
-  const float s = FMT == FRT_HY_FP8 ? 1.f : (mx > 0.f ? mx / (448.f * 6.f) : 1.f);
+    for (int i = 0; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    s = mx > 0.f ? mx / (448.f * 6.f) : 1.f;
+  }
   if (r == 0 && threadIdx.x == 0) {
     xscale[0] = s;
     if (alpha) {
@@ -247,14 +250,14 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
   float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
   if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
   if (K % 16 || ldx % 8 || M < 1 || (format != FRT_HY_NVFP4 && format != FRT_HY_FP8)) return 1;
-  int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K, rmax));
-  if (rc) return rc;
   const int Mp = (M + 127) / 128 * 128;
-  if (format == FRT_HY_FP8) {
+  if (format == FRT_HY_FP8) {   // MXFP8: block scales only, no row maxima pass
     if (K % 32) return 1;
     return rc_of(launch_k(lt_quant_kernel<FRT_HY_FP8>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M,
-                          K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha));
+                          K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha));
   }
+  int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K, rmax));
+  if (rc) return rc;
   const int kb_tiles = (K / 16 + 3) / 4;
   return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
                         M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha));
