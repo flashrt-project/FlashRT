@@ -113,7 +113,7 @@ class HybridDecoderRtx:
         self.ml_part = z(self.max_splits * V * g.heads * 2, dt=F32)
         # head
         self.hn = z(Rm, H)
-        self.logits = z(V, g.vocab, dt=F32)
+        self.logits = z(V, sum(p.N for p in w.head), dt=F32)    # head rows padded to 16: columns >= vocab are 0
         self.argmax_out = z(V, dt=I32)
         self.am_slices = 64
         self.am_pv = z(V * self.am_slices, dt=F32)
@@ -232,7 +232,7 @@ class HybridDecoderRtx:
             hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(self.w.final_norm), _p(self.hn), H, R, H, g.eps, 1.0, s, 1)
             self._gemm(self.head, self.hn, self.logits, R, hy.EPI_F32, torch.cuda.current_stream())
             if argmax:
-                hy.call("frt_hy_argmax", _p(self.logits), g.vocab, R, g.vocab, _p(self.argmax_out), _p(self.am_pv),
+                hy.call("frt_hy_argmax", _p(self.logits), self.logits.stride(0), R, g.vocab, _p(self.argmax_out), _p(self.am_pv),
                         _p(self.am_pi), _p(self.am_cnt), self.am_slices, s, 1)
         return [run]
 

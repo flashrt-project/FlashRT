@@ -147,19 +147,27 @@ def _flat(w: torch.Tensor) -> torch.Tensor:
 def pack_segments(fmt: int, parts: list) -> PackedWeight:
     """Concatenate weights along N (same K, same format) into one weight with per-segment scales.
     parts: list of (w, sf or None, scale float); NVFP4 w [n, K/2] uint8 + sf [n, K/16]; FP8 [n, K]; BF16 [n, K]."""
-    ws = torch.cat([p[0] for p in parts], 0)
+    pad = (-sum(p[0].shape[0] for p in parts)) % 16   # rows GEMM tiles are 16 output rows: zero rows past N
+    if pad and fmt == NVFP4:
+        raise ValueError("pack_segments: NVFP4 weights need N % 16 == 0")
+    w0 = parts[0][0]
+    ws = torch.cat([p[0] for p in parts] + ([torch.zeros(pad, w0.shape[1], dtype=w0.dtype, device=w0.device)]
+                                            if pad else []), 0)
     sf = to_blocked(torch.cat([p[1] for p in parts], 0)) if fmt == NVFP4 else None
     K = ws.shape[1] * (2 if fmt == NVFP4 else 1)
+    rows = [w.shape[0] for w, _, _ in parts]
+    rows[-1] += pad
     if any(isinstance(sc, torch.Tensor) for _, _, sc in parts):   # per-row scales (e.g. Ora's FP8 row_scale)
         if fmt == NVFP4:
             raise ValueError("pack_segments: per-row scales on NVFP4 weights")
         rs = torch.cat([sc.float().reshape(-1) if isinstance(sc, torch.Tensor) else
                         torch.full((w.shape[0],), float(sc), dtype=torch.float32, device=ws.device)
-                        for w, _, sc in parts]).contiguous()
+                        for w, _, sc in parts] +
+                       [torch.ones(pad, dtype=torch.float32, device=ws.device)]).contiguous()
         return PackedWeight(fmt, _flat(ws), None, ws.shape[0], K, [(ws.shape[0], None)], row_scale=rs)
     ends, n = [], 0
-    for w, _, sc in parts:
-        n += w.shape[0]
+    for r, (_, _, sc) in zip(rows, parts):
+        n += r
         ends.append((n, float(sc)))
     return PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
 
