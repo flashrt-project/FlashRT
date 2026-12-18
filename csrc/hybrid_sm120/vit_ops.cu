@@ -168,10 +168,46 @@ __global__ void __launch_bounds__(256) rope2d_qk_kernel(__nv_bfloat16* __restric
   }
 }
 
+// rope2d_qk_kernel's values, block per row, 32-bit indices, two adjacent j per thread (h even)
+__global__ void __launch_bounds__(128) rope2d_qk_rows_kernel(__nv_bfloat16* __restrict__ qkv, int heads, int D,
+                                                             const float* __restrict__ cs,
+                                                             const float* __restrict__ sn) {
+  pdl_wait();
+  const int r = blockIdx.x, h = D / 2, hp = h / 2;
+  const int items = 2 * heads * hp;
+  const float* cr = cs + (size_t)r * h;
+  const float* sr = sn + (size_t)r * h;
+  __nv_bfloat16* row = qkv + (size_t)r * 3 * heads * D;
+  for (int it = threadIdx.x; it < items; it += blockDim.x) {
+    const int wh = it / hp, j = (it - wh * hp) * 2;   // wh = which * heads + head (q heads, then k heads)
+    __nv_bfloat16* p = row + (size_t)wh * D;
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(p + j);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(p + j + h);
+    const float2 c = *reinterpret_cast<const float2*>(cr + j), s = *reinterpret_cast<const float2*>(sr + j);
+    const float x1[2] = {__low2float(a), __high2float(a)}, x2[2] = {__low2float(b), __high2float(b)};
+    const float cc[2] = {c.x, c.y}, ss[2] = {s.x, s.y};
+    float o1[2], o2[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      o1[q] = round_bf16(round_bf16(x1[q] * cc[q]) - round_bf16(x2[q] * ss[q]));
+      o2[q] = round_bf16(round_bf16(x2[q] * cc[q]) + round_bf16(x1[q] * ss[q]));
+    }
+    *reinterpret_cast<__nv_bfloat162*>(p + j) = __floats2bfloat162_rn(o1[0], o1[1]);
+    *reinterpret_cast<__nv_bfloat162*>(p + j + h) = __floats2bfloat162_rn(o2[0], o2[1]);
+  }
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
 using namespace frt_hybrid;
+
+extern "C" int frt_hy_rope2d_qk_rows(void* qkv, int N, int heads, int D, const float* cos_t, const float* sin_t,
+                                     cudaStream_t s, int pdl) {
+  if (D % 4) return 1;
+  return rc_of(launch_k(rope2d_qk_rows_kernel, dim3(N), dim3(128), 0, s, pdl, (__nv_bfloat16*)qkv, heads, D, cos_t,
+                        sin_t));
+}
 
 extern "C" int frt_hy_layernorm(void* x, int ldx, const void* res, int ldr, const void* w, const void* b, void* y,
                                 int ldy, int R, int H, float eps, cudaStream_t s, int pdl) {

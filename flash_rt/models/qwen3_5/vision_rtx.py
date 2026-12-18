@@ -53,6 +53,8 @@ _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it
 ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "2"))
 # FP8 blocks: LayerNorm straight into the MXFP8 operand of qkv / fc1 (bitwise the unfused LayerNorm + quantization)
 LN_MX8 = int(os.environ.get("FRT_VISION_LN_MX8", "1"))
+# 2D RoPE of q / k: block per row, 32-bit indices (the element kernel spends its time on 64-bit index divisions)
+ROPE_ROWS = int(os.environ.get("FRT_VISION_ROPE_ROWS", "1"))
 
 
 def _lin(x, w, b):
@@ -251,7 +253,8 @@ class VisionTowerRtx:
                 self._gemm8(y, b8["qkv"], b8["qkv_b"], qkv, pre=ln8)
             else:
                 qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
-            hy.call("frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd, self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
+            hy.call("frt_hy_rope2d_qk_rows" if ROPE_ROWS else "frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd,
+                    self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
             if ATTN72 and Hh == 16 and hd == 72 and qkv.is_contiguous():
                 o = self.attn_out
                 for o0, n_img, P in self.groups:
