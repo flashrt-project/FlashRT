@@ -105,6 +105,8 @@ class FastRuaRenderer:
         self.device = device
         self._img_cache = {}                      # data URL digest -> (grid_thw, hash, url)
         self._pix_cache = {}                      # data URL digest -> pixel_values on the device (most recent few)
+        self._pending = {}                        # data URL digest -> future of CPU-processed pixel_values
+        self._pool = None
         self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
         self.user_tok = self.tok.encode("user", add_special_tokens=False)[0]
         self.image_pad = "<|image_pad|>"
@@ -181,34 +183,48 @@ class FastRuaRenderer:
         key = hashlib.blake2b(url.encode() if isinstance(url, str) else url, digest_size=16).digest()
         hit = self._img_cache.get(key)
         if hit is None:
-            _, grid = self._preprocess(key, url)
+            grid = self._start(key, url)
             hit = (grid, int.from_bytes(key[:7], "little"), url)
             if len(self._img_cache) > 64:
                 self._img_cache.pop(next(iter(self._img_cache)))
             self._img_cache[key] = hit
         grid, hsh, src = hit
-        return (lambda k=key, u=src: self._pixels(k, u)), grid, hsh
+        return _Pixels(self, key, src), grid, hsh
 
-    def _preprocess(self, key, url):
-        """(pixel_values on the device, grid_thw on the host); keeps the pixels of the most recent images.
-        Without resizing the device path is bitwise equal to the CPU processor; images that need resizing go
-        through the CPU processor (its resampling differs from the device one)."""
+    def _start(self, key, url):
+        """Grid of a new image, and its pixels under way: without resizing they are computed on the device now
+        (bitwise equal to the CPU processor), else the CPU processor runs on a worker thread (its resampling
+        differs from the device one) while the caller carries on."""
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
         ip = self.proc.image_processor
         img = _load_image(url)
-        out = ip(images=[img], return_tensors="pt", device=self.device)
-        g = out["image_grid_thw"][0]
-        if int(g[1]) * ip.patch_size != img.height or int(g[2]) * ip.patch_size != img.width:
-            out = ip(images=[img], return_tensors="pt")
-            out["pixel_values"] = out["pixel_values"].to(self.device)
-        pix = out["pixel_values"]
+        h, w = smart_resize(img.height, img.width, factor=ip.patch_size * ip.merge_size,
+                            min_pixels=ip.size["shortest_edge"], max_pixels=ip.size["longest_edge"])
+        grid = torch.tensor([1, h // ip.patch_size, w // ip.patch_size])
+        if (h, w) == (img.height, img.width):
+            self._keep(key, ip(images=[img], return_tensors="pt", device=self.device)["pixel_values"])
+        else:
+            if self._pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._pool = ThreadPoolExecutor(max_workers=1)
+            self._pending[key] = self._pool.submit(lambda: ip(images=[img], return_tensors="pt")["pixel_values"])
+        return grid
+
+    def _keep(self, key, pix):
         self._pix_cache[key] = pix
         while len(self._pix_cache) > 8:
             self._pix_cache.pop(next(iter(self._pix_cache)))
-        return pix, out["image_grid_thw"][0].cpu()
 
     def _pixels(self, key, url):
+        """pixel_values on the device (waits for a pending CPU worker; recomputes an evicted image)."""
+        fut = self._pending.pop(key, None)
+        if fut is not None:
+            self._keep(key, fut.result().to(self.device))
         pix = self._pix_cache.get(key)
-        return pix if pix is not None else self._preprocess(key, url)[0]
+        if pix is None:
+            self._start(key, url)
+            return self._pixels(key, url)
+        return pix
 
     def prepare(self, messages: list, tools: list | None) -> Prepared:
         ids, imgs = self.render_ids(messages, tools)
@@ -272,6 +288,20 @@ def _load_ids(src):
         src = Path(src)
         return torch.as_tensor(np.load(src) if src.suffix == ".npy" else torch.load(src, weights_only=False))
     return torch.as_tensor(src)
+
+
+class _Pixels:
+    """Pixel values of one image on demand (callable); ready() tells whether the call would not wait."""
+
+    def __init__(self, renderer, key, url):
+        self.r, self.key, self.url = renderer, key, url
+
+    def __call__(self):
+        return self.r._pixels(self.key, self.url)
+
+    def ready(self) -> bool:
+        fut = self.r._pending.get(self.key)
+        return fut is None or fut.done()
 
 
 class VisionGraphs:
@@ -440,18 +470,34 @@ class FastRuaTorchFrontendRtx:
         todo = [(i, ntok, pix, grid) for (i, ntok, pix, grid, _) in prep.images if i + ntok > start]
         if any(i < start for i, *_ in todo):
             raise RuntimeError("an image straddles the reuse point")
-        first_img, ready, ev = (todo[0][0] if todo else S), None, None
-        if todo:
-            vs = self._vision_stream
-            vs.wait_stream(torch.cuda.current_stream())
-            ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        vs, cur = self._vision_stream, torch.cuda.current_stream()
+        launched = []                               # (first row, event after its embedding)
+        t_vis = [None, None]
+
+        def launch(img):
+            i, ntok, pix, grid = img
+            px = pix() if callable(pix) else pix      # may wait for a CPU worker
+            if not launched:
+                vs.wait_stream(cur)                   # the embedding lookup
+                emb.record_stream(vs)
             with torch.cuda.stream(vs):
-                ev[0].record()
-                for (i, ntok, pix, grid) in todo:
-                    emb[i - start:i - start + ntok] = self._vision(pix() if callable(pix) else pix, grid.view(1, 3))
-                ev[1].record()
-            emb.record_stream(vs)
-            ready = ev[1]
+                if t_vis[0] is None:
+                    t_vis[0] = torch.cuda.Event(enable_timing=True)
+                    t_vis[0].record()
+                emb[i - start:i - start + ntok] = self._vision(px, grid.view(1, 3))
+                e = torch.cuda.Event(enable_timing=True)
+                e.record()
+            launched.append((i, e))
+            t_vis[1] = e
+
+        # images whose pixels are ready go first; the others join right before the segment holding them, after the
+        # text segments before them are queued
+        pending = []
+        for img in todo:
+            if callable(img[2]) and hasattr(img[2], "ready") and not img[2].ready():
+                pending.append(img)
+            else:
+                launch(img)
         pos3 = prep.pos3[start:].to(self.dev)
         window = d.window or (1 << 30)
         lo_ctx = S - window - d.B
@@ -460,10 +506,14 @@ class FastRuaTorchFrontendRtx:
             bounds.append(S)
         a = start
         logits = None
+        waited = set()
         for b in bounds:
-            if ready is not None and b > first_img:      # this segment holds image rows
-                torch.cuda.current_stream().wait_event(ready)
-                ready = None
+            while pending and pending[0][0] < b:
+                launch(pending.pop(0))
+            for n, (i, e) in enumerate(launched):
+                if i < b and n not in waited:             # this segment holds the image's rows
+                    cur.wait_event(e)
+                    waited.add(n)
             def after_chunk(off, R, base=a):
                 first = base + off
                 lo = max(first, lo_ctx)
@@ -480,8 +530,8 @@ class FastRuaTorchFrontendRtx:
             torch.cuda.synchronize()
             tm.prefill_ms += (time.perf_counter() - t1) * 1e3   # includes the overlapped images
             tm.prefill_tokens += S - start
-            if ev is not None:
-                tm.vision_ms += ev[0].elapsed_time(ev[1])        # device time of the images (overlapped)
+            if t_vis[0] is not None:
+                tm.vision_ms += t_vis[0].elapsed_time(t_vis[1])  # device time of the images (overlapped)
         return int(torch.argmax(logits))
 
     @torch.no_grad()
