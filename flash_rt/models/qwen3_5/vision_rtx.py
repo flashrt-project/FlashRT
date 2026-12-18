@@ -45,6 +45,8 @@ def mx8(t: torch.Tensor) -> torch.Tensor:
 # residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower: off by default.
 FP8 = int(os.environ.get("FRT_VISION_FP8", "0"))
 _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it with zero weights / bias
+# attention through FlashRT's 16 x 72 ViT kernel (QK over 80 padded dims, P.V over 72) instead of SDPA (FA2 pads to 96)
+ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "1"))
 
 
 def _lin(x, w, b):
@@ -106,6 +108,7 @@ class VisionTowerRtx:
         self.inp = torch.zeros(self.N, self.patch_w.shape[1], dtype=BF16, device=self.dev)
         self.result = torch.zeros(self.N // self.merge ** 2, self.out, dtype=BF16, device=self.dev)
         self.fp8 = None
+        self.attn_out = torch.empty(self.N, self.H, dtype=BF16, device=self.dev)
         if FP8:
             self.prepare_fp8()
 
@@ -229,13 +232,19 @@ class VisionTowerRtx:
             else:
                 qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
             hy.call("frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd, self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
-            qkv = qkv.view(N, 3, Hh, hd)
-            outs = []
-            for o0, n_img, P in self.groups:
-                f = lambda i: qkv[o0:o0 + n_img * P, i].view(n_img, P, Hh, hd).transpose(1, 2)
-                outs.append(F.scaled_dot_product_attention(f(0), f(1), f(2), scale=hd ** -0.5)
-                            .transpose(1, 2).reshape(n_img * P, Hh * hd))
-            o = outs[0] if len(outs) == 1 else torch.cat(outs)
+            if ATTN72 and Hh == 16 and hd == 72 and qkv.is_contiguous():
+                o = self.attn_out
+                for o0, n_img, P in self.groups:
+                    hy.call("frt_hy_vit_attn_hd72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
+                            o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5, 0, sh)
+            else:
+                qkv = qkv.view(N, 3, Hh, hd)
+                outs = []
+                for o0, n_img, P in self.groups:
+                    f = lambda i: qkv[o0:o0 + n_img * P, i].view(n_img, P, Hh, hd).transpose(1, 2)
+                    outs.append(F.scaled_dot_product_attention(f(0), f(1), f(2), scale=hd ** -0.5)
+                                .transpose(1, 2).reshape(n_img * P, Hh * hd))
+                o = outs[0] if len(outs) == 1 else torch.cat(outs)
             if b8:
                 a = f8["a"]
                 self._gemm8(o, b8["proj"], b8["proj_b"], a)
