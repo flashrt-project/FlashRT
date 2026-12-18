@@ -59,6 +59,10 @@ NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "2"))
 PREFILL_ATTN = int(os.environ.get("FRT_HY_PREFILL_ATTN", "1"))
 PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
 PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an early-released dependent
+# decode-size programs (<= TAIL_ROWS rows): the residual-add GEMMs (out / o, down) normalise their output rows for the
+# next GEMM in their last block (frt_hy_rows_gemm_tn: the post norm, the next layer's input norm) -- no norm launches
+TAIL_NORM = int(os.environ.get("FRT_HY_TAIL_NORM", "1"))
+TAIL_ROWS = 4
 
 
 def _p(t: torch.Tensor) -> int:
@@ -209,6 +213,18 @@ class HybridDecoderRtx:
                 _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
                 g.kv_heads, g.head_dim, sp, self.scale, sh, PF_PDL)
 
+    def _tail(self, w_norm, out, key):
+        """TailNormArgs: RMSNorm (offset 1) of the rows into out; one counter per call site."""
+        if not hasattr(self, "tail_ctr"):
+            self.tail_ctr = torch.zeros(4 * len(self.w.layers) + 8, dtype=I32, device=self.dev)
+            self.tail_args = {}
+        t = self.tail_args.get(key)
+        if t is None:
+            g = self.g
+            t = self.tail_args[key] = hy.TailNormArgs(w_norm.data_ptr(), out.data_ptr(), out.stride(0), g.hidden,
+                                                      g.eps, 1.0, self.tail_ctr.data_ptr() + 4 * len(self.tail_args))
+        return t
+
     def _attn_split(self, R):
         """(keys per split, splits) of the rows attention for R rows."""
         if R <= ATTN_SMALL_ROWS:
@@ -236,10 +252,16 @@ class HybridDecoderRtx:
         qkvz_n = self.qkvz_n
         attn_n = g.attn_q + 2 * g.attn_kv
         abo = g.lin_qkv + g.lin_v            # a / b columns inside the fused projection output
+        small = TAIL_NORM and R <= TAIL_ROWS
+        # tail_in[i]: layer i's input norm is done by layer i - 1's down projection
+        tail_in = [False] + [bool(small and self.gemms[i - 1]["down"].tail_ok(R) and w.layers[i - 1].down_pqs is not None
+                                  and not (last_row_out and i - 1 == last)) for i in range(1, len(w.layers))]
         for i, L in enumerate(w.layers):
             gm = self.gemms[i]
+            lin_o = gm["out"] if L.kind == "linear_attention" else gm["o"]
+            tail_post = bool(small and lin_o.tail_ok(R) and not (last_row_out and i == last))
 
-            def layer(i=i, L=L, gm=gm):
+            def layer(i=i, L=L, gm=gm, tail_post=tail_post):
                 s = s_of()
                 sh = s.cuda_stream
                 gdn = L.kind == "linear_attention"
@@ -252,7 +274,7 @@ class HybridDecoderRtx:
                             and not (last_row_out and i == last))
                 if pre_in:
                     self._norm_quant(op_in, lin_in, L.in_norm, R, sh)
-                else:
+                elif not (i > 0 and tail_in[i]):
                     hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.in_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
                 acc_rs = None
                 if gdn:
@@ -303,6 +325,8 @@ class HybridDecoderRtx:
                             _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
                     if fuse_mid:
                         acc_rs = lin_out.long_acc(self.gated[:, : g.lin_v], R, s)
+                    elif tail_post:
+                        lin_out.call_tail(self.gated[:, : g.lin_v], self.h, R, self._tail(L.post_norm, self.xn, ("post", i)), s)
                     else:
                         self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
                 else:
@@ -333,6 +357,9 @@ class HybridDecoderRtx:
                             g.head_dim, sh, 1)
                     if fuse_mid:
                         acc_rs = lin_out.long_acc(self.gated[:, : g.heads * g.head_dim], R, s)
+                    elif tail_post:
+                        lin_out.call_tail(self.gated[:, : g.heads * g.head_dim], self.h, R,
+                                          self._tail(L.post_norm, self.xn, ("post", i)), s)
                     else:
                         self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
                 rr = R
@@ -344,8 +371,9 @@ class HybridDecoderRtx:
                     self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
                 else:
-                    hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh,
-                            1)
+                    if not tail_post:
+                        hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0,
+                                sh, 1)
                     self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
                 if (MLP_FUSED_QUANT and L.down_pqs is not None
                         and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
@@ -353,7 +381,10 @@ class HybridDecoderRtx:
                 elif L.down_pqs is not None:
                     hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act), g.inter, rr,
                             g.inter, sh, 1)
-                    self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
+                    if i < last and tail_in[i + 1]:
+                        gm["down"].call_tail(self.act, self.h, rr, self._tail(w.layers[i + 1].in_norm, self.xn, ("in", i + 1)), s)
+                    else:
+                        self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 else:
                     hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
                     self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)

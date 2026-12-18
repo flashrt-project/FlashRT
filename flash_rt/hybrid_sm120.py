@@ -75,6 +75,8 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_silu_mul_quant_static"] = [P, I, P, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     sig["frt_hy_rowscale_bf16"] = [P, I, I, I, P, P, I]
+    _LIB.frt_hy_rows_gemm_tn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_rows_gemm_tn.restype = ctypes.c_int
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
     _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -119,6 +121,11 @@ class RowsGemmArgs(ctypes.Structure):
                 ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
                 ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int)]
+
+
+class TailNormArgs(ctypes.Structure):
+    _fields_ = [("w", ctypes.c_void_p), ("out", ctypes.c_void_p), ("ldo", ctypes.c_int), ("H", ctypes.c_int),
+                ("eps", ctypes.c_float), ("offset", ctypes.c_float), ("counter", ctypes.c_void_p)]
 
 
 class RowsFp4Args(ctypes.Structure):
@@ -311,7 +318,8 @@ class RowsGemm:
             return 1 if R <= 4 else 2
         return 0
 
-    def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1):
+    def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1, tail=None):
+        """tail: TailNormArgs -> after this EPI_ADD GEMM, RMSNorm of the R rows of y into tail.out (frt_hy_rows_gemm_tn)."""
         a = RowsGemmArgs()
         w = self.w
         a.format, a.w = w.fmt, w.data.data_ptr()
@@ -323,7 +331,10 @@ class RowsGemm:
         a.pdl = pdl if (PDL and GEMM_PDL) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
         a.tpb = TPB or self._tpb(R)
-        rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
+        if tail is not None:
+            rc = lib().frt_hy_rows_gemm_tn(ctypes.byref(a), ctypes.byref(tail), stream_handle(stream))
+        else:
+            rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
 
@@ -389,6 +400,20 @@ class Linear:
     @property
     def nbytes(self) -> int:
         return sum(g.w.nbytes for g in self.parts)
+
+    def tail_ok(self, R: int) -> bool:
+        """This weight's R-row call can carry an RMSNorm tail (one part on the rows GEMM, residual-add epilogue)."""
+        if len(self.parts) != 1 or R > self.ROWS_MAX:
+            return False
+        pw = self.parts[0].w
+        if FP4_ROWS and FP4_ROWS <= R and pw.fmt == NVFP4 and pw.units is not None:
+            return False
+        return not (pw.fmt == NVFP4 and R >= LT_NVFP4_FROM)
+
+    def call_tail(self, x: torch.Tensor, y: torch.Tensor, R: int, tail, stream=None):
+        """EPI_ADD into y, then RMSNorm of y's R rows per tail (TailNormArgs); requires tail_ok(R)."""
+        s = stream or torch.cuda.current_stream()
+        self.parts[0](x.data_ptr(), x.stride(0), y.data_ptr(), y.stride(0), R, EPI_ADD, stream=s, tail=tail)
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
         s = stream or torch.cuda.current_stream()

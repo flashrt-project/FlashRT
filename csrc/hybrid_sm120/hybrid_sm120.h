@@ -44,6 +44,16 @@ typedef struct {
 } frt_hy_rows_gemm_args;
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);
+// frt_hy_rows_gemm (EPI_ADD, N == H) followed by RMSNorm of the R updated rows into tn->out (the values of
+// frt_hy_rmsnorm), done by the block that finishes last; tn->counter: int zeroed once (left zero).
+typedef struct {
+  const void* w;
+  void* out;
+  int ldo, H;
+  float eps, offset;
+  int* counter;
+} frt_hy_tail_norm;
+int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
 
 // Rows FP4 GEMM (rows_fp4.cu): W4A4 for R <= 16 on the FP4 tensor cores. Weights as units (frt_hy_repack_fp4 of a
 // checkpoint NVFP4 weight [N, K/2] with linear E4M3 scales [N, K/16]); activations per row from
