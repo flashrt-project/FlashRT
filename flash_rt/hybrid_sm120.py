@@ -42,6 +42,9 @@ def lib() -> ctypes.CDLL:
             "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, F, P, I],
             "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
         }
+        sig["frt_hy_quant_rows"] = [I, P, I, I, I, P, P, P, P, I]
+        _LIB.frt_hy_lp_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        _LIB.frt_hy_lp_gemm.restype = ctypes.c_int
         for name, args in sig.items():
             f = getattr(_LIB, name)
             f.argtypes = args
@@ -68,6 +71,14 @@ class RowsGemmArgs(ctypes.Structure):
                 ("epilogue", ctypes.c_int), ("partial", ctypes.c_void_p), ("counters", ctypes.c_void_p),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
                 ("row_scale", ctypes.c_void_p)]
+
+
+class LpGemmArgs(ctypes.Structure):
+    _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("sf", ctypes.c_void_p), ("xq", ctypes.c_void_p),
+                ("xsf", ctypes.c_void_p), ("xgs", ctypes.c_void_p), ("M", ctypes.c_int), ("N", ctypes.c_int),
+                ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
+                ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("row_scale", ctypes.c_void_p),
+                ("pdl", ctypes.c_int)]
 
 
 class PackedWeight:
@@ -166,11 +177,17 @@ class RowsGemm:
 
 
 class DenseScratch:
-    """Shared BF16 scratch for unpacked weights (long-row products run dense BF16 GEMMs)."""
+    """Scratch of long-row products: quantized activations for the tensor-core path (NVFP4 / FP8 weights) and
+    unpacked BF16 weights for BF16 weights (or when the low-precision path is turned off)."""
 
-    def __init__(self, elems: int, device="cuda"):
-        self.buf = torch.empty(elems, dtype=torch.bfloat16, device=device)
+    def __init__(self, elems: int, device="cuda", max_rows: int = 1024, max_k: int = 17408, unpack_elems: int = 0):
+        self.buf = torch.empty(max(unpack_elems, 1), dtype=torch.bfloat16, device=device)
         self.zero = torch.zeros((), dtype=torch.bfloat16, device=device)
+        self.xq = torch.empty(max_rows * max_k, dtype=torch.uint8, device=device)
+        self.xsf = torch.empty(max_rows * max_k // 16, dtype=torch.uint8, device=device)
+        self.xgs = torch.empty(max_rows, dtype=torch.float32, device=device)
+        self.max_rows, self.max_k = max_rows, max_k
+        self.low_precision = True
 
 
 class Linear:
@@ -200,9 +217,33 @@ class Linear:
             yy = y[:, col:col + pw.N]
             if R <= self.ROWS_MAX:
                 gm(x.data_ptr(), x.stride(0), yy.data_ptr(), yy.stride(0), R, epi, stream=s)
+            elif pw.fmt != BF16 and self.dense.low_precision:
+                self._lowp(pw, x, yy, R, epi, s, quantized=(col > 0 and self.parts[0].w.fmt == pw.fmt))
             else:
                 self._dense(pw, x[:R], yy[:R], epi, s)
             col += pw.N
+
+    def _lowp(self, pw, x, y, R, epi, s, quantized=False):
+        d = self.dense
+        if R > d.max_rows or pw.K > d.max_k:
+            raise ValueError(f"low-precision path: {R} rows x K {pw.K} exceeds the scratch")
+        if not quantized:
+            call("frt_hy_quant_rows", pw.fmt, x.data_ptr(), x.stride(0), R, pw.K, d.xq.data_ptr(), d.xsf.data_ptr(),
+                 d.xgs.data_ptr(), s.cuda_stream, 1)
+        a = LpGemmArgs()
+        a.format, a.w = pw.fmt, pw.data.data_ptr()
+        a.sf = pw.sf.data_ptr() if pw.sf is not None else None
+        a.xq, a.xsf, a.xgs = d.xq.data_ptr(), d.xsf.data_ptr(), d.xgs.data_ptr()
+        a.M, a.N, a.K = R, pw.N, pw.K
+        a.y, a.ldy, a.epilogue = y.data_ptr(), y.stride(0), epi
+        for i in range(4):
+            a.seg_end[i] = pw.seg_end[i]
+            a.seg_scale[i] = pw.seg_scale[i]
+        a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
+        a.pdl = 1
+        rc = lib().frt_hy_lp_gemm(ctypes.byref(a), s.cuda_stream)
+        if rc:
+            raise RuntimeError(f"frt_hy_lp_gemm failed ({rc})")
 
     def _dense(self, pw, X, Y, epi, s):
         if self.dense is None:

@@ -118,9 +118,12 @@ class HybridDecoderRtx:
         self.am_pi = z(V * self.am_slices, dt=I32)
         self.am_cnt = z(V, dt=I32)
         # ---- linears (rows GEMM <= 16 rows, dense BF16 beyond)
-        biggest = max(p.N * p.K for L in w.layers for grp in (L.gu, L.down, L.qkvz, L.ab, L.out, L.qkv, L.o)
-                      for p in grp)
-        self.dense = hy.DenseScratch(biggest, device=dev)
+        # unpack scratch only for BF16 weights (the low-precision path reads the units directly)
+        bf16_big = max([p.N * p.K for L in w.layers for grp in (L.gu, L.down, L.qkvz, L.ab, L.out, L.qkv, L.o)
+                        for p in grp if p.fmt == hy.BF16] + [1])
+        # max_k also covers a DFlash drafter's fc over 5 target layers (it shares this scratch)
+        self.dense = hy.DenseScratch(0, device=dev, max_rows=Rm, max_k=max(g.inter, g.hidden, g.lin_v, 5 * g.hidden),
+                                     unpack_elems=bf16_big)
         mk = lambda pws: hy.Linear(pws, V, self.dense, device=dev)
         self.gemms = []
         for L in w.layers:

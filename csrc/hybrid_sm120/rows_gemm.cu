@@ -2,12 +2,16 @@
 //
 // Rows GEMM: y[R, N] = x[R, K] . W[N, K]^T for R <= 16 rows (decode / verification), weight-only quantized W.
 //
-// W is repacked once at load into "units": 512 bytes that one warp turns into the A fragments of
-// mma.m16n8k16 for 16 output features and unit_k reduction elements (NVFP4: 64, FP8: 32, BF16: 16). Lane
-// (g = lane / 4, t = lane % 4) holds, per k-step s, the elements (row g | g+8) x (k 16s + 2t, +1 | 16s + 8 + 2t, +1)
-// in the order of the a0..a3 registers. NVFP4 scales: per unit 64 bytes, [row 0..15][4 blocks of 16] E4M3.
-// Dequantization is exact (E2M1 x E4M3 and E4M3 are BF16 values); the per-tensor scale multiplies the FP32
-// accumulator. The activations go through shared memory (cp.async) and ldmatrix.
+// W is repacked once at load into "units": 512 bytes per 16 output features and unit_k reduction elements
+// (NVFP4: 64, FP8: 32, BF16: 16). NVFP4 / FP8 units are the A fragments of the low-precision mma
+// (m16n8k64 e2m1 / m16n8k32 e4m3): lane (g = lane / 4, l = lane % 4) holds 4 words = row g bytes [4l, 4l+4),
+// row g+8 bytes [4l, 4l+4), row g bytes [16+4l, ..), row g+8 bytes [16+4l, ..) of the unit's 32-byte row segment.
+// The prefill GEMM (lp_gemm.cu) feeds them to the tensor cores as they are. Here (rows <= 16) they are
+// dequantized exactly to BF16 (E2M1 x E4M3 and E4M3 are BF16 values) and multiplied on mma.m16n8k16; the
+// reduction order inside a unit is a permutation of k, applied identically to the activations when they are
+// staged into shared memory (4-byte pieces), so the products are those of the natural order. NVFP4 scales: per
+// unit 64 bytes, [row 0..15][4 blocks of 16] E4M3. The per-tensor scale multiplies the FP32 accumulator.
+// BF16 units are the natural mma.m16n8k16 A fragments (activations in natural order).
 //
 // Grid: x = groups of 8 tiles (128 output features, one per warp), y = K splits. With more than one split every
 // block writes FP32 partials and the last block of a group (arrival counter) sums them in split order and runs
@@ -70,43 +74,83 @@ __device__ __forceinline__ void store_out(const Params& p, int n, int row, float
   }
 }
 
-// Decode one unit (16 bytes of this lane, plus scales) into A fragments of unit_k / 16 k-steps.
+// Decode one unit (16 bytes of this lane, plus scales) into BF16 A fragments of unit_k / 16 k-steps (permuted k):
+//   NVFP4 step s: a0 = row g elements (8l+2s, +1), a1 = row g+8 same, a2 = row g (32+8l+2s, +1), a3 = row g+8;
+//   FP8   step s: a0 = row g elements (4l+2s, +1), a1 = row g+8 same, a2 = row g (16+4l+2s, +1), a3 = row g+8.
 template <int FMT>
-__device__ __forceinline__ void decode_unit(const uint4 q, const uint8_t* sf_unit, int g, uint32_t a[][4]) {
+__device__ __forceinline__ void decode_unit(const uint4 q, const uint8_t* sf_unit, int g, int l, uint32_t a[][4]) {
   if constexpr (FMT == FRT_HY_NVFP4) {
-    // 4 k-steps, each a 32-bit word: bytes [row g k(2t,2t+1)][row g+8 ..][row g k+8 ..][row g+8 k+8 ..]
+    // block of word 0/1: l/2; of word 2/3: 2 + l/2
     const uint32_t s0 = *reinterpret_cast<const uint32_t*>(sf_unit + g * 4);        // row g, blocks 0..3
     const uint32_t s1 = *reinterpret_cast<const uint32_t*>(sf_unit + (g + 8) * 4);  // row g+8
-    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    const int b0 = l >> 1, b2 = 2 + (l >> 1);
+    const float f00 = e4m3_to_f32((s0 >> (8 * b0)) & 0xFF), f02 = e4m3_to_f32((s0 >> (8 * b2)) & 0xFF);
+    const float f10 = e4m3_to_f32((s1 >> (8 * b0)) & 0xFF), f12 = e4m3_to_f32((s1 >> (8 * b2)) & 0xFF);
+    uint32_t v0[4], v1[4], v2[4], v3[4];
+    e2m1x8_to_bf16x2(q.x, v0);
+    e2m1x8_to_bf16x2(q.y, v1);
+    e2m1x8_to_bf16x2(q.z, v2);
+    e2m1x8_to_bf16x2(q.w, v3);
+    const uint32_t m00 = pack_bf16x2(f00, f00), m02 = pack_bf16x2(f02, f02);
+    const uint32_t m10 = pack_bf16x2(f10, f10), m12 = pack_bf16x2(f12, f12);
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-      uint32_t v[4];
-      e2m1x8_to_bf16x2(words[s], v);
-      // scales of block s for rows g and g+8 as BF16x2 broadcasts
-      const float f0 = e4m3_to_f32((s0 >> (8 * s)) & 0xFF);
-      const float f1 = e4m3_to_f32((s1 >> (8 * s)) & 0xFF);
-      const uint32_t m0 = pack_bf16x2(f0, f0), m1 = pack_bf16x2(f1, f1);
-      a[s][0] = bf16x2_mul(v[0], m0);
-      a[s][1] = bf16x2_mul(v[1], m1);
-      a[s][2] = bf16x2_mul(v[2], m0);
-      a[s][3] = bf16x2_mul(v[3], m1);
+      a[s][0] = bf16x2_mul(v0[s], m00);
+      a[s][1] = bf16x2_mul(v1[s], m10);
+      a[s][2] = bf16x2_mul(v2[s], m02);
+      a[s][3] = bf16x2_mul(v3[s], m12);
     }
   } else if constexpr (FMT == FRT_HY_FP8) {
-    // 2 k-steps, each 8 bytes: [row g k(2t,2t+1)] [row g+8 ..] [row g k+8 ..] [row g+8 k+8 ..] (2 bytes each)
-    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
-      const uint32_t w0 = words[2 * s], w1 = words[2 * s + 1];
-      a[s][0] = e4m3x2_to_bf16x2(prmt(w0, 0, 0x7170u));
-      a[s][1] = e4m3x2_to_bf16x2(prmt(w0, 0, 0x7372u));
-      a[s][2] = e4m3x2_to_bf16x2(prmt(w1, 0, 0x7170u));
-      a[s][3] = e4m3x2_to_bf16x2(prmt(w1, 0, 0x7372u));
+      const uint32_t sel = s ? 0x7372u : 0x7170u;  // bytes (2s, 2s+1) -> b0 | b1 << 16
+      a[s][0] = e4m3x2_to_bf16x2(prmt(q.x, 0, sel));
+      a[s][1] = e4m3x2_to_bf16x2(prmt(q.y, 0, sel));
+      a[s][2] = e4m3x2_to_bf16x2(prmt(q.z, 0, sel));
+      a[s][3] = e4m3x2_to_bf16x2(prmt(q.w, 0, sel));
     }
   } else {
     a[0][0] = q.x;
     a[0][1] = q.y;
     a[0][2] = q.z;
     a[0][3] = q.w;
+  }
+}
+
+// Stage x[0..R-1][k0 .. k0 + n*UK) into shared memory rows of ldsx elements, in the order decode_unit's k-steps
+// read (BF16: natural). One 16-byte global chunk -> 4 words scattered (NVFP4 / FP8).
+template <int FMT>
+__device__ __forceinline__ void stage_x(__nv_bfloat16* sx, int ldsx, const __nv_bfloat16* x, int ldx, int R, int k0,
+                                        int nelem, int tid, int nthreads) {
+  const int chunks_per_row = nelem / 8;
+  const int total = R * chunks_per_row;
+  if constexpr (FMT == FRT_HY_BF16) {
+    for (int c = tid; c < total; c += nthreads) {
+      const int r = c / chunks_per_row, cc = c - r * chunks_per_row;
+      cp_async16(sx + r * ldsx + cc * 8, x + (size_t)r * ldx + k0 + cc * 8);
+    }
+    cp_async_wait_all();
+  } else {
+    constexpr int UK = FMT == FRT_HY_NVFP4 ? 64 : 32;
+    for (int c = tid; c < total; c += nthreads) {
+      const int r = c / chunks_per_row, cc = c - r * chunks_per_row;
+      const uint4 v = *reinterpret_cast<const uint4*>(x + (size_t)r * ldx + k0 + cc * 8);
+      const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+      const int u = cc / (UK / 8), ci = cc % (UK / 8);   // unit, chunk inside the unit
+      uint8_t* base = reinterpret_cast<uint8_t*>(sx + r * ldsx + u * UK);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        int off;
+        if constexpr (FMT == FRT_HY_NVFP4) {
+          const int half = ci >> 2, l = ci & 3;          // elements half*32 + 8l + 2p
+          off = (2 * p + half) * 16 + 4 * l;
+        } else {
+          const int half = ci >> 1, l = 2 * (ci & 1) + (p >> 1), s = p & 1;  // half*16 + 4l + 2s
+          off = (2 * s + half) * 16 + 4 * l;
+        }
+        *reinterpret_cast<uint32_t*>(base + off) = w[p];
+      }
+    }
   }
 }
 
@@ -142,15 +186,7 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
 
   pdl_wait();
   // stage x[0..R-1][u0*UK .. +kspan] (rows >= R are left as they are: their columns are never stored)
-  {
-    const int chunks_per_row = (nu * UK) / 8;
-    const int total = p.R * chunks_per_row;
-    for (int c = threadIdx.x; c < total; c += kThreads) {
-      const int r = c / chunks_per_row, cc = c - r * chunks_per_row;
-      cp_async16(sx + r * ldsx + cc * 8, p.x + (size_t)r * p.ldx + (size_t)u0 * UK + cc * 8);
-    }
-    cp_async_wait_all();
-  }
+  stage_x<FMT>(sx, ldsx, p.x, p.ldx, p.R, u0 * UK, nu * UK, threadIdx.x, kThreads);
   __syncthreads();
   pdl_launch();
 
@@ -166,7 +202,7 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
       for (int i = 0; i < kPre; ++i) {
         if (u + i < nu) {
           uint32_t a[KS][4];
-          decode_unit<FMT>(q[i], st + (size_t)(u + i) * 64, g, a);
+          decode_unit<FMT>(q[i], st + (size_t)(u + i) * 64, g, lane & 3, a);
           if (u + i + kPre < nu) q[i] = ldg_stream(wt + (size_t)(u + i + kPre) * kUnitBytes);
 #pragma unroll
           for (int s = 0; s < KS; s += 2) {
@@ -319,25 +355,16 @@ __global__ void repack_kernel(int fmt, const uint8_t* __restrict__ src, uint8_t*
     const int g = lane >> 2, t = lane & 3;
     const int r0 = tile * 16 + g, r1 = r0 + 8;
     uint8_t out[16];
-    if (fmt == FRT_HY_NVFP4) {
-      // per k-step s (4): bytes [r0 k 16s+2t][r1 ..][r0 k 16s+8+2t][r1 ..]; one byte = 2 codes (cols 2j, 2j+1)
-      const size_t ld = K / 2;
-      for (int s = 0; s < 4; ++s) {
-        const int k0 = u * 64 + 16 * s + 2 * t, k1 = k0 + 8;
-        out[4 * s + 0] = src[r0 * ld + k0 / 2];
-        out[4 * s + 1] = src[r1 * ld + k0 / 2];
-        out[4 * s + 2] = src[r0 * ld + k1 / 2];
-        out[4 * s + 3] = src[r1 * ld + k1 / 2];
-      }
-    } else if (fmt == FRT_HY_FP8) {
-      for (int s = 0; s < 2; ++s) {
-        const int k0 = u * 32 + 16 * s + 2 * t, k1 = k0 + 8;
-        const uint8_t* a0 = src + (size_t)r0 * K;
-        const uint8_t* a1 = src + (size_t)r1 * K;
-        out[8 * s + 0] = a0[k0]; out[8 * s + 1] = a0[k0 + 1];
-        out[8 * s + 2] = a1[k0]; out[8 * s + 3] = a1[k0 + 1];
-        out[8 * s + 4] = a0[k1]; out[8 * s + 5] = a0[k1 + 1];
-        out[8 * s + 6] = a1[k1]; out[8 * s + 7] = a1[k1 + 1];
+    if (fmt != FRT_HY_BF16) {
+      // words: row r0 bytes [4t, 4t+4), r1 same, r0 bytes [16+4t, ..), r1 same of the unit's 32-byte row segment
+      const size_t ld = fmt == FRT_HY_NVFP4 ? K / 2 : K;
+      const uint8_t* a0 = src + (size_t)r0 * ld + (size_t)u * 32;
+      const uint8_t* a1 = src + (size_t)r1 * ld + (size_t)u * 32;
+      for (int j = 0; j < 4; ++j) {
+        out[j] = a0[4 * t + j];
+        out[4 + j] = a1[4 * t + j];
+        out[8 + j] = a0[16 + 4 * t + j];
+        out[12 + j] = a1[16 + 4 * t + j];
       }
     } else {
       const uint16_t* a0 = reinterpret_cast<const uint16_t*>(src) + (size_t)r0 * K;
@@ -396,12 +423,15 @@ __global__ void unpack_kernel(int fmt, const uint8_t* __restrict__ src, const ui
     const int r0 = tile * 16 + g, r1 = r0 + 8;
     const uint4 q = reinterpret_cast<const uint4*>(src)[i];
     uint32_t a[4][4];
-    if (fmt == FRT_HY_NVFP4) decode_unit<FRT_HY_NVFP4>(q, sf + (size_t)tu * 64, g, a);
-    else if (fmt == FRT_HY_FP8) decode_unit<FRT_HY_FP8>(q, nullptr, g, a);
-    else decode_unit<FRT_HY_BF16>(q, nullptr, g, a);
+    if (fmt == FRT_HY_NVFP4) decode_unit<FRT_HY_NVFP4>(q, sf + (size_t)tu * 64, g, t, a);
+    else if (fmt == FRT_HY_FP8) decode_unit<FRT_HY_FP8>(q, nullptr, g, t, a);
+    else decode_unit<FRT_HY_BF16>(q, nullptr, g, t, a);
     const int ks = uk / 16;
     for (int s = 0; s < ks; ++s) {
-      const int k0 = u * uk + 16 * s + 2 * t, k1 = k0 + 8;
+      int k0, k1;  // element pairs of a[s][0] (row r0) / a[s][2]; rows r1 the same
+      if (fmt == FRT_HY_NVFP4) { k0 = u * 64 + 8 * t + 2 * s; k1 = k0 + 32; }
+      else if (fmt == FRT_HY_FP8) { k0 = u * 32 + 4 * t + 2 * s; k1 = k0 + 16; }
+      else { k0 = u * 16 + 2 * t; k1 = k0 + 8; }
       *reinterpret_cast<uint32_t*>(dst + (size_t)r0 * K + k0) = a[s][0];
       *reinterpret_cast<uint32_t*>(dst + (size_t)r1 * K + k0) = a[s][1];
       *reinterpret_cast<uint32_t*>(dst + (size_t)r0 * K + k1) = a[s][2];

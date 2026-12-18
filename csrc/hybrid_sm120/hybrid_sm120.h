@@ -52,6 +52,29 @@ int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);
 int frt_hy_repack(int format, const void* src, const void* src_sf, void* dst, void* dst_sf, int N, int K,
                   cudaStream_t stream);
 
+// Long rows (prefill) on the tensor cores: activations quantized per row (frt_hy_quant_rows), weights in units.
+typedef struct {
+  int format;            // FRT_HY_NVFP4 (W4A4) or FRT_HY_FP8 (W8A8)
+  const void* w;         // units
+  const void* sf;        // NVFP4 unit scales
+  const void* xq;        // NVFP4 [M][K/2] / FP8 [M][K]
+  const void* xsf;       // NVFP4 [M][K/16] E4M3
+  const float* xgs;      // [M] per-row activation scale
+  int M, N, K;           // K % (4 * unit_k) == 0
+  void* y;
+  int ldy;
+  int epilogue;          // FRT_HY_EPI_*
+  int seg_end[4];
+  float seg_scale[4];
+  const void* row_scale; // optional FP32 [N]
+  int pdl;
+} frt_hy_lp_gemm_args;
+
+int frt_hy_lp_gemm(const frt_hy_lp_gemm_args* a, cudaStream_t s);
+// x BF16 [M][ldx] -> NVFP4 (codes [M][K/2], E4M3 per 16 [M][K/16], FP32 per row) or FP8 (E4M3 [M][K], FP32 per row)
+int frt_hy_quant_rows(int format, const void* x, int ldx, int M, int K, void* xq, void* xsf, float* xgs,
+                      cudaStream_t s, int pdl);
+
 // Units -> dense BF16 [N, K] of the exactly representable part (no per-tensor / segment scale).
 int frt_hy_unpack(int format, const void* w, const void* sf, void* dst, int N, int K, cudaStream_t stream);
 
