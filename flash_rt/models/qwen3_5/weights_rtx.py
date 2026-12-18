@@ -212,7 +212,10 @@ def load_decoder(ckpt_dir, device="cuda", progress=None) -> DecoderWeights:
             L.qkvz, L.ab_terms = qkvz_ab(ck, a, dev)
             L.ab = []
             L.conv_w = ck.get(a + "conv1d.weight", dev).reshape(geo.lin_qkv, geo.conv_k).contiguous()
-            L.norm_w = ck.get(a + "norm.weight", dev)
+            nw = ck.get(a + "norm.weight", dev)          # kernels read BF16; Ora stores FP32 (BF16-exact values)
+            if nw.dtype != BF16 and not torch.equal(nw.to(BF16).to(nw.dtype), nw):
+                raise ValueError(f"{a}norm.weight is not exactly representable in BF16")
+            L.norm_w = nw.to(BF16).contiguous()
             L.neg_exp_a = (-ck.get(a + "A_log", dev).float().exp()).contiguous()
             L.dt_bias = ck.get(a + "dt_bias", dev).float().contiguous()
             L.out = fused(ck, [a + "out_proj"], dev)
