@@ -121,6 +121,8 @@ int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, 
 int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M, int I, const float* gscale, void* xq,
                                  void* xsf, float* xscale, const float* seg_scale, float* alpha, cudaStream_t s,
                                  int pdl);
+// y[m, n] = bf16(y[m, n] * rs[n]) in place: per-row weight scales after a BF16-output frt_hy_lt_gemm (alpha 1).
+int frt_hy_rowscale_bf16(void* y, int ldy, int M, int N, const float* rs, cudaStream_t s, int pdl);
 // y[m, n] = acc[m, n] * rs[n]: per-row weight scales after an FP32-output frt_hy_lt_gemm.
 // mode 0: BF16 y; 1: BF16 y += (one rounding); 2: FP32 y.
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,

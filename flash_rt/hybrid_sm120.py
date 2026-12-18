@@ -70,6 +70,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_silu_mul_quant_static"] = [P, I, P, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
+    sig["frt_hy_rowscale_bf16"] = [P, I, I, I, P, P, I]
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
     _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -280,6 +281,9 @@ GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
 # (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
 LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
+# long rows, per-row-scaled weights, BF16 epilogue: BF16 GEMM output scaled in place (one more BF16 rounding than the
+# FP32 product + frt_hy_rowscale_out; ~0.6 ms less per 959-row prefill). R class.
+ROWSCALE_BF16 = int(os.environ.get("FRT_HY_ROWSCALE_BF16", "1"))
 
 
 class RowsGemm:
@@ -491,6 +495,12 @@ class Linear:
                 a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
                 a.out_f32, a.accumulate = 0, int(epi == EPI_ADD)
                 _lt(a, s)
+            elif sc is None and ROWSCALE_BF16 and epi == EPI_BF16 and not acc_only:   # BF16 product, scaled in place
+                a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
+                a.out_f32, a.accumulate = 0, 0
+                _lt(a, s)
+                call("frt_hy_rowscale_bf16", y.data_ptr() + start * el, y.stride(0), R, n,
+                     pw.row_scale.data_ptr() + 4 * start, s.cuda_stream, 1)
             elif sc is None:   # per-row scales: FP32 product, then scale rows into y
                 if n * R > d.acc.numel():
                     raise ValueError("long-row path: per-row segment exceeds the FP32 scratch")

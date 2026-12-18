@@ -253,6 +253,21 @@ __global__ void __launch_bounds__(256) quant_mx8_kernel(const __nv_bfloat16* __r
   }
 }
 
+// y[m][n] = bf16(y[m][n] * rs[n]) in place (BF16-output GEMM, per-row weight scales after it: one more BF16
+// rounding than rowscale_out, half its traffic). 8 columns per thread.
+__global__ void __launch_bounds__(256) rowscale_bf16_kernel(__nv_bfloat16* __restrict__ y, int ldy, int N,
+                                                            const float* __restrict__ rs) {
+  pdl_wait();
+  const int m = blockIdx.y;
+  for (int n = (blockIdx.x * 256 + threadIdx.x) * 8; n < N; n += gridDim.x * 256 * 8) {
+    uint4* p = reinterpret_cast<uint4*>(y + (size_t)m * ldy + n);
+    const uint4 v = *p;
+    const float4 s0 = *reinterpret_cast<const float4*>(rs + n), s1 = *reinterpret_cast<const float4*>(rs + n + 4);
+    *p = make_uint4(pack_bf16x2(bf16lo(v.x) * s0.x, bf16hi(v.x) * s0.y), pack_bf16x2(bf16lo(v.y) * s0.z, bf16hi(v.y) * s0.w),
+                    pack_bf16x2(bf16lo(v.z) * s1.x, bf16hi(v.z) * s1.y), pack_bf16x2(bf16lo(v.w) * s1.z, bf16hi(v.w) * s1.w));
+  }
+}
+
 // mode: 0 y = bf16(v), 1 y = bf16(y + v), 2 y = v (FP32 y)
 __global__ void __launch_bounds__(256) rowscale_out_kernel(const float* __restrict__ acc, int N,
                                                            const float* __restrict__ rs, void* __restrict__ y,
@@ -444,6 +459,12 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
   const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha_vec ? a->alpha_vec : a->alpha, a->w, p->la, a->x,
                                            p->lb, beta, a->y, p->lc, a->y, p->lc, &p->algo, L.ws, L.ws_bytes, s);
   return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
+}
+
+int frt_hy_rowscale_bf16(void* y, int ldy, int M, int N, const float* rs, cudaStream_t s, int pdl) {
+  if (N % 8 || ldy % 8 || (reinterpret_cast<uintptr_t>(rs) & 15)) return 1;
+  return rc_of(launch_k(rowscale_bf16_kernel, dim3(min((N / 8 + 255) / 256, 16), M), dim3(256), 0, s, pdl,
+                        (__nv_bfloat16*)y, ldy, N, rs));
 }
 
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,
