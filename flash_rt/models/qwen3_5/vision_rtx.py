@@ -260,7 +260,7 @@ class VisionTowerRtx:
                 for o0, n_img, P in self.groups:
                     hy.call("frt_hy_vit_attn_hd72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
                             o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5,
-                            int(ATTN72 == 2), sh)
+                            int(ATTN72 == 2), sh, 0)
             else:
                 qkv = qkv.view(N, 3, Hh, hd)
                 outs = []

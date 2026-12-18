@@ -119,7 +119,7 @@ int frt_hy_rope2d_qk_rows(void* qkv, int N, int heads, int D, const float* cos_t
 // Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
 // out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
 int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,
-                         cudaStream_t s);
+                         cudaStream_t s, int pdl);
 // MXFP8 operand (E4M3, UE8M0 per 32, tiled scales, rows padded to 128) of BF16 rows [M, K]: frt_hy_lt_quant's FP8
 // values, a warp per row.
 int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl);

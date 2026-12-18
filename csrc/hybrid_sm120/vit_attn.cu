@@ -5,8 +5,10 @@
 // packed qkv rows [images * seqlen][3 * 16 * 72] (Q | K | V) of the tower.
 #include "attention/molmo_vit_attn_bf16_sm120.cu"
 
+// pdl: accepted for the library's calling convention (stream, pdl last); the kernel launches without it
 extern "C" int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale,
-                                    int f16pv, cudaStream_t s) {
+                                    int f16pv, cudaStream_t s, int pdl) {
+  (void)pdl;
   const auto* q = static_cast<const __nv_bfloat16*>(qkv);
   const int hd = 16 * 72;
   return f16pv ? flash_rt::attention::molmo_vit_attn_f16pv(q, q + hd, q + 2 * hd, out, images, seqlen, 16, 72, ld,
