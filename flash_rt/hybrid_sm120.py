@@ -203,6 +203,10 @@ def fp8_two_term(w: torch.Tensor):
 # long-row NVFP4 activations: "static" uses a weight's calibrated act_scale when it has one (W4A4 as exported),
 # "dynamic" always takes amax / (448 * 6) of the tensor
 NVFP4_ACT = os.environ.get("FRT_HY_NVFP4_ACT", "static")
+# long-row FP8 weights: "w8a8" quantizes activations (MXFP8, FP8 tensor cores); "w8a16" keeps BF16 activations and
+# multiplies the exact BF16 image of the FP8 codes (BF16 tensor cores, a BF16 copy of the weight; the W8A16
+# arithmetic of runtimes that dequantize FP8 rows)
+FP8_LONG = os.environ.get("FRT_HY_FP8_LONG", "w8a8")
 TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per block (1, 2, 4; 0 = by shape)
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
@@ -290,6 +294,10 @@ class Linear:
         if R > d.max_rows or pw.K > d.max_k:
             raise ValueError(f"long-row path: {R} rows x K {pw.K} exceeds the scratch")
         el = y.element_size()
+        if pw.fmt == FP8 and FP8_LONG == "w8a16":
+            if getattr(pw, "bf16", None) is None:
+                pw.bf16 = pw.data.view(torch.float8_e4m3fn).to(torch.bfloat16)
+            pw = _Bf16View(pw)
         if pw.fmt == BF16:
             xp, ldx, xsf, alpha = x.data_ptr(), x.stride(0), None, d.ones
             alpha_of = lambda i, sc: _const_alpha(d, sc)
@@ -332,6 +340,15 @@ class Linear:
                 a.out_f32, a.accumulate = int(epi == EPI_F32), int(epi == EPI_ADD)
                 _lt(a, s)
             start = end
+
+
+class _Bf16View:
+    """A per-row-scaled FP8 weight seen through its exact BF16 copy (same segments and row scales)."""
+
+    def __init__(self, pw: PackedWeight):
+        self.fmt, self.data, self.sf, self.N, self.K = BF16, pw.bf16, None, pw.N, pw.K
+        self.segments, self.row_scale, self.act_scale = pw.segments, pw.row_scale, None
+        self.rowbytes, self.kb_tiles, self.seg_scale = 2 * pw.K, 0, pw.seg_scale
 
 
 def _lt(a: LtGemmArgs, s):
