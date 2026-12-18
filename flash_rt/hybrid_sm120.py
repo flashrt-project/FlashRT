@@ -287,7 +287,9 @@ class RowsGemm:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
 
 
-FP4_ROWS = int(os.environ.get("FRT_HY_FP4_ROWS", "1"))   # NVFP4 at <= 16 rows: rows FP4 GEMM when units exist
+# NVFP4 with FP4_ROWS..16 rows (verification) runs W4A4 on the rows FP4 GEMM when the weight has units; fewer rows keep
+# the weight-only A16 rows GEMM (as fast there, and closer to BF16)
+FP4_ROWS = int(os.environ.get("FRT_HY_FP4_ROWS", "9"))
 
 
 class _Fp4Scratch:
@@ -354,7 +356,7 @@ class Linear:
         for gm in self.parts:
             pw = gm.w
             yy = y[:, col:col + pw.N]
-            if R <= self.ROWS_MAX and pw.fmt == NVFP4 and FP4_ROWS and pw.units is not None:
+            if FP4_ROWS and FP4_ROWS <= R <= self.ROWS_MAX and pw.fmt == NVFP4 and pw.units is not None:
                 if quantized is None:
                     quantized = _fp4_scratch(pw.K, x.device)
                     call("frt_hy_quant_rows_fp4", x.data_ptr(), x.stride(0), R, pw.K, quantized.xq.data_ptr(),

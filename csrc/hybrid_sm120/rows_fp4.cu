@@ -317,8 +317,8 @@ extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
             a->xgs, a->R, a->N, a->K, a->y, a->ldy, a->epilogue, {}, {}, (const float*)a->row_scale};
   for (int i = 0; i < 4; ++i) { p.seg_end[i] = a->seg_end[i]; p.seg_scale[i] = a->seg_scale[i]; }
   const int tiles = a->N / 16;
-  // tiles per warp: as many as keep >= ~2 blocks per SM (the activation fragments are shared by them)
-  const int tpw = (tiles % 4 == 0 && tiles / 4 >= 340) ? 4 : (tiles % 2 == 0 && tiles / 2 >= 170) ? 2 : 1;
+  // tiles per warp: 4 when two n-tiles of activations are shared (R > 8: 2x faster than 1 on Ora's MLP shapes), else 1
+  const int tpw = (a->R > 8 && tiles % 4 == 0) ? 4 : 1;
   const int tpw_env = getenv("FRT_HY_FP4_TPW") ? atoi(getenv("FRT_HY_FP4_TPW")) : 0;
   const int t = (tpw_env && tiles % tpw_env == 0) ? tpw_env : tpw;
   const dim3 grid(tiles / t);
