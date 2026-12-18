@@ -77,26 +77,35 @@ __global__ void __launch_bounds__(256) norm_quant_kernel(const __grid_constant__
     for (int b = t; b < H / BS; b += 256) p.xsf[sf_offset(r, b, p.kb_tiles)] = FMT == FRT_HY_NVFP4 ? 0 : 127;
     return;
   }
-  __nv_bfloat16* hr = p.h + (size_t)r * p.ldh;
+  __nv_bfloat16* __restrict__ hr = p.h + (size_t)r * p.ldh;
+  const float* __restrict__ ar = p.acc + (size_t)r * H;
+  const float* __restrict__ rs = p.rs;
+  // every load before any store (h is read and written)
   float v[kPer], ss = 0.f;
 #pragma unroll
   for (int i = 0; i < kPer; ++i) {
     const int c = t + i * 256;
-    if (c < H) {
-      if constexpr (ADD) {
-        const float a = p.acc[(size_t)r * H + c], sc = p.rs[c], hv = bf2f(hr[c]);
-        const float x = ADD == 2 ? fmaf(a, sc, hv) : __fadd_rn(__fmul_rn(a, sc), hv);
-        const __nv_bfloat16 hb = __float2bfloat16_rn(x);
-        hr[c] = hb;
-        v[i] = __bfloat162float(hb);
-      } else {
-        v[i] = bf2f(hr[c]);
-      }
-    } else {
-      v[i] = 0.f;
-    }
-    ss += v[i] * v[i];
+    v[i] = c < H ? bf2f(hr[c]) : 0.f;
   }
+  if constexpr (ADD) {
+    float a[kPer], sc[kPer];
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+      const int c = t + i * 256;
+      a[i] = c < H ? ar[c] : 0.f;
+      sc[i] = c < H ? rs[c] : 0.f;
+    }
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+      const int c = t + i * 256;
+      const float x = ADD == 2 ? fmaf(a[i], sc[i], v[i]) : __fadd_rn(__fmul_rn(a[i], sc[i]), v[i]);
+      const __nv_bfloat16 hb = __float2bfloat16_rn(x);
+      if (c < H) hr[c] = hb;
+      v[i] = c < H ? __bfloat162float(hb) : 0.f;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) ss += v[i] * v[i];
   ss = block_sum_nq<8>(ss, red);
   const float inv = rsqrtf(ss / H + p.eps);
 #pragma unroll
@@ -106,11 +115,14 @@ __global__ void __launch_bounds__(256) norm_quant_kernel(const __grid_constant__
   }
   __syncthreads();
   for (int b = t; b < H / BS; b += 256) {
-    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(sn + b * BS);
+    const uint4* w16 = reinterpret_cast<const uint4*>(sn + b * BS);
     if constexpr (FMT == FRT_HY_FP8) {
       uint32_t w[16];
 #pragma unroll
-      for (int k = 0; k < 16; ++k) w[k] = w32[k];
+      for (int q = 0; q < 4; ++q) {
+        const uint4 u = w16[q];
+        w[4 * q] = u.x; w[4 * q + 1] = u.y; w[4 * q + 2] = u.z; w[4 * q + 3] = u.w;
+      }
       float bm = 0.f;
 #pragma unroll
       for (int k = 0; k < 16; ++k) bm = fmaxf(bm, fmaxf(fabsf(bf16lo(w[k])), fabsf(bf16hi(w[k]))));
@@ -131,6 +143,8 @@ __global__ void __launch_bounds__(256) norm_quant_kernel(const __grid_constant__
       dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
       p.xsf[sf_offset(r, b, p.kb_tiles)] = (uint8_t)(e + 127);
     } else {
+      const uint4 u0 = w16[0], u1 = w16[1];
+      const uint32_t w32[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
       float x[16];
       float bm = 0.f;
 #pragma unroll
