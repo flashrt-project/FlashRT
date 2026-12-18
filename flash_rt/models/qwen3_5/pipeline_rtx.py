@@ -40,7 +40,7 @@ GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
 # long COMMIT runs chunk-parallel on the BF16 tensor cores (q / k rounded to BF16 as the serving runtime's multi-row path)
 GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "1"))
 # long COMMIT runs as prep (parallel) / state scan (sequential) / output (parallel) kernels (gdn_wy.cu)
-GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "0"))
+GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
