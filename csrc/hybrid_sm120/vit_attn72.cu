@@ -6,8 +6,8 @@
 // kWarps * 16 query rows of one (image, head): a warp holds Q[16][80] (72 + zero pad) in registers. Per 64-key tile: S = Q K^T on
 // BF16 tensor cores with FP32 accumulation (K over 80 padded dims), online softmax in FP32 (base 2), and P.V with FP16
 // P and V (V converted exactly from BF16 in the normal range) into an FP16 accumulator that is added to the FP32
-// output (the arithmetic of the FP16-P.V mode of FlashRT's 16 x 72 ViT kernel); K / V single-buffered and
-// interleaved (V(t) lands during QK(t), K(t + 1) during PV(t)).
+// output (the arithmetic of the FP16-P.V mode of FlashRT's 16 x 72 ViT kernel); K single-buffered (cp.async, K(t + 1)
+// lands during PV(t)), V(t) read into registers during QK(t) and stored as FP16 before PV(t): two barriers per tile.
 //
 // The grid has 8 / kWarps blocks per SM (default 4 warps x 16 rows, two blocks: independent barriers); the work units (one 64-key tile of one 128-row (image, head) item, items in order,
 // an item's units consecutive) are split into equal runs. An item inside a run is finished in place; an item cut by
@@ -28,7 +28,8 @@ constexpr int kH = 16, kHd = 72, kHdP = 80, kLd = 88, kKT = 64;
 #endif
 constexpr int kWarps = VIT72_WARPS, kThr = kWarps * 32, kQT = kWarps * 16, kPerSm = 8 / kWarps;
 constexpr int kNO = kHd / 8;   // 9 output dim tiles
-constexpr size_t kSmV = (size_t)kKT * kLd * 2 * 2 + (size_t)kKT * kHd * 2;   // K, V (fp16), V raw
+constexpr size_t kSmV = (size_t)kKT * kLd * 2 * 2;   // K (bf16), V (fp16)
+constexpr int kVChunks = kKT * (kHd / 8), kVPer = (kVChunks + kThr - 1) / kThr;   // 16-byte V pieces per thread
 static_assert(kSmV + 16 <= 101376, "sm_120: <= 99 KB per block");
 
 struct VitAttn {
@@ -70,7 +71,6 @@ __global__ void __launch_bounds__(kThr, kPerSm) vit_attn72_kernel(const __grid_c
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sK = reinterpret_cast<__nv_bfloat16*>(smem);   // [64][kLd] (cols 72..79 zero)
   __half* sV = reinterpret_cast<__half*>(sK + kKT * kLd);        // [64][kLd] fp16
-  __nv_bfloat16* sVr = reinterpret_cast<__nv_bfloat16*>(sV + kKT * kLd);   // [64][72] raw
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
   const int c = blockIdx.x, share = p.share;
   pdl_wait_only();
@@ -99,11 +99,27 @@ __global__ void __launch_bounds__(kThr, kPerSm) vit_attn72_kernel(const __grid_c
         else *reinterpret_cast<uint4*>(sK + r * kLd + c8) = make_uint4(0u, 0u, 0u, 0u);
       }
     };
-    auto load_v = [&](int t) {
-      for (int e = tid; e < kKT * (kHd / 8); e += kThr) {
-        const int r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8, key = t * kKT + r;
-        if (key < p.L) cp_async16(sVr + r * kHd + c8, vp + (size_t)key * p.ld + c8);
-        else *reinterpret_cast<uint4*>(sVr + r * kHd + c8) = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vreg[kVPer];
+    auto load_v = [&](int t) {   // V(t) rows into registers (converted to fp16 when stored)
+#pragma unroll
+      for (int i = 0; i < kVPer; ++i) {
+        const int e = tid + i * kThr, r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8, key = t * kKT + r;
+        vreg[i] = (e < kVChunks && key < p.L) ? *reinterpret_cast<const uint4*>(vp + (size_t)key * p.ld + c8)
+                                              : make_uint4(0u, 0u, 0u, 0u);
+      }
+    };
+    auto store_v = [&]() {
+#pragma unroll
+      for (int i = 0; i < kVPer; ++i) {
+        const int e = tid + i * kThr, r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8;
+        if (e < kVChunks) {
+          const uint32_t w[4] = {vreg[i].x, vreg[i].y, vreg[i].z, vreg[i].w};
+          uint4 y;
+          uint32_t* yy = reinterpret_cast<uint32_t*>(&y);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) yy[q] = h2u(bf16lo(w[q]), bf16hi(w[q]));
+          *reinterpret_cast<uint4*>(sV + r * kLd + c8) = y;
+        }
       }
     };
     // Q fragments (rows ra, rb; dims ks * 16 + 2 tq (+ 8); dims >= 72 zero)
@@ -129,9 +145,8 @@ __global__ void __launch_bounds__(kThr, kPerSm) vit_attn72_kernel(const __grid_c
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
     for (int t = t_begin; t < t_end; ++t) {
       cp_async_wait<0>();
-      __syncthreads();   // K(t) in; every warp past PV(t - 1): V buffers free
+      __syncthreads();   // K(t) in; every warp past PV(t - 1): the V buffer is free
       load_v(t);
-      cp_async_commit();
       float s[8][4];
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
@@ -190,21 +205,10 @@ __global__ void __launch_bounds__(kThr, kPerSm) vit_attn72_kernel(const __grid_c
         pa[kk][2] = h2u(s[2 * kk + 1][0], s[2 * kk + 1][1]);
         pa[kk][3] = h2u(s[2 * kk + 1][2], s[2 * kk + 1][3]);
       }
-      cp_async_wait<0>();
-      __syncthreads();   // V(t) raw in; every warp past QK(t): K free
+      store_v();
+      __syncthreads();   // V(t) in; every warp past QK(t): K free
       if (t + 1 < t_end) load_k(t + 1);
       cp_async_commit();
-      for (int e = tid; e < kKT * (kHd / 8); e += kThr) {   // V raw (bf16) -> fp16 rows
-        const int r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8;
-        const uint4 x = *reinterpret_cast<const uint4*>(sVr + r * kHd + c8);
-        const uint32_t w[4] = {x.x, x.y, x.z, x.w};
-        uint4 y;
-        uint32_t* yy = reinterpret_cast<uint32_t*>(&y);
-#pragma unroll
-        for (int q = 0; q < 4; ++q) yy[q] = h2u(bf16lo(w[q]), bf16hi(w[q]));
-        *reinterpret_cast<uint4*>(sV + r * kLd + c8) = y;
-      }
-      __syncthreads();
       uint32_t ch[kNO][2];
 #pragma unroll
       for (int n = 0; n < kNO; ++n) ch[n][0] = ch[n][1] = 0u;
