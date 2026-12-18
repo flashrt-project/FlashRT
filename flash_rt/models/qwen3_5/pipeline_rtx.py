@@ -121,8 +121,10 @@ class HybridDecoderRtx:
         self.am_cnt = z(V, dt=I32)
         # ---- linears (rows GEMM <= 16 rows, cuBLASLt beyond)
         # max_k / max_rowscaled_n also cover a DFlash drafter's fc over 5 target layers (it shares this scratch)
-        self.scratch = hy.PrefillScratch(max_rows=Rm, max_k=max(g.inter, g.hidden, g.lin_v, 5 * g.hidden),
-                                         max_rowscaled_n=g.hidden, device=dev)
+        rowscaled = [pw.N for L in w.layers for grp in (L.gu, L.down, L.qkvz, L.ab, L.out, L.qkv, L.o) for pw in grp
+                     if pw.row_scale is not None]
+        self.scratch = hy.PrefillScratch(max_rows=Rm, max_k=max(g.inter, g.hidden, g.lin_v, 8 * g.hidden),
+                                         max_rowscaled_n=max([g.hidden] + rowscaled), device=dev)
         mk = lambda pws: hy.Linear(pws, V, self.scratch, device=dev)
         self.gemms = []
         for L in w.layers:
