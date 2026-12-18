@@ -49,6 +49,11 @@ GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "1"))
 GDN_CONV_RUN = int(os.environ.get("FRT_HY_GDN_CONV_RUN", "1"))
 # long rows: MLP activation quantized straight to the down projection's static NVFP4 operand (no BF16 activation)
 MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
+# long rows: RMSNorm straight into the next GEMM's quantized operand (input norm -> FP8 projection; per-row-scaled
+# output projection + residual + post norm -> NVFP4 MLP operand); NORM_QUANT_ADD: 1 / 2 = FMUL + FADD / FMA form of
+# the residual update (the one bitwise equal to frt_hy_rowscale_out)
+NORM_QUANT = int(os.environ.get("FRT_HY_NORM_QUANT", "1"))
+NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -170,6 +175,21 @@ class HybridDecoderRtx:
         self.pos.zero_()
         self.host_len = 0
 
+    def _norm_quant(self, op, lin, w_norm, R, sh, acc=None, rs=None):
+        """RMSNorm of self.h (after h += acc * rs when given) into lin's long-row operand op = lin.operand()."""
+        fmt, gscale, seg = op
+        d, g = lin.scratch, self.g
+        hy.call("frt_hy_norm_quant", fmt, _p(acc) if acc is not None else None, _p(rs) if rs is not None else None,
+                NORM_QUANT_ADD if acc is not None else 0, _p(self.h), g.hidden, _p(w_norm), g.eps, 1.0, R, g.hidden,
+                _p(gscale) if gscale is not None else None, _p(d.xq), _p(d.xsf), _p(d.xscale),
+                (ctypes.c_float * 4)(*seg), _p(d.alpha), sh, 1)
+
+    @staticmethod
+    def _acc_ok(lin) -> bool:
+        pw = lin.parts[0].w
+        return (len(lin.parts) == 1 and pw.row_scale is not None and len(pw.segments) == 1 and pw.fmt == hy.FP8
+                and hy.FP8_LONG != "w8a16" and lin.scratch is not None)
+
     def _attn_split(self, R):
         """(keys per split, splits) of the rows attention for R rows."""
         if R <= ATTN_SMALL_ROWS:
@@ -203,14 +223,29 @@ class HybridDecoderRtx:
             def layer(i=i, L=L, gm=gm):
                 s = s_of()
                 sh = s.cuda_stream
-                hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.in_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
-                if L.kind == "linear_attention":
+                gdn = L.kind == "linear_attention"
+                long = NORM_QUANT and R > VERIFY_ROWS
+                lin_in, lin_out = (gm["qkvz"], gm["out"]) if gdn else (gm["qkv"], gm["o"])
+                op_in = lin_in.operand() if long and (not gdn or self.ab_fused) else None
+                pre_in = op_in is not None and op_in[0] == hy.FP8
+                op_gu = gm["gu"].operand() if long else None
+                fuse_mid = (op_gu is not None and op_gu[0] == hy.NVFP4 and self._acc_ok(lin_out)
+                            and not (last_row_out and i == last))
+                if pre_in:
+                    self._norm_quant(op_in, lin_in, L.in_norm, R, sh)
+                else:
+                    hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.in_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
+                acc_rs = None
+                if gdn:
                     j = self.gdn_index[i]
                     if mode == hy.PEEK:
                         qkvz, qk, vb, ab = self.v_qkvz[j], self.v_qk[j], self.v_v[j], self.v_ab[j]
                     else:
                         qkvz, qk, vb, ab = self.big[:, :qkvz_n], self.qk, self.vbuf, self.ab
-                    self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
+                    if pre_in:
+                        lin_in.long_prequant(qkvz, R, hy.EPI_BF16, s)
+                    else:
+                        self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
                     if self.ab_fused:
                         ab, ab_lo = qkvz[:, abo:], (2 * g.lin_v_heads if L.ab_terms == 2 else 0)
                     else:
@@ -247,11 +282,17 @@ class HybridDecoderRtx:
                                 g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
                     hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0), _p(L.norm_w),
                             _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
-                    self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
+                    if fuse_mid:
+                        acc_rs = lin_out.long_acc(self.gated[:, : g.lin_v], R, s)
+                    else:
+                        self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
                 else:
                     j = self.attn_index[i]
                     big = self.big[:, :attn_n]
-                    self._gemm(gm["qkv"], self.xn, big, R, hy.EPI_BF16, s)
+                    if pre_in:
+                        lin_in.long_prequant(big, R, hy.EPI_BF16, s)
+                    else:
+                        self._gemm(gm["qkv"], self.xn, big, R, hy.EPI_BF16, s)
                     hy.call("frt_hy_attn_prep", _p(big), big.stride(0), _p(L.q_norm), _p(L.k_norm), _p(self.q),
                             _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.kv_len),
                             _p(self.pos3) if pos3 else None, _p(self.pos), _p(w.inv_freq), R, g.heads, g.kv_heads,
@@ -268,14 +309,22 @@ class HybridDecoderRtx:
                                         _p(self.lse), R, T, g.heads, g.kv_heads, g.head_dim, self.scale, sh)
                     hy.call("frt_hy_attn_gate", _p(self.mix), _p(big), big.stride(0), _p(self.gated), R, g.heads,
                             g.head_dim, sh, 1)
-                    self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
+                    if fuse_mid:
+                        acc_rs = lin_out.long_acc(self.gated[:, : g.heads * g.head_dim], R, s)
+                    else:
+                        self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
                 rr = R
                 if last_row_out and i == last:          # dead rows: only the last row's MLP has a reader
                     self.h[:1].copy_(self.h[R - 1:R])
                     rr = 1
-                hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh, 1)
                 gu = self.big[:, : 2 * g.inter]
-                self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
+                if fuse_mid:
+                    self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
+                    gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
+                else:
+                    hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh,
+                            1)
+                    self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
                 if (MLP_FUSED_QUANT and L.down_pqs is not None
                         and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
                     pass

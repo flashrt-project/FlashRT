@@ -62,6 +62,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_topk_v"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_mx8"] = [P, I, I, I, P, P, P, I]
+    sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_rows_fp4"] = [P, I, I, I, P, P, P, P, I]
     sig["frt_hy_quant_rows_fp4_static"] = [P, I, I, I, P, P, P, P, P, I]
     sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
@@ -414,13 +415,40 @@ class Linear:
         self._long(pw, None, y, R, epi, s, quantized=True)
         return True
 
-    def _long(self, pw: PackedWeight, x: torch.Tensor, y: torch.Tensor, R: int, epi: int, s, quantized=False):
+    def operand(self):
+        """(format, global scale tensor or None, seg scales) of the long-row operand this weight takes, when a
+        producer can write it straight into the scratch (one packed weight, FP8 MXFP8 or static NVFP4); else None."""
+        if len(self.parts) != 1 or self.scratch is None:
+            return None
+        pw = self.parts[0].w
+        if pw.fmt == FP8 and FP8_LONG != "w8a16":
+            return FP8, None, pw.seg_scale
+        if pw.fmt == NVFP4 and pw.act_scale is not None and NVFP4_ACT == "static":
+            return NVFP4, pw.act_scale, pw.seg_scale
+        return None
+
+    def long_prequant(self, y: torch.Tensor, R: int, epi: int, stream=None):
+        """R > 16 rows whose operand (operand()) is already in the scratch."""
+        self._long(self.parts[0].w, None, y, R, epi, stream or torch.cuda.current_stream(), quantized=True)
+
+    def long_acc(self, x: torch.Tensor, R: int, stream=None):
+        """R > 16 rows of a one-segment per-row-scaled weight into the FP32 scratch product (no row scales):
+        returns (product [R, N] FP32, row scales [N]) for a consumer that applies them."""
+        pw = self.parts[0].w
+        if len(self.parts) != 1 or pw.row_scale is None or len(pw.segments) != 1 or pw.fmt != FP8 \
+                or FP8_LONG == "w8a16":
+            raise ValueError("long_acc: one-segment per-row-scaled FP8 weights only")
+        self._long(pw, x, None, R, EPI_ADD, stream or torch.cuda.current_stream(), acc_only=True)
+        return self.scratch.acc[: R * pw.N].view(R, pw.N), pw.row_scale
+
+    def _long(self, pw: PackedWeight, x: torch.Tensor, y: torch.Tensor, R: int, epi: int, s, quantized=False,
+              acc_only=False):
         d = self.scratch
         if d is None:
             raise RuntimeError("Linear: rows > 16 need a PrefillScratch")
         if R > d.max_rows or pw.K > d.max_k:
             raise ValueError(f"long-row path: {R} rows x K {pw.K} exceeds the scratch")
-        el = y.element_size()
+        el = y.element_size() if y is not None else 2
         if pw.fmt == FP8 and FP8_LONG == "w8a16":
             if getattr(pw, "bf16", None) is None:
                 pw.bf16 = pw.data.view(torch.float8_e4m3fn).to(torch.bfloat16)
@@ -456,7 +484,7 @@ class Linear:
             a.x, a.ldx, a.x_sf = xp, ldx, xsf
             a.alpha = alpha_of(i, 1.0 if sc is None else sc)
             a.M, a.N, a.K = R, n, pw.K
-            if sc is None and LT_ROWSCALE and epi != EPI_F32:   # per-row scales in the cuBLASLt epilogue
+            if sc is None and LT_ROWSCALE and epi != EPI_F32 and not acc_only:   # per-row scales in the epilogue
                 a.alpha_vec = pw.row_scale.data_ptr() + 4 * start
                 a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
                 a.out_f32, a.accumulate = 0, int(epi == EPI_ADD)
@@ -466,6 +494,9 @@ class Linear:
                     raise ValueError("long-row path: per-row segment exceeds the FP32 scratch")
                 a.y, a.ldy, a.out_f32, a.accumulate = d.acc.data_ptr(), n, 1, 0
                 _lt(a, s)
+                if acc_only:
+                    start = end
+                    continue
                 mode = 2 if epi == EPI_F32 else int(epi == EPI_ADD)
                 call("frt_hy_rowscale_out", d.acc.data_ptr(), R, n, pw.row_scale.data_ptr() + 4 * start,
                      y.data_ptr() + start * el, y.stride(0), mode, s.cuda_stream, 1)

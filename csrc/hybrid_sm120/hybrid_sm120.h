@@ -102,6 +102,13 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
 // exported): E4M3 per 16 relative to it; alpha[i] = gscale * seg_scale[i]
 int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
                            float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// RMSNorm of h [M, H] (weight offset + w) straight into the operand of the next frt_hy_lt_gemm: format FRT_HY_FP8
+// (MXFP8) or FRT_HY_NVFP4 (static global scale *gscale); writes xscale / alpha as frt_hy_lt_quant(_static). With
+// acc / rs (add_mode 1: FMUL + FADD, 2: FMA): first h = bf16(acc * rs + h) (frt_hy_rowscale_out mode 1), h updated.
+// Bitwise the unfused chain.
+int frt_hy_norm_quant(int format, const float* acc, const float* rs, int add_mode, void* h, int ldh, const void* w,
+                      float eps, float offset, int M, int H, const float* gscale, void* xq, void* xsf, float* xscale,
+                      const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
 // MXFP8 operand (E4M3, UE8M0 per 32, tiled scales, rows padded to 128) of BF16 rows [M, K]: frt_hy_lt_quant's FP8
 // values, a warp per row.
 int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl);
