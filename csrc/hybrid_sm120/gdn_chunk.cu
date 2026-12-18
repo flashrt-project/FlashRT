@@ -127,9 +127,8 @@ constexpr int kCols2 = 32, kLdS = kD + 4, kLdC = kC + 1;
 
 __global__ void __launch_bounds__(256) gdn_chunk_scan_kernel(const __grid_constant__ ChunkArgs p) {
   extern __shared__ __align__(16) float sm[];
-  float* sk = sm;                        // [C][kLdK]
-  float* sq = sk + kC * kLdK;            // [C][kLdK]
-  float* sT = sq + kC * kLdK;            // [C][kLdC]
+  float* sk = sm;                        // [C][kLdK]   (q rows are read from global / L1: smem <= 99 KB)
+  float* sT = sk + kC * kLdK;            // [C][kLdC]
   float* sP = sT + kC * kLdC;            // [C][kLdC]
   float* sS = sP + kC * kLdC;            // [32][kLdS] S0 slice
   float* sW = sS + kCols2 * kLdS;        // [C][32] W, then U
@@ -152,14 +151,11 @@ __global__ void __launch_bounds__(256) gdn_chunk_scan_kernel(const __grid_consta
     __syncthreads();
     for (int e = tid; e < kC * (kD / 4); e += 256) {
       const int t = e / (kD / 4), q4 = e % (kD / 4);
-      float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), qv = kv;
-      if (t < n) {
-        const float* row = p.qk + (size_t)(r0 + t) * 2 * p.kh * kD;
-        qv = *reinterpret_cast<const float4*>(row + (size_t)khead * kD + q4 * 4);
-        kv = *reinterpret_cast<const float4*>(row + (size_t)(p.kh + khead) * kD + q4 * 4);
-      }
+      float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (t < n)
+        kv = *reinterpret_cast<const float4*>(p.qk + (size_t)(r0 + t) * 2 * p.kh * kD + (size_t)(p.kh + khead) * kD +
+                                              q4 * 4);
       *reinterpret_cast<float4*>(sk + t * kLdK + q4 * 4) = kv;
-      *reinterpret_cast<float4*>(sq + t * kLdK + q4 * 4) = qv;
     }
     for (int e = tid; e < kC * kC; e += 256) {
       const int t = e / kC, i = e % kC;
@@ -176,7 +172,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_scan_kernel(const __grid_consta
       if (t < n) {
         const float* s0 = sS + col * kLdS;
         const float* kt = sk + t * kLdK;
-        const float* qt = sq + t * kLdK;
+        const float* qt = p.qk + (size_t)(r0 + t) * 2 * p.kh * kD + (size_t)khead * kD;
         float k0 = 0.f, k1 = 0.f, q0 = 0.f, q1 = 0.f;
 #pragma unroll 8
         for (int k = 0; k < kD; k += 2) {
@@ -231,7 +227,8 @@ __global__ void __launch_bounds__(256) gdn_chunk_scan_kernel(const __grid_consta
 }
 
 constexpr size_t kPrepSmem = (2 * kC * kLdK + kC * (kC + 1) + 2 * kC) * sizeof(float);
-constexpr size_t kScanSmem = (2 * kC * kLdK + 2 * kC * kLdC + kCols2 * kLdS + 2 * kC * kCols2 + kC) * sizeof(float);
+constexpr size_t kScanSmem = (kC * kLdK + 2 * kC * kLdC + kCols2 * kLdS + 2 * kC * kCols2 + kC) * sizeof(float);
+static_assert(kScanSmem <= 101376, "sm_120: at most 99 KB of shared memory per block");
 
 }  // namespace
 }  // namespace frt_hybrid
