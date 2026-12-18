@@ -1,5 +1,7 @@
 # FlashRT on RTX 5090 (Blackwell, SM120)
 
+[Run Fast-RUA 27B on one RTX 5090](fast_rua/README.md) with the Nexus LIBERO scenario.
+
 ## Prerequisites
 
 - RTX 5090 or other Blackwell GPU
