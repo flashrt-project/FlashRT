@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Causal attention of R new rows over a KV cache (prefill), head_dim 256, 4 query heads per KV head.
+//
+// The R rows' keys / values are the last R of the cache's T keys (P = T - R before them); row r sees keys
+// 0 .. P + r. A block takes 16 query rows of the 4 query heads of one KV head, so each K / V tile it stages serves
+// 64 query-head rows; its 8 warps are 4 heads x 2 halves of the head dimension: a warp holds Q[16][its 128 dims] in
+// registers, forms the partial scores over its half, the two halves meet in shared memory (S = lo + hi, the same
+// value in both warps), and each warp accumulates P.V for its 128 output dims (BF16 P, FP32 accumulation, online
+// softmax in FP32, base 2). K / V tiles of 32 keys, cp.async double-buffered; V's B fragments by ldmatrix.trans.
+//
+// The key range of a (16-row, KV-head) tile is cut into `splits` chunks so the grid fills the SMs in several waves
+// despite the causal spread; with more than one chunk the unnormalised partials (O, running max, sum) go to a
+// scratch and attn_prefill_combine merges them in chunk order (deterministic).
+#include "hybrid_sm120/common.cuh"
+#include "hybrid_sm120/hybrid_sm120.h"
+#include "hybrid_sm120/launch.cuh"
+
+namespace frt_hybrid {
+namespace {
+
+constexpr int kD = 256, kKT = 32, kQR = 16, kGrp = 4;
+constexpr int kLdK = kD + 8;   // bf16 per K / V row in shared memory (528 B: conflict-free fragment rows)
+constexpr int kLdX = kKT + 4;  // fp32 per score-exchange row
+constexpr size_t kKVBytes = (size_t)2 * 2 * kKT * kLdK * 2;   // 2 stages x (K, V)
+constexpr size_t kSmemPf = kKVBytes + (size_t)8 * kQR * kLdX * 4;
+static_assert(kSmemPf <= 101376, "sm_120: <= 99 KB per block");
+
+struct AttnPrefill {
+  const __nv_bfloat16* q;  // [R][ldq], head h at h * 256
+  int ldq;
+  const __nv_bfloat16* k;  // [T][kv_heads][256]
+  const __nv_bfloat16* v;
+  __nv_bfloat16* out;      // [R][ldo], head h at h * 256
+  int ldo;
+  float* o_part;           // [splits][R * heads][256]
+  float* ml_part;          // [splits][R * heads][2] (max in log2 units, sum)
+  int R, P, heads, kv_heads, chunk, splits;
+  float scale_log2;
+};
+
+__device__ __forceinline__ uint32_t ldg32(const __nv_bfloat16* p) { return *reinterpret_cast<const uint32_t*>(p); }
+
+// B fragment (16 x 8) from [n][k] rows (k contiguous) at (n0, k0)
+__device__ __forceinline__ void frag_b_nk(uint32_t& b0, uint32_t& b1, const __nv_bfloat16* base, int ld, int n0, int k0,
+                                          int g, int tq) {
+  b0 = *reinterpret_cast<const uint32_t*>(base + (n0 + g) * ld + k0 + 2 * tq);
+  b1 = *reinterpret_cast<const uint32_t*>(base + (n0 + g) * ld + k0 + 2 * tq + 8);
+}
+// B fragment (16 x 8) from [k][n] rows (n contiguous) at (k0, n0): ldmatrix.x2.trans
+__device__ __forceinline__ void frag_b_kn(uint32_t& b0, uint32_t& b1, const __nv_bfloat16* base, int ld, int k0, int n0,
+                                          int lane) {
+  const uint32_t a = (uint32_t)__cvta_generic_to_shared(base + (size_t)(k0 + (lane & 15)) * ld + n0);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(a));
+}
+
+__global__ void __launch_bounds__(256, 1) attn_prefill_kernel(const __grid_constant__ AttnPrefill p) {
+  extern __shared__ __align__(16) uint8_t smem[];
+  __nv_bfloat16* sKV = reinterpret_cast<__nv_bfloat16*>(smem);
+  float* sx = reinterpret_cast<float*>(smem + kKVBytes);   // [warp][16][kLdX] partial scores
+  const int split = blockIdx.x, kvh = blockIdx.y, qt = blockIdx.z;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+  const int hg = warp >> 1, dh = warp & 1;
+  const int head = kvh * kGrp + hg;
+  const int r0 = qt * kQR, nrows = min(kQR, p.R - r0);
+  const int kend = p.P + r0 + nrows;   // keys visible to the tile's last row
+  const int kb = split * p.chunk, ke = min(kb + p.chunk, kend);
+  const int ntiles = ke > kb ? (ke - kb + kKT - 1) / kKT : 0;
+  pdl_wait();
+  auto load_tile = [&](int t, int st) {
+    const int k0 = kb + t * kKT;
+    __nv_bfloat16* dK = sKV + (size_t)st * 2 * kKT * kLdK;
+    __nv_bfloat16* dV = dK + kKT * kLdK;
+#pragma unroll
+    for (int i = 0; i < (2 * kKT * kD / 8) / 256; ++i) {
+      const int e = tid + i * 256;
+      const int which = e / (kKT * kD / 8), ee = e % (kKT * kD / 8);
+      const int kr = ee / (kD / 8), c8 = (ee % (kD / 8)) * 8;
+      const int key = k0 + kr;
+      __nv_bfloat16* dst = (which ? dV : dK) + kr * kLdK + c8;
+      if (key < ke) cp_async16(dst, (which ? p.v : p.k) + ((size_t)key * p.kv_heads + kvh) * kD + c8);
+      else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);   // past the range: zero (P is 0 there)
+    }
+    cp_async_commit();
+  };
+  if (ntiles > 0) load_tile(0, 0);
+  // Q fragments: rows g, g + 8 of the tile, this warp's 128 dims
+  uint32_t qa[8][4];
+  {
+    const bool v0 = g < nrows, v1 = g + 8 < nrows;
+    const __nv_bfloat16* q0 = p.q + (size_t)(r0 + (v0 ? g : 0)) * p.ldq + head * kD + dh * 128 + 2 * tq;
+    const __nv_bfloat16* q1 = p.q + (size_t)(r0 + (v1 ? g + 8 : 0)) * p.ldq + head * kD + dh * 128 + 2 * tq;
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      qa[ks][0] = v0 ? ldg32(q0 + ks * 16) : 0u;
+      qa[ks][1] = v1 ? ldg32(q1 + ks * 16) : 0u;
+      qa[ks][2] = v0 ? ldg32(q0 + ks * 16 + 8) : 0u;
+      qa[ks][3] = v1 ? ldg32(q1 + ks * 16 + 8) : 0u;
+    }
+  }
+  float o[16][4];
+#pragma unroll
+  for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+  const int row0 = r0 + g, row1 = r0 + g + 8;   // global query rows of this thread's two accumulator rows
+  float* mine = sx + (size_t)warp * kQR * kLdX;
+  const float* other = sx + (size_t)(warp ^ 1) * kQR * kLdX;
+  for (int t = 0; t < ntiles; ++t) {
+    const int st = t & 1;
+    if (t + 1 < ntiles) load_tile(t + 1, st ^ 1);
+    else cp_async_commit();
+    cp_async_wait<1>();
+    __syncthreads();
+    const __nv_bfloat16* sK = sKV + (size_t)st * 2 * kKT * kLdK;
+    const __nv_bfloat16* sV = sK + kKT * kLdK;
+    // partial scores over this warp's half of the head dimension
+    float s[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks)
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        uint32_t b0, b1;
+        frag_b_nk(b0, b1, sK, kLdK, nt * 8, dh * 128 + ks * 16, g, tq);
+        mma_bf16_16816(s[nt], qa[ks], b0, b1);
+      }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) mine[(g + (e >= 2 ? 8 : 0)) * kLdX + nt * 8 + 2 * tq + (e & 1)] = s[nt][e];
+    asm volatile("bar.sync %0, %1;" ::"r"(1 + hg), "r"(64) : "memory");
+    const int k0 = kb + t * kKT;
+    const bool edge = k0 + kKT > ke || k0 + kKT > p.P + r0 + 1;   // tile reaches masked keys for some row
+    float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float oth = other[(g + (e >= 2 ? 8 : 0)) * kLdX + nt * 8 + 2 * tq + (e & 1)];
+        float x = (dh == 0 ? s[nt][e] + oth : oth + s[nt][e]) * p.scale_log2;
+        if (edge) {
+          const int key = k0 + nt * 8 + 2 * tq + (e & 1), row = e >= 2 ? row1 : row0;
+          if (key >= ke || key > p.P + row) x = -INFINITY;
+        }
+        s[nt][e] = x;
+        if (e < 2) mx0 = fmaxf(mx0, x);
+        else mx1 = fmaxf(mx1, x);
+      }
+    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+    const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);
+    const float a0 = n0 == -INFINITY ? 1.f : exp2f(m0 - n0), a1 = n1 == -INFINITY ? 1.f : exp2f(m1 - n1);
+    const float b0s = n0 == -INFINITY ? 0.f : n0, b1s = n1 == -INFINITY ? 0.f : n1;
+    m0 = n0;
+    m1 = n1;
+    float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      s[nt][0] = exp2f(s[nt][0] - b0s);
+      s[nt][1] = exp2f(s[nt][1] - b0s);
+      s[nt][2] = exp2f(s[nt][2] - b1s);
+      s[nt][3] = exp2f(s[nt][3] - b1s);
+      sum0 += s[nt][0] + s[nt][1];
+      sum1 += s[nt][2] + s[nt][3];
+    }
+    l0 = l0 * a0 + sum0;
+    l1 = l1 * a1 + sum1;
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+      o[n][0] *= a0; o[n][1] *= a0;
+      o[n][2] *= a1; o[n][3] *= a1;
+    }
+    uint32_t pa[2][4];
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      pa[kk][0] = pack_bf16x2(s[2 * kk][0], s[2 * kk][1]);
+      pa[kk][1] = pack_bf16x2(s[2 * kk][2], s[2 * kk][3]);
+      pa[kk][2] = pack_bf16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+      pa[kk][3] = pack_bf16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+    }
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+      for (int n = 0; n < 16; ++n) {
+        uint32_t b0, b1;
+        frag_b_kn(b0, b1, sV, kLdK, kk * 16, dh * 128 + n * 8, lane);
+        mma_bf16_16816(o[n], pa[kk], b0, b1);
+      }
+    __syncthreads();   // this stage is refilled by the next iteration's prefetch
+  }
+  cp_async_wait<0>();
+  l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+  l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+  l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+  l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+  const bool w0 = g < nrows, w1 = g + 8 < nrows;
+  if (p.splits == 1) {
+    const float i0 = 1.f / l0, i1 = 1.f / l1;
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+      const int d = head * kD + dh * 128 + n * 8 + 2 * tq;
+      if (w0) *reinterpret_cast<uint32_t*>(p.out + (size_t)row0 * p.ldo + d) = pack_bf16x2(o[n][0] * i0, o[n][1] * i0);
+      if (w1) *reinterpret_cast<uint32_t*>(p.out + (size_t)row1 * p.ldo + d) = pack_bf16x2(o[n][2] * i1, o[n][3] * i1);
+    }
+    return;
+  }
+  const size_t it0 = ((size_t)split * p.R + row0) * p.heads + head, it1 = ((size_t)split * p.R + row1) * p.heads + head;
+#pragma unroll
+  for (int n = 0; n < 16; ++n) {
+    const int d = dh * 128 + n * 8 + 2 * tq;
+    if (w0) *reinterpret_cast<float2*>(p.o_part + it0 * kD + d) = make_float2(o[n][0], o[n][1]);
+    if (w1) *reinterpret_cast<float2*>(p.o_part + it1 * kD + d) = make_float2(o[n][2], o[n][3]);
+  }
+  if (dh == 0 && tq == 0) {
+    if (w0) *reinterpret_cast<float2*>(p.ml_part + it0 * 2) = make_float2(m0, l0);
+    if (w1) *reinterpret_cast<float2*>(p.ml_part + it1 * 2) = make_float2(m1, l1);
+  }
+}
+
+// out[r][h][d] = sum_s exp2(m_s - M) O_s / sum_s exp2(m_s - M) l_s, chunks in order
+__global__ void __launch_bounds__(256) attn_prefill_combine_kernel(const __grid_constant__ AttnPrefill p) {
+  pdl_wait();
+  const int item = blockIdx.x, d = threadIdx.x;   // item = r * heads + h
+  const int r = item / p.heads, h = item - r * p.heads;
+  const size_t stride = (size_t)p.R * p.heads;
+  float M = -INFINITY;
+  for (int s = 0; s < p.splits; ++s) M = fmaxf(M, p.ml_part[(s * stride + item) * 2]);
+  float L = 0.f, acc = 0.f;
+  for (int s = 0; s < p.splits; ++s) {
+    const float m = p.ml_part[(s * stride + item) * 2];
+    if (m == -INFINITY) continue;
+    const float w = exp2f(m - M);
+    L += w * p.ml_part[(s * stride + item) * 2 + 1];
+    acc += w * p.o_part[(s * stride + item) * kD + d];
+  }
+  p.out[(size_t)r * p.ldo + h * kD + d] = __float2bfloat16_rn(acc / L);
+}
+
+}  // namespace
+}  // namespace frt_hybrid
+
+using namespace frt_hybrid;
+
+// splits: chunks per (16-row, KV-head) tile's key range (>= 1; scratch o_part [splits][R * heads][256] FP32 and
+// ml_part [splits][R * heads][2] when > 1). The chunk length is T / splits rounded up to 32 keys.
+extern "C" int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, void* out, int ldo,
+                                   float* o_part, float* ml_part, int R, int T, int heads, int kv_heads, int D,
+                                   int splits, float scale, cudaStream_t s, int pdl) {
+  if (D != kD || heads != kGrp * kv_heads || R < 1 || T < R || splits < 1 || ldq % 8 || ldo % 2) return 1;
+  if (splits > 1 && (!o_part || !ml_part)) return 1;
+  static bool attr = false;
+  if (!attr) {
+    cudaFuncSetAttribute(attn_prefill_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemPf);
+    attr = true;
+  }
+  const int chunk = ((T + splits - 1) / splits + kKT - 1) / kKT * kKT;
+  const int ns = (T + chunk - 1) / chunk;
+  AttnPrefill p{(const __nv_bfloat16*)q, ldq, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v, (__nv_bfloat16*)out,
+                ldo, o_part, ml_part, R, T - R, heads, kv_heads, chunk, ns, scale * 1.4426950408889634f};
+  int rc = rc_of(launch_k(attn_prefill_kernel, dim3(ns, kv_heads, (R + kQR - 1) / kQR), dim3(256), kSmemPf, s, pdl, p));
+  if (rc || ns == 1) return rc;
+  return rc_of(launch_k(attn_prefill_combine_kernel, dim3(R * heads), dim3(kD), 0, s, pdl, p));
+}

@@ -64,6 +64,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_mx8"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_vit_attn_hd72"] = [P, I, P, I, I, I, F, I, P, I]
+    sig["frt_hy_attn_prefill"] = [P, I, P, P, P, I, P, P, I, I, I, I, I, I, F, P, I]
     sig["frt_hy_layernorm_mx8"] = [P, I, P, I, P, P, I, I, F, P, P, P, I]
     sig["frt_hy_rope2d_qk_rows"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
