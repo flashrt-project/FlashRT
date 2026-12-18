@@ -95,9 +95,11 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
   __nv_bfloat16* svb = skb + kD * kLdT;                          // [D][kLdT] (beta v)^T
   __nv_bfloat16* sTb = svb + kD * kLdT;                          // [C][kLdT] T (bf16, A operand)
   float* sA = reinterpret_cast<float*>(sTb + kC * kLdT);         // [C][C + 1] A
-  float* sT = sA + kC * (kC + 1);                                // [C][C + 1] T (fp32, column solve)
-  float* sg = sT + kC * (kC + 1);                                // [C]
-  float* sb = sg + kC;                                           // [C]
+  float* sT = sA + kC * (kC + 1);                                // [C][C + 1] T
+  float* sg = sT + kC * (kC + 1);                                // [C] gamma
+  float* sb = sg + kC;                                           // [C] beta
+  float* sc = sb + kC;                                           // [C] beta e^gamma
+  float* sX = sc + kC;                                           // [3][16][17] off-diagonal partial products
   const int h = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
   const int khead = h / (p.vh / p.kh);
@@ -119,6 +121,7 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
     sg[tid] = gl;
     sb[tid] = b;
   }
+  for (int e = tid; e < kC * kC; e += 256) sT[(e / kC) * (kC + 1) + e % kC] = 0.f;
   __syncthreads();
   if (warp == 0) {
     float a0 = sg[2 * lane], a1 = sg[2 * lane + 1], s = a0 + a1;
@@ -130,18 +133,32 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
     const float prev = s - (a0 + a1);
     sg[2 * lane] = prev + a0;
     sg[2 * lane + 1] = prev + a0 + a1;
+    sc[2 * lane] = sb[2 * lane] * expf(prev + a0);
+    sc[2 * lane + 1] = sb[2 * lane + 1] * expf(prev + a0 + a1);
+  }
+  // (beta v)^T: 16-byte loads of v rows (coalesced), transposed into smem
+  for (int e = tid; e < kC * (kD / 8); e += 256) {
+    const int i = e / (kD / 8), d8 = (e % (kD / 8)) * 8;
+    uint4 x = make_uint4(0, 0, 0, 0);
+    if (i < n) x = *reinterpret_cast<const uint4*>(p.v + (size_t)(r0 + i) * p.ldv + h * kD + d8);
+    const uint32_t w4[4] = {x.x, x.y, x.z, x.w};
+    const float bi = sb[i];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      svb[(d8 + 2 * q) * kLdT + i] = __float2bfloat16_rn(bi * bf16lo(w4[q]));
+      svb[(d8 + 2 * q + 1) * kLdT + i] = __float2bfloat16_rn(bi * bf16hi(w4[q]));
+    }
   }
   __syncthreads();
-  // scaled transposed operands: (beta e^gamma k)^T [k][i] and (beta v)^T [v][i]
-  for (int e = tid; e < kC * kD; e += 256) {
-    const int i = e / kD, d = e % kD;
-    const float kv = bf2f(sk[i * kLdB + d]);
-    skb[d * kLdT + i] = __float2bfloat16_rn(sb[i] * expf(sg[i]) * kv);
-    const float vv = i < n ? bf2f(p.v[(size_t)(r0 + i) * p.ldv + h * kD + d]) : 0.f;
-    svb[d * kLdT + i] = __float2bfloat16_rn(sb[i] * vv);
-    ws.kT[d * kC + i] = sk[i * kLdB + d];
+  // (beta e^gamma k)^T into smem and k^T to the workspace, row i fastest (coalesced global writes)
+  for (int e = tid; e < kD * (kC / 2); e += 256) {
+    const int d = e / (kC / 2), i = (e % (kC / 2)) * 2;
+    const __nv_bfloat16 k0 = sk[i * kLdB + d], k1 = sk[(i + 1) * kLdB + d];
+    *reinterpret_cast<uint32_t*>(skb + d * kLdT + i) = pack_bf16x2(sc[i] * bf2f(k0), sc[i + 1] * bf2f(k1));
+    __nv_bfloat162 kk; kk.x = k0; kk.y = k1;
+    *reinterpret_cast<__nv_bfloat162*>(ws.kT + d * kC + i) = kk;
   }
-  // G = K K^T (tiles: warp -> m-tile warp / 2, n-tiles (warp % 2) * 4 + j) -> A (strictly lower, gated)
+  // G = K K^T (warp -> m-tile warp / 2, n-tiles (warp % 2) * 4 + j) -> A (strictly lower, gated)
   {
     const int mt = warp >> 1;
     float acc[4][4] = {};
@@ -165,25 +182,39 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
       }
   }
   __syncthreads();
-  // T = (I + A)^-1, one column per thread (no cross-thread dependency): T[t][j] = -sum_{j<=i<t} A[t][i] T[i][j]
-  if (tid < kC) {
-    const int j = tid;
-    for (int t = 0; t < kC; ++t) sT[t * (kC + 1) + j] = t == j ? 1.f : 0.f;
-    for (int t = j + 1; t < kC; ++t) {
-      float s0 = 0.f, s1 = 0.f;
-      int i = j;
-      for (; i + 1 < t; i += 2) {
-        s0 = fmaf(sA[t * (kC + 1) + i], sT[i * (kC + 1) + j], s0);
-        s1 = fmaf(sA[t * (kC + 1) + i + 1], sT[(i + 1) * (kC + 1) + j], s1);
-      }
-      if (i < t) s0 = fmaf(sA[t * (kC + 1) + i], sT[i * (kC + 1) + j], s0);
-      sT[t * (kC + 1) + j] = -(s0 + s1);
+  // T = (I + A)^-1, blocked by 16: diagonal blocks (warps 0-3, lane = column), then off-diagonal block rows
+  if (warp < 4 && lane < 16) {
+    const int b0 = warp * 16, j = b0 + lane;
+    sT[j * (kC + 1) + j] = 1.f;
+    for (int t = j + 1; t < b0 + 16; ++t) {
+      float s = 0.f;
+      for (int i = j; i < t; ++i) s = fmaf(sA[t * (kC + 1) + i], sT[i * (kC + 1) + j], s);
+      sT[t * (kC + 1) + j] = -s;
     }
   }
   __syncthreads();
-  for (int e = tid; e < kC * kC; e += 256) {
-    const int t = e / kC, i = e % kC;
-    sTb[t * kLdT + i] = __float2bfloat16_rn(sT[t * (kC + 1) + i]);
+  for (int I = 1; I < 4; ++I) {
+    // X_J = sum_{K=J}^{I-1} A_IK T_KJ for J < I (I blocks of 16 x 16)
+    for (int e = tid; e < I * 256; e += 256) {
+      const int J = e / 256, r = (e % 256) / 16, cc = e % 16;
+      float s = 0.f;
+      for (int m = J * 16; m < I * 16; ++m) s = fmaf(sA[(I * 16 + r) * (kC + 1) + m], sT[m * (kC + 1) + J * 16 + cc], s);
+      sX[(J * 16 + r) * 17 + cc] = s;
+    }
+    __syncthreads();
+    // T_IJ = -T_II X_J
+    for (int e = tid; e < I * 256; e += 256) {
+      const int J = e / 256, r = (e % 256) / 16, cc = e % 16;
+      float s = 0.f;
+#pragma unroll
+      for (int m = 0; m < 16; ++m) s = fmaf(sT[(I * 16 + r) * (kC + 1) + I * 16 + m], sX[(J * 16 + m) * 17 + cc], s);
+      sT[(I * 16 + r) * (kC + 1) + J * 16 + cc] = -s;
+    }
+    __syncthreads();
+  }
+  for (int e = tid; e < kC * kC / 2; e += 256) {
+    const int t = e / (kC / 2), i = (e % (kC / 2)) * 2;
+    *reinterpret_cast<uint32_t*>(sTb + t * kLdT + i) = pack_bf16x2(sT[t * (kC + 1) + i], sT[t * (kC + 1) + i + 1]);
   }
   if (tid < kC) ws.gam[tid] = sg[tid];
   __syncthreads();
@@ -439,7 +470,7 @@ __global__ void __launch_bounds__(256) gdn_wy_out_kernel(const __grid_constant__
     }
 }
 
-constexpr size_t kPrepSmem = (kC * kLdB + 2 * kD * kLdT + kC * kLdT) * 2 + (2 * kC * (kC + 1) + 2 * kC) * 4;
+constexpr size_t kPrepSmem = (kC * kLdB + 2 * kD * kLdT + kC * kLdT) * 2 + (2 * kC * (kC + 1) + 3 * kC + 3 * 16 * 17) * 4;
 constexpr size_t kScanSmem = (kC * kLdB + kD * kLdT + 2 * kVb * kLdB + 2 * kVb * kLdT) * 2 + (kC * kLdU + kC) * 4;
 constexpr size_t kOutSmem = (2 * kC * kLdB + kD * kLdB + kD * kLdT + kC * kLdT) * 2 + kC * 4;
 static_assert(kPrepSmem <= 101376 && kScanSmem <= 101376 && kOutSmem <= 101376, "sm_120: <= 99 KB per block");
