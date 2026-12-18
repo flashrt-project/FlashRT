@@ -85,7 +85,8 @@ class HybridDecoderRtx:
         self.ids = z(Rm, dt=I32)
         self.h = z(Rm, H)
         self.xn = z(Rm, H)
-        qkvz_n = g.lin_qkv + g.lin_v
+        qkvz_n = self.qkvz_n = sum(p.N for p in w.layers[g.gdn_layers[0]].qkvz) if g.gdn_layers else 0
+        self.ab_fused = bool(g.gdn_layers) and not w.layers[g.gdn_layers[0]].ab
         attn_n = g.attn_q + 2 * g.attn_kv
         self.big = z(Rm, max(2 * g.inter, qkvz_n, attn_n))
         self.qk = z(Rm, 2 * g.lin_k_heads * g.lin_k_dim, dt=F32)   # normalised q, k (FP32)
@@ -97,7 +98,7 @@ class HybridDecoderRtx:
         self.act = z(Rm, g.inter)
         self.pos3 = z(Rm, 3, dt=I32)
         self.lse = z(g.heads, Rm, dt=F32)
-        self.taps_buf = z(len(self.taps), Rm, H)
+        self.taps_buf = z(Rm, max(len(self.taps), 1), H)   # [row][tap][H]: a row's features are contiguous
         # per-layer verification buffers (PEEK rows kept for fold)
         V = VERIFY_ROWS
         self.v_qkvz = z(nG, V, qkvz_n)
@@ -129,7 +130,9 @@ class HybridDecoderRtx:
         for L in w.layers:
             d = {"gu": mk(L.gu), "down": mk(L.down)}
             if L.kind == "linear_attention":
-                d.update(qkvz=mk(L.qkvz), ab=mk(L.ab), out=mk(L.out))
+                d.update(qkvz=mk(L.qkvz), out=mk(L.out))
+                if L.ab:
+                    d["ab"] = mk(L.ab)
             else:
                 d.update(qkv=mk(L.qkv), o=mk(L.o))
             self.gemms.append(d)
@@ -157,8 +160,9 @@ class HybridDecoderRtx:
             raise ValueError("PEEK rows are verification rows (<= 16)")
         calls = []
         s_of = lambda: torch.cuda.current_stream()
-        qkvz_n = g.lin_qkv + g.lin_v
+        qkvz_n = self.qkvz_n
         attn_n = g.attn_q + 2 * g.attn_kv
+        abo = g.lin_qkv + g.lin_v            # a / b columns inside the fused projection output
         for i, L in enumerate(w.layers):
             gm = self.gemms[i]
 
@@ -173,10 +177,14 @@ class HybridDecoderRtx:
                     else:
                         qkvz, qk, vb, ab = self.big[:, :qkvz_n], self.qk, self.vbuf, self.ab
                     self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
-                    self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
+                    if self.ab_fused:
+                        ab, ab_lo = qkvz[:, abo:], 2 * g.lin_v_heads
+                    else:
+                        self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
+                        ab_lo = 0
                     hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
                             _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), 2 * g.lin_v_heads,
+                    hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                             _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
                             g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
                     hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0), _p(L.norm_w),
@@ -209,7 +217,7 @@ class HybridDecoderRtx:
                 hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, R, g.inter, sh, 1)
                 self._gemm(gm["down"], self.act, self.h, R, hy.EPI_ADD, s)
                 if i in self.taps:
-                    self.taps_buf[self.taps.index(i), :R].copy_(self.h[:R])
+                    self.taps_buf[:R, self.taps.index(i)].copy_(self.h[:R])
             calls.append(layer)
         return calls
 
@@ -229,7 +237,8 @@ class HybridDecoderRtx:
     def fold(self, nrows: torch.Tensor):
         """Commit the first nrows (device int) rows of the last PEEK call into the DeltaNet states."""
         g = self.g
-        qkvz_n = g.lin_qkv + g.lin_v
+        qkvz_n = self.qkvz_n
+        abo = g.lin_qkv + g.lin_v
 
         def run():
             s = torch.cuda.current_stream().cuda_stream
@@ -238,8 +247,12 @@ class HybridDecoderRtx:
                 L = self.w.layers[i]
                 hy.call("frt_hy_gdn_conv", _p(self.v_qkvz[j]), qkvz_n, _p(L.conv_w), _p(self.conv_state[j]), None,
                         None, g.lin_v, VERIFY_ROWS, _p(nrows), g.lin_qkv, g.lin_k_heads, hy.FOLD, s, 1)
-                hy.call("frt_hy_gdn_recur", _p(self.v_qk[j]), _p(self.v_v[j]), g.lin_v, _p(self.v_ab[j]),
-                        2 * g.lin_v_heads, _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), None, VERIFY_ROWS,
+                if self.ab_fused:
+                    ab, lda, ab_lo = _p(self.v_qkvz[j]) + 2 * abo, qkvz_n, 2 * g.lin_v_heads
+                else:
+                    ab, lda, ab_lo = _p(self.v_ab[j]), 2 * g.lin_v_heads, 0
+                hy.call("frt_hy_gdn_recur", _p(self.v_qk[j]), _p(self.v_v[j]), g.lin_v, ab, lda, ab_lo,
+                        _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), None, VERIFY_ROWS,
                         _p(nrows), g.lin_k_heads, g.lin_v_heads, hy.FOLD, s, 1)
         return [run]
 

@@ -91,76 +91,23 @@ class Timing:
     new_tokens: int = 0
 
 
-class FastRuaTorchFrontendRtx:
-    def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda"):
-        from transformers import AutoProcessor
-        self.ckpt = Path(ckpt_dir)
-        self.dev = torch.device(device)
-        self.proc = AutoProcessor.from_pretrained(str(ckpt_dir))
-        self.tok = self.proc.tokenizer
-        cfg = json.loads((self.ckpt / "config.json").read_text())
-        self.image_token = int(cfg["image_token_id"])
-        self.merge = int(cfg["vision_config"]["spatial_merge_size"])
-        self.eos = {int(cfg["text_config"].get("eos_token_id", 248044)), self.tok.convert_tokens_to_ids("<|im_end|>")}
-        gen = self.ckpt / "generation_config.json"
-        if gen.is_file():
-            e = json.loads(gen.read_text()).get("eos_token_id")
-            self.eos |= set(e if isinstance(e, list) else [e])
-        self.vision = self._load_vision(cfg)
-        w = load_decoder(ckpt_dir, device)
-        dcfg = json.loads((Path(drafter_dir) / "config.json").read_text())
-        taps = dcfg["dflash_config"]["target_layer_ids"]
-        self.target = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=prefill_chunk, taps=taps, device=device)
-        t = self.target
-        head = lambda x, logits, R: t.head(x, logits, R, hy.EPI_F32)
-        self.drafter = DFlash2DrafterRtx(drafter_dir, w.embed, head, w.geo.vocab, device, dense=t.dense)
-        self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
-        self.max_seq = max_seq
-        self._graph_ready = False
+class FastRuaRenderer:
+    """Chat rendering for Qwen3.5-family VLMs: the official chat template with tools (non-thinking), images through
+    the checkpoint's image processor (cached by content), M-RoPE positions, token keys for prefix reuse (image
+    tokens keyed by their image's hash) and the message boundaries where later turns may diverge."""
+
+    def __init__(self, processor, image_token: int, merge: int):
+        self.proc = processor
+        self.tok = processor.tokenizer
+        self.image_token = image_token
+        self.merge = merge
         self._img_cache = {}                      # data URL digest -> (pixel_values, grid_thw)
         self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
         self.user_tok = self.tok.encode("user", add_special_tokens=False)[0]
         self.image_pad = "<|image_pad|>"
 
-    # ------------------------------------------------------------------------------------------ vision
-    def _load_vision(self, cfg):
-        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
-        from flash_rt.models.qwen3_5.reference_torch import Checkpoint
-        vc = Qwen3_5VisionConfig(**cfg["vision_config"])
-        vc._attn_implementation = "sdpa"
-        prev = torch.get_default_dtype()
-        torch.set_default_dtype(BF16)
-        try:
-            with torch.device(self.dev):
-                m = Qwen3_5VisionModel(vc)
-        finally:
-            torch.set_default_dtype(prev)
-        ck = Checkpoint(self.ckpt)
-        sd = {k[len("model.visual."):]: ck.get(k, self.dev) for k in ck.map if k.startswith("model.visual.")}
-        m.load_state_dict(sd, strict=True)
-        return m.eval()
-
-    @torch.no_grad()
-    def _vision(self, pixel_values: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
-        out = self.vision(pixel_values.to(self.dev, BF16), grid.to(self.dev))
-        return out.pooler_output if hasattr(out, "pooler_output") else out
-
-    # ------------------------------------------------------------------------------------------ rendering
-    def _image(self, url: str):
-        """(pixel_values [P, C], grid_thw [3]) of an image, cached by content."""
-        key = hashlib.blake2b(url.encode() if isinstance(url, str) else url, digest_size=16).digest()
-        hit = self._img_cache.get(key)
-        if hit is None:
-            img = _load_image(url)
-            out = self.proc.image_processor(images=[img], return_tensors="pt")
-            hit = (out["pixel_values"], out["image_grid_thw"][0])
-            if len(self._img_cache) > 256:
-                self._img_cache.pop(next(iter(self._img_cache)))
-            self._img_cache[key] = hit
-        return hit
-
-    def prepare(self, messages: list, tools: list | None) -> Prepared:
+    def render_ids(self, messages: list, tools: list | None, add_generation_prompt=True):
+        """Token ids and the (pixel_values, grid) of each image, in order."""
         msgs, imgs = [], []
         for m in messages:
             m = dict(m)
@@ -186,8 +133,8 @@ class FastRuaTorchFrontendRtx:
                     calls.append({**tc, "function": f})
                 m["tool_calls"] = calls
             msgs.append(m)
-        text = self.proc.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True,
-                                             enable_thinking=False)
+        text = self.proc.apply_chat_template(msgs, tools=tools, tokenize=False,
+                                             add_generation_prompt=add_generation_prompt, enable_thinking=False)
         pieces = text.split(self.image_pad)
         if len(pieces) - 1 != len(imgs):
             raise ValueError(f"{len(pieces) - 1} image placeholders for {len(imgs)} images")
@@ -196,6 +143,27 @@ class FastRuaTorchFrontendRtx:
             out.append(self.image_pad * (int(grid.prod()) // (self.merge * self.merge)))
             out.append(piece)
         ids = torch.tensor(self.tok("".join(out), add_special_tokens=False)["input_ids"], dtype=I64)
+        return ids, imgs
+
+    def _image(self, url: str):
+        """(pixel_values [P, C], grid_thw [3]) of an image, cached by content."""
+        key = hashlib.blake2b(url.encode() if isinstance(url, str) else url, digest_size=16).digest()
+        hit = self._img_cache.get(key)
+        if hit is None:
+            img = _load_image(url)
+            out = self.proc.image_processor(images=[img], return_tensors="pt")
+            hit = (out["pixel_values"], out["image_grid_thw"][0])
+            if len(self._img_cache) > 256:
+                self._img_cache.pop(next(iter(self._img_cache)))
+            self._img_cache[key] = hit
+        return hit
+
+    def prepare(self, messages: list, tools: list | None) -> Prepared:
+        ids, imgs = self.render_ids(messages, tools)
+        return self.layout(ids, imgs)
+
+    def layout(self, ids: torch.Tensor, imgs: list) -> Prepared:
+        """Keys, positions, image spans and boundaries of rendered ids."""
         S = ids.numel()
         keys = ids.numpy().astype(np.int64).copy()
         pos3 = torch.zeros(S, 3, dtype=I32)
@@ -231,6 +199,65 @@ class FastRuaTorchFrontendRtx:
         starts = np.nonzero((keys[:-1] == self.im_start) & (keys[1:] == self.user_tok))[0].tolist()
         return Prepared(ids=ids, keys=keys, pos3=pos3, images=images, next_pos=cur, boundaries=starts,
                         system_end=starts[0] if starts else 0)
+
+
+
+class FastRuaTorchFrontendRtx:
+    def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda"):
+        from transformers import AutoProcessor
+        self.ckpt = Path(ckpt_dir)
+        self.dev = torch.device(device)
+        self.proc = AutoProcessor.from_pretrained(str(ckpt_dir))
+        self.tok = self.proc.tokenizer
+        cfg = json.loads((self.ckpt / "config.json").read_text())
+        self.image_token = int(cfg["image_token_id"])
+        self.merge = int(cfg["vision_config"]["spatial_merge_size"])
+        self.eos = {int(cfg["text_config"].get("eos_token_id", 248044)), self.tok.convert_tokens_to_ids("<|im_end|>")}
+        gen = self.ckpt / "generation_config.json"
+        if gen.is_file():
+            e = json.loads(gen.read_text()).get("eos_token_id")
+            self.eos |= set(e if isinstance(e, list) else [e])
+        self.vision = self._load_vision(cfg)
+        w = load_decoder(ckpt_dir, device)
+        dcfg = json.loads((Path(drafter_dir) / "config.json").read_text())
+        taps = dcfg["dflash_config"]["target_layer_ids"]
+        self.target = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=prefill_chunk, taps=taps, device=device)
+        t = self.target
+        head = lambda x, logits, R: t.head(x, logits, R, hy.EPI_F32)
+        self.drafter = DFlash2DrafterRtx(drafter_dir, w.embed, head, w.geo.vocab, device, dense=t.dense,
+                                         max_ctx_rows=t.Rm)
+        self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
+        self.max_seq = max_seq
+        self._graph_ready = False
+        self.renderer = FastRuaRenderer(self.proc, self.image_token, self.merge)
+
+    # ------------------------------------------------------------------------------------------ vision
+    def _load_vision(self, cfg):
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
+        from flash_rt.models.qwen3_5.reference_torch import Checkpoint
+        vc = Qwen3_5VisionConfig(**cfg["vision_config"])
+        vc._attn_implementation = "sdpa"
+        prev = torch.get_default_dtype()
+        torch.set_default_dtype(BF16)
+        try:
+            with torch.device(self.dev):
+                m = Qwen3_5VisionModel(vc)
+        finally:
+            torch.set_default_dtype(prev)
+        ck = Checkpoint(self.ckpt)
+        sd = {k[len("model.visual."):]: ck.get(k, self.dev) for k in ck.map if k.startswith("model.visual.")}
+        m.load_state_dict(sd, strict=True)
+        return m.eval()
+
+    @torch.no_grad()
+    def _vision(self, pixel_values: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+        out = self.vision(pixel_values.to(self.dev, BF16), grid.to(self.dev))
+        return out.pooler_output if hasattr(out, "pooler_output") else out
+
+    # ------------------------------------------------------------------------------------------ rendering
+    def prepare(self, messages: list, tools: list | None) -> Prepared:
+        return self.renderer.prepare(messages, tools)
 
     # ------------------------------------------------------------------------------------------ model port
     def state_regions(self):
@@ -290,8 +317,7 @@ class FastRuaTorchFrontendRtx:
                 lo = max(first, lo_ctx)
                 if lo < first + R:
                     k = lo - first
-                    feats = [t.taps_buf[j][k:R] for j in range(len(t.taps))]
-                    d.context(feats, R - k, torch.tensor([lo], device=self.dev, dtype=I64))
+                    d.context(t.taps_buf[k:R].view(R - k, -1), R - k, torch.tensor([lo], device=self.dev, dtype=I64))
             logits = t.append(emb[a - start:b - start], pos3[a - start:b - start], want_logits=(b == S),
                               after_chunk=after_chunk)
             t.pos.fill_(self.pos_at(prep, b))

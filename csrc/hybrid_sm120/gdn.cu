@@ -98,6 +98,7 @@ struct Recur {
   int ldv;
   const __nv_bfloat16* ab;   // [R][lda]: a (vh), b (vh)
   int lda;
+  int ab_lo;                 // >0: a / b are the sums of two parts, the second at +ab_lo (two-term FP8 weights)
   const float* neg_exp_a;    // -exp(A_log) [vh]
   const float* dt_bias;      // [vh]
   float* state;              // [vh][Dv][Dk]
@@ -145,8 +146,9 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
     }
     if (tid < nr) {
       const int j = tid;
-      const float a = bf2f(p.ab[(size_t)(r0 + j) * p.lda + h]);
-      const float b = bf2f(p.ab[(size_t)(r0 + j) * p.lda + p.vh + h]);
+      const __nv_bfloat16* abr = p.ab + (size_t)(r0 + j) * p.lda;
+      float a = bf2f(abr[h]), b = bf2f(abr[p.vh + h]);
+      if (p.ab_lo) { a += bf2f(abr[p.ab_lo + h]); b += bf2f(abr[p.ab_lo + p.vh + h]); }
       const float xa = a + dtb;
       const float sp = xa > 20.f ? xa : log1pf(expf(xa));
       m.gg[j] = expf(nea * sp);
@@ -247,10 +249,10 @@ int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* q
   return 0;
 }
 
-int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, const float* neg_exp_a,
+int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl) {
-  Recur p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, neg_exp_a, dt_bias, state,
+  Recur p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
           (__nv_bfloat16*)out, R, nrows, kh, vh, mode};
   return rc_of(launch_k(gdn_recur_kernel, dim3(vh, kDv / kCols), dim3(128), 0, s, pdl, p));
 }

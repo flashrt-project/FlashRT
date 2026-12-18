@@ -112,6 +112,22 @@ def fused(ck: Checkpoint, names: list, dev) -> list:
     return out
 
 
+def qkvz_ab(ck: Checkpoint, a: str, dev) -> list:
+    """DeltaNet input projections as one FP8 weight: qkv | z (checkpoint FP8, per-tensor scales) | a, b as two-term
+    FP8 (hi rows then lo rows, per-row scales; a = hi + lo to BF16 accuracy). Output columns:
+    [q k v (C) | z (Vd) | a_hi b_hi (2 vh) | a_lo b_lo (2 vh)]."""
+    parts = [_part(ck, a + "in_proj_qkv", dev), _part(ck, a + "in_proj_z", dev)]
+    if any(p[3] != hy.FP8 for p in parts):
+        return fused(ck, [a + "in_proj_qkv", a + "in_proj_z"], dev) + fused(ck, [a + "in_proj_a", a + "in_proj_b"], dev)
+    ab = torch.cat([ck.get(a + "in_proj_a.weight", dev), ck.get(a + "in_proj_b.weight", dev)], 0).to(BF16)
+    hi, lo, s_hi, s_lo = hy.fp8_two_term(ab)
+    w = torch.cat([parts[0][0], parts[1][0], hi.view(torch.uint8), lo.view(torch.uint8)], 0)
+    rs = torch.cat([torch.full((parts[0][0].shape[0],), parts[0][2], device=dev),
+                    torch.full((parts[1][0].shape[0],), parts[1][2], device=dev), s_hi, s_lo]).float()
+    data, _ = hy.repack(hy.FP8, w)
+    return [hy.PackedWeight(hy.FP8, data, None, w.shape[0], w.shape[1], [1 << 30] * 4, [1.0] * 4, row_scale=rs)]
+
+
 @dataclass
 class LayerWeights:
     kind: str
@@ -166,8 +182,8 @@ def load_decoder(ckpt_dir, device="cuda", progress=None) -> DecoderWeights:
                          down=fused(ck, [lp + "mlp.down_proj"], dev))
         if L.kind == "linear_attention":
             a = lp + "linear_attn."
-            L.qkvz = fused(ck, [a + "in_proj_qkv", a + "in_proj_z"], dev)
-            L.ab = fused(ck, [a + "in_proj_a", a + "in_proj_b"], dev)
+            L.qkvz = qkvz_ab(ck, a, dev)
+            L.ab = []
             L.conv_w = ck.get(a + "conv1d.weight", dev).reshape(geo.lin_qkv, geo.conv_k).contiguous()
             L.norm_w = ck.get(a + "norm.weight", dev)
             L.neg_exp_a = (-ck.get(a + "A_log", dev).float().exp()).contiguous()

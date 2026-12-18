@@ -95,8 +95,9 @@ int frt_hy_argmax(const float* x, int ldx, int R, int V, int* out, float* pv, in
 // first *nrows rows).
 int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int R,
                     const int* nrows, int C, int kh, int mode, cudaStream_t s, int pdl);
-// DeltaNet recurrence over R rows (or *nrows in FOLD mode). State FP32 [vh][Dv][Dk].
-int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, const float* neg_exp_a,
+// DeltaNet recurrence over R rows (or *nrows in FOLD mode). State FP32 [vh][Dv][Dk]. ab: a (vh), b (vh) per row;
+// ab_lo > 0: a and b are sums of two parts (the second at ab + ab_lo).
+int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl);
 
@@ -113,6 +114,17 @@ int frt_hy_attn_rows(const void* q, const void* k_cache, const void* v_cache, co
 int frt_hy_attn_ring(const void* q, const void* k_ring, const void* v_ring, const int* pos, void* out,
                      float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window, int ring,
                      int chunk, int max_splits, float scale, cudaStream_t s, int pdl);
+
+// DFlash 2 drafter block operations (see dflash2.cu).
+int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_off, const void* base, void* out,
+                   void* res, const void* norm_w, void* out_norm, int B, int H, int G, float eps, cudaStream_t s,
+                   int pdl);
+int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_norm, const void* k_norm, void* q_out,
+                 void* k_ring, void* v_ring, const long long* pos0, long long* ring_pos, int R, int nh, int nkv, int D,
+                 int ring, const float* inv_freq, float eps, cudaStream_t s, int pdl);
+int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
+                   const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
+                   float* top_vals, int rank, float softcap, cudaStream_t s, int pdl);
 
 #ifdef __cplusplus
 }

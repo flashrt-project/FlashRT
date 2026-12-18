@@ -62,7 +62,7 @@ def test_gdn(R):
             R, None, C, kh, hy.COMMIT, s, 0)
     rec = rec0.clone()
     out = torch.empty(R, vh, Dv, dtype=BF16, device="cuda")
-    hy.call("frt_hy_gdn_recur", qk.data_ptr(), vb.data_ptr(), vh * Dv, ab.data_ptr(), 2 * vh, nea.data_ptr(),
+    hy.call("frt_hy_gdn_recur", qk.data_ptr(), vb.data_ptr(), vh * Dv, ab.data_ptr(), 2 * vh, 0, nea.data_ptr(),
             dtb.data_ptr(), rec.data_ptr(), out.data_ptr(), R, None, kh, vh, hy.COMMIT, s, 0)
     # reference
     seq = torch.cat([st0, x], 0).t()                                  # [C, 3+R]
@@ -88,14 +88,14 @@ def test_gdn(R):
     qk2, vb2 = torch.empty_like(qk), torch.empty_like(vb)
     hy.call("frt_hy_gdn_conv", x.data_ptr(), C, w.data_ptr(), st2.data_ptr(), qk2.data_ptr(), vb2.data_ptr(), vh * Dv,
             R, None, C, kh, hy.PEEK, s, 0)
-    hy.call("frt_hy_gdn_recur", qk2.data_ptr(), vb2.data_ptr(), vh * Dv, ab.data_ptr(), 2 * vh, nea.data_ptr(),
+    hy.call("frt_hy_gdn_recur", qk2.data_ptr(), vb2.data_ptr(), vh * Dv, ab.data_ptr(), 2 * vh, 0, nea.data_ptr(),
             dtb.data_ptr(), rec2.data_ptr(), out2.data_ptr(), R, None, kh, vh, hy.PEEK, s, 0)
     torch.cuda.synchronize()
     assert torch.equal(st2, st0) and torch.equal(rec2, rec0) and torch.equal(out2, out)
     n = torch.tensor([R], dtype=I32, device="cuda")
     hy.call("frt_hy_gdn_conv", x.data_ptr(), C, w.data_ptr(), st2.data_ptr(), None, None, vh * Dv, R, n.data_ptr(),
             C, kh, hy.FOLD, s, 0)
-    hy.call("frt_hy_gdn_recur", qk2.data_ptr(), vb2.data_ptr(), vh * Dv, ab.data_ptr(), 2 * vh, nea.data_ptr(),
+    hy.call("frt_hy_gdn_recur", qk2.data_ptr(), vb2.data_ptr(), vh * Dv, ab.data_ptr(), 2 * vh, 0, nea.data_ptr(),
             dtb.data_ptr(), rec2.data_ptr(), None, R, n.data_ptr(), kh, vh, hy.FOLD, s, 0)
     torch.cuda.synchronize()
     assert torch.equal(st2, st) and torch.equal(rec2, rec)

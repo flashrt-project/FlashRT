@@ -215,17 +215,38 @@ __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_con
   int lo, T;
   key_range<MODE>(p, *p.base, lo, T);
   const int ns = (T - lo + p.chunk - 1) / p.chunk;
-  float M = -INFINITY;
-  for (int s = 0; s < ns; ++s) M = fmaxf(M, ml_part[((size_t)s * R * heads + item) * 2]);
-  float L = 0.f, acc = 0.f;
+  // split weights: all (m, l) loaded at once, max and normalisers from shared memory
+  __shared__ float sw[512];
+  __shared__ float s_red[2];
   const int d = threadIdx.x;
-  for (int s = 0; s < ns; ++s) {
-    const float m = ml_part[((size_t)s * R * heads + item) * 2];
-    if (m == -INFINITY) continue;
-    const float w = exp2f(m - M);
-    L += w * ml_part[((size_t)s * R * heads + item) * 2 + 1];
-    acc += w * o_part[((size_t)s * R * heads + item) * kD + d];
+  for (int s = d; s < ns; s += kD) sw[s] = ml_part[((size_t)s * R * heads + item) * 2];
+  __syncthreads();
+  if (d < 32) {
+    float m = -INFINITY;
+    for (int s = d; s < ns; s += 32) m = fmaxf(m, sw[s]);
+    m = warp_max(m);
+    if (d == 0) s_red[0] = m;
   }
+  __syncthreads();
+  const float M = s_red[0];
+  for (int s = d; s < ns; s += kD) {
+    const float m = sw[s];
+    sw[s] = m == -INFINITY ? 0.f : exp2f(m - M);
+  }
+  __syncthreads();
+  if (d < 32) {
+    float L = 0.f;
+    for (int s = d; s < ns; s += 32) L += sw[s] * ml_part[((size_t)s * R * heads + item) * 2 + 1];
+    L = warp_sum(L);
+    if (d == 0) s_red[1] = L;
+  }
+  __syncthreads();
+  const float L = s_red[1];
+  float acc = 0.f;
+  const float* op = o_part + (size_t)item * kD + d;
+  const size_t stride = (size_t)R * heads * kD;
+#pragma unroll 8
+  for (int s = 0; s < ns; ++s) acc += sw[s] * op[s * stride];
   out[(size_t)item * kD + d] = __float2bfloat16_rn(acc / L);
   pdl_launch();
 }

@@ -17,6 +17,8 @@ COMMIT, PEEK, FOLD = 0, 1, 2
 UNIT_K = {NVFP4: 64, FP8: 32, BF16: 16}
 
 _LIB = None
+PDL = int(os.environ.get("FRT_HY_PDL", "1"))   # 0: launch every kernel without programmatic dependent launch
+_PDL_LAST = set()
 
 
 def lib() -> ctypes.CDLL:
@@ -38,22 +40,29 @@ def lib() -> ctypes.CDLL:
             "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
             "frt_hy_argmax": [P, I, I, I, P, P, P, P, I, P, I],
             "frt_hy_gdn_conv": [P, I, P, P, P, P, I, I, P, I, I, I, P, I],
-            "frt_hy_gdn_recur": [P, P, I, P, I, P, P, P, P, I, P, I, I, I, P, I],
+            "frt_hy_gdn_recur": [P, P, I, P, I, I, P, P, P, P, I, P, I, I, I, P, I],
             "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, F, P, I],
             "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
         }
         sig["frt_hy_quant_rows"] = [I, P, I, I, I, P, P, P, P, I]
+        sig["frt_hy_df_conv"] = [P, I, P, I, I, P, P, P, P, P, I, I, I, F, P, I]
+        sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
+        sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
         _LIB.frt_hy_lp_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         _LIB.frt_hy_lp_gemm.restype = ctypes.c_int
         for name, args in sig.items():
             f = getattr(_LIB, name)
             f.argtypes = args
             f.restype = ctypes.c_int
+            if name not in ("frt_hy_unpack",):
+                _PDL_LAST.add(name)
     return _LIB
 
 
 def call(name: str, *args):
     """Call a C entry; raise on a non-zero return."""
+    if not PDL and name in _PDL_LAST:
+        args = args[:-1] + (0,)
     rc = getattr(lib(), name)(*args)
     if rc:
         raise RuntimeError(f"{name} failed ({rc})")
@@ -143,6 +152,17 @@ def pack_fp8_rows(w: torch.Tensor) -> PackedWeight:
     return PackedWeight(FP8, data, None, N, K, [1 << 30] * 4, [1.0] * 4, row_scale=scale.contiguous())
 
 
+def fp8_two_term(w: torch.Tensor):
+    """BF16 [N, K] -> (hi, lo) E4M3 [N, K] and per-row scales: w ~= hi * s_hi + lo * s_lo, error ~ BF16 rounding."""
+    wf = w.float()
+    s_hi = (wf.abs().amax(1) / 448.0).clamp(min=1e-30)
+    hi = (wf / s_hi[:, None]).to(torch.float8_e4m3fn)
+    r = wf - hi.float() * s_hi[:, None]
+    s_lo = (r.abs().amax(1) / 448.0).clamp(min=1e-30)
+    lo = (r / s_lo[:, None]).to(torch.float8_e4m3fn)
+    return hi, lo, s_hi, s_lo
+
+
 class RowsGemm:
     """Rows GEMM call for one packed weight, with its split-K scratch."""
 
@@ -169,7 +189,7 @@ class RowsGemm:
         for i in range(4):
             a.seg_end[i] = self.w.seg_end[i]
             a.seg_scale[i] = self.w.seg_scale[i]
-        a.pdl = pdl
+        a.pdl = pdl if PDL else 0
         a.row_scale = self.w.row_scale.data_ptr() if self.w.row_scale is not None else None
         rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
@@ -240,7 +260,7 @@ class Linear:
             a.seg_end[i] = pw.seg_end[i]
             a.seg_scale[i] = pw.seg_scale[i]
         a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
-        a.pdl = 1
+        a.pdl = PDL
         rc = lib().frt_hy_lp_gemm(ctypes.byref(a), s.cuda_stream)
         if rc:
             raise RuntimeError(f"frt_hy_lp_gemm failed ({rc})")

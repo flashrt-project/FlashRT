@@ -32,7 +32,7 @@ RING = 4096
 
 class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
-                 dense: "hy.DenseScratch | None" = None):
+                 dense: "hy.DenseScratch | None" = None, max_ctx_rows: int = 1024):
         """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM).
         Linears are FP8 E4M3 with one scale per output row (rows GEMM); dense: scratch for long contexts."""
         d = Path(drafter_dir)
@@ -105,6 +105,22 @@ class DFlash2DrafterRtx:
         self.att_o = z(self.att_splits * self.B * self.nh * self.hd, dt=F32)
         self.att_ml = z(self.att_splits * self.B * self.nh * 2, dt=F32)
         self.att_out = z(self.B, self.nh, self.hd)
+        # kernel-path buffers (block of B rows; context of up to max_ctx_rows rows)
+        B, H, kvs = self.B, self.H, self.nkv * self.hd
+        self.ids32 = z(B, dt=I32)
+        self.x, self.hb, self.u = z(B, H), z(B, H), z(B, H)
+        self.coef = z(B, 2 * self.ktaps * self.G)
+        self.qkv_b = z(B, nq + 2 * kvs)
+        self.q_out = z(B, self.nh, self.hd)
+        self.o, self.m = z(B, H), z(B, H)
+        self.gu_b, self.act = z(B, 2 * self.inter), z(B, self.inter)
+        self.hid = z(B - 1, self.sel_proj.N)
+        self.top_slices = 128
+        self.top_pv = z((B - 1) * self.top_slices * 16, dt=F32)
+        self.top_pi = z((B - 1) * self.top_slices * 16, dt=I32)
+        self.ctx_c, self.ctx_cn = z(max_ctx_rows, H), z(max_ctx_rows, H)
+        self.ctx_kv = z(max_ctx_rows, 2 * kvs)
+        self.use_kernels = True
         self.drafts = z(self.B - 1, dt=I64)
         self.logits = z(self.B - 1, self.V, dt=F32)
         self.mask_ids = torch.full((self.B - 1,), self.mask_id, dtype=I64, device=self.dev)
@@ -149,10 +165,26 @@ class DFlash2DrafterRtx:
         return out.view(B, H).to(BF16)
 
     # ------------------------------------------------------------------------------------------- context
-    def context(self, feats: list, R: int, first_pos: torch.Tensor):
-        """Context K / V of R committed rows at positions first_pos + r. feats: the target's tap outputs,
-        one [>= R, H] tensor per target layer id."""
-        f = torch.cat([t[:R] for t in feats], -1)
+    def context(self, feats: torch.Tensor, R: int, first_pos: torch.Tensor):
+        """Context K / V of R committed rows at positions first_pos + r. feats [>= R, taps * H]: the target's
+        hidden states after the target layers, a row's features contiguous."""
+        if not self.use_kernels:
+            return self._context_reference(feats, R, first_pos)
+        sh = torch.cuda.current_stream().cuda_stream
+        H, kvs = self.H, self.nkv * self.hd
+        c, cn, kv = self.ctx_c[:R], self.ctx_cn[:R], self.ctx_kv[:R]
+        self.fc(feats[:R], c, R)
+        hy.call("frt_hy_rmsnorm", c.data_ptr(), H, self.hidden_norm.data_ptr(), cn.data_ptr(), H, R, H, self.eps, 0.0,
+                sh, 1)
+        for l, L in enumerate(self.layers):
+            L["kv"](cn, kv, R)
+            hy.call("frt_hy_df_qk", kv.data_ptr(), 2 * kvs, 0, kvs, L["q_norm"].data_ptr(), L["k_norm"].data_ptr(),
+                    None, self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(), first_pos.data_ptr(),
+                    self.ring_pos.data_ptr() if l == 0 else None, R, self.nh, self.nkv, self.hd, RING,
+                    self.inv_freq.data_ptr(), self.eps, sh, 1)
+
+    def _context_reference(self, feats, R, first_pos):
+        f = feats[:R]
         c = self._rms(self._lin(self.fc, f, R), self.hidden_norm)
         pos = first_pos + torch.arange(R, device=self.dev, dtype=I64)
         slot = pos % RING
@@ -170,6 +202,56 @@ class DFlash2DrafterRtx:
     @torch.no_grad()
     def draft(self):
         """Drafts for the block anchored at (self.anchor, self.anchor_pos) -> self.drafts [B-1]."""
+        if not self.use_kernels:
+            return self.draft_reference()
+        sh = torch.cuda.current_stream().cuda_stream
+        B, H, nq, kvs = self.B, self.H, self.nh * self.hd, self.nkv * self.hd
+        ntap = self.ktaps * self.G
+        self.ids32[:1].copy_(self.anchor)
+        self.ids32[1:].fill_(self.mask_id)
+        hy.call("frt_hy_embed", self.ids32.data_ptr(), self.embed.data_ptr(), self.x.data_ptr(), H, B, H, sh, 1)
+        hy.call("frt_hy_rmsnorm", self.x.data_ptr(), H, self.layers[0]["in_norm"].data_ptr(), self.hb.data_ptr(), H,
+                B, H, self.eps, 0.0, sh, 1)
+        self.pos32.copy_(self.anchor_pos)
+        ldc = self.coef.shape[1]
+        for l, L in enumerate(self.layers):
+            L["ac_proj"](self.hb, self.coef, B)
+            hy.call("frt_hy_df_conv", self.hb.data_ptr(), H, self.coef.data_ptr(), ldc, 0, L["ac_base"][0].data_ptr(),
+                    self.u.data_ptr(), None, None, None, B, H, self.G, self.eps, sh, 1)
+            L["qkv"](self.u, self.qkv_b, B)
+            hy.call("frt_hy_df_qk", self.qkv_b.data_ptr(), self.qkv_b.shape[1], nq, nq + kvs, L["q_norm"].data_ptr(),
+                    L["k_norm"].data_ptr(), self.q_out.data_ptr(), self.ring_k[l].data_ptr(),
+                    self.ring_v[l].data_ptr(), self.anchor_pos.data_ptr(), None, B, self.nh, self.nkv, self.hd,
+                    RING, self.inv_freq.data_ptr(), self.eps, sh, 1)
+            hy.call("frt_hy_attn_ring", self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
+                    self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
+                    B, self.nh, self.nkv, self.hd, self.window - 1 if self.window else 1 << 30, RING,
+                    self.att_chunk, self.att_splits, self.hd ** -0.5, sh, 1)
+            L["o"](self.att_out.view(B, nq), self.o, B)
+            hy.call("frt_hy_df_conv", self.o.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["ac_base"][1].data_ptr(),
+                    None, self.x.data_ptr(), L["post_norm"].data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps,
+                    sh, 1)
+            L["mc_proj"](self.hb, self.coef, B)
+            hy.call("frt_hy_df_conv", self.hb.data_ptr(), H, self.coef.data_ptr(), ldc, 0, L["mc_base"][0].data_ptr(),
+                    self.u.data_ptr(), None, None, None, B, H, self.G, self.eps, sh, 1)
+            L["gu"](self.u, self.gu_b, B)
+            hy.call("frt_hy_silu_mul", self.gu_b.data_ptr(), 2 * self.inter, self.act.data_ptr(), self.inter, B,
+                    self.inter, sh, 1)
+            L["down"](self.act, self.m, B)
+            nxt = self.layers[l + 1]["in_norm"] if l + 1 < self.L else self.norm
+            hy.call("frt_hy_df_conv", self.m.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["mc_base"][1].data_ptr(),
+                    None, self.x.data_ptr(), nxt.data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps, sh, 1)
+        hn = self.hb[1:]
+        self.head_fn(hn, self.logits, B - 1)
+        self.sel_proj(hn, self.hid, B - 1)
+        hy.call("frt_hy_df_topk", self.logits.data_ptr(), B - 1, self.V, self.top_slices, self.top_pv.data_ptr(),
+                self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(), self.succ_cb.data_ptr(),
+                self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap, sh, 1)
+        return self.drafts
+
+    @torch.no_grad()
+    def draft_reference(self):
+        """PyTorch form of draft() (validation)."""
         B, H = self.B, self.H
         ids = torch.cat([self.anchor, self.mask_ids])
         x = self.embed[ids]

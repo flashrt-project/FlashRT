@@ -38,7 +38,7 @@ class SpecDecoderRtx:
         self.stat = torch.zeros(2 + self.B, dtype=I64, device=dev)
         self.ar = torch.arange(self.B, device=dev, dtype=I64)
         self.graph = None
-        self.feats = [target.taps_buf[i] for i in range(len(target.taps))]
+        self.feats = target.taps_buf.view(target.taps_buf.shape[0], -1)   # [rows][taps * H]
 
     # ------------------------------------------------------------------------------------------- pieces
     def _cycle(self):
