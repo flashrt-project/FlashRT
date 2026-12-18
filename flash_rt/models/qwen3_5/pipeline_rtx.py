@@ -34,6 +34,9 @@ BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 VERIFY_ROWS = 16
 # keys per split of the rows attention (decode / verification); >= max_seq / 512 (combine weights in shared memory)
 ATTN_CHUNK = int(os.environ.get("FRT_HY_ATTN_CHUNK", "256"))
+# decode-size calls (<= ATTN_SMALL_ROWS rows; one warp per block): shorter splits, so more blocks stream the cache
+ATTN_CHUNK_SMALL = int(os.environ.get("FRT_HY_ATTN_CHUNK_SMALL", "32"))
+ATTN_SMALL_ROWS = 4
 # long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel (WY form) instead of row by row
 GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 # long COMMIT runs row by row with tuned scheduling (frt_hy_gdn_recur_long variant; 0 = the decode kernel)
@@ -124,8 +127,12 @@ class HybridDecoderRtx:
         self.gdn_wy_ws = z(max(16, hy.lib().frt_hy_gdn_wy_ws_bytes(Rm, g.lin_v_heads)), dt=torch.uint8)
         # attention rows scratch
         self.max_splits = (max_seq + ATTN_CHUNK - 1) // ATTN_CHUNK
-        self.o_part = z(self.max_splits * V * g.heads * g.head_dim, dt=F32)
-        self.ml_part = z(self.max_splits * V * g.heads * 2, dt=F32)
+        # the combine kernel weighs at most 512 splits
+        self.chunk_small = max(ATTN_CHUNK_SMALL, (max_seq + 512 * 16 - 1) // (512 * 16) * 16)
+        self.max_splits_small = (max_seq + self.chunk_small - 1) // self.chunk_small
+        part = max(self.max_splits * V, self.max_splits_small * min(V, ATTN_SMALL_ROWS))
+        self.o_part = z(part * g.heads * g.head_dim, dt=F32)
+        self.ml_part = z(part * g.heads * 2, dt=F32)
         # head
         self.hn = z(Rm, H)
         self.logits = z(V, sum(p.N for p in w.head), dt=F32)    # head rows padded to 16: columns >= vocab are 0
@@ -162,6 +169,12 @@ class HybridDecoderRtx:
         self.kv_len.zero_()
         self.pos.zero_()
         self.host_len = 0
+
+    def _attn_split(self, R):
+        """(keys per split, splits) of the rows attention for R rows."""
+        if R <= ATTN_SMALL_ROWS:
+            return self.chunk_small, self.max_splits_small
+        return ATTN_CHUNK, self.max_splits
 
     def _gemm(self, lin, x, y, R, epi, s):
         lin(x, y, R, epi, s)
@@ -246,7 +259,7 @@ class HybridDecoderRtx:
                     if R <= VERIFY_ROWS:
                         hy.call("frt_hy_attn_rows", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
                                 _p(self.kv_len), _p(self.mix), _p(self.o_part), _p(self.ml_part), R, g.heads,
-                                g.kv_heads, g.head_dim, ATTN_CHUNK, self.max_splits, self.scale, sh, 1)
+                                g.kv_heads, g.head_dim, *self._attn_split(R), self.scale, sh, 1)
                     else:
                         if self.fa2 is None:
                             self.fa2 = _Fa2()
