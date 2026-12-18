@@ -66,6 +66,49 @@ __global__ void __launch_bounds__(256) rmsnorm_kernel(const __nv_bfloat16* __res
   }
 }
 
+// Same, thread per 8 consecutive columns (16-byte loads; H % 8 == 0, H / 8 <= 1024).
+__global__ void __launch_bounds__(1024) rmsnorm_vec_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
+                                                           const __nv_bfloat16* __restrict__ w,
+                                                           __nv_bfloat16* __restrict__ out, int ldo, int H, float eps,
+                                                           float offset) {
+  __shared__ float red[32];
+  const int r = blockIdx.x, c0 = threadIdx.x * 8;
+  const bool on = c0 < H;
+  float wv[8];
+  if (on) {
+    const uint4 wb = *reinterpret_cast<const uint4*>(w + c0);
+    const __nv_bfloat16* ws = reinterpret_cast<const __nv_bfloat16*>(&wb);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wv[i] = offset + bf2f(ws[i]);
+  }
+  pdl_wait();
+  float v[8], ss = 0.f;
+  if (on) {
+    const uint4 xb = *reinterpret_cast<const uint4*>(x + (size_t)r * ldx + c0);
+    const __nv_bfloat16* xs = reinterpret_cast<const __nv_bfloat16*>(&xb);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      v[i] = bf2f(xs[i]);
+      ss += v[i] * v[i];
+    }
+  }
+  ss = warp_sum(ss);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+  __syncthreads();
+  float t = 0.f;
+  const int nw = blockDim.x >> 5;
+  for (int i = 0; i < nw; ++i) t += red[i];
+  const float inv = rsqrtf(t / H + eps);
+  if (on) {
+    uint4 o;
+    o.x = pack_bf16x2(v[0] * inv * wv[0], v[1] * inv * wv[1]);
+    o.y = pack_bf16x2(v[2] * inv * wv[2], v[3] * inv * wv[3]);
+    o.z = pack_bf16x2(v[4] * inv * wv[4], v[5] * inv * wv[5]);
+    o.w = pack_bf16x2(v[6] * inv * wv[6], v[7] * inv * wv[7]);
+    *reinterpret_cast<uint4*>(out + (size_t)r * ldo + c0) = o;
+  }
+}
+
 // ------------------------------------------------------------------------------------------------ SiLU x up
 // gu [R][2I] = [gate | up]; out = bf16(bf16(silu(gate)) * up)
 __global__ void __launch_bounds__(256) silu_mul_kernel(const __nv_bfloat16* __restrict__ gu, int ldg,
@@ -262,6 +305,10 @@ int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, in
   const auto* xx = (const __nv_bfloat16*)x;
   const auto* ww = (const __nv_bfloat16*)w;
   auto* oo = (__nv_bfloat16*)out;
+  if (H % 8 == 0 && H / 8 <= 1024 && ldx % 8 == 0 && ldo % 8 == 0) {
+    const int threads = ((H / 8 + 31) / 32) * 32;
+    return rc_of(launch_k(rmsnorm_vec_kernel, dim3(R), dim3(threads), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
+  }
   if (H <= 256 * 4) return rc_of(launch_k(rmsnorm_kernel<4>, dim3(R), dim3(256), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
   if (H <= 256 * 20) return rc_of(launch_k(rmsnorm_kernel<20>, dim3(R), dim3(256), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
   if (H <= 256 * 32) return rc_of(launch_k(rmsnorm_kernel<32>, dim3(R), dim3(256), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
