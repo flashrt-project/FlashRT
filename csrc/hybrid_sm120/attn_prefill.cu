@@ -9,6 +9,10 @@
 // value in both warps), and each warp accumulates P.V for its 128 output dims (BF16 P, FP32 accumulation, online
 // softmax in FP32, base 2). K / V tiles of 32 keys, cp.async double-buffered; V's B fragments by ldmatrix.trans.
 //
+// The blocks fill whole SMs (64K registers, 99 KB shared memory), so the kernel neither releases its successor early
+// (pdl_wait_only: an early-placed successor block would keep the next wave off its SM) nor should it be launched as
+// an early-released dependent (it would hold SMs its predecessor still needs): launch it with pdl = 0.
+//
 // The key range of a (16-row, KV-head) tile is cut into `splits` chunks so the grid fills the SMs in several waves
 // despite the causal spread; with more than one chunk the unnormalised partials (O, running max, sum) go to a
 // scratch and attn_prefill_combine merges them in chunk order (deterministic).
@@ -69,7 +73,7 @@ __global__ void __launch_bounds__(256, 1) attn_prefill_kernel(const __grid_const
   const int kend = p.P + r0 + nrows;   // keys visible to the tile's last row
   const int kb = split * p.chunk, ke = min(kb + p.chunk, kend);
   const int ntiles = ke > kb ? (ke - kb + kKT - 1) / kKT : 0;
-  pdl_wait();
+  pdl_wait_only();
   auto load_tile = [&](int t, int st) {
     const int k0 = kb + t * kKT;
     __nv_bfloat16* dK = sKV + (size_t)st * 2 * kKT * kLdK;
@@ -254,7 +258,7 @@ __global__ void __launch_bounds__(128, 1) attn_prefill2_kernel(const __grid_cons
   const int kend = p.P + r0 + nrows;
   const int kb = split * p.chunk, ke = min(kb + p.chunk, kend);
   const int ntiles = ke > kb ? (ke - kb + kKT2 - 1) / kKT2 : 0;
-  pdl_wait();
+  pdl_wait_only();
   auto load_kv = [&](__nv_bfloat16* dst, const __nv_bfloat16* src, int t) {
     const int k0 = kb + t * kKT2;
 #pragma unroll
@@ -405,7 +409,7 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
   const int kend = p.P + r0 + nrows;
   const int kb = split * p.chunk, ke = min(kb + p.chunk, kend);
   const int ntiles = ke > kb ? (ke - kb + kKT2 - 1) / kKT2 : 0;
-  pdl_wait();
+  pdl_wait_only();
   auto load_kv = [&](__nv_bfloat16* dst, const __nv_bfloat16* src, int t) {
     const int k0 = kb + t * kKT2;
 #pragma unroll
@@ -634,7 +638,7 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
 
 // out[r][h][d] = sum_s exp2(m_s - M) O_s / sum_s exp2(m_s - M) l_s, chunks in order
 __global__ void __launch_bounds__(256) attn_prefill_combine_kernel(const __grid_constant__ AttnPrefill p) {
-  pdl_wait();
+  pdl_wait_only();
   const int item = blockIdx.x, d = threadIdx.x;   // item = r * heads + h
   const int r = item / p.heads, h = item - r * p.heads;
   const size_t stride = (size_t)p.R * p.heads;

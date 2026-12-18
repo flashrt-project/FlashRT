@@ -58,7 +58,7 @@ NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "2"))
 # order) instead of FA2; PF_SPLITS > 0 forces the chunk count (0: by shape)
 PREFILL_ATTN = int(os.environ.get("FRT_HY_PREFILL_ATTN", "1"))
 PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
-PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "1"))
+PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an early-released dependent
 
 
 def _p(t: torch.Tensor) -> int:
