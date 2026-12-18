@@ -228,19 +228,22 @@ def pack_nvfp4_segments(ws: list) -> PackedWeight:
 def pack_nvfp4(w: torch.Tensor) -> PackedWeight:
     """BF16 [N, K] -> NVFP4: global scale amax / (448 * 6), E4M3 scales per 16 elements, E2M1 codes rounded to
     nearest (ties to the even code, as cvt.rn.e2m1)."""
-    wf = w.float()
-    N, K = wf.shape
-    gs = max(wf.abs().max().item() / (448.0 * 6.0), 1e-30)
-    blk = wf.view(N, K // 16, 16)
-    sf = (blk.abs().amax(-1) / 6.0 / gs).to(torch.float8_e4m3fn)
-    d = sf.float() * gs
-    a = (blk / torch.where(d > 0, d, torch.ones_like(d))[..., None]).abs()
-    code = torch.zeros_like(a, dtype=torch.uint8)
-    for i, m in enumerate(_E2M1_MID):   # even codes take the tie (inclusive bound), odd codes not
-        code += (a > m) if i % 2 == 0 else (a >= m)
-    code |= ((blk < 0) & (code > 0)).to(torch.uint8) << 3
-    code = code.view(N, K)
-    packed = (code[:, 0::2] | (code[:, 1::2] << 4)).contiguous()
+    N, K = w.shape
+    gs = max(w.abs().max().float().item() / (448.0 * 6.0), 1e-30)
+    packed = torch.empty(N, K // 2, dtype=torch.uint8, device=w.device)
+    sf = torch.empty(N, K // 16, dtype=torch.float8_e4m3fn, device=w.device)
+    for r0 in range(0, N, 4096):   # row chunks: bounded FP32 temporaries
+        blk = w[r0:r0 + 4096].float().view(-1, K // 16, 16)
+        s_ = (blk.abs().amax(-1) / 6.0 / gs).to(torch.float8_e4m3fn)
+        d = s_.float() * gs
+        a = (blk / torch.where(d > 0, d, torch.ones_like(d))[..., None]).abs()
+        code = torch.zeros_like(a, dtype=torch.uint8)
+        for i, m in enumerate(_E2M1_MID):   # even codes take the tie (inclusive bound), odd codes not
+            code += (a > m) if i % 2 == 0 else (a >= m)
+        code |= ((blk < 0) & (code > 0)).to(torch.uint8) << 3
+        code = code.view(-1, K)
+        packed[r0:r0 + 4096] = code[:, 0::2] | (code[:, 1::2] << 4)
+        sf[r0:r0 + 4096] = s_
     return PackedWeight(NVFP4, _flat(packed), to_blocked(sf.view(torch.uint8)), N, K, [(N, gs)])
 
 
