@@ -65,7 +65,7 @@ def select_index(scores: torch.Tensor, temp: torch.Tensor, top_k: int) -> torch.
 class OraRtx:
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
-                 device="cuda"):
+                 embed_on_host: bool = True, device="cuda"):
         t0 = time.perf_counter()
         self.dir = Path(policy_dir)
         self.dev = torch.device(device)
@@ -75,6 +75,11 @@ class OraRtx:
             self.taps = tuple(json.loads((Path(drafter_dir) / "config.json").read_text())["dflash_config"]
                               ["target_layer_ids"])
         w = load_decoder(policy_dir, device)
+        if embed_on_host:
+            # the token embedding table (2 GB BF16) lives in page-locked host memory: kernels gather rows through
+            # UVA (a turn embeds ~120 text rows, decode rows 1-16), freeing device memory for weight units
+            w.embed = w.embed.cpu().pin_memory()
+            torch.cuda.empty_cache()
         self.w = w
         self.dec = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device)
         self.g = w.geo
