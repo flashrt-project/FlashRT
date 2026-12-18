@@ -8,8 +8,9 @@ Numerics follow the official Ora runtime (TRT-LLM ``Qwen3VisionModel`` with Ora'
   add + LayerNorm on the unrounded FP32 sum -> fc1 (+ bias) -> GELU (tanh) -> fc2 (+ bias) -> residual add;
   merger: LayerNorm(1152) per patch, 2 x 2 merge (4 consecutive rows), fc1 (+ bias), GELU (erf), fc2 (+ bias).
 
-All images share one grid (the robot cameras), so attention is a dense batched SDPA over [images, heads, P, 72].
-Grid-dependent tensors are built once; ``forward`` allocates nothing and can be captured in a CUDA graph.
+Images may differ in grid (robot scene and wrist cameras); linears run over all patches at once, attention runs
+one dense batched SDPA per group of images with the same grid ([images, heads, P, 72]). Grid-dependent tensors
+are built once; ``forward`` can be captured in a CUDA graph.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ BF16, F32 = torch.bfloat16, torch.float32
 
 
 class VisionTowerRtx:
-    def __init__(self, ckpt_dir, n_images: int, grid_hw: tuple, device="cuda", prefix="model.visual."):
+    def __init__(self, ckpt_dir, grids: list, device="cuda", prefix="model.visual."):
         from safetensors import safe_open
         cfg = json.loads((Path(ckpt_dir) / "config.json").read_text())["vision_config"]
         self.cfg = cfg
@@ -39,8 +40,18 @@ class VisionTowerRtx:
             raise ValueError("deepstack vision towers not supported")
         if cfg["hidden_act"] != "gelu_pytorch_tanh":
             raise ValueError(f"vision act {cfg['hidden_act']} not supported")
-        self.n, (self.gh, self.gw) = n_images, grid_hw
-        self.P = self.gh * self.gw
+        self.grids = [tuple(g) for g in grids]
+        self.rows = [gh * gw for gh, gw in self.grids]
+        self.N = sum(self.rows)
+        # groups of consecutive equal grids: (first row, images, P)
+        self.groups, o, i = [], 0, 0
+        while i < len(self.grids):
+            j = i
+            while j < len(self.grids) and self.grids[j] == self.grids[i]:
+                j += 1
+            self.groups.append((o, j - i, self.rows[i]))
+            o += (j - i) * self.rows[i]
+            i = j
         path = Path(ckpt_dir) / "model.safetensors"
         with safe_open(str(path), "pt", device=str(self.dev)) as f:
             t = {k[len(prefix):]: f.get_tensor(k) for k in f.keys() if k.startswith(prefix)}
@@ -57,22 +68,25 @@ class VisionTowerRtx:
         self.m_nw, self.m_nb = t["merger.norm.weight"], t["merger.norm.bias"]
         self.m_fc1_w, self.m_fc1_b = t["merger.linear_fc1.weight"], t["merger.linear_fc1.bias"]
         self.m_fc2_w, self.m_fc2_b = t["merger.linear_fc2.weight"], t["merger.linear_fc2.bias"]
-        self.pos = self._pos_embed(t["pos_embed.weight"])          # [P, H] BF16, merge order
-        self.cos, self.sin = self._rope()                          # [P, hd/2] FP32, merge order
-        self.inp = torch.zeros(self.n * self.P, self.patch_w.shape[1], dtype=BF16, device=self.dev)
-        self.result = torch.zeros(self.n * self.P // self.merge ** 2, self.out, dtype=BF16, device=self.dev)
+        tab = t["pos_embed.weight"]
+        self.pos = torch.cat([self._pos_embed(tab, gh, gw) for gh, gw in self.grids])          # [N, H] BF16
+        cs = [self._rope(gh, gw) for gh, gw in self.grids]
+        self.cos = torch.cat([c for c, _ in cs])[:, None, :].contiguous()                        # [N, 1, hd/2] FP32
+        self.sin = torch.cat([s_ for _, s_ in cs])[:, None, :].contiguous()
+        self.inp = torch.zeros(self.N, self.patch_w.shape[1], dtype=BF16, device=self.dev)
+        self.result = torch.zeros(self.N // self.merge ** 2, self.out, dtype=BF16, device=self.dev)
 
     # ------------------------------------------------------------------------------------------ grid tensors
     def _merge_order(self, a: torch.Tensor) -> torch.Tensor:
-        """[gh, gw, ...] row-major -> [P, ...] in merge-window order."""
-        m = self.merge
-        x = a.view(self.gh // m, m, self.gw // m, m, *a.shape[2:])
-        return x.permute(0, 2, 1, 3, *range(4, x.dim())).reshape(self.P, *a.shape[2:])
+        """[gh, gw, ...] row-major -> [gh * gw, ...] in merge-window order."""
+        m, gh, gw = self.merge, a.shape[0], a.shape[1]
+        x = a.view(gh // m, m, gw // m, m, *a.shape[2:])
+        return x.permute(0, 2, 1, 3, *range(4, x.dim())).reshape(gh * gw, *a.shape[2:])
 
-    def _pos_embed(self, table: torch.Tensor) -> torch.Tensor:
+    def _pos_embed(self, table: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
         s = self.side
-        hi = torch.linspace(0, s - 1, self.gh, dtype=F32, device=self.dev)
-        wi = torch.linspace(0, s - 1, self.gw, dtype=F32, device=self.dev)
+        hi = torch.linspace(0, s - 1, gh, dtype=F32, device=self.dev)
+        wi = torch.linspace(0, s - 1, gw, dtype=F32, device=self.dev)
         h0, w0 = hi.long(), wi.long()
         h1, w1 = (h0 + 1).clamp(max=s - 1), (w0 + 1).clamp(max=s - 1)
         dh, dw = hi - h0, wi - w0
@@ -80,16 +94,16 @@ class VisionTowerRtx:
         wts = [((1 - dh)[:, None] * (1 - dw)[None]), ((1 - dh)[:, None] * dw[None]),
                (dh[:, None] * (1 - dw)[None]), (dh[:, None] * dw[None])]
         idx = [(h0, w0), (h0, w1), (h1, w0), (h1, w1)]
-        acc = torch.zeros(self.gh, self.gw, tab.shape[-1], dtype=F32, device=self.dev)
+        acc = torch.zeros(gh, gw, tab.shape[-1], dtype=F32, device=self.dev)
         for (hh, ww), wt in zip(idx, wts):
             acc += tab[hh][:, ww] * wt.to(BF16).float()[..., None]
         return self._merge_order(acc.to(BF16)).contiguous()
 
-    def _rope(self):
+    def _rope(self, gh: int, gw: int):
         half = self.hd // 2                                  # 36: 18 frequencies per axis
         inv = 1.0 / (10000.0 ** (torch.arange(0, half, 2, dtype=F32, device=self.dev) / half))
-        r = torch.arange(self.gh, device=self.dev, dtype=F32)[:, None].expand(self.gh, self.gw)
-        c = torch.arange(self.gw, device=self.dev, dtype=F32)[None, :].expand(self.gh, self.gw)
+        r = torch.arange(gh, device=self.dev, dtype=F32)[:, None].expand(gh, gw)
+        c = torch.arange(gw, device=self.dev, dtype=F32)[None, :].expand(gh, gw)
         ang = torch.cat([r[..., None] * inv, c[..., None] * inv], -1)    # [gh, gw, 36]
         ang = self._merge_order(ang)
         return ang.cos().contiguous(), ang.sin().contiguous()
@@ -100,29 +114,32 @@ class VisionTowerRtx:
         return F.layer_norm(x32, (x32.shape[-1],), w.float(), b.float(), 1e-6).to(BF16)
 
     def _rope_apply(self, x: torch.Tensor) -> torch.Tensor:
-        """x [n, P, heads, hd] BF16; NeoX halves, every op rounded to BF16."""
+        """x [N, heads, hd] BF16; NeoX halves, every op rounded to BF16."""
         h = self.hd // 2
-        cos = self.cos[None, :, None, :]
-        sin = self.sin[None, :, None, :]
+        cos, sin = self.cos, self.sin
         x1, x2 = x[..., :h].float(), x[..., h:].float()
         a = (x1 * cos).to(BF16).float() - (x2 * sin).to(BF16).float()
         b = (x2 * cos).to(BF16).float() + (x1 * sin).to(BF16).float()
         return torch.cat([a.to(BF16), b.to(BF16)], -1)
 
     def forward(self) -> torch.Tensor:
-        """self.inp [n * P, 3 * 2 * 16 * 16] -> self.result [n * P / 4, out]."""
-        n, P, Hh, hd = self.n, self.P, self.heads, self.hd
+        """self.inp [N, 3 * 2 * 16 * 16] -> self.result [N / 4, out]."""
+        N, Hh, hd = self.N, self.heads, self.hd
         x = F.linear(self.inp, self.patch_w, self.patch_b)
-        x = (x.float() + self.pos.repeat(n, 1).float()).to(BF16)
+        x = (x.float() + self.pos.float()).to(BF16)
         for blk in self.blocks:
             y = self._ln(x.float(), blk["n1w"], blk["n1b"])
-            qkv = F.linear(y, blk["qkv_w"], blk["qkv_b"]).view(n, P, 3, Hh, hd)
-            q = self._rope_apply(qkv[:, :, 0])
-            k = self._rope_apply(qkv[:, :, 1])
-            v = qkv[:, :, 2]
-            o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                                               scale=hd ** -0.5)
-            o = o.transpose(1, 2).reshape(n * P, Hh * hd)
+            qkv = F.linear(y, blk["qkv_w"], blk["qkv_b"]).view(N, 3, Hh, hd)
+            q = self._rope_apply(qkv[:, 0])
+            k = self._rope_apply(qkv[:, 1])
+            v = qkv[:, 2]
+            outs = []
+            for o0, n_img, P in self.groups:
+                sl = slice(o0, o0 + n_img * P)
+                f = lambda t_: t_[sl].view(n_img, P, Hh, hd).transpose(1, 2)
+                outs.append(F.scaled_dot_product_attention(f(q), f(k), f(v), scale=hd ** -0.5)
+                            .transpose(1, 2).reshape(n_img * P, Hh * hd))
+            o = outs[0] if len(outs) == 1 else torch.cat(outs)
             a = F.linear(o, blk["proj_w"], blk["proj_b"])
             s32 = x.float() + a.float()
             x = s32.to(BF16)

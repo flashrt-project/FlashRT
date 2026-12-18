@@ -63,7 +63,7 @@ def select_index(scores: torch.Tensor, temp: torch.Tensor, top_k: int) -> torch.
 
 
 class OraRtx:
-    def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_hw=(450, 600),
+    def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
                  device="cuda"):
         t0 = time.perf_counter()
@@ -80,9 +80,11 @@ class OraRtx:
         self.g = w.geo
         H = self.g.hidden
         # cameras -> patches -> vision tower (shared input buffer)
-        self.prep = CameraPrep(len(L.CAMERAS), camera_hw[0], camera_hw[1], L.patch, L.merge, L.tpatch, device)
-        self.grid = (self.prep.gh // L.merge, self.prep.gw // L.merge)
-        self.vision = VisionTowerRtx(policy_dir, len(L.CAMERAS), (self.prep.gh, self.prep.gw), device)
+        if len(camera_shapes) != len(L.CAMERAS):
+            raise ValueError(f"{len(L.CAMERAS)} cameras expected")
+        self.prep = CameraPrep(camera_shapes, L.patch, L.merge, L.tpatch, device)
+        self.mgrids = tuple(self.prep.merged_grids)
+        self.vision = VisionTowerRtx(policy_dir, self.prep.grids, device)
         self.vision.inp = self.prep.patches
         # restricted heads: rows [<think>, actions..., done] of lm_head (BF16), padded to 16 rows; FP32 scores
         from flash_rt.models.qwen3_5.reference_torch import Checkpoint
@@ -120,8 +122,7 @@ class OraRtx:
         self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
         self.text_mask[L.text_vocab:] = True
         self.text_mask[L.done] = False
-        self.frames_host = torch.zeros(len(L.CAMERAS), camera_hw[0], camera_hw[1], 3, dtype=torch.uint8,
-                                       pin_memory=True)
+        self.frames_host = [torch.zeros(h, w, 3, dtype=torch.uint8, pin_memory=True) for h, w in camera_shapes]
         self.graphs = {}
         self.drafter = None
         if drafter_dir is not None:
@@ -249,7 +250,7 @@ class OraRtx:
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
         d, L = self.dec, self.L
-        tpl = L.turn((self.grid,) * len(L.CAMERAS), prompt if self.opening else None)
+        tpl = L.turn(self.mgrids, prompt if self.opening else None)
         ids = L.turn_ids(tpl, state)
         R = len(ids)
         if R > d.Rm:
@@ -257,12 +258,12 @@ class OraRtx:
         if self.preserved_len + R + 2 * L.horizon > d.max_seq:
             raise RuntimeError("token_limit: context full")
         ev[0].record()
-        if torch.is_tensor(images):
-            self.prep.frames.copy_(images, non_blocking=True)
-        else:
-            for i, im in enumerate(images):
+        for i, im in enumerate(images):
+            if torch.is_tensor(im):
+                self.prep.frames[i].copy_(im, non_blocking=True)
+            else:
                 self.frames_host[i].numpy()[...] = im
-            self.prep.frames.copy_(self.frames_host, non_blocking=True)
+                self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
         if "vision" in self.graphs:
             self.graphs["vision"].replay()
         else:

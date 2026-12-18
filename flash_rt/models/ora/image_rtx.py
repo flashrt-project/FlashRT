@@ -71,49 +71,60 @@ def smart_resize(h: int, w: int, factor: int = 32, min_pixels: int = 65536, max_
     return hb, wb
 
 
-class CameraPrep:
-    """n_cam frames [n_cam, H, W, 3] uint8 (device) -> patches [n_cam * gh * gw, 3 * tp * p * p] BF16."""
-
-    def __init__(self, n_cam: int, height: int, width: int, patch: int = 16, merge: int = 2, tpatch: int = 2,
-                 device="cuda"):
-        self.n, self.H, self.W, self.p, self.m, self.tp = n_cam, height, width, patch, merge, tpatch
+class _Camera:
+    def __init__(self, height, width, patch, merge, dev):
+        self.H, self.W = height, width
         self.h, self.w = smart_resize(height, width, patch * merge)
         self.gh, self.gw = self.h // patch, self.w // patch
-        dev = torch.device(device)
-        self.dev = dev
         self.ix_w, self.wt_w, self.pw = [t.to(dev) if torch.is_tensor(t) else t for t in _taps(width, self.w)]
         self.ix_h, self.wt_h, self.ph = [t.to(dev) if torch.is_tensor(t) else t for t in _taps(height, self.h)]
+
+
+class CameraPrep:
+    """Frames (one uint8 HWC device buffer per camera) -> patches [sum_i gh_i * gw_i, 3 * tp * p * p] BF16, cameras
+    in order. Cameras may differ in size (robots: a scene camera and wrist cameras)."""
+
+    def __init__(self, shapes, patch: int = 16, merge: int = 2, tpatch: int = 2, device="cuda"):
+        dev = torch.device(device)
+        self.dev, self.p, self.m, self.tp = dev, patch, merge, tpatch
+        self.cams = [_Camera(h, w, patch, merge, dev) for h, w in shapes]
         v = torch.arange(256, device=dev).to(torch.bfloat16)
         self.lut = ((v / 255) - 0.5) / 0.5                     # BF16 ops, each rounded
-        self.frames = torch.zeros(n_cam, height, width, 3, dtype=torch.uint8, device=dev)
-        self.patches = torch.zeros(n_cam * self.gh * self.gw, 3 * tpatch * patch * patch, dtype=torch.bfloat16,
-                                   device=dev)
+        self.frames = [torch.zeros(c.H, c.W, 3, dtype=torch.uint8, device=dev) for c in self.cams]
+        self.rows = [c.gh * c.gw for c in self.cams]
+        self.patches = torch.zeros(sum(self.rows), 3 * tpatch * patch * patch, dtype=torch.bfloat16, device=dev)
 
     @property
-    def tokens_per_camera(self) -> int:
-        return self.gh * self.gw // (self.m * self.m)
+    def grids(self) -> list:
+        """Patch grids (gh, gw) per camera."""
+        return [(c.gh, c.gw) for c in self.cams]
 
-    def _resample(self, planes: torch.Tensor, dim: int) -> torch.Tensor:
+    @property
+    def merged_grids(self) -> list:
+        return [(c.gh // self.m, c.gw // self.m) for c in self.cams]
+
+    @staticmethod
+    def _resample(planes: torch.Tensor, idx, wt, prec, dim: int) -> torch.Tensor:
         if dim == 2:
-            idx, wt, prec = self.ix_w, self.wt_w, self.pw
             tot = (planes[:, :, idx] * wt).sum(-1)
         else:
-            idx, wt, prec = self.ix_h, self.wt_h, self.ph
             tot = (planes[:, idx, :] * wt[None, :, :, None]).sum(2)
         return ((tot + (1 << (prec - 1))) >> prec).clamp_(0, 255)
 
     def run(self) -> torch.Tensor:
         """self.frames -> self.patches (call inside a graph or eagerly)."""
-        x = self.frames.permute(0, 3, 1, 2).reshape(self.n * 3, self.H, self.W).to(torch.int32)
-        if self.w != self.W:
-            x = self._resample(x, 2)
-        if self.h != self.H:
-            x = self._resample(x, 1)
-        x = self.lut[x.long()]                                 # [n*3, h, w] BF16
+        o = 0
         p, m, tp = self.p, self.m, self.tp
-        bh, bw = self.gh // m, self.gw // m
-        x = x.view(self.n, 3, bh, m, p, bw, m, p)              # cam, c, bh, mh, py, bw, mw, px
-        x = x.permute(0, 2, 5, 3, 6, 1, 4, 7)                  # cam, bh, bw, mh, mw, c, py, px
-        x = x.unsqueeze(6).expand(self.n, bh, bw, m, m, 3, tp, p, p)
-        self.patches.copy_(x.reshape(self.patches.shape))
+        for c, f, n in zip(self.cams, self.frames, self.rows):
+            x = f.permute(2, 0, 1).to(torch.int32)                 # [3, H, W]
+            if c.w != c.W:
+                x = self._resample(x, c.ix_w, c.wt_w, c.pw, 2)
+            if c.h != c.H:
+                x = self._resample(x, c.ix_h, c.wt_h, c.ph, 1)
+            x = self.lut[x.long()]                                 # [3, h, w] BF16
+            bh, bw = c.gh // m, c.gw // m
+            x = x.view(3, bh, m, p, bw, m, p).permute(1, 4, 2, 5, 0, 3, 6)      # bh, bw, mh, mw, c, py, px
+            x = x.unsqueeze(5).expand(bh, bw, m, m, 3, tp, p, p)
+            self.patches[o:o + n].copy_(x.reshape(n, -1))
+            o += n
         return self.patches
