@@ -176,7 +176,7 @@ class HybridDecoderRtx:
                         qkvz, qk, vb, ab = self.big[:, :qkvz_n], self.qk, self.vbuf, self.ab
                     self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
                     if self.ab_fused:
-                        ab, ab_lo = qkvz[:, abo:], 2 * g.lin_v_heads
+                        ab, ab_lo = qkvz[:, abo:], (2 * g.lin_v_heads if L.ab_terms == 2 else 0)
                     else:
                         self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
                         ab_lo = 0
@@ -212,7 +212,11 @@ class HybridDecoderRtx:
                 hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
                 gu = self.big[:, : 2 * g.inter]
                 self._gemm(gm["gu"], self.xn, gu, R, hy.EPI_BF16, s)
-                hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, R, g.inter, sh, 1)
+                if L.down_pqs is not None:
+                    hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act), g.inter, R,
+                            g.inter, sh, 1)
+                else:
+                    hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, R, g.inter, sh, 1)
                 self._gemm(gm["down"], self.act, self.h, R, hy.EPI_ADD, s)
                 if i in self.taps:
                     self.taps_buf[:R, self.taps.index(i)].copy_(self.h[:R])
@@ -246,7 +250,7 @@ class HybridDecoderRtx:
                 hy.call("frt_hy_gdn_conv", _p(self.v_qkvz[j]), qkvz_n, _p(L.conv_w), _p(self.conv_state[j]), None,
                         None, g.lin_v, VERIFY_ROWS, _p(nrows), g.lin_qkv, g.lin_k_heads, hy.FOLD, s, 1)
                 if self.ab_fused:
-                    ab, lda, ab_lo = _p(self.v_qkvz[j]) + 2 * abo, qkvz_n, 2 * g.lin_v_heads
+                    ab, lda, ab_lo = _p(self.v_qkvz[j]) + 2 * abo, qkvz_n, (2 * g.lin_v_heads if L.ab_terms == 2 else 0)
                 else:
                     ab, lda, ab_lo = _p(self.v_ab[j]), 2 * g.lin_v_heads, 0
                 hy.call("frt_hy_gdn_recur", _p(self.v_qk[j]), _p(self.v_v[j]), g.lin_v, ab, lda, ab_lo,

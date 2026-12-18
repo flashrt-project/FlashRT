@@ -78,6 +78,9 @@ int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, i
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
                    cudaStream_t s, int pdl);
 int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, cudaStream_t s, int pdl);
+// silu_mul, then times scale[c] (BF16 [I]; AWQ pre_quant_scale of the down projection), each product rounded
+int frt_hy_silu_mul_scaled(const void* gu, int ldg, const void* scale, void* out, int ldo, int R, int I,
+                           cudaStream_t s, int pdl);
 int frt_hy_attn_gate(const void* o, const void* qg, int ldq, void* out, int R, int heads, int D, cudaStream_t s, int pdl);
 int frt_hy_attn_prep(const void* qkv, int ldq, const void* q_norm, const void* k_norm, void* q_out, void* k_cache,
                      void* v_cache, const int* kv_len, const int* pos3, const int* pos_base, const float* inv_freq,

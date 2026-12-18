@@ -81,6 +81,25 @@ __global__ void __launch_bounds__(256) silu_mul_kernel(const __nv_bfloat16* __re
   }
 }
 
+// out = bf16(bf16(bf16(silu(g)) * u) * scale[c]): SwiGLU followed by the next linear's per-channel input scale
+// (AWQ pre_quant_scale), in the order of the BF16 reference (each product rounded)
+__global__ void __launch_bounds__(256) silu_mul_scale_kernel(const __nv_bfloat16* __restrict__ gu, int ldg,
+                                                             const __nv_bfloat16* __restrict__ scale,
+                                                             __nv_bfloat16* __restrict__ out, int ldo, int I) {
+  pdl_wait();
+  const int r = blockIdx.y;
+  for (int c = (blockIdx.x * 256 + threadIdx.x) * 2; c < I; c += gridDim.x * 256 * 2) {
+    const __nv_bfloat162 g = *reinterpret_cast<const __nv_bfloat162*>(gu + (size_t)r * ldg + c);
+    const __nv_bfloat162 u = *reinterpret_cast<const __nv_bfloat162*>(gu + (size_t)r * ldg + I + c);
+    const __nv_bfloat162 sc = *reinterpret_cast<const __nv_bfloat162*>(scale + c);
+    const float g0 = __low2float(g), g1 = __high2float(g);
+    const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
+    const float m0 = round_bf16(s0 * __low2float(u)), m1 = round_bf16(s1 * __high2float(u));
+    *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * ldo + c) =
+        __floats2bfloat162_rn(m0 * __low2float(sc), m1 * __high2float(sc));
+  }
+}
+
 // ------------------------------------------------------------------------------------------------ attention gate
 // out[r][h*D + d] = bf16(o * bf16(sigmoid(gate))), gate = qg[r][h][D + d] (the q projection keeps [q | gate] per head);
 // 8 elements per thread (D % 8 == 0)
@@ -272,6 +291,13 @@ int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, c
   const int bx = (I / 2 + 255) / 256;
   return rc_of(launch_k(silu_mul_kernel, dim3(bx, R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
                         (__nv_bfloat16*)out, ldo, I));
+}
+
+int frt_hy_silu_mul_scaled(const void* gu, int ldg, const void* scale, void* out, int ldo, int R, int I, cudaStream_t s,
+                           int pdl) {
+  const int bx = (I / 2 + 255) / 256;
+  return rc_of(launch_k(silu_mul_scale_kernel, dim3(bx, R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
+                        (const __nv_bfloat16*)scale, (__nv_bfloat16*)out, ldo, I));
 }
 
 int frt_hy_attn_gate(const void* o, const void* qg, int ldq, void* out, int R, int heads, int D, cudaStream_t s, int pdl) {

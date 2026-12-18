@@ -36,6 +36,7 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_embed": [P, P, P, I, I, I, P, I],
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
+        "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
         "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
         "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
@@ -146,11 +147,18 @@ def pack_segments(fmt: int, parts: list) -> PackedWeight:
     parts: list of (w, sf or None, scale float); NVFP4 w [n, K/2] uint8 + sf [n, K/16]; FP8 [n, K]; BF16 [n, K]."""
     ws = torch.cat([p[0] for p in parts], 0)
     sf = to_blocked(torch.cat([p[1] for p in parts], 0)) if fmt == NVFP4 else None
+    K = ws.shape[1] * (2 if fmt == NVFP4 else 1)
+    if any(isinstance(sc, torch.Tensor) for _, _, sc in parts):   # per-row scales (e.g. Ora's FP8 row_scale)
+        if fmt == NVFP4:
+            raise ValueError("pack_segments: per-row scales on NVFP4 weights")
+        rs = torch.cat([sc.float().reshape(-1) if isinstance(sc, torch.Tensor) else
+                        torch.full((w.shape[0],), float(sc), dtype=torch.float32, device=ws.device)
+                        for w, _, sc in parts]).contiguous()
+        return PackedWeight(fmt, _flat(ws), None, ws.shape[0], K, [(ws.shape[0], None)], row_scale=rs)
     ends, n = [], 0
     for w, _, sc in parts:
         n += w.shape[0]
         ends.append((n, float(sc)))
-    K = ws.shape[1] * (2 if fmt == NVFP4 else 1)
     return PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
 
 
