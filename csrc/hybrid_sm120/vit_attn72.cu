@@ -26,7 +26,10 @@ constexpr int kH = 16, kHd = 72, kHdP = 80, kLd = 88, kKT = 64;
 #ifndef VIT72_WARPS
 #define VIT72_WARPS 4
 #endif
-constexpr int kWarps = VIT72_WARPS, kThr = kWarps * 32, kQT = kWarps * 16, kPerSm = 8 / kWarps;
+#ifndef VIT72_PERSM
+#define VIT72_PERSM (8 / VIT72_WARPS)
+#endif
+constexpr int kWarps = VIT72_WARPS, kThr = kWarps * 32, kQT = kWarps * 16, kPerSm = VIT72_PERSM;
 constexpr int kNO = kHd / 8;   // 9 output dim tiles
 constexpr size_t kSmV = (size_t)kKT * kLd * 2 * 2;   // K (bf16), V (fp16)
 constexpr int kVChunks = kKT * (kHd / 8), kVPer = (kVChunks + kThr - 1) / kThr;   // 16-byte V pieces per thread
