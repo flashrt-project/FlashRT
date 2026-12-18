@@ -118,6 +118,11 @@ int frt_hy_attn_ring(const void* q, const void* k_ring, const void* v_ring, cons
                      float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window, int ring,
                      int chunk, int max_splits, float scale, cudaStream_t s, int pdl);
 
+// As frt_hy_attn_ring with the block causal: row r sees positions [*pos + r - window, *pos + r].
+int frt_hy_attn_ring_causal(const void* q, const void* k_ring, const void* v_ring, const int* pos, void* out,
+                            float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window, int ring,
+                            int chunk, int max_splits, float scale, cudaStream_t s, int pdl);
+
 // DFlash 2 drafter block operations (see dflash2.cu).
 int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_off, const void* base, void* out,
                    void* res, const void* norm_w, void* out_norm, int B, int H, int G, float eps, cudaStream_t s,
@@ -128,6 +133,10 @@ int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_n
 int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
                    float* top_vals, int rank, float softcap, cudaStream_t s, int pdl);
+// rows <= 16; vmap (optional): logit column -> token id when the logits cover a draft vocabulary (ascending ids)
+int frt_hy_df_topk_v(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
+                     const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
+                     float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s, int pdl);
 
 #ifdef __cplusplus
 }

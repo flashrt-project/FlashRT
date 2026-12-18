@@ -123,6 +123,22 @@ class OraRtx:
         self.frames_host = torch.zeros(len(L.CAMERAS), camera_hw[0], camera_hw[1], 3, dtype=torch.uint8,
                                        pin_memory=True)
         self.graphs = {}
+        self.drafter = None
+        if drafter_dir is not None:
+            from flash_rt.models.dflash2.drafter_rtx import DFlash2DrafterRtx
+            hp = self.w.head[0]
+            head_bf16 = hp.data.view(BF16).view(hp.N, hp.K)[: self.g.vocab]
+            self.drafter = DFlash2DrafterRtx(drafter_dir, self.w.embed, None, self.g.vocab, device=device,
+                                             scratch=self.dec.scratch, max_ctx_rows=self.dec.Rm, max_seq=max_seq,
+                                             target_head=head_bf16)
+            B = self.drafter.B
+            self.spec_B = B
+            self.spec_stat = torch.zeros(4 + B, dtype=I64, device=self.dev)     # kept, accepted, finish, bonus, drafts
+            self.spec_host = torch.zeros(4 + B, dtype=I64, pin_memory=True)
+            self.n_commit = torch.zeros(1, dtype=I32, device=self.dev)
+            self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
+            self.ar = torch.arange(B, device=self.dev, dtype=I64)
+            self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
         self.reset()
         torch.cuda.synchronize()
         self.load_s = time.perf_counter() - t0
@@ -360,6 +376,128 @@ class OraRtx:
         tm["text_ms"] = (time.perf_counter() - t0) * 1e3
         self._finish(preserve=True)
         return TurnResult("text", out, timing=tm)
+
+    # ------------------------------------------------------------------------------------------ DFlash 2 text
+    def _masked_argmax(self, R: int) -> torch.Tensor:
+        """Greedy text token of the first R rows of dec.logits: BF16-rounded scores, ids >= the text vocabulary masked
+        (except task-done); ties to the lower id."""
+        lg = self.dec.logits[:R, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+        return lg.argmax(-1)
+
+    def _spec_cycle(self):
+        """One verify round (device only): anchor + 15 drafts in PEEK mode, exact greedy acceptance, Ora stops."""
+        d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
+        im_end, nl, done = L.im_end, L.newline, L.done
+        drafts = D.drafts
+        prev_end = torch.cat([torch.zeros(1, dtype=torch.bool, device=self.dev), drafts[:-1] == im_end])
+        drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))      # \n forced after <|im_end|>
+        d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
+        hy.call("frt_hy_embed", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, B, self.g.hidden,
+                torch.cuda.current_stream().cuda_stream, 1)
+        d.run(d.rows(B, hy.PEEK))
+        d.run(d.head_rows(B, argmax=False))
+        am = self._masked_argmax(B)                                       # [B]: target token after row i
+        acc = torch.cumprod((drafts == am[: B - 1]).to(I64), 0)          # accepted drafts prefix
+        a = acc.sum()
+        idx = torch.arange(B - 1, device=self.dev, dtype=I64)
+        big = torch.full_like(idx, 1 << 20)
+        first_end = torch.where((drafts == im_end) & (acc > 0), idx, big).min()
+        first_done = torch.where((drafts == done) & (acc > 0), idx, big).min()
+        bonus = am.gather(0, a.view(1)).reshape(())
+        # kept rows (anchor = row 0, draft i = row i + 1)
+        kept = a + 1
+        end_first = first_end < first_done
+        kept = torch.where(end_first & (first_end < B - 2), first_end + 3,               # through the forced \n
+                           torch.where(end_first & (first_end == B - 2), torch.full_like(kept, B), kept))
+        kept = torch.where(~end_first & (first_done < big[0]), first_done + 1, kept)      # done: not kept
+        finish = torch.where(end_first & (first_end < B - 2), 1,                         # complete in the block
+                 torch.where(end_first, 2,                                                 # \n to append
+                 torch.where(first_done < big[0], 3,                                       # task done
+                 torch.where(bonus == im_end, 4, torch.where(bonus == done, 3, 0)))))      # bonus stop
+        self.n_commit.copy_(kept.to(I32).view(1))
+        d.run(d.fold(self.n_commit))
+        self.old_len.copy_(d.kv_len.to(I64))
+        D.context(self.feats, B, self.old_len)
+        d.kv_len.add_(self.n_commit)
+        d.pos.add_(self.n_commit)
+        D.anchor.copy_(bonus.view(1))
+        D.anchor_pos.copy_(d.kv_len.to(I64))
+        self.spec_stat[0] = kept
+        self.spec_stat[1] = a
+        self.spec_stat[2] = finish
+        self.spec_stat[3] = bonus
+        self.spec_stat[4:4 + B - 1].copy_(drafts)
+        self.spec_host.copy_(self.spec_stat, non_blocking=True)
+        D.draft()
+
+    def capture_spec(self):
+        """Capture the verify round (state restored afterwards)."""
+        D = self.drafter
+        snap = self._snapshot() + [t.clone() for t in (D.anchor, D.anchor_pos, D.drafts)]
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            self._spec_cycle()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                self._spec_cycle()
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap[:9])
+        for dst, src in zip((D.anchor, D.anchor_pos, D.drafts), snap[9:]):
+            dst.copy_(src)
+        self.graphs["spec"] = g
+
+    def _ingest(self, rows: int, first_pos: int):
+        """Drafter context of the last appended rows (their target features are in taps_buf[:rows])."""
+        self.old_len.fill_(first_pos)
+        self.drafter.context(self.feats, rows, self.old_len)
+
+    @torch.no_grad()
+    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+        """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
+        tm = timing if timing is not None else {}
+        d, L, D = self.dec, self.L, self.drafter
+        t0 = time.perf_counter()
+        self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
+        D.anchor.copy_(self.route_tok.view(1))
+        D.anchor_pos.copy_(d.kv_len.to(I64))
+        D.draft()
+        out = [int(self.route_tok)]
+        cycles, finish = 0, 0
+        while finish == 0:
+            if "spec" in self.graphs:
+                self.graphs["spec"].replay()
+            else:
+                self._spec_cycle()
+            torch.cuda.current_stream().synchronize()
+            cycles += 1
+            h = self.spec_host.tolist()
+            kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
+            new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
+            if finish == 3 and bonus == L.done and kept == a + 1:
+                new = drafts[:a] + [bonus]
+            elif finish == 3:
+                new = drafts[: kept - 1] + [L.done]
+            if finish == 4:
+                new = drafts[:a] + [bonus]
+            out.extend(new)
+            if on_tokens:
+                on_tokens(new)
+            if len(out) >= self.max_text:
+                raise RuntimeError("text turn exceeded max_text_tokens")
+        tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
+        if tail:                                                          # rows not committed by the round
+            n0 = int(d.kv_len.item())
+            d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
+            self._append_rows(len(tail))
+            self._ingest(len(tail), n0)
+            out.append(L.newline)
+        torch.cuda.current_stream().synchronize()
+        tm["text_ms"] = (time.perf_counter() - t0) * 1e3
+        tm["cycles"] = cycles
+        tm["tokens"] = len(out)
+        self._finish(preserve=True)
+        return TurnResult("done" if finish == 3 else "text", out, timing=tm)
 
     def _finish(self, preserve: bool):
         d = self.dec

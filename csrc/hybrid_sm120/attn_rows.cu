@@ -22,6 +22,7 @@ constexpr int kNS = 2;     // K / V pipeline stages
 // Key ranges: MODE 0 (cache, causal): keys [0, *base + R), row r sees keys <= *base + r.
 //             MODE 1 (ring, window, block bidirectional): keys [max(0, p - window), p + R) with p = *base, row r
 //             sees keys >= p + r - window; key k lives in slot k & ring_mask.
+//             MODE 2 (ring, window, block causal): as MODE 1, but row r sees block keys <= p + r only.
 struct AttnRows {
   const __nv_bfloat16* q;  // [R][heads][D]
   const __nv_bfloat16* k;  // [slots][kv_heads][D]
@@ -88,7 +89,7 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
     for (int c = threadIdx.x; c < kKeys * (kD / 8); c += MT * 32) {
       const int kk = c / (kD / 8), cc = c % (kD / 8);
       int key = min(kt + kk, T - 1);
-      if (MODE == 1) key &= p.ring_mask;
+      if (MODE != 0) key &= p.ring_mask;
       cp_async16(sk + (buf * kKeys + kk) * kLd + cc * 8, p.k + ((size_t)key * p.kv_heads + g) * kD + cc * 8);
       cp_async16(sv + (buf * kKeys + kk) * kLd + cc * 8, p.v + ((size_t)key * p.kv_heads + g) * kD + cc * 8);
     }
@@ -112,8 +113,8 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
   } else {
     low0 = base + qr0 / group - p.window;
     low1 = base + qr1 / group - p.window;
-    lim0 = qr0 < nq ? T - 1 : -1;
-    lim1 = qr1 < nq ? T - 1 : -1;
+    lim0 = qr0 < nq ? (MODE == 2 ? base + qr0 / group : T - 1) : -1;
+    lim1 = qr1 < nq ? (MODE == 2 ? base + qr1 / group : T - 1) : -1;
   }
   constexpr int NO = kD / 8;
   float o[NO][4];
@@ -319,5 +320,19 @@ extern "C" int frt_hy_attn_ring(const void* q, const void* k_ring, const void* v
              ml_part, R, heads, kv_heads, chunk, max_splits, scale * 1.4426950408889634f, window, ring - 1};
   if (D == 128) return attn_rows_launch<128, 1>(p, out, s, pdl);
   if (D == 256) return attn_rows_launch<256, 1>(p, out, s, pdl);
+  return 1;
+}
+
+// As frt_hy_attn_ring, block keys causal: row r sees positions in [*pos + r - window, *pos + r] (DFlash 2 sliding
+// layers of Ora's drafter).
+extern "C" int frt_hy_attn_ring_causal(const void* q, const void* k_ring, const void* v_ring, const int* pos,
+                                       void* out, float* o_part, float* ml_part, int R, int heads, int kv_heads, int D,
+                                       int window, int ring, int chunk, int max_splits, float scale, cudaStream_t s,
+                                       int pdl) {
+  if (R < 1 || R > 16 || heads % kv_heads || chunk % kKeys || (ring & (ring - 1))) return 1;
+  if ((long)max_splits * chunk < window + R) return 3;
+  AttnRows p{(const __nv_bfloat16*)q, (const __nv_bfloat16*)k_ring, (const __nv_bfloat16*)v_ring, pos, o_part,
+             ml_part, R, heads, kv_heads, chunk, max_splits, scale * 1.4426950408889634f, window, ring - 1};
+  if (D == 128) return attn_rows_launch<128, 2>(p, out, s, pdl);
   return 1;
 }
