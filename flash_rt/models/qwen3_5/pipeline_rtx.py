@@ -32,7 +32,8 @@ from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 
 BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 VERIFY_ROWS = 16
-ATTN_CHUNK = 256
+# keys per split of the rows attention (decode / verification); >= max_seq / 512 (combine weights in shared memory)
+ATTN_CHUNK = int(os.environ.get("FRT_HY_ATTN_CHUNK", "256"))
 # long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel (WY form) instead of row by row
 GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 # long COMMIT runs row by row with tuned scheduling (frt_hy_gdn_recur_long variant; 0 = the decode kernel)
