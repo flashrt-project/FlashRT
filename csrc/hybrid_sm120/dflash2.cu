@@ -34,59 +34,67 @@ struct DfConv {
   float eps;
 };
 
-template <int PER>
-__global__ void __launch_bounds__(256) df_conv_kernel(const __grid_constant__ DfConv p) {
-  __shared__ float red[8];
+// Block per row, thread per 8 consecutive channels (16-byte loads; 8 | group size, so one group per thread).
+__global__ void __launch_bounds__(1024) df_conv_kernel(const __grid_constant__ DfConv p) {
+  __shared__ float red[32];
   const int r = blockIdx.x;
+  const int c0 = threadIdx.x * 8;
+  const bool on = c0 < p.H;
   pdl_wait();
-  float v[PER];
+  float v[8];
   float ss = 0.f;
+  if (on) {
+    const int g = c0 / p.gs;
+    const float k0 = bf2f(p.coef[(size_t)r * p.ldc + p.side_off + g]);
+    const uint4 xb = *reinterpret_cast<const uint4*>(p.x + (size_t)r * p.ldx + c0);
+    const uint4 b0 = *reinterpret_cast<const uint4*>(p.base + c0);
+    const __nv_bfloat16* xs = reinterpret_cast<const __nv_bfloat16*>(&xb);
+    const __nv_bfloat16* bs0 = reinterpret_cast<const __nv_bfloat16*>(&b0);
+    uint4 xp = make_uint4(0, 0, 0, 0), b1 = make_uint4(0, 0, 0, 0);
+    float k1 = 0.f;
+    if (r >= 1) {
+      k1 = bf2f(p.coef[(size_t)r * p.ldc + p.side_off + p.G + g]);
+      xp = *reinterpret_cast<const uint4*>(p.x + (size_t)(r - 1) * p.ldx + c0);
+      b1 = *reinterpret_cast<const uint4*>(p.base + p.H + c0);
+    }
+    const __nv_bfloat16* xps = reinterpret_cast<const __nv_bfloat16*>(&xp);
+    const __nv_bfloat16* bs1 = reinterpret_cast<const __nv_bfloat16*>(&b1);
+    uint4 rb = make_uint4(0, 0, 0, 0);
+    if (p.res) rb = *reinterpret_cast<const uint4*>(p.res + (size_t)r * p.H + c0);
+    const __nv_bfloat16* rs = reinterpret_cast<const __nv_bfloat16*>(&rb);
 #pragma unroll
-  for (int i = 0; i < PER; ++i) {
-    const int c = threadIdx.x + i * 256;
-    v[i] = 0.f;
-    if (c < p.H) {
-      const int g = c / p.gs;
-      const float c0 = bf2f(p.base[c]) + bf2f(p.coef[(size_t)r * p.ldc + p.side_off + g]);
-      float acc = c0 * bf2f(p.x[(size_t)r * p.ldx + c]);
-      if (r >= 1) {
-        const float c1 = bf2f(p.base[p.H + c]) + bf2f(p.coef[(size_t)r * p.ldc + p.side_off + p.G + g]);
-        acc = fmaf(c1, bf2f(p.x[(size_t)(r - 1) * p.ldx + c]), acc);
-      }
+    for (int i = 0; i < 8; ++i) {
+      float acc = (bf2f(bs0[i]) + k0) * bf2f(xs[i]);
+      if (r >= 1) acc = fmaf(bf2f(bs1[i]) + k1, bf2f(xps[i]), acc);
       float u = round_bf16(acc);
-      if (p.res) {
-        u = round_bf16(bf2f(p.res[(size_t)r * p.H + c]) + u);
-      }
+      if (p.res) u = round_bf16(bf2f(rs[i]) + u);
       v[i] = u;
       ss += u * u;
     }
-  }
-  __syncthreads();  // every row's x read before any res write (x may alias res rows)
-  if (p.res) {
-#pragma unroll
-    for (int i = 0; i < PER; ++i) {
-      const int c = threadIdx.x + i * 256;
-      if (c < p.H) p.res[(size_t)r * p.H + c] = __float2bfloat16_rn(v[i]);
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < PER; ++i) {
-      const int c = threadIdx.x + i * 256;
-      if (c < p.H) p.out[(size_t)r * p.H + c] = __float2bfloat16_rn(v[i]);
-    }
+    uint4 o;
+    o.x = pack_bf16x2(v[0], v[1]); o.y = pack_bf16x2(v[2], v[3]);
+    o.z = pack_bf16x2(v[4], v[5]); o.w = pack_bf16x2(v[6], v[7]);
+    __nv_bfloat16* dst = p.res ? p.res + (size_t)r * p.H : p.out + (size_t)r * p.H;
+    *reinterpret_cast<uint4*>(dst + c0) = o;
   }
   if (p.norm_w) {
     ss = warp_sum(ss);
+    const int nw = blockDim.x >> 5;
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
     __syncthreads();
     float t = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) t += red[i];
+    for (int i = 0; i < nw; ++i) t += red[i];
     const float inv = rsqrtf(t / p.H + p.eps);
+    if (on) {
+      const uint4 wb = *reinterpret_cast<const uint4*>(p.norm_w + c0);
+      const __nv_bfloat16* ws = reinterpret_cast<const __nv_bfloat16*>(&wb);
+      float n[8];
 #pragma unroll
-    for (int i = 0; i < PER; ++i) {
-      const int c = threadIdx.x + i * 256;
-      if (c < p.H) p.out_norm[(size_t)r * p.H + c] = __float2bfloat16_rn(round_bf16(v[i] * inv) * bf2f(p.norm_w[c]));
+      for (int i = 0; i < 8; ++i) n[i] = round_bf16(v[i] * inv) * bf2f(ws[i]);
+      uint4 o;
+      o.x = pack_bf16x2(n[0], n[1]); o.y = pack_bf16x2(n[2], n[3]);
+      o.z = pack_bf16x2(n[4], n[5]); o.w = pack_bf16x2(n[6], n[7]);
+      *reinterpret_cast<uint4*>(p.out_norm + (size_t)r * p.H + c0) = o;
     }
   }
 }
@@ -293,11 +301,12 @@ extern "C" {
 int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_off, const void* base, void* out,
                    void* res, const void* norm_w, void* out_norm, int B, int H, int G, float eps, cudaStream_t s,
                    int pdl) {
-  if (H % G || H > 256 * 24) return 1;
+  if (H % G || (H / G) % 8 || H % 8 || H > 8 * 1024 || ldx % 8) return 1;
   DfConv p{(const __nv_bfloat16*)x, ldx, (const __nv_bfloat16*)coef, ldc, side_off, (const __nv_bfloat16*)base,
            (__nv_bfloat16*)out, (__nv_bfloat16*)res, (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_norm, H, G,
            H / G, eps};
-  return rc_of(launch_k(df_conv_kernel<24>, dim3(B), dim3(256), 0, s, pdl, p));
+  const int threads = ((H / 8 + 31) / 32) * 32;
+  return rc_of(launch_k(df_conv_kernel, dim3(B), dim3(threads), 0, s, pdl, p));
 }
 
 int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_norm, const void* k_norm, void* q_out,
