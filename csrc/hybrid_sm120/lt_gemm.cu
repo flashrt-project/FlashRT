@@ -211,6 +211,48 @@ __global__ void __launch_bounds__(256) silu_mul_quant_static_kernel(const __nv_b
   }
 }
 
+// MXFP8 operand of BF16 rows [M, K] (K % 32 == 0), the values of lt_quant_kernel<FP8>: warp per row, lanes over the
+// 32-element blocks (lt_quant_kernel keeps one row per 256 threads: K / 32 of them busy). grid: rows padded to 128
+// / 8; padding rows get unit scales.
+__global__ void __launch_bounds__(256) quant_mx8_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K,
+                                                        uint8_t* __restrict__ xq, uint8_t* __restrict__ xsf,
+                                                        int kb_tiles) {
+  pdl_wait_only();
+  const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  const __nv_bfloat16* row = x + (size_t)r * ldx;
+  for (int b = lane; b < K / 32; b += 32) {
+    if (r >= M) {
+      xsf[sf_offset(r, b, kb_tiles)] = 127;
+      continue;
+    }
+    uint32_t w[16];
+    float bm = 0.f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint4 v = *reinterpret_cast<const uint4*>(row + b * 32 + 8 * q);
+      w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+    }
+#pragma unroll
+    for (int k = 0; k < 16; ++k) bm = fmaxf(bm, fmaxf(fabsf(bf16lo(w[k])), fabsf(bf16hi(w[k]))));
+    int e = bm > 0.f ? (int)ceilf(log2f(bm / 448.f)) : -127;
+    if (bm > 0.f && ldexpf(448.f, e - 1) >= bm) e -= 1;
+    if (bm > 0.f && ldexpf(448.f, e) < bm) e += 1;
+    e = max(-127, min(127, e));
+    const float inv = ldexpf(1.f, -e);
+    uint32_t o[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const uint32_t a0 = cvt_e4m3(bf16lo(w[2 * k]) * inv), a1 = cvt_e4m3(bf16hi(w[2 * k]) * inv);
+      const uint32_t a2 = cvt_e4m3(bf16lo(w[2 * k + 1]) * inv), a3 = cvt_e4m3(bf16hi(w[2 * k + 1]) * inv);
+      o[k] = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(xq + (size_t)r * K + b * 32);
+    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+    xsf[sf_offset(r, b, kb_tiles)] = (uint8_t)(e + 127);
+  }
+}
+
 // mode: 0 y = bf16(v), 1 y = bf16(y + v), 2 y = v (FP32 y)
 __global__ void __launch_bounds__(256) rowscale_out_kernel(const float* __restrict__ acc, int N,
                                                            const float* __restrict__ rs, void* __restrict__ y,
@@ -368,6 +410,13 @@ int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M
   return rc_of(launch_k(silu_mul_quant_static_kernel, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
                         (const __nv_bfloat16*)pqs, M, I, gscale, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss,
                         alpha));
+}
+
+int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl) {
+  if (K % 32 || ldx % 8 || M < 1) return 1;
+  const int Mp = (M + 127) / 128 * 128;
+  return rc_of(launch_k(quant_mx8_kernel, dim3(Mp / 8), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M, K,
+                        (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4));
 }
 
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {

@@ -102,6 +102,9 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
 // exported): E4M3 per 16 relative to it; alpha[i] = gscale * seg_scale[i]
 int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
                            float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// MXFP8 operand (E4M3, UE8M0 per 32, tiled scales, rows padded to 128) of BF16 rows [M, K]: frt_hy_lt_quant's FP8
+// values, a warp per row.
+int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl);
 // MLP activation bf16(silu(g) * u * pqs) (gu = [g | u], I columns each, as frt_hy_silu_mul_scaled) quantized straight
 // to the static-scale NVFP4 operand of frt_hy_lt_gemm (as frt_hy_lt_quant_static of that activation).
 int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M, int I, const float* gscale, void* xq,

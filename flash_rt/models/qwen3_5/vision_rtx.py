@@ -41,6 +41,12 @@ def mx8(t: torch.Tensor) -> torch.Tensor:
     return q.reshape(-1, Kp)[:, :K].reshape(t.shape).to(t.dtype)
 
 
+# block GEMMs as MXFP8 W8A8 on cuBLASLt (E4M3 weights and activations, UE8M0 scale per 32 inputs; bias / GELU-bias /
+# residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower: off by default.
+FP8 = int(os.environ.get("FRT_VISION_FP8", "0"))
+_KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it with zero weights / bias
+
+
 def _lin(x, w, b):
     if FAKE_MX8:
         return F.linear(mx8(x), mx8(w), b)
@@ -99,6 +105,62 @@ class VisionTowerRtx:
         self.sin = torch.cat([s_ for _, s_ in cs]).contiguous()
         self.inp = torch.zeros(self.N, self.patch_w.shape[1], dtype=BF16, device=self.dev)
         self.result = torch.zeros(self.N // self.merge ** 2, self.out, dtype=BF16, device=self.dev)
+        self.fp8 = None
+        if FP8:
+            self.prepare_fp8()
+
+    # ------------------------------------------------------------------------------------------ MXFP8 blocks
+    def _q8(self, x: torch.Tensor):
+        """BF16 [R, K] -> (E4M3 [R, K], tiled UE8M0 scales)."""
+        from flash_rt import hybrid_sm120 as hy
+        R, K = x.shape
+        q = torch.empty(R, K, dtype=torch.uint8, device=self.dev)
+        sf = torch.zeros((R + 127) // 128 * 128 * ((K // 32 + 3) // 4 * 4), dtype=torch.uint8, device=self.dev)
+        hy.call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, K, q.data_ptr(), sf.data_ptr(),
+                torch.cuda.current_stream().cuda_stream, 0)
+        return q, sf
+
+    def prepare_fp8(self):
+        """Quantize the block weights (MLP width padded to a multiple of 128) and allocate the FP8 buffers."""
+        if self.fp8 is not None:
+            return
+        H, N = self.H, self.N
+        I = self.blocks[0]["fc1_w"].shape[0]
+        Ip = (I + _KP - 1) // _KP * _KP
+        blocks = []
+        for blk in self.blocks:
+            fc1_w = torch.zeros(Ip, H, dtype=BF16, device=self.dev); fc1_w[:I] = blk["fc1_w"]
+            fc1_b = torch.zeros(Ip, dtype=BF16, device=self.dev); fc1_b[:I] = blk["fc1_b"]
+            fc2_w = torch.zeros(H, Ip, dtype=BF16, device=self.dev); fc2_w[:, :I] = blk["fc2_w"]
+            blocks.append(dict(qkv=self._q8(blk["qkv_w"]), qkv_b=blk["qkv_b"], proj=self._q8(blk["proj_w"]),
+                               proj_b=blk["proj_b"], fc1=self._q8(fc1_w), fc1_b=fc1_b, fc2=self._q8(fc2_w),
+                               fc2_b=blk["fc2_b"]))
+        Kmax = max(H, Ip)
+        self.fp8 = dict(blocks=blocks, Ip=Ip, ones=torch.ones(4, device=self.dev),
+                        xq=torch.empty(N * Kmax, dtype=torch.uint8, device=self.dev),
+                        xsf=torch.zeros((N + 127) // 128 * 128 * ((Kmax // 32 + 3) // 4 * 4), dtype=torch.uint8,
+                                        device=self.dev),
+                        qkv=torch.empty(N, 3 * H, dtype=BF16, device=self.dev),
+                        a=torch.empty(N, H, dtype=BF16, device=self.dev),
+                        m=torch.empty(N, Ip, dtype=BF16, device=self.dev))
+        torch.cuda.synchronize()
+
+    def _gemm8(self, x: torch.Tensor, w8, bias, y: torch.Tensor, gelu=0, accumulate=0):
+        """y [R, N] (BF16) = (+ y) epi(MXFP8(x) . w8^T + bias)."""
+        from flash_rt import hybrid_sm120 as hy
+        f = self.fp8
+        R, K = x.shape
+        s = torch.cuda.current_stream()
+        hy.call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, K, f["xq"].data_ptr(), f["xsf"].data_ptr(),
+                s.cuda_stream, 0)
+        wq, wsf = w8
+        a = hy.LtGemmArgs()
+        a.format, a.w, a.w_sf = hy.FP8, wq.data_ptr(), wsf.data_ptr()
+        a.x, a.ldx, a.x_sf, a.alpha = f["xq"].data_ptr(), K, f["xsf"].data_ptr(), f["ones"].data_ptr()
+        a.M, a.N, a.K = R, wq.shape[0], K
+        a.y, a.ldy, a.out_f32, a.accumulate = y.data_ptr(), y.stride(0), 0, accumulate
+        a.bias, a.gelu = bias.data_ptr(), gelu
+        hy._lt(a, s)
 
     # ------------------------------------------------------------------------------------------ grid tensors
     def _merge_order(self, a: torch.Tensor) -> torch.Tensor:
@@ -154,10 +216,18 @@ class VisionTowerRtx:
         x = F.linear(self.inp, self.patch_w, self.patch_b)
         x.add_(self.pos)
         y = torch.empty_like(x)
-        for blk in self.blocks:
+        if FP8 and self.fp8 is None:
+            self.prepare_fp8()
+        f8 = self.fp8 if FP8 else None
+        for bi, blk in enumerate(self.blocks):
+            b8 = f8["blocks"][bi] if f8 else None
             hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, blk["n1w"].data_ptr(), blk["n1b"].data_ptr(),
                     y.data_ptr(), H, N, H, 1e-6, sh, 0)
-            qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
+            if b8:
+                qkv = f8["qkv"]
+                self._gemm8(y, b8["qkv"], b8["qkv_b"], qkv)
+            else:
+                qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
             hy.call("frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd, self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
             qkv = qkv.view(N, 3, Hh, hd)
             outs = []
@@ -166,11 +236,20 @@ class VisionTowerRtx:
                 outs.append(F.scaled_dot_product_attention(f(0), f(1), f(2), scale=hd ** -0.5)
                             .transpose(1, 2).reshape(n_img * P, Hh * hd))
             o = outs[0] if len(outs) == 1 else torch.cat(outs)
-            a = _lin(o, blk["proj_w"], blk["proj_b"])
+            if b8:
+                a = f8["a"]
+                self._gemm8(o, b8["proj"], b8["proj_b"], a)
+            else:
+                a = _lin(o, blk["proj_w"], blk["proj_b"])
             hy.call("frt_hy_layernorm", x.data_ptr(), H, a.data_ptr(), H, blk["n2w"].data_ptr(),
                     blk["n2b"].data_ptr(), y.data_ptr(), H, N, H, 1e-6, sh, 0)
-            m = F.gelu(_lin(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
-            x.add_(_lin(m, blk["fc2_w"], blk["fc2_b"]))
+            if b8:
+                m = f8["m"]
+                self._gemm8(y, b8["fc1"], b8["fc1_b"], m, gelu=1)
+                self._gemm8(m, b8["fc2"], b8["fc2_b"], x, accumulate=1)
+            else:
+                m = F.gelu(_lin(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
+                x.add_(_lin(m, blk["fc2_w"], blk["fc2_b"]))
         hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, self.m_nw.data_ptr(), self.m_nb.data_ptr(), y.data_ptr(),
                 H, N, H, 1e-6, sh, 0)
         z = F.gelu(F.linear(y.view(-1, H * self.merge ** 2), self.m_fc1_w, self.m_fc1_b))
