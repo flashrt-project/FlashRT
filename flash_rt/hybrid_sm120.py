@@ -300,6 +300,7 @@ GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 # rows GEMM weights read as L2 evict-first (they stream once per pass; the recurrent / KV state they would evict is
 # reused every pass)
 ROWS_EF = int(os.environ.get("FRT_HY_ROWS_EF", "0"))
+ROWS_TN = int(os.environ.get("FRT_HY_ROWS_TN", "0"))   # experiments: rows GEMMs through the rows_gemm_tn copy
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
 # (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
 LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
@@ -339,8 +340,9 @@ class RowsGemm:
         if ROWS_EF:
             rc = lib().frt_hy_rows_gemm_ef(ctypes.byref(a), ctypes.byref(tail) if tail is not None else None,
                                           stream_handle(stream))
-        elif tail is not None:
-            rc = lib().frt_hy_rows_gemm_tn(ctypes.byref(a), ctypes.byref(tail), stream_handle(stream))
+        elif tail is not None or ROWS_TN:
+            rc = lib().frt_hy_rows_gemm_tn(ctypes.byref(a), ctypes.byref(tail) if tail is not None else None,
+                                          stream_handle(stream))
         else:
             rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
