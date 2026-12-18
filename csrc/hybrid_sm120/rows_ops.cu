@@ -85,17 +85,28 @@ __global__ void __launch_bounds__(256) silu_mul_kernel(const __nv_bfloat16* __re
 }
 
 // ------------------------------------------------------------------------------------------------ attention gate
-// out[r][h*D + d] = bf16(o * bf16(sigmoid(gate))), gate = qg[r][h][D + d] (the q projection keeps [q | gate] per head)
+// out[r][h*D + d] = bf16(o * bf16(sigmoid(gate))), gate = qg[r][h][D + d] (the q projection keeps [q | gate] per head);
+// 8 elements per thread (D % 8 == 0)
 __global__ void __launch_bounds__(256) attn_gate_kernel(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ qg,
                                                         int ldq, __nv_bfloat16* __restrict__ out, int heads, int D) {
   pdl_wait();
   const int r = blockIdx.y;
-  const int n = heads * D;
-  for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
-    const int h = i / D, d = i - h * D;
-    const float gt = bf2f(qg[(size_t)r * ldq + (size_t)h * 2 * D + D + d]);
-    const float sg = round_bf16(1.f / (1.f + expf(-gt)));
-    out[(size_t)r * n + i] = __float2bfloat16_rn(bf2f(o[(size_t)r * n + i]) * sg);
+  const int n8 = heads * D / 8;
+  for (int i = blockIdx.x * 256 + threadIdx.x; i < n8; i += gridDim.x * 256) {
+    const int e = i * 8, h = e / D, d = e - h * D;
+    const uint4 ov = *reinterpret_cast<const uint4*>(o + (size_t)r * heads * D + e);
+    const uint4 gv = *reinterpret_cast<const uint4*>(qg + (size_t)r * ldq + (size_t)h * 2 * D + D + d);
+    const uint32_t* op = reinterpret_cast<const uint32_t*>(&ov);
+    const uint32_t* gp = reinterpret_cast<const uint32_t*>(&gv);
+    uint4 res;
+    uint32_t* rp = reinterpret_cast<uint32_t*>(&res);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float g0 = bf16lo(gp[k]), g1 = bf16hi(gp[k]);
+      const float s0 = round_bf16(1.f / (1.f + expf(-g0))), s1 = round_bf16(1.f / (1.f + expf(-g1)));
+      rp[k] = pack_bf16x2(bf16lo(op[k]) * s0, bf16hi(op[k]) * s1);
+    }
+    *reinterpret_cast<uint4*>(out + (size_t)r * heads * D + e) = res;
   }
   pdl_launch();
 }
@@ -271,7 +282,7 @@ int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, c
 }
 
 int frt_hy_attn_gate(const void* o, const void* qg, int ldq, void* out, int R, int heads, int D, cudaStream_t s, int pdl) {
-  const int bx = (heads * D + 255) / 256;
+  const int bx = (heads * D / 8 + 255) / 256;
   return rc_of(launch_k(attn_gate_kernel, dim3(bx, R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)o,
                         (const __nv_bfloat16*)qg, ldq, (__nv_bfloat16*)out, heads, D));
 }

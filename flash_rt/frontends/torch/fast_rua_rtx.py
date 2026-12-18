@@ -4,13 +4,15 @@ Composition, each part owned by its module:
   flash_rt.models.qwen3_5.weights_rtx / pipeline_rtx   target decoder (one resident sequence)
   flash_rt.models.dflash2.drafter_rtx                   DFlash 2 drafts
   flash_rt.models.qwen3_5.speculative_rtx               greedy speculative cycle (one CUDA graph)
-  this file                                             chat rendering, images, positions, the session's resident
-                                                        prefix, tool-call parsing
+  this file                                             chat rendering, images, positions, model primitives
 
-Session: the frontend keeps one resident conversation. A request is rendered to token keys (image tokens keyed by
-their image's hash); the longest common prefix with the resident keys decides how much is reused. DeltaNet state
-is not prefix-addressable, so the state is snapshotted at every request's prompt end; a request restores the
-latest snapshot at or before the common prefix (KV needs only its length restored) and prefills the rest.
+The frontend exposes primitives over the model's resident sequence; which prefix to keep, restore or capture is
+the caller's policy (FlashRT Nexus ``PrefixSession``):
+  prepare(messages, tools) -> Prepared (token keys, positions, images, message boundaries)
+  state_regions() / committed() / rewind(length, pos) / reset()        the state a capsule freezes
+  prefill(prep, start, cuts, at_cut) -> first token                    rows start .. end of prompt
+  decode(first, max_tokens) -> tokens                                  speculative greedy decode
+  respond(prep, start, tokens, tools) -> OpenAI-shaped reply
 """
 from __future__ import annotations
 
@@ -73,14 +75,8 @@ class Prepared:
     pos3: torch.Tensor           # [S, 3] int32 (CPU) rotary positions
     images: list                 # [(start, n_tokens, pixel_values [P, C], grid_thw [3], hash)]
     next_pos: int                # rotary position after the prompt
-
-
-@dataclass
-class Snapshot:
-    length: int
-    pos: int
-    rec: torch.Tensor
-    conv: torch.Tensor
+    boundaries: list             # rows where a user message starts (later turns may diverge there)
+    system_end: int              # first user message start (end of system + tools): shared across episodes
 
 
 @dataclass
@@ -96,7 +92,7 @@ class Timing:
 
 
 class FastRuaTorchFrontendRtx:
-    def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda", max_snapshots=16):
+    def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda"):
         from transformers import AutoProcessor
         self.ckpt = Path(ckpt_dir)
         self.dev = torch.device(device)
@@ -120,10 +116,11 @@ class FastRuaTorchFrontendRtx:
         self.drafter = DFlash2DrafterRtx(drafter_dir, w.embed, head, w.geo.vocab, device, dense=t.dense)
         self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
         self.max_seq = max_seq
-        self.keys = np.zeros(0, dtype=np.int64)   # resident sequence keys (committed rows)
-        self.snaps: list[Snapshot] = []
-        self.max_snapshots = max_snapshots
         self._graph_ready = False
+        self._img_cache = {}                      # data URL digest -> (pixel_values, grid_thw)
+        self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
+        self.user_tok = self.tok.encode("user", add_special_tokens=False)[0]
+        self.image_pad = "<|image_pad|>"
 
     # ------------------------------------------------------------------------------------------ vision
     def _load_vision(self, cfg):
@@ -150,8 +147,20 @@ class FastRuaTorchFrontendRtx:
         return out.pooler_output if hasattr(out, "pooler_output") else out
 
     # ------------------------------------------------------------------------------------------ rendering
+    def _image(self, url: str):
+        """(pixel_values [P, C], grid_thw [3]) of an image, cached by content."""
+        key = hashlib.blake2b(url.encode() if isinstance(url, str) else url, digest_size=16).digest()
+        hit = self._img_cache.get(key)
+        if hit is None:
+            img = _load_image(url)
+            out = self.proc.image_processor(images=[img], return_tensors="pt")
+            hit = (out["pixel_values"], out["image_grid_thw"][0])
+            if len(self._img_cache) > 256:
+                self._img_cache.pop(next(iter(self._img_cache)))
+            self._img_cache[key] = hit
+        return hit
+
     def prepare(self, messages: list, tools: list | None) -> Prepared:
-        from PIL import Image
         msgs, imgs = [], []
         for m in messages:
             m = dict(m)
@@ -160,10 +169,7 @@ class FastRuaTorchFrontendRtx:
                 parts = []
                 for p in c:
                     if p.get("type") == "image_url":
-                        imgs.append(_load_image(p["image_url"]["url"]))
-                        parts.append({"type": "image"})
-                    elif p.get("type") == "image":
-                        imgs.append(p["image"])
+                        imgs.append(self._image(p["image_url"]["url"]))
                         parts.append({"type": "image"})
                     else:
                         parts.append(p)
@@ -182,16 +188,20 @@ class FastRuaTorchFrontendRtx:
             msgs.append(m)
         text = self.proc.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True,
                                              enable_thinking=False)
-        enc = self.proc(text=[text], images=imgs or None, return_tensors="pt")
-        ids = enc["input_ids"][0].to(I64)
+        pieces = text.split(self.image_pad)
+        if len(pieces) - 1 != len(imgs):
+            raise ValueError(f"{len(pieces) - 1} image placeholders for {len(imgs)} images")
+        out = [pieces[0]]
+        for (pix, grid), piece in zip(imgs, pieces[1:]):
+            out.append(self.image_pad * (int(grid.prod()) // (self.merge * self.merge)))
+            out.append(piece)
+        ids = torch.tensor(self.tok("".join(out), add_special_tokens=False)["input_ids"], dtype=I64)
         S = ids.numel()
         keys = ids.numpy().astype(np.int64).copy()
         pos3 = torch.zeros(S, 3, dtype=I32)
         images = []
         is_img = (ids == self.image_token).numpy()
-        grids = enc.get("image_grid_thw")
-        pv = enc.get("pixel_values")
-        cur, i, img_i, patch_off = 0, 0, 0, 0
+        cur, i, img_i = 0, 0, 0
         while i < S:
             if not is_img[i]:
                 j = i
@@ -202,11 +212,10 @@ class FastRuaTorchFrontendRtx:
                 cur += n
                 i = j
             else:
-                gt, gh, gw = [int(x) for x in grids[img_i]]
+                pix, grid = imgs[img_i]
+                gt, gh, gw = [int(x) for x in grid]
                 lh, lw = gh // self.merge, gw // self.merge
                 n = gt * lh * lw
-                npatch = gt * gh * gw
-                pix = pv[patch_off:patch_off + npatch]
                 hsh = int.from_bytes(hashlib.blake2b(pix.numpy().tobytes(), digest_size=7).digest(), "little")
                 t_ = torch.arange(gt, dtype=I32).view(-1, 1, 1).expand(gt, lh, lw).reshape(-1)
                 h_ = torch.arange(lh, dtype=I32).view(1, -1, 1).expand(gt, lh, lw).reshape(-1)
@@ -215,130 +224,112 @@ class FastRuaTorchFrontendRtx:
                 pos3[i:i + n, 1] = h_ + cur
                 pos3[i:i + n, 2] = w_ + cur
                 keys[i:i + n] = -(hsh + np.arange(n, dtype=np.int64)) - 1
-                images.append((i, n, pix, grids[img_i], hsh))
+                images.append((i, n, pix, grid, hsh))
                 cur += max(lh, lw)
                 i += n
                 img_i += 1
-                patch_off += npatch
-        return Prepared(ids=ids, keys=keys, pos3=pos3, images=images, next_pos=cur)
+        starts = np.nonzero((keys[:-1] == self.im_start) & (keys[1:] == self.user_tok))[0].tolist()
+        return Prepared(ids=ids, keys=keys, pos3=pos3, images=images, next_pos=cur, boundaries=starts,
+                        system_end=starts[0] if starts else 0)
 
-    # ------------------------------------------------------------------------------------------ session
-    def _snapshot(self, length: int, pos: int):
+    # ------------------------------------------------------------------------------------------ model port
+    def state_regions(self):
+        """The state a capsule must freeze to resume at a committed row count (KV rows are positional)."""
+        t, d = self.target, self.drafter
+        return [("deltanet_recurrent", t.rec_state), ("deltanet_conv", t.conv_state), ("drafter_ring_k", d.ring_k),
+                ("drafter_ring_v", d.ring_v), ("drafter_ring_pos", d.ring_pos)]
+
+    def committed(self) -> int:
+        return self.target.host_len
+
+    def rewind(self, length: int, pos: int):
         t = self.target
-        if self.snaps and self.snaps[-1].length == length:
-            return
-        snap = Snapshot(length, pos, t.rec_state.to("cpu", non_blocking=True).pin_memory()
-                        if False else t.rec_state.clone(), t.conv_state.clone())
-        self.snaps = [s for s in self.snaps if s.length < length] + [snap]
-        # keep the GPU copies of the most recent few, older ones on the host
-        for s in self.snaps[:-2]:
-            if s.rec.is_cuda:
-                s.rec = s.rec.to("cpu").pin_memory()
-                s.conv = s.conv.to("cpu").pin_memory()
-        if len(self.snaps) > self.max_snapshots:
-            self.snaps = self.snaps[:1] + self.snaps[-(self.max_snapshots - 1):]
+        t.kv_len.fill_(length)
+        t.pos.fill_(pos)
+        t.host_len = length
 
-    def _restore(self, lcp: int) -> int:
-        """Restore the latest snapshot at or before lcp; returns its length (0: fresh)."""
-        t = self.target
-        best = None
-        for s in self.snaps:
-            if s.length <= lcp:
-                best = s
-        if best is None:
-            t.reset()
-            self.keys = self.keys[:0]
-            return 0
-        if best.length == len(self.keys):
-            return best.length   # resident state is exactly this snapshot (nothing appended after it)
-        t.rec_state.copy_(best.rec, non_blocking=True)
-        t.conv_state.copy_(best.conv, non_blocking=True)
-        t.kv_len.fill_(best.length)
-        t.pos.fill_(best.pos)
-        t.host_len = best.length
-        self.keys = self.keys[: best.length]
-        self.snaps = [s for s in self.snaps if s.length <= best.length]
-        return best.length
-
-    def reset_session(self):
+    def reset(self):
         self.target.reset()
-        self.keys = self.keys[:0]
-        self.snaps = []
 
-    # ------------------------------------------------------------------------------------------ generate
+    def pos_at(self, prep: Prepared, row: int) -> int:
+        """Rotary position of the row after `row` committed rows."""
+        return prep.next_pos if row >= prep.ids.numel() else int(prep.pos3[row, 0])
+
+    # ------------------------------------------------------------------------------------------ prefill / decode
     @torch.no_grad()
-    def generate(self, messages, tools=None, max_tokens=512, use_graph=True) -> dict:
-        tm = Timing()
-        t0 = time.perf_counter()
-        prep = self.prepare(messages, tools)
+    def prefill(self, prep: Prepared, start: int, cuts=(), at_cut=None, tm: "Timing | None" = None) -> int:
+        """Commit prompt rows start .. S-1 (the state must hold rows 0 .. start-1). cuts: rows where at_cut(row)
+        is called right after the rows before it are committed. Returns the first generated token."""
+        t, d = self.target, self.drafter
         S = prep.ids.numel()
-        if S + max_tokens + 16 > self.max_seq:
-            raise ValueError(f"prompt {S} + {max_tokens} exceeds max_seq {self.max_seq}")
-        n = min(len(self.keys), S)
-        diff = np.nonzero(self.keys[:n] != prep.keys[:n])[0]
-        lcp = int(diff[0]) if len(diff) else n
-        if lcp == S:  # the whole prompt is resident: recompute its last row for the first token
-            lcp = S - 1
-        torch.cuda.synchronize()
-        t1 = time.perf_counter()
-        tm.render_ms = (t1 - t0) * 1e3
-        t = self.target
-        if lcp >= len(self.keys) and len(self.keys) == t.host_len and len(self.keys) > 0:
-            start = len(self.keys)          # the resident sequence is a prefix of this prompt: append
-        else:
-            start = self._restore(lcp)
-        tm.reused_tokens = start
-        # embeddings of rows start .. S-1 (vision for images that start in this range)
+        if S + 16 > self.max_seq:
+            raise ValueError(f"prompt {S} exceeds max_seq {self.max_seq}")
+        t0 = time.perf_counter()
         emb = t.w.embed[prep.ids[start:].to(self.dev)]
         for (i, ntok, pix, grid, _) in prep.images:
             if i + ntok <= start:
                 continue
             if i < start:
                 raise RuntimeError("an image straddles the reuse point")
-            feats = self._vision(pix, grid.view(1, 3))
-            emb[i - start:i - start + ntok] = feats.to(BF16)
-        torch.cuda.synchronize()
-        t2 = time.perf_counter()
-        tm.vision_ms = (t2 - t1) * 1e3
+            emb[i - start:i - start + ntok] = self._vision(pix, grid.view(1, 3)).to(BF16)
+        if tm is not None:
+            torch.cuda.synchronize()
+            tm.vision_ms += (time.perf_counter() - t0) * 1e3
+        t1 = time.perf_counter()
         pos3 = prep.pos3[start:].to(self.dev)
-        d = self.drafter
         window = d.window or (1 << 30)
+        lo_ctx = S - window - d.B
+        bounds = sorted(set(c for c in cuts if start < c <= S)) or [S]
+        if bounds[-1] != S:
+            bounds.append(S)
+        a = start
+        logits = None
+        for b in bounds:
+            def after_chunk(off, R, base=a):
+                first = base + off
+                lo = max(first, lo_ctx)
+                if lo < first + R:
+                    k = lo - first
+                    feats = [t.taps_buf[j][k:R] for j in range(len(t.taps))]
+                    d.context(feats, R - k, torch.tensor([lo], device=self.dev, dtype=I64))
+            logits = t.append(emb[a - start:b - start], pos3[a - start:b - start], want_logits=(b == S),
+                              after_chunk=after_chunk)
+            t.pos.fill_(self.pos_at(prep, b))
+            if at_cut is not None:
+                at_cut(b)
+            a = b
+        if tm is not None:
+            torch.cuda.synchronize()
+            tm.prefill_ms += (time.perf_counter() - t1) * 1e3
+            tm.prefill_tokens += S - start
+        return int(torch.argmax(logits))
 
-        def after_chunk(a, R):
-            # drafter context for the rows of this chunk inside the final window
-            first = start + a
-            lo = max(first, S - window - d.B)
-            if lo < first + R:
-                off = lo - first
-                feats = [t.taps_buf[k][off:R] for k in range(len(t.taps))]
-                d.context(feats, R - off, torch.tensor([lo], device=self.dev, dtype=I64))
-        logits = t.append(emb, pos3, want_logits=True, after_chunk=after_chunk)
-        t.pos.fill_(prep.next_pos)
-        first = int(torch.argmax(logits))
-        self.keys = prep.keys.copy()
-        self._snapshot(S, prep.next_pos)
-        torch.cuda.synchronize()
-        t3 = time.perf_counter()
-        tm.prefill_ms = (t3 - t2) * 1e3
-        tm.prefill_tokens = S - start
+    @torch.no_grad()
+    def decode(self, first: int, max_tokens: int, use_graph=True, tm: "Timing | None" = None) -> list:
+        t0 = time.perf_counter()
         if use_graph and not self._graph_ready:
             self._warm_graph(first)
         toks, cycles = self.spec.generate(first, max_tokens, use_graph=use_graph)
-        torch.cuda.synchronize()
-        t4 = time.perf_counter()
-        tm.decode_ms = (t4 - t3) * 1e3
-        tm.cycles = cycles
-        tm.new_tokens = len(toks)
-        # resident rows now: the prompt + every emitted token but the last (the pending anchor)
-        t.host_len = int(t.kv_len.item())
-        committed = self.spec.emitted[: t.host_len - S]
-        self.keys = np.concatenate([prep.keys, np.asarray(committed, dtype=np.int64)])
+        self.target.host_len = int(self.target.kv_len.item())
+        if tm is not None:
+            tm.decode_ms += (time.perf_counter() - t0) * 1e3
+            tm.cycles += cycles
+            tm.new_tokens += len(toks)
+        return toks
+
+    def committed_keys(self, prep: Prepared) -> np.ndarray:
+        """Keys of the resident sequence after decode: the prompt + every emitted token but the pending last."""
+        S = prep.ids.numel()
+        committed = self.spec.emitted[: self.target.host_len - S]
+        return np.concatenate([prep.keys, np.asarray(committed, dtype=np.int64)])
+
+    def respond(self, prep: Prepared, start: int, toks: list, tools) -> dict:
         finish = "stop" if toks and toks[-1] in self.eos else "length"
         body = toks[:-1] if finish == "stop" else toks
         text = self.tok.decode(body, skip_special_tokens=False)
         content, calls = parse_tool_calls(text, tools)
         return {"text": text, "content": content, "calls": calls, "finish": "tool_calls" if calls else finish,
-                "prompt_tokens": S, "completion_tokens": len(toks), "cached_tokens": start, "timing": tm,
+                "prompt_tokens": prep.ids.numel(), "completion_tokens": len(toks), "cached_tokens": start,
                 "tokens": toks}
 
     def _warm_graph(self, first_token):

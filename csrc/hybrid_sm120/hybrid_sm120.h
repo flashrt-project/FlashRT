@@ -67,10 +67,15 @@ int frt_hy_gated_norm(const void* o, const void* z, int ldz, const void* w, void
                       cudaStream_t s, int pdl);
 int frt_hy_argmax(const float* x, int ldx, int R, int V, int* out, float* pv, int* pi, int* counters, int slices,
                   cudaStream_t s, int pdl);
-int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, void* out, int ldo, int R, const int* nrows,
-                    int C, int mode, cudaStream_t s, int pdl);
-int frt_hy_gdn_recur(const void* qkv, int ldq, const void* ab, int lda, const float* neg_exp_a, const float* dt_bias,
-                     float* state, void* out, int R, const int* nrows, int kh, int vh, int mode, cudaStream_t s, int pdl);
+// DeltaNet conv + SiLU of R rows of x (q | k | v channels, pre-conv); q, k leave l2-normalised FP32
+// qk[r][2 kh][128] (q scaled by 1/sqrt(128)), v BF16 v_out[r][ldv]. mode FRT_HY_COMMIT / PEEK / FOLD (state only,
+// first *nrows rows).
+int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int R,
+                    const int* nrows, int C, int kh, int mode, cudaStream_t s, int pdl);
+// DeltaNet recurrence over R rows (or *nrows in FOLD mode). State FP32 [vh][Dv][Dk].
+int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, const float* neg_exp_a,
+                     const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
+                     cudaStream_t s, int pdl);
 
 // Causal attention of R <= 16 new rows (already written to the cache at *kv_len ..) over the cache; split-KV
 // with `chunk` keys per split (max_splits * chunk >= slots). o_part: FP32 [max_splits][R*heads][D],

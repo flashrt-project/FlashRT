@@ -88,7 +88,8 @@ class HybridDecoderRtx:
         qkvz_n = g.lin_qkv + g.lin_v
         attn_n = g.attn_q + 2 * g.attn_kv
         self.big = z(Rm, max(2 * g.inter, qkvz_n, attn_n))
-        self.conv_out = z(Rm, g.lin_qkv)
+        self.qk = z(Rm, 2 * g.lin_k_heads * g.lin_k_dim, dt=F32)   # normalised q, k (FP32)
+        self.vbuf = z(Rm, g.lin_v)
         self.ab = z(Rm, 2 * g.lin_v_heads)
         self.mix = z(Rm, max(g.lin_v, g.heads * g.head_dim))   # DeltaNet o / attention o
         self.gated = z(Rm, max(g.lin_v, g.heads * g.head_dim))
@@ -100,7 +101,8 @@ class HybridDecoderRtx:
         # per-layer verification buffers (PEEK rows kept for fold)
         V = VERIFY_ROWS
         self.v_qkvz = z(nG, V, qkvz_n)
-        self.v_conv = z(nG, V, g.lin_qkv)
+        self.v_qk = z(nG, V, 2 * g.lin_k_heads * g.lin_k_dim, dt=F32)
+        self.v_v = z(nG, V, g.lin_v)
         self.v_ab = z(nG, V, 2 * g.lin_v_heads)
         self.n_fold = z(1, dt=I32)
         # attention rows scratch
@@ -164,16 +166,16 @@ class HybridDecoderRtx:
                 if L.kind == "linear_attention":
                     j = self.gdn_index[i]
                     if mode == hy.PEEK:
-                        qkvz, conv, ab = self.v_qkvz[j], self.v_conv[j], self.v_ab[j]
+                        qkvz, qk, vb, ab = self.v_qkvz[j], self.v_qk[j], self.v_v[j], self.v_ab[j]
                     else:
-                        qkvz, conv, ab = self.big[:, :qkvz_n], self.conv_out, self.ab
+                        qkvz, qk, vb, ab = self.big[:, :qkvz_n], self.qk, self.vbuf, self.ab
                     self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
                     self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
-                    hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(conv),
-                            g.lin_qkv, R, None, g.lin_qkv, mode, sh, 1)
-                    hy.call("frt_hy_gdn_recur", _p(conv), g.lin_qkv, _p(ab), 2 * g.lin_v_heads, _p(L.neg_exp_a),
-                            _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None, g.lin_k_heads,
-                            g.lin_v_heads, mode, sh, 1)
+                    hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
+                            _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
+                    hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), 2 * g.lin_v_heads,
+                            _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
+                            g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
                     hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0), _p(L.norm_w),
                             _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
                     self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
@@ -232,10 +234,10 @@ class HybridDecoderRtx:
                 j = self.gdn_index[i]
                 L = self.w.layers[i]
                 hy.call("frt_hy_gdn_conv", _p(self.v_qkvz[j]), qkvz_n, _p(L.conv_w), _p(self.conv_state[j]), None,
-                        g.lin_qkv, VERIFY_ROWS, _p(nrows), g.lin_qkv, hy.FOLD, s, 1)
-                hy.call("frt_hy_gdn_recur", _p(self.v_conv[j]), g.lin_qkv, _p(self.v_ab[j]), 2 * g.lin_v_heads,
-                        _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), None, VERIFY_ROWS, _p(nrows),
-                        g.lin_k_heads, g.lin_v_heads, hy.FOLD, s, 1)
+                        None, g.lin_v, VERIFY_ROWS, _p(nrows), g.lin_qkv, g.lin_k_heads, hy.FOLD, s, 1)
+                hy.call("frt_hy_gdn_recur", _p(self.v_qk[j]), _p(self.v_v[j]), g.lin_v, _p(self.v_ab[j]),
+                        2 * g.lin_v_heads, _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), None, VERIFY_ROWS,
+                        _p(nrows), g.lin_k_heads, g.lin_v_heads, hy.FOLD, s, 1)
         return [run]
 
     # ------------------------------------------------------------------------------------------ eager helpers
@@ -269,8 +271,7 @@ class HybridDecoderRtx:
             self.host_len += R
             if pos3 is None:
                 self.pos.add_(R)
-            else:
-                self.pos.fill_(int(pos3[:b].max()) + 1)
+            # with explicit positions the caller sets self.pos (the next row's rotary position)
         if want_logits:
             # last row: move it to row 0 for the head
             self.h[:1].copy_(self.h[R - 1:R])
