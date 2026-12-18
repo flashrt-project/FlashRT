@@ -156,20 +156,22 @@ __global__ void __launch_bounds__(kWarps * 32) lp_gemm_kernel(const __grid_const
             // this lane's B scales: token grp*32 + l*8 + g
             const uint32_t sfb = ssf[(buf * TOK + grp * 32 + l * 8 + g) * kSfW + u];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 4; j += 2) {
               const int n = grp * 4 + j;
-              const uint8_t* xr = xs + (n * 8 + g) * kRowB + u * 32;
-              const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xr + 4 * l);
-              const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xr + 16 + 4 * l);
-              mma_fp4(acc[n], a, b0, b1, wsf[cur][u], sfb, j);
+              // ldmatrix x4: [n-tile n bytes 0-15 | bytes 16-31 | n-tile n+1 bytes 0-15 | bytes 16-31]
+              uint32_t b[4];
+              ldmatrix_x4(b, xs + (n * 8 + (lane & 7) + 8 * (lane >> 4)) * kRowB + u * 32 + 16 * ((lane >> 3) & 1));
+              mma_fp4(acc[n], a, b[0], b[1], wsf[cur][u], sfb, j);
+              mma_fp4(acc[n + 1], a, b[2], b[3], wsf[cur][u], sfb, j + 1);
             }
           }
         } else {
 #pragma unroll
-          for (int n = 0; n < NT; ++n) {
-            const uint8_t* xr = xs + (n * 8 + g) * kRowB + u * 32;
-            mma_fp8(acc[n], a, *reinterpret_cast<const uint32_t*>(xr + 4 * l),
-                    *reinterpret_cast<const uint32_t*>(xr + 16 + 4 * l));
+          for (int n = 0; n < NT; n += 2) {
+            uint32_t b[4];
+            ldmatrix_x4(b, xs + (n * 8 + (lane & 7) + 8 * (lane >> 4)) * kRowB + u * 32 + 16 * ((lane >> 3) & 1));
+            mma_fp8(acc[n], a, b[0], b[1]);
+            mma_fp8(acc[n + 1], a, b[2], b[3]);
           }
         }
       }

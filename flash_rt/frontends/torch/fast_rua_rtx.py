@@ -200,7 +200,17 @@ class FastRuaRenderer:
                 i += n
                 img_i += 1
         starts = np.nonzero((keys[:-1] == self.im_start) & (keys[1:] == self.user_tok))[0].tolist()
-        return Prepared(ids=ids, keys=keys, pos3=pos3, images=images, next_pos=cur, boundaries=starts,
+        # boundaries where a later turn may diverge: user messages holding a picture (the harness drops old
+        # pictures), and the end of the system prompt (shared across episodes)
+        img_starts = [i for (i, *_r) in images]
+        bounds, j = [], 0
+        for k, st in enumerate(starts):
+            end = starts[k + 1] if k + 1 < len(starts) else S
+            while j < len(img_starts) and img_starts[j] < st:
+                j += 1
+            if k == 0 or (j < len(img_starts) and img_starts[j] < end):
+                bounds.append(st)
+        return Prepared(ids=ids, keys=keys, pos3=pos3, images=images, next_pos=cur, boundaries=bounds,
                         system_end=starts[0] if starts else 0)
 
 
