@@ -13,6 +13,8 @@
 // gdn_mma_scan: block per (v-head, 32 state rows), chunks in order. The state slice lives in registers as mma
 //   accumulators (16 per thread); K S0^T, Q S0^T and the state update run on mma with FP32 operands split into BF16
 //   hi + lo (two passes: ~16 significant bits per factor, FP32 accumulate); T' W and P U on the CUDA cores.
+#include <cstdlib>
+
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -37,6 +39,7 @@ struct MmaArgs {
   __nv_bfloat16* out;        // [R][vh][Dv]
   float* ws;                 // per (head, chunk): T' [C][C], P [C][C], gamma [C]
   int R, kh, vh, nchunks;
+  int phase_mask;           // debug: bit 0 loads, 1 W/QS mma, 2 U, 3 O, 4 state update (all set normally)
 };
 
 __device__ __forceinline__ float* ws_of(const MmaArgs& p, int h, int c) {
@@ -208,7 +211,7 @@ __global__ void __launch_bounds__(256) gdn_mma_scan_kernel(const __grid_constant
     const float* wsT = ws_of(p, h, c);
     const float* wsP = wsT + kC * kC;
     __syncthreads();
-    load_qk_bf16(p, r0, n, khead, sq, sk, skt);
+    if (p.phase_mask & 1) load_qk_bf16(p, r0, n, khead, sq, sk, skt);
     // S0 -> hi / lo bf16 rows [v][k]
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -222,7 +225,7 @@ __global__ void __launch_bounds__(256) gdn_mma_scan_kernel(const __grid_constant
     if (tid < kC) sg[tid] = wsT[2 * kC * kC + tid];
     __syncthreads();
     // W = V - e^gamma (K S0^T), QS = e^gamma (Q S0^T): [64 t x 32 v], warp -> m-tile warp / 2, n-tiles (warp%2)*2+0..1
-    {
+    if (p.phase_mask & 2) {
       const int mt = warp >> 1;
       float aw[2][4], aq[2][4];
 #pragma unroll
@@ -273,7 +276,7 @@ __global__ void __launch_bounds__(256) gdn_mma_scan_kernel(const __grid_constant
     float u[8];
 #pragma unroll
     for (int x = 0; x < 8; ++x) u[x] = 0.f;
-    {
+    if (p.phase_mask & 4) {
       const float* trow = wsT + t * kC;
       for (int i = 0; i <= t; ++i) {
         const float a = __ldg(trow + i);
@@ -298,7 +301,7 @@ __global__ void __launch_bounds__(256) gdn_mma_scan_kernel(const __grid_constant
     for (int x = 0; x < 8; ++x) sW[t * kLdF + c0 + x] = u[x];     // sW now holds U
     __syncthreads();
     // O = QS + P U
-    if (t < n) {
+    if ((p.phase_mask & 8) && t < n) {
       float o[8];
 #pragma unroll
       for (int x = 0; x < 8; ++x) o[x] = sQS[t * kLdF + c0 + x];
@@ -322,6 +325,7 @@ __global__ void __launch_bounds__(256) gdn_mma_scan_kernel(const __grid_constant
       for (int e = 0; e < 4; ++e) S[j][e] *= eC;
 #pragma unroll
     for (int ks = 0; ks < kC / 16; ++ks) {
+      if (!(p.phase_mask & 16)) break;
       const int t0 = ks * 16 + 2 * tq;
       uint32_t ah[4], al[4];
       ah[0] = ld32(uhi + (sm * 16 + g) * kLdT + t0);
@@ -369,7 +373,8 @@ extern "C" int frt_hy_gdn_recur_mma(const float* qk, const void* v, int ldv, con
     attr = true;
   }
   MmaArgs p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
-            (__nv_bfloat16*)out, ws, R, kh, vh, (R + kC - 1) / kC};
+            (__nv_bfloat16*)out, ws, R, kh, vh, (R + kC - 1) / kC,
+            getenv("FRT_HY_GDN_PHASES") ? atoi(getenv("FRT_HY_GDN_PHASES")) : 31};
   int rc = rc_of(launch_k(gdn_mma_prep_kernel, dim3(vh, p.nchunks), dim3(256), kPrepSmem, s, pdl, p));
   if (rc) return rc;
   return rc_of(launch_k(gdn_mma_scan_kernel, dim3(vh, kD / kVs), dim3(256), kScanSmem, s, pdl, p));
