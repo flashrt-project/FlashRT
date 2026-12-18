@@ -100,7 +100,8 @@ class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
-                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("bias", ctypes.c_void_p)]
+                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("bias", ctypes.c_void_p),
+                ("ws", ctypes.c_void_p), ("ws_bytes", ctypes.c_longlong)]
 
 
 def to_blocked(sf: torch.Tensor) -> torch.Tensor:
@@ -388,7 +389,10 @@ class Linear:
             a.next = b.w
         self.parts[-1].next = nxt.parts[0].w if nxt is not None else None
 
-    def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
+    def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None, groups=None):
+        """groups: row boundaries [0, r1, .., R] of segments whose NVFP4 activations are quantized (one tensor
+        scale each) and multiplied separately on the long-row path (rows of different prompt segments do not share
+        an activation scale)."""
         s = stream or torch.cuda.current_stream()
         col = 0
         for gm in self.parts:
@@ -396,6 +400,12 @@ class Linear:
             yy = y[:, col:col + pw.N]
             if R <= self.ROWS_MAX:
                 gm(x.data_ptr(), x.stride(0), yy.data_ptr(), yy.stride(0), R, epi, stream=s)
+            elif groups and pw.fmt == NVFP4 and len(groups) > 2:
+                for a, b in zip(groups, groups[1:]):
+                    if b - a <= self.ROWS_MAX:
+                        gm(x[a:].data_ptr(), x.stride(0), yy[a:].data_ptr(), yy.stride(0), b - a, epi, stream=s)
+                    else:
+                        self._long(pw, x[a:b], yy[a:b], b - a, epi, s)
             else:
                 self._long(pw, x, yy, R, epi, s)
             col += pw.N

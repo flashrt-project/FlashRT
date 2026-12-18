@@ -70,6 +70,8 @@ typedef struct {
   int out_f32;           // FP32 output instead of BF16
   int accumulate;        // y = alpha * acc + y
   const void* bias;      // optional BF16 [N], added after alpha (BF16 output only)
+  void* ws;              // optional workspace (else the library's): GEMMs that may run concurrently on different
+  long long ws_bytes;    //   streams need their own (split-K reductions keep state in it)
 } frt_hy_lt_gemm_args;
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // Activation quantization for frt_hy_lt_gemm (NVFP4: per-tensor global + E4M3 per 16; FP8: MXFP8, UE8M0 per 32);

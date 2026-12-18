@@ -294,8 +294,11 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
       return 23;
   }
   const float* beta = L.consts + (a->accumulate ? 1 : 0);
+  // a caller-owned workspace no smaller than the one the algorithm was chosen for (the library's)
+  void* ws = a->ws && a->ws_bytes >= (long long)L.ws_bytes ? a->ws : L.ws;
+  if (a->ws && ws != a->ws) return 26;
   const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha, a->w, p->la, a->x, p->lb, beta, a->y, p->lc, a->y,
-                                           p->lc, &p->algo, L.ws, L.ws_bytes, s);
+                                           p->lc, &p->algo, ws, L.ws_bytes, s);
   return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
 }
 

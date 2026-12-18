@@ -56,6 +56,9 @@ class VisionRtx:
         self._scratch = dict(rmax=torch.empty(1 << 16, dtype=F32, device=dev),
                              xscale=torch.empty(1, dtype=F32, device=dev))
         self.one = torch.ones(1, dtype=F32, device=dev)
+        # its own cuBLASLt workspace: the tower runs on a side stream while the prefill's GEMMs run (a shared
+        # workspace raced: split-K state of two concurrent GEMMs, a hung kernel, 2026-12-18)
+        self.ws = torch.empty(32 << 20, dtype=U8, device=dev)
         pe = m.patch_embed.proj
         self.Kp = pe.weight[0].numel()
         self.patch = self._linear(pe.weight.reshape(pe.weight.shape[0], -1), pe.bias)
@@ -111,6 +114,7 @@ class VisionRtx:
         a.alpha = _p(self.one)
         a.M, a.N, a.K = M, lin["N"], lin["K"]
         a.y, a.ldy, a.out_f32, a.accumulate, a.bias = _p(y), ldy, 0, int(accumulate), _p(lin["b"])
+        a.ws, a.ws_bytes = _p(self.ws), self.ws.numel()
         rc = hy.lib().frt_hy_lt_gemm(ctypes.byref(a), torch.cuda.current_stream().cuda_stream)
         if rc:
             raise RuntimeError(f"frt_hy_lt_gemm failed ({rc})")
