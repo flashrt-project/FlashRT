@@ -37,6 +37,7 @@ struct AttnPrefill {
   int ldo;
   float* o_part;           // [splits][R * heads][256]
   float* ml_part;          // [splits][R * heads][2] (max in log2 units, sum)
+  int* counters;           // [q tiles][kv_heads] zero (variant 3: chunks done; reset by the merging block)
   int R, P, heads, kv_heads, chunk, splits;
   float scale_log2;
 };
@@ -396,7 +397,7 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
   __nv_bfloat16* sQ = reinterpret_cast<__nv_bfloat16*>(smem);   // [64][kLdK]: row w * 16 + i = (q row i, head w)
   __nv_bfloat16* sK = sQ + 64 * kLdK;                            // [64 keys][kLdK]
   __nv_bfloat16* sV = sK + 64 * kLdK;
-  const int split = blockIdx.x, kvh = blockIdx.y, qt = blockIdx.z;
+  const int split = blockIdx.x, kvh = blockIdx.y, qt = gridDim.z - 1 - blockIdx.z;   // the longest key ranges first
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, tq = lane & 3;
   const int warp = (tid >> 5) & 3, kh = tid >> 7;   // query head in the group; half of each 64-key tile
   const int head = kvh * kGrp + warp;
@@ -532,8 +533,8 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
     }
   }
   __syncthreads();
-  if (kh == 1) return;
-  {
+  const bool lead = kh == 0;   // the first key half's warps carry the merged (rows, head) state
+  if (lead) {
     const float bm0 = xo[32 * 32 * 4 + g * 4 + 0], bm1 = xo[32 * 32 * 4 + g * 4 + 1];
     const float bl0 = xo[32 * 32 * 4 + g * 4 + 2], bl1 = xo[32 * 32 * 4 + g * 4 + 3];
     const float M0 = fmaxf(m0, bm0), M1 = fmaxf(m1, bm1);
@@ -553,26 +554,82 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
   }
   const bool w0 = g < nrows, w1 = g + 8 < nrows;
   if (p.splits == 1) {
-    const float i0 = 1.f / l0, i1 = 1.f / l1;
+    if (lead) {
+      const float i0 = 1.f / l0, i1 = 1.f / l1;
+#pragma unroll
+      for (int n = 0; n < 32; ++n) {
+        const int d = head * kD + n * 8 + 2 * tq;
+        if (w0) *reinterpret_cast<uint32_t*>(p.out + (size_t)row0 * p.ldo + d) = pack_bf16x2(o[n][0] * i0, o[n][1] * i0);
+        if (w1) *reinterpret_cast<uint32_t*>(p.out + (size_t)row1 * p.ldo + d) = pack_bf16x2(o[n][2] * i1, o[n][3] * i1);
+      }
+    }
+    return;
+  }
+  // this chunk's partials; the block that completes the tile's chunks merges them all in chunk order (the same
+  // arithmetic whichever block is last) and resets the tile's counter
+  const size_t stride = (size_t)p.R * p.heads;
+  if (lead) {
+    const size_t it0 = split * stride + (size_t)row0 * p.heads + head, it1 = split * stride + (size_t)row1 * p.heads + head;
+#pragma unroll
+    for (int n = 0; n < 32; ++n) {
+      const int d = n * 8 + 2 * tq;
+      if (w0) *reinterpret_cast<float2*>(p.o_part + it0 * kD + d) = make_float2(o[n][0], o[n][1]);
+      if (w1) *reinterpret_cast<float2*>(p.o_part + it1 * kD + d) = make_float2(o[n][2], o[n][3]);
+    }
+    if (tq == 0) {
+      if (w0) *reinterpret_cast<float2*>(p.ml_part + it0 * 2) = make_float2(m0, l0);
+      if (w1) *reinterpret_cast<float2*>(p.ml_part + it1 * 2) = make_float2(m1, l1);
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  int* flag = reinterpret_cast<int*>(smem + kSmem2 - 16);
+  const int ctr = qt * p.kv_heads + kvh;
+  if (tid == 0) *flag = atomicAdd(p.counters + ctr, 1) == p.splits - 1;
+  __syncthreads();
+  if (!*flag) return;
+  __threadfence();
+  if (lead) {
+    const size_t b0 = (size_t)row0 * p.heads + head, b1 = (size_t)row1 * p.heads + head;
+    float M0 = -INFINITY, M1 = -INFINITY;
+    for (int sp = 0; sp < p.splits; ++sp) {
+      if (w0) M0 = fmaxf(M0, __ldcg(p.ml_part + (sp * stride + b0) * 2));
+      if (w1) M1 = fmaxf(M1, __ldcg(p.ml_part + (sp * stride + b1) * 2));
+    }
+    float L0 = 0.f, L1 = 0.f;
+#pragma unroll
+    for (int n = 0; n < 32; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    for (int sp = 0; sp < p.splits; ++sp) {
+      const float ma = w0 ? __ldcg(p.ml_part + (sp * stride + b0) * 2) : -INFINITY;
+      const float mb = w1 ? __ldcg(p.ml_part + (sp * stride + b1) * 2) : -INFINITY;
+      const float wa = ma == -INFINITY ? 0.f : exp2f(ma - M0), wb = mb == -INFINITY ? 0.f : exp2f(mb - M1);
+      if (ma != -INFINITY) L0 += wa * __ldcg(p.ml_part + (sp * stride + b0) * 2 + 1);
+      if (mb != -INFINITY) L1 += wb * __ldcg(p.ml_part + (sp * stride + b1) * 2 + 1);
+      const float* oa = p.o_part + (sp * stride + b0) * kD + 2 * tq;
+      const float* ob = p.o_part + (sp * stride + b1) * kD + 2 * tq;
+#pragma unroll
+      for (int n = 0; n < 32; ++n) {
+        if (ma != -INFINITY) {
+          const float2 x = __ldcg(reinterpret_cast<const float2*>(oa + n * 8));
+          o[n][0] += wa * x.x;
+          o[n][1] += wa * x.y;
+        }
+        if (mb != -INFINITY) {
+          const float2 x = __ldcg(reinterpret_cast<const float2*>(ob + n * 8));
+          o[n][2] += wb * x.x;
+          o[n][3] += wb * x.y;
+        }
+      }
+    }
+    const float i0 = 1.f / L0, i1 = 1.f / L1;
 #pragma unroll
     for (int n = 0; n < 32; ++n) {
       const int d = head * kD + n * 8 + 2 * tq;
       if (w0) *reinterpret_cast<uint32_t*>(p.out + (size_t)row0 * p.ldo + d) = pack_bf16x2(o[n][0] * i0, o[n][1] * i0);
       if (w1) *reinterpret_cast<uint32_t*>(p.out + (size_t)row1 * p.ldo + d) = pack_bf16x2(o[n][2] * i1, o[n][3] * i1);
     }
-    return;
   }
-  const size_t it0 = ((size_t)split * p.R + row0) * p.heads + head, it1 = ((size_t)split * p.R + row1) * p.heads + head;
-#pragma unroll
-  for (int n = 0; n < 32; ++n) {
-    const int d = n * 8 + 2 * tq;
-    if (w0) *reinterpret_cast<float2*>(p.o_part + it0 * kD + d) = make_float2(o[n][0], o[n][1]);
-    if (w1) *reinterpret_cast<float2*>(p.o_part + it1 * kD + d) = make_float2(o[n][2], o[n][3]);
-  }
-  if (tq == 0) {
-    if (w0) *reinterpret_cast<float2*>(p.ml_part + it0 * 2) = make_float2(m0, l0);
-    if (w1) *reinterpret_cast<float2*>(p.ml_part + it1 * 2) = make_float2(m1, l1);
-  }
+  if (tid == 0) p.counters[ctr] = 0;
 }
 
 // out[r][h][d] = sum_s exp2(m_s - M) O_s / sum_s exp2(m_s - M) l_s, chunks in order
@@ -602,10 +659,10 @@ using namespace frt_hybrid;
 // splits: chunks per (16-row, KV-head) tile's key range (>= 1; scratch o_part [splits][R * heads][256] FP32 and
 // ml_part [splits][R * heads][2] when > 1). The chunk length is T / splits rounded up to 32 keys.
 extern "C" int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, void* out, int ldo,
-                                   float* o_part, float* ml_part, int R, int T, int heads, int kv_heads, int D,
-                                   int splits, float scale, cudaStream_t s, int pdl) {
+                                   float* o_part, float* ml_part, int* counters, int R, int T, int heads, int kv_heads,
+                                   int D, int splits, float scale, cudaStream_t s, int pdl) {
   if (D != kD || heads != kGrp * kv_heads || R < 1 || T < R || splits < 1 || ldq % 8 || ldo % 2) return 1;
-  if (splits > 1 && (!o_part || !ml_part)) return 1;
+  if (splits > 1 && (!o_part || !ml_part || !counters)) return 1;
   static bool attr = false;
   static const int v1 = getenv("FRT_HY_PF_V1") ? atoi(getenv("FRT_HY_PF_V1")) : 0;
   if (!attr) {
@@ -618,12 +675,12 @@ extern "C" int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const 
   const int chunk = ((T + splits - 1) / splits + kt - 1) / kt * kt;
   const int ns = (T + chunk - 1) / chunk;
   AttnPrefill p{(const __nv_bfloat16*)q, ldq, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v, (__nv_bfloat16*)out,
-                ldo, o_part, ml_part, R, T - R, heads, kv_heads, chunk, ns, scale * 1.4426950408889634f};
+                ldo, o_part, ml_part, counters, R, T - R, heads, kv_heads, chunk, ns, scale * 1.4426950408889634f};
   const dim3 grid(ns, kv_heads, (R + kQR - 1) / kQR);
   static const int var = getenv("FRT_HY_PF_VAR") ? atoi(getenv("FRT_HY_PF_VAR")) : 3;
   int rc = v1 ? rc_of(launch_k(attn_prefill_kernel, grid, dim3(256), kSmemPf, s, pdl, p))
          : var == 2 ? rc_of(launch_k(attn_prefill2_kernel, grid, dim3(128), kSmem2, s, pdl, p))
                     : rc_of(launch_k(attn_prefill3_kernel, grid, dim3(256), kSmem2, s, pdl, p));
-  if (rc || ns == 1) return rc;
+  if (rc || ns == 1 || (!v1 && var == 3)) return rc;   // variant 3 merges in the kernel
   return rc_of(launch_k(attn_prefill_combine_kernel, dim3(R * heads), dim3(kD), 0, s, pdl, p));
 }

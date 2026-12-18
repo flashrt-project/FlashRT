@@ -118,10 +118,11 @@ int frt_hy_rope2d_qk_rows(void* qkv, int N, int heads, int D, const float* cos_t
                           int pdl);
 // Causal attention of the last R of T cached keys (prefill), head_dim 256, heads == 4 * kv_heads: q [R][ldq] (head h at
 // h * 256), k / v [T][kv_heads][256], out [R][ldo]. splits > 1: each (16-row, KV-head) tile's key range in that many
-// chunks (scratch o_part [splits][R * heads][256], ml_part [splits][R * heads][2] FP32), merged in order.
+// chunks (scratch o_part [splits][R * heads][256], ml_part [splits][R * heads][2] FP32, counters [ceil(R / 16)][kv_heads]
+// int zero-initialized once: the kernel leaves them zero), merged in chunk order.
 int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, void* out, int ldo, float* o_part,
-                        float* ml_part, int R, int T, int heads, int kv_heads, int D, int splits, float scale,
-                        cudaStream_t s, int pdl);
+                        float* ml_part, int* counters, int R, int T, int heads, int kv_heads, int D, int splits,
+                        float scale, cudaStream_t s, int pdl);
 // Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
 // out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
 int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,
