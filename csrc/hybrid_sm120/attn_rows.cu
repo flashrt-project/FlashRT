@@ -326,6 +326,7 @@ __global__ void __launch_bounds__(256) attn_rows_combine_wide_kernel(const __gri
 using namespace frt_hybrid;
 
 static int g_combine_wide_from = -1;   // splits at which decode-size calls take the wide merge (FRT_HY_COMBINE_WIDE)
+extern "C" void frt_hy_set_combine_wide(int from) { g_combine_wide_from = from; }   // 0: off (experiments)
 
 template <int kD, int MODE>
 static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl) {
