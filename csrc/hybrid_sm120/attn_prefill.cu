@@ -926,46 +926,57 @@ __global__ void __launch_bounds__(256) attn_prefill_combine_kernel(const __grid_
 
 using namespace frt_hybrid;
 
-// splits: chunks per (16-row, KV-head) tile's key range (>= 1; scratch o_part [splits][R * heads][256] FP32 and
-// ml_part [splits][R * heads][2] when > 1). The chunk length is T / splits rounded up to 32 keys.
+// splits 0: automatic -- with a cached prefix of at least R / 2 keys, variant 4 (stream-K, one block per SM); else
+// variant 3 (one block per 16-row tile, longest first) with chunks only to fill one wave. splits > 0: the variant
+// chosen by FRT_HY_PF_VAR (default 4) with its own meaning (4: blocks; 1-3: chunks per tile). Scratch: o_part
+// >= max(2 * SMs * 64, splits * R * heads) x 256 FP32, ml_part the same x 2, counters >= ceil(R / 16) * kv_heads ints
+// zeroed once (the kernels leave them zero).
 extern "C" int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, void* out, int ldo,
                                    float* o_part, float* ml_part, int* counters, int R, int T, int heads, int kv_heads,
                                    int D, int splits, float scale, cudaStream_t s, int pdl) {
-  if (D != kD || heads != kGrp * kv_heads || R < 1 || T < R || splits < 1 || ldq % 8 || ldo % 2) return 1;
-  if (splits > 1 && (!o_part || !ml_part || !counters)) return 1;
+  if (D != kD || heads != kGrp * kv_heads || R < 1 || T < R || splits < 0 || ldq % 8 || ldo % 2) return 1;
+  if (!o_part || !ml_part || !counters) return 1;
   static bool attr = false;
-  static const int v1 = getenv("FRT_HY_PF_V1") ? atoi(getenv("FRT_HY_PF_V1")) : 0;
+  static int sms = 0;
+  static const int env_var = getenv("FRT_HY_PF_VAR") ? atoi(getenv("FRT_HY_PF_VAR")) : 4;
   if (!attr) {
     cudaFuncSetAttribute(attn_prefill_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemPf);
     cudaFuncSetAttribute(attn_prefill2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem2);
     cudaFuncSetAttribute(attn_prefill3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem2);
     cudaFuncSetAttribute(attn_prefill4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem2);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
     attr = true;
   }
-  const int kt = v1 ? kKT : kKT2;
-  const int chunk = ((T + splits - 1) / splits + kt - 1) / kt * kt;
-  const int ns = (T + chunk - 1) / chunk;
-  AttnPrefill p{(const __nv_bfloat16*)q, ldq, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v, (__nv_bfloat16*)out,
-                ldo, o_part, ml_part, counters, R, T - R, heads, kv_heads, chunk, ns, scale * 1.4426950408889634f};
-  const dim3 grid(ns, kv_heads, (R + kQR - 1) / kQR);
-  static const int var = getenv("FRT_HY_PF_VAR") ? atoi(getenv("FRT_HY_PF_VAR")) : 4;
-  if (!v1 && var == 4) {   // stream-K: splits = blocks (<= SMs); o_part >= 2 * blocks * 64 * 256, counters >= tiles
-    static int sms = 0;
-    if (!sms) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
-    const int nqt = (R + kQR - 1) / kQR;
+  const int P = T - R, nqt = (R + kQR - 1) / kQR;
+  int var = env_var;
+  if (splits == 0) {
+    if (2 * P >= R) {
+      var = 4;
+    } else {
+      var = 3;
+      splits = std::max(1, std::min(4, sms / (nqt * kv_heads)));
+    }
+  }
+  const float sl2 = scale * 1.4426950408889634f;
+  if (var == 4) {   // stream-K: splits (0 / 1: SMs) = blocks
     long units = 0;
-    for (int q_ = 0; q_ < nqt; ++q_) units += (long)kv_heads * ((T - R + q_ * kQR + min(kQR, R - q_ * kQR) + kKT2 - 1) / kKT2);
-    const int blocks = (int)std::min<long>(splits > 1 ? splits : sms, units);
+    for (int q_ = 0; q_ < nqt; ++q_) units += (long)kv_heads * ((P + q_ * kQR + std::min(kQR, R - q_ * kQR) + kKT2 - 1) / kKT2);
+    const int blocks = (int)std::min<long>(splits > 1 ? std::min(splits, sms) : sms, units);
     const int share = (int)((units + blocks - 1) / blocks);
     const int nb = (int)((units + share - 1) / share);
     AttnPrefill p4{(const __nv_bfloat16*)q, ldq, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v, (__nv_bfloat16*)out,
-                   ldo, o_part, ml_part, counters, R, T - R, heads, kv_heads, share, (int)units,
-                   scale * 1.4426950408889634f};
+                   ldo, o_part, ml_part, counters, R, P, heads, kv_heads, share, (int)units, sl2};
     return rc_of(launch_k(attn_prefill4_kernel, dim3(nb), dim3(256), kSmem2, s, pdl, p4));
   }
-  int rc = v1 ? rc_of(launch_k(attn_prefill_kernel, grid, dim3(256), kSmemPf, s, pdl, p))
+  const int kt = var == 1 ? kKT : kKT2;
+  const int chunk = ((T + splits - 1) / splits + kt - 1) / kt * kt;
+  const int ns = (T + chunk - 1) / chunk;
+  AttnPrefill p{(const __nv_bfloat16*)q, ldq, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v, (__nv_bfloat16*)out,
+                ldo, o_part, ml_part, counters, R, P, heads, kv_heads, chunk, ns, sl2};
+  const dim3 grid(ns, kv_heads, nqt);
+  int rc = var == 1 ? rc_of(launch_k(attn_prefill_kernel, grid, dim3(256), kSmemPf, s, pdl, p))
          : var == 2 ? rc_of(launch_k(attn_prefill2_kernel, grid, dim3(128), kSmem2, s, pdl, p))
                     : rc_of(launch_k(attn_prefill3_kernel, grid, dim3(256), kSmem2, s, pdl, p));
-  if (rc || ns == 1 || (!v1 && var == 3)) return rc;   // variant 3 merges in the kernel
+  if (rc || ns == 1 || var == 3) return rc;   // variant 3 merges in the kernel
   return rc_of(launch_k(attn_prefill_combine_kernel, dim3(R * heads), dim3(kD), 0, s, pdl, p));
 }

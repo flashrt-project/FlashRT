@@ -55,7 +55,7 @@ MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
 NORM_QUANT = int(os.environ.get("FRT_HY_NORM_QUANT", "1"))
 NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "2"))
 # long rows: causal attention by frt_hy_attn_prefill (GQA-packed blocks, heavy tiles first, key chunks merged in
-# order) instead of FA2; PF_SPLITS > 0 forces the chunk count (0: by shape)
+# order; stream-K when a cached prefix exists) instead of FA2; PF_SPLITS > 0 forces the kernel's split argument
 PREFILL_ATTN = int(os.environ.get("FRT_HY_PREFILL_ATTN", "1"))
 PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
 PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an early-released dependent
@@ -199,18 +199,12 @@ class HybridDecoderRtx:
         g = self.g
         if getattr(self, "pf_o", None) is None:
             Rm = self.Rm
-            self.pf_o = torch.empty(4 * Rm * g.heads * g.head_dim, dtype=F32, device=self.dev)
-            self.pf_ml = torch.empty(4 * Rm * g.heads * 2, dtype=F32, device=self.dev)
+            sms = torch.cuda.get_device_properties(self.dev).multi_processor_count
+            items = max(4 * Rm * g.heads, 2 * sms * 64)
+            self.pf_o = torch.empty(items * g.head_dim, dtype=F32, device=self.dev)
+            self.pf_ml = torch.empty(items * 2, dtype=F32, device=self.dev)
             self.pf_ctr = torch.zeros(((Rm + 15) // 16) * g.kv_heads, dtype=I32, device=self.dev)
-            self.sms = torch.cuda.get_device_properties(self.dev).multi_processor_count
-        if PF_SPLITS:
-            sp = PF_SPLITS
-        else:
-            ctas = (R + 15) // 16 * g.kv_heads
-            if ctas >= self.sms:   # measured at 917 rows: chunks pay off once the cached prefix is long
-                sp = 1 if T <= 3000 else 3 if T <= 6000 else 2
-            else:                  # few tiles: chunks up to one wave
-                sp = max(1, min(4, self.sms // ctas))
+        sp = PF_SPLITS            # 0: the kernel's automatic choice (stream-K once a cached prefix exists)
         hy.call("frt_hy_attn_prefill", _p(self.q), g.heads * g.head_dim, _p(self.k_cache[j]), _p(self.v_cache[j]),
                 _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
                 g.kv_heads, g.head_dim, sp, self.scale, sh, PF_PDL)
