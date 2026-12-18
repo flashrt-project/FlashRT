@@ -105,7 +105,8 @@ class DFlash2DrafterRtx:
         self.anchor_pos = z(1, dt=I64)   # its position (token index)
         self.pos32 = z(1, dt=I32)
         self.att_chunk = 256
-        self.att_splits = (max(self.window, 1) + self.B + self.att_chunk - 1) // self.att_chunk
+        # split capacity: fixed 256-key splits, or more of them when sized on the device (key-group kernel)
+        self.att_splits = max(32, (max(self.window, 1) + self.B + self.att_chunk - 1) // self.att_chunk)
         nq = self.nh * self.hd
         self.att_o = z(self.att_splits * self.B * self.nh * self.hd, dt=F32)
         self.att_ml = z(self.att_splits * self.B * self.nh * 2, dt=F32)
@@ -231,7 +232,7 @@ class DFlash2DrafterRtx:
             hy.call("frt_hy_attn_ring", self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
                     self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
                     B, self.nh, self.nkv, self.hd, self.window - 1 if self.window else 1 << 30, RING,
-                    self.att_chunk, self.att_splits, self.hd ** -0.5, sh, 1)
+                    self.att_chunk, self.att_splits, hy.attn_target_splits(self.nkv), self.hd ** -0.5, sh, 1)
             L["o"](self.att_out.view(B, nq), self.o, B)
             hy.call("frt_hy_df_conv", self.o.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["ac_base"][1].data_ptr(),
                     None, self.x.data_ptr(), L["post_norm"].data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps,
@@ -284,7 +285,8 @@ class DFlash2DrafterRtx:
             hy.call("frt_hy_attn_ring", q.contiguous().data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
                     self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
                     B, self.nh, self.nkv, self.hd, self.window - 1 if self.window else 1 << 30, RING,
-                    self.att_chunk, self.att_splits, self.hd ** -0.5, torch.cuda.current_stream().cuda_stream, 1)
+                    self.att_chunk, self.att_splits, hy.attn_target_splits(self.nkv), self.hd ** -0.5,
+                    torch.cuda.current_stream().cuda_stream, 1)
             a = self.att_out.view(B, nq)
             a = self._lin(L["o"], a.contiguous(), B)
             a = self._conv(a, coef[:, 1], L["ac_base"][1])

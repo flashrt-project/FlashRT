@@ -207,7 +207,8 @@ class HybridDecoderRtx:
                     if R <= VERIFY_ROWS:
                         hy.call("frt_hy_attn_rows", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
                                 _p(self.kv_len), _p(self.mix), _p(self.o_part), _p(self.ml_part), R, g.heads,
-                                g.kv_heads, g.head_dim, ATTN_CHUNK, self.max_splits, self.scale, sh, 1)
+                                g.kv_heads, g.head_dim, ATTN_CHUNK, self.max_splits,
+                                hy.attn_target_splits(g.kv_heads), self.scale, sh, 1)
                     else:
                         if self.fa2 is None:
                             self.fa2 = _Fa2()

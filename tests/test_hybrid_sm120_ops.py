@@ -14,20 +14,21 @@ BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 
 
 @pytest.mark.parametrize("R", [1, 3, 8, 16])
-@pytest.mark.parametrize("kv_len", [0, 5, 300, 1000])
-def test_attn_rows(R, kv_len):
+@pytest.mark.parametrize("kv_len", [0, 5, 300, 1000, 2030])
+@pytest.mark.parametrize("target", [0, 42, 7])
+def test_attn_rows(R, kv_len, target):
     g = torch.Generator(device="cuda").manual_seed(R * 1000 + kv_len)
     H, KV, D, slots, chunk = 24, 4, 256, 2048, 256
     q = torch.randn(R, H, D, device="cuda", generator=g).to(BF16)
     k = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
     v = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
     kl = torch.tensor([kv_len], dtype=I32, device="cuda")
-    max_splits = slots // chunk
+    max_splits = slots // 16 if target else slots // chunk
     o_part = torch.empty(max_splits * R * H * D, dtype=F32, device="cuda")
     ml = torch.empty(max_splits * R * H * 2, dtype=F32, device="cuda")
     out = torch.empty(R, H, D, dtype=BF16, device="cuda")
     hy.call("frt_hy_attn_rows", q.data_ptr(), k.data_ptr(), v.data_ptr(), kl.data_ptr(), out.data_ptr(),
-            o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, D ** -0.5,
+            o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, target, D ** -0.5,
             torch.cuda.current_stream().cuda_stream, 0)
     T = kv_len + R
     qq = q.float().transpose(0, 1)                                  # [H, R, D]

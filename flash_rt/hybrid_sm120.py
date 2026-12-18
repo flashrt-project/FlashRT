@@ -42,8 +42,8 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_argmax": [P, I, I, I, P, P, P, P, I, P, I],
         "frt_hy_gdn_conv": [P, I, P, P, P, P, I, I, P, I, I, I, P, I],
         "frt_hy_gdn_recur": [P, P, I, P, I, I, P, P, P, P, I, P, I, I, I, P, I],
-        "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, F, P, I],
-        "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
+        "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, F, P, I],
+        "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, I, F, P, I],
     }
     sig["frt_hy_df_conv"] = [P, I, P, I, I, P, P, P, P, P, I, I, I, F, P, I]
     sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
@@ -241,6 +241,22 @@ def fp8_two_term(w: torch.Tensor):
 
 TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per block (1, 2, 4; 0 = by shape)
 PREFETCH_MB = float(os.environ.get("FRT_HY_PREFETCH_MB", "8"))   # rows GEMM: L2 prefetch of the next weight (0: off)
+# rows attention: about this many splits per kv head across the SMs (key-group kernel; 0: fixed 256-key splits)
+ATTN_SPLITS_PER_SM = float(os.environ.get("FRT_HY_ATTN_SPLITS_PER_SM", "0.5"))
+
+
+_SMS = {}
+
+
+def attn_target_splits(kv_heads: int) -> int:
+    if ATTN_SPLITS_PER_SM <= 0:
+        return 0
+    dev = torch.cuda.current_device()
+    if dev not in _SMS:
+        _SMS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count
+    return max(1, int(round(_SMS[dev] * ATTN_SPLITS_PER_SM / kv_heads)))
+
+
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))

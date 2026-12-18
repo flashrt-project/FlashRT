@@ -106,14 +106,16 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
 // ml_part: FP32 [max_splits][R*heads][2]. out: BF16 [R][heads][D].
 int frt_hy_attn_rows(const void* q, const void* k_cache, const void* v_cache, const int* kv_len, void* out,
                      float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int chunk, int max_splits,
-                     float scale, cudaStream_t s, int pdl);
+                     int target_splits, float scale, cudaStream_t s, int pdl);
 
 // Ring + sliding window attention (DFlash drafters): keys at positions [max(0, *pos - window), *pos + R) in slot
 // position & (ring - 1); row r sees positions >= *pos + r - window (the block itself bidirectionally).
 // max_splits * chunk >= window + R.
 int frt_hy_attn_ring(const void* q, const void* k_ring, const void* v_ring, const int* pos, void* out,
                      float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window, int ring,
-                     int chunk, int max_splits, float scale, cudaStream_t s, int pdl);
+                     int chunk, int max_splits, int target_splits, float scale, cudaStream_t s, int pdl);
+// target_splits > 0: keys per split sized on the device from the live key count (about target_splits splits per kv
+// head, the grid's other blocks exit) and the key-group kernel; 0: fixed `chunk` and the one-group kernel.
 
 // DFlash 2 drafter block operations (see dflash2.cu).
 int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_off, const void* base, void* out,
