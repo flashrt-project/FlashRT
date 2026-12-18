@@ -112,6 +112,7 @@ class OraRtx:
         self.tokens = torch.zeros(L.horizon, dtype=I64, device=self.dev)
         self.route_tok = torch.zeros((), dtype=I64, device=self.dev)
         self.action_ids = torch.arange(L.action0, L.action0 + L.n_action, dtype=I64, device=self.dev)
+        self.route_ids_dev = torch.from_numpy(L.route_ids).to(self.dev)
         self.tail_ids = torch.tensor([L.im_end, L.newline], dtype=I32, device=self.dev)
         self.host_tok = torch.zeros(L.horizon + 2, dtype=I64, pin_memory=True)
         self.max_text = max_text_tokens
@@ -170,9 +171,9 @@ class OraRtx:
                                                                                          device=self.dev)
         active = (self.repeat_slot == slot) & prefix & (candidate == self.prev[slot])
         blocked = active & (self.action_ids == self.prev[slot])
-        rep = select_index(scores.masked_fill(blocked, float("-inf")), temp, top_k).reshape(())
+        rep = select_index(scores.masked_fill(blocked, float("-inf")), temp, top_k).reshape(1)
         self.triggered.logical_or_(active)
-        return torch.where(active, self.action_ids[rep], candidate)
+        return torch.where(active, self.action_ids.index_select(0, rep).reshape(()), candidate)
 
     def _append_rows(self, R: int):
         """Append R rows whose token ids are in dec.ids[:R] at positions dec.pos .. (text rows)."""
@@ -191,7 +192,8 @@ class OraRtx:
             self._append_rows(1)
             self._final_norm_row(0)
             self.action_head(d.hn, self.action_scores, 1, hy.EPI_F32)
-            cand = self.action_ids[select_index(self.action_scores, self.temp, self.k_action)].reshape(())
+            cand = self.action_ids.index_select(0, select_index(self.action_scores, self.temp, self.k_action)
+                                                .reshape(1)).reshape(())
             self.tokens[s] = self._guard(self.action_scores, s, cand, self.temp, self.k_action)
         self.fsq.tokens.copy_(self.tokens)
         d.ids[:1].copy_(self.tokens[-1:].to(I32))
@@ -272,9 +274,8 @@ class OraRtx:
         self._final_norm_row(R - 1)
         self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
         sc = self.route_scores[:, : self.n_route]
-        r = sc.argmax(-1).reshape(())
-        route_ids = torch.from_numpy(L.route_ids).to(self.dev)
-        tok_route = route_ids[r]
+        r = sc.argmax(-1).reshape(1)
+        tok_route = self.route_ids_dev.index_select(0, r).reshape(())
         self.triggered.zero_()
         guarded = self._guard(sc[:, 1:1 + L.n_action], 0, tok_route, torch.zeros((), dtype=F32, device=self.dev),
                               0)
