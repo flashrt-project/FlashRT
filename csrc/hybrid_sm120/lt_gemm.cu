@@ -372,7 +372,7 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0)
   const char* sn = getenv("FRT_HY_LT_SPLIT_N");
   const int split_n = sn ? atoi(sn) : 4096;
-  if (!env && a.N <= split_n && a.M >= 256) {
+  if (!env && a.N <= split_n && a.N >= 2048 && a.M >= 256) {   // (the vision tower's N 1152 is slower split)
     for (int i = 0; i < n; ++i) {
       int sk = 1;
       size_t w;
