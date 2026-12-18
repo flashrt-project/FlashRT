@@ -534,7 +534,13 @@ def _flash_attn_fwd(
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
-    if arch // 10 == 10:
+    # The fixed Thor SigLIP plan consumes 256 tokens per view in two Q tiles.
+    # Select this pipeline locally without changing the SM110 dispatch key.
+    thor_siglip = (
+        pi05_pdl and arch // 10 == 11 and head_dim == head_dim_v == 72
+        and batch_size == 2 and max_seqlen_q == max_seqlen_k == 256
+    )
+    if arch // 10 == 10 or thor_siglip:
         q_stage = 2 if seqlen_q_packgqa > tile_m else 1
     else:
         q_stage = 1

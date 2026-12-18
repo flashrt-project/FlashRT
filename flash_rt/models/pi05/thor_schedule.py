@@ -31,6 +31,7 @@ class ThorSchedule:
         import torch
         from .thor_kernels import _optimized
 
+        self.replay_io = _ReplayIO() if rows == 526 else None
         self.rows = rows
         self.ops = _optimized
         self.attention_plan = _optimized.pi05_attention_plan()
@@ -61,3 +62,29 @@ class ThorSchedule:
     def join(self):
         self.main.wait_stream(self.signal)
         self.main.wait_stream(self.pump)
+
+
+class _ReplayIO:
+    """Pinned staging for one in-flight request on the two-camera plan."""
+
+    def __init__(self):
+        import torch
+
+        self._host_noise = torch.empty((10, 32), dtype=torch.float16, pin_memory=True)
+        self._noise_array = self._host_noise.numpy()
+        self._host_actions = torch.empty_like(self._host_noise, pin_memory=True)
+        self._action_array = self._host_actions.numpy()
+
+    def replay(self, graph, noise, samples):
+        """Keep input, graph and readback ordered on the caller's stream."""
+        import torch
+
+        self._noise_array[:] = samples
+        noise.copy_(self._host_noise, non_blocking=True)
+        graph.replay()
+        self._host_actions.copy_(noise, non_blocking=True)
+        torch.cuda.current_stream(noise.device).synchronize()
+
+    def actions(self):
+        """Widen on the host and return storage independent of the next call."""
+        return self._action_array.astype("float32")

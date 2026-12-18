@@ -92,6 +92,15 @@ Trim result: the full `flash_attn` wheel (100+ files across `cute/`, `models/`,
 forward output is **bit-exact** vs the full upstream FA4 forward
 (`cosine = 1.00000000`, `max_abs_diff = 0`).
 
+## Local Pi0.5 Thor schedule
+
+Preserve the opt-in `pi05_pdl` compile key and dependent launch handling
+in both forward kernels when updating this snapshot. The Pi0.5 SM110 path
+also enables the dedicated HD256 encoder kernel. Its two-image SigLIP
+configuration uses two Q stages for 256 tokens with head dimension 72.
+Keep `q_stage` in the compile key. Check both camera counts with the bundled
+sources and confirm the default path still dispatches independently.
+
 ## Update procedure
 
 1. Pull the desired upstream `flash_attn/cute/` snapshot.

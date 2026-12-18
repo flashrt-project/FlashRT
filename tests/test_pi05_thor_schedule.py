@@ -150,3 +150,31 @@ def test_preloaded_action_head_matches_serial(device):
 
     for expected, actual in zip(run(False), run(True)):
         assert torch.equal(actual, expected)
+
+
+def test_schedule_replay_on_caller_stream(device):
+    import numpy as np
+    from flash_rt.models.pi05.thor_schedule import ThorSchedule
+
+    torch, _, _ = device
+    assert ThorSchedule(782).replay_io is None
+    schedule = ThorSchedule(526).replay_io
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        noise = torch.empty((10, 32), dtype=torch.float16, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        noise.zero_()
+        noise.neg_()
+        stream.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            noise.neg_()
+        values = np.arange(320, dtype=np.float16).reshape(10, 32)
+        schedule.replay(graph, noise, values)
+        first = schedule.actions()
+        schedule.replay(graph, noise, -values)
+        second = schedule.actions()
+
+    assert first.dtype == second.dtype == np.float32
+    np.testing.assert_array_equal(first, -values)
+    np.testing.assert_array_equal(second, values)
+    assert not np.shares_memory(first, second)
