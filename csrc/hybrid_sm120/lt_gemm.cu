@@ -366,7 +366,20 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   cublasLtMatmulPreferenceDestroy(pref);
   if (st != CUBLAS_STATUS_SUCCESS || n < 1) return nullptr;
   const char* env = getenv("FRT_HY_LT_ALGO");
-  const int pick = env ? atoi(env) : 0;
+  int pick = env ? atoi(env) : 0;
+  // narrow outputs (N <= FRT_HY_LT_SPLIT_N, default 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
+  // the first split-K candidate (FP32 partial sums, deterministic reduction) is 7-13% faster there (959 rows:
+  // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0)
+  const char* sn = getenv("FRT_HY_LT_SPLIT_N");
+  const int split_n = sn ? atoi(sn) : 4096;
+  if (!env && a.N <= split_n && a.M >= 256) {
+    for (int i = 0; i < n; ++i) {
+      int sk = 1;
+      size_t w;
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof sk, &w);
+      if (sk != 1 && res[i].workspaceSize <= L.ws_bytes) { pick = i; break; }
+    }
+  }
   p.algo = res[pick < n ? pick : 0].algo;
   if (getenv("FRT_HY_LT_VERBOSE")) {
     fprintf(stderr, "lt plan fmt %d M %d N %d K %d: %d algos, using %d\n", a.format, a.M, a.N, a.K, n, pick < n ? pick : 0);
