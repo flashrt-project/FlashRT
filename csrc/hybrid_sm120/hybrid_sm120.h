@@ -123,6 +123,13 @@ int frt_hy_attn_ring_causal(const void* q, const void* k_ring, const void* v_rin
                             float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window, int ring,
                             int chunk, int max_splits, float scale, cudaStream_t s, int pdl);
 
+// ViT row ops (vit_ops.cu). LayerNorm of rows of H (<= 2048) with weight and bias; res non-null: x <- bf16(x + res)
+// and the norm of the unrounded sum. rope2d_qk: in place on q and k of qkv [N][3][heads][D], cos / sin FP32 [N][D/2].
+int frt_hy_layernorm(void* x, int ldx, const void* res, int ldr, const void* w, const void* b, void* y, int ldy, int R,
+                     int H, float eps, cudaStream_t s, int pdl);
+int frt_hy_rope2d_qk(void* qkv, int N, int heads, int D, const float* cos_t, const float* sin_t, cudaStream_t s,
+                     int pdl);
+
 // DFlash 2 drafter block operations (see dflash2.cu).
 int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_off, const void* base, void* out,
                    void* res, const void* norm_w, void* out_norm, int B, int H, int G, float eps, cudaStream_t s,

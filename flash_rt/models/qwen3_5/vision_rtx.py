@@ -71,8 +71,8 @@ class VisionTowerRtx:
         tab = t["pos_embed.weight"]
         self.pos = torch.cat([self._pos_embed(tab, gh, gw) for gh, gw in self.grids])          # [N, H] BF16
         cs = [self._rope(gh, gw) for gh, gw in self.grids]
-        self.cos = torch.cat([c for c, _ in cs])[:, None, :].contiguous()                        # [N, 1, hd/2] FP32
-        self.sin = torch.cat([s_ for _, s_ in cs])[:, None, :].contiguous()
+        self.cos = torch.cat([c for c, _ in cs]).contiguous()                                    # [N, hd/2] FP32
+        self.sin = torch.cat([s_ for _, s_ in cs]).contiguous()
         self.inp = torch.zeros(self.N, self.patch_w.shape[1], dtype=BF16, device=self.dev)
         self.result = torch.zeros(self.N // self.merge ** 2, self.out, dtype=BF16, device=self.dev)
 
@@ -124,30 +124,31 @@ class VisionTowerRtx:
 
     def forward(self) -> torch.Tensor:
         """self.inp [N, 3 * 2 * 16 * 16] -> self.result [N / 4, out]."""
-        N, Hh, hd = self.N, self.heads, self.hd
+        from flash_rt import hybrid_sm120 as hy
+        N, Hh, hd, H = self.N, self.heads, self.hd, self.H
+        sh = torch.cuda.current_stream().cuda_stream
         x = F.linear(self.inp, self.patch_w, self.patch_b)
-        x = (x.float() + self.pos.float()).to(BF16)
+        x.add_(self.pos)
+        y = torch.empty_like(x)
         for blk in self.blocks:
-            y = self._ln(x.float(), blk["n1w"], blk["n1b"])
-            qkv = F.linear(y, blk["qkv_w"], blk["qkv_b"]).view(N, 3, Hh, hd)
-            q = self._rope_apply(qkv[:, 0])
-            k = self._rope_apply(qkv[:, 1])
-            v = qkv[:, 2]
+            hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, blk["n1w"].data_ptr(), blk["n1b"].data_ptr(),
+                    y.data_ptr(), H, N, H, 1e-6, sh, 0)
+            qkv = F.linear(y, blk["qkv_w"], blk["qkv_b"])
+            hy.call("frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd, self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
+            qkv = qkv.view(N, 3, Hh, hd)
             outs = []
             for o0, n_img, P in self.groups:
-                sl = slice(o0, o0 + n_img * P)
-                f = lambda t_: t_[sl].view(n_img, P, Hh, hd).transpose(1, 2)
-                outs.append(F.scaled_dot_product_attention(f(q), f(k), f(v), scale=hd ** -0.5)
+                f = lambda i: qkv[o0:o0 + n_img * P, i].view(n_img, P, Hh, hd).transpose(1, 2)
+                outs.append(F.scaled_dot_product_attention(f(0), f(1), f(2), scale=hd ** -0.5)
                             .transpose(1, 2).reshape(n_img * P, Hh * hd))
             o = outs[0] if len(outs) == 1 else torch.cat(outs)
             a = F.linear(o, blk["proj_w"], blk["proj_b"])
-            s32 = x.float() + a.float()
-            x = s32.to(BF16)
-            y = self._ln(s32, blk["n2w"], blk["n2b"])
+            hy.call("frt_hy_layernorm", x.data_ptr(), H, a.data_ptr(), H, blk["n2w"].data_ptr(),
+                    blk["n2b"].data_ptr(), y.data_ptr(), H, N, H, 1e-6, sh, 0)
             m = F.gelu(F.linear(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
-            m = F.linear(m, blk["fc2_w"], blk["fc2_b"])
-            x = (x.float() + m.float()).to(BF16)
-        y = self._ln(x.float(), self.m_nw, self.m_nb).view(-1, self.H * self.merge ** 2)
-        y = F.gelu(F.linear(y, self.m_fc1_w, self.m_fc1_b))
-        self.result.copy_(F.linear(y, self.m_fc2_w, self.m_fc2_b))
+            x.add_(F.linear(m, blk["fc2_w"], blk["fc2_b"]))
+        hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, self.m_nw.data_ptr(), self.m_nb.data_ptr(), y.data_ptr(),
+                H, N, H, 1e-6, sh, 0)
+        z = F.gelu(F.linear(y.view(-1, H * self.merge ** 2), self.m_fc1_w, self.m_fc1_b))
+        self.result.copy_(F.linear(z, self.m_fc2_w, self.m_fc2_b))
         return self.result

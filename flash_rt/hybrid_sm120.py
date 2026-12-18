@@ -37,6 +37,8 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
+        "frt_hy_layernorm": [P, I, P, I, P, P, P, I, I, I, F, P, I],
+        "frt_hy_rope2d_qk": [P, I, I, I, P, P, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
         "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
         "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
