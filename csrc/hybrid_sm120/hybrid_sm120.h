@@ -54,6 +54,8 @@ typedef struct {
   int* counter;
 } frt_hy_tail_norm;
 int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
+// frt_hy_rows_gemm(_tn) with the weight stream marked L2 evict-first (tn may be null)
+int frt_hy_rows_gemm_ef(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
 
 // Rows FP4 GEMM (rows_fp4.cu): W4A4 for R <= 16 on the FP4 tensor cores. Weights as units (frt_hy_repack_fp4 of a
 // checkpoint NVFP4 weight [N, K/2] with linear E4M3 scales [N, K/16]); activations per row from

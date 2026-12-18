@@ -77,6 +77,8 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_rowscale_bf16"] = [P, I, I, I, P, P, I]
     _LIB.frt_hy_rows_gemm_tn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_gemm_tn.restype = ctypes.c_int
+    _LIB.frt_hy_rows_gemm_ef.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_rows_gemm_ef.restype = ctypes.c_int
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
     _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -295,6 +297,9 @@ TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per blo
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
+# rows GEMM weights read as L2 evict-first (they stream once per pass; the recurrent / KV state they would evict is
+# reused every pass)
+ROWS_EF = int(os.environ.get("FRT_HY_ROWS_EF", "0"))
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
 # (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
 LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
@@ -331,7 +336,10 @@ class RowsGemm:
         a.pdl = pdl if (PDL and GEMM_PDL) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
         a.tpb = TPB or self._tpb(R)
-        if tail is not None:
+        if ROWS_EF:
+            rc = lib().frt_hy_rows_gemm_ef(ctypes.byref(a), ctypes.byref(tail) if tail is not None else None,
+                                          stream_handle(stream))
+        elif tail is not None:
             rc = lib().frt_hy_rows_gemm_tn(ctypes.byref(a), ctypes.byref(tail), stream_handle(stream))
         else:
             rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))

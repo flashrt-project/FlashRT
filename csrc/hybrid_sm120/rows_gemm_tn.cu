@@ -37,6 +37,15 @@ struct Out {
   const float* row_scale;  // optional FP32 [N]
 };
 
+// weight stream marked evict-first in L2 (read once per pass): recurrent / cached state keeps its L2 lines
+__device__ __forceinline__ uint4 ldg_stream_ef(const void* p, uint64_t pol) {
+  uint4 r;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(p), "l"(pol));
+  return r;
+}
+
 struct TailNorm {
   const __nv_bfloat16* w;  // norm weight [H]
   __nv_bfloat16* out;      // [R][ldo]
@@ -54,6 +63,7 @@ struct Params {
   int kb_tiles;  // NVFP4: ceil(K / 64), scale tiles per 128 rows
   Out out;
   TailNorm tn;
+  int evict_first;   // weights as evict-first L2 traffic
 };
 
 // rmsnorm_kernel<20> of rows_ops.cu on R rows of y (bf16 [R][ldy]), 256 threads, values read through L2
@@ -168,12 +178,19 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   const int r0 = tile * 16 + g;
   const uint8_t* pa = p.w + (size_t)r0 * rowbytes + (size_t)c0 * 128 + 32 * l;
   const uint8_t* pb = pa + 8 * rowbytes;
+  uint64_t pol = 0;
+  if (p.evict_first) asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
   uint4 wa[2], wb[2];
   uint32_t sa = 0, sb = 0;
   auto load_w = [&](int c, uint4 (&qa)[2], uint4 (&qb)[2], uint32_t& xa, uint32_t& xb) {
     const size_t o = (size_t)c * 128;
-    qa[0] = ldg_stream(pa + o); qa[1] = ldg_stream(pa + o + 16);
-    qb[0] = ldg_stream(pb + o); qb[1] = ldg_stream(pb + o + 16);
+    if (p.evict_first) {
+      qa[0] = ldg_stream_ef(pa + o, pol); qa[1] = ldg_stream_ef(pa + o + 16, pol);
+      qb[0] = ldg_stream_ef(pb + o, pol); qb[1] = ldg_stream_ef(pb + o + 16, pol);
+    } else {
+      qa[0] = ldg_stream(pa + o); qa[1] = ldg_stream(pa + o + 16);
+      qb[0] = ldg_stream(pb + o); qb[1] = ldg_stream(pb + o + 16);
+    }
     if constexpr (FMT == FRT_HY_NVFP4) {
       const int kb = (c0 + c) * 16 + 4 * l;
       xa = __ldg(reinterpret_cast<const uint32_t*>(p.sf + sf_offset(r0, kb, p.kb_tiles)));
@@ -273,7 +290,20 @@ cudaError_t dispatch(const Params& p, int nt, int tpb, cudaStream_t s, int pdl) 
 
 using namespace frt_hybrid;
 
+static int rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, int evict_first,
+                        cudaStream_t stream);
+
 extern "C" int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream) {
+  return rows_gemm_tn(a, tn, 0, stream);
+}
+
+// the rows GEMM with its weight stream marked L2 evict-first (optionally with the RMSNorm tail)
+extern "C" int frt_hy_rows_gemm_ef(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream) {
+  return rows_gemm_tn(a, tn, 1, stream);
+}
+
+static int rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, int evict_first,
+                        cudaStream_t stream) {
   if (a->R < 1 || a->R > 16 || a->N % 16) return 1;
   const int ce = a->format == FRT_HY_NVFP4 ? 256 : a->format == FRT_HY_FP8 ? 128 : 64;
   if (a->K % ce || a->ldx % 8) return 2;
@@ -286,6 +316,7 @@ extern "C" int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_
   p.out.y = a->y; p.out.ldy = a->ldy; p.out.epilogue = a->epilogue;
   for (int i = 0; i < 4; ++i) { p.out.seg_end[i] = a->seg_end[i]; p.out.seg_scale[i] = a->seg_scale[i]; }
   p.out.row_scale = static_cast<const float*>(a->row_scale);
+  p.evict_first = evict_first;
   if (tn) {
     if (a->epilogue != FRT_HY_EPI_ADD || tn->H > 256 * 20 || tn->H != a->N || !tn->counter || a->R > 16) return 3;
     p.tn = TailNorm{static_cast<const __nv_bfloat16*>(tn->w), static_cast<__nv_bfloat16*>(tn->out), tn->ldo, tn->H,
