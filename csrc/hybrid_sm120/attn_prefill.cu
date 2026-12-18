@@ -593,7 +593,8 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
   __syncthreads();
   if (!*flag) return;
   __threadfence();
-  if (lead) {
+  {   // both key-half warps of a head merge, each half of the 32 dim tiles
+    const int nb = kh * 16;
     const size_t b0 = (size_t)row0 * p.heads + head, b1 = (size_t)row1 * p.heads + head;
     float M0 = -INFINITY, M1 = -INFINITY;
     for (int sp = 0; sp < p.splits; ++sp) {
@@ -602,17 +603,17 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
     }
     float L0 = 0.f, L1 = 0.f;
 #pragma unroll
-    for (int n = 0; n < 32; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     for (int sp = 0; sp < p.splits; ++sp) {
       const float ma = w0 ? __ldcg(p.ml_part + (sp * stride + b0) * 2) : -INFINITY;
       const float mb = w1 ? __ldcg(p.ml_part + (sp * stride + b1) * 2) : -INFINITY;
       const float wa = ma == -INFINITY ? 0.f : exp2f(ma - M0), wb = mb == -INFINITY ? 0.f : exp2f(mb - M1);
       if (ma != -INFINITY) L0 += wa * __ldcg(p.ml_part + (sp * stride + b0) * 2 + 1);
       if (mb != -INFINITY) L1 += wb * __ldcg(p.ml_part + (sp * stride + b1) * 2 + 1);
-      const float* oa = p.o_part + (sp * stride + b0) * kD + 2 * tq;
-      const float* ob = p.o_part + (sp * stride + b1) * kD + 2 * tq;
+      const float* oa = p.o_part + (sp * stride + b0) * kD + nb * 8 + 2 * tq;
+      const float* ob = p.o_part + (sp * stride + b1) * kD + nb * 8 + 2 * tq;
 #pragma unroll
-      for (int n = 0; n < 32; ++n) {
+      for (int n = 0; n < 16; ++n) {
         if (ma != -INFINITY) {
           const float2 x = __ldcg(reinterpret_cast<const float2*>(oa + n * 8));
           o[n][0] += wa * x.x;
@@ -627,8 +628,8 @@ __global__ void __launch_bounds__(256, 1) attn_prefill3_kernel(const __grid_cons
     }
     const float i0 = 1.f / L0, i1 = 1.f / L1;
 #pragma unroll
-    for (int n = 0; n < 32; ++n) {
-      const int d = head * kD + n * 8 + 2 * tq;
+    for (int n = 0; n < 16; ++n) {
+      const int d = head * kD + (nb + n) * 8 + 2 * tq;
       if (w0) *reinterpret_cast<uint32_t*>(p.out + (size_t)row0 * p.ldo + d) = pack_bf16x2(o[n][0] * i0, o[n][1] * i0);
       if (w1) *reinterpret_cast<uint32_t*>(p.out + (size_t)row1 * p.ldo + d) = pack_bf16x2(o[n][2] * i1, o[n][3] * i1);
     }
