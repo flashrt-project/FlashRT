@@ -273,7 +273,8 @@ TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per blo
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
-LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "1"))
+# (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
+LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
 
 
 class RowsGemm:
