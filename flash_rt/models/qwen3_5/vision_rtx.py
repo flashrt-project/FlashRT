@@ -15,12 +15,36 @@ are built once; ``forward`` can be captured in a CUDA graph.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
 BF16, F32 = torch.bfloat16, torch.float32
+# experiment: block GEMMs through MXFP8 quantize-dequantize of weights and activations (E4M3, power-of-two scale per
+# 32 inputs along K), BF16 matmul -- the numerics of a W8A8 MXFP8 GEMM up to the FP32 summation order
+FAKE_MX8 = int(os.environ.get("FRT_VISION_FAKE_MX8", "0"))
+
+
+def mx8(t: torch.Tensor) -> torch.Tensor:
+    K = t.shape[-1]
+    Kp = (K + 31) // 32 * 32   # zero padding to whole blocks (fc2: K 4304)
+    x = F.pad(t.float().reshape(-1, K), (0, Kp - K)).reshape(-1, Kp // 32, 32)
+    am = x.abs().amax(-1, keepdim=True)
+    e = torch.ceil(torch.log2(am / 448.0))
+    e = torch.where(torch.exp2(e - 1) * 448.0 >= am, e - 1, e)
+    e = torch.where(torch.exp2(e) * 448.0 < am, e + 1, e)
+    e = torch.where(am > 0, e, torch.zeros_like(e)).clamp(-127, 127)
+    sc = torch.exp2(e)
+    q = (x / sc).to(torch.float8_e4m3fn).float() * sc
+    return q.reshape(-1, Kp)[:, :K].reshape(t.shape).to(t.dtype)
+
+
+def _lin(x, w, b):
+    if FAKE_MX8:
+        return F.linear(mx8(x), mx8(w), b)
+    return F.linear(x, w, b)
 
 
 class VisionTowerRtx:
@@ -133,7 +157,7 @@ class VisionTowerRtx:
         for blk in self.blocks:
             hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, blk["n1w"].data_ptr(), blk["n1b"].data_ptr(),
                     y.data_ptr(), H, N, H, 1e-6, sh, 0)
-            qkv = F.linear(y, blk["qkv_w"], blk["qkv_b"])
+            qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
             hy.call("frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd, self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
             qkv = qkv.view(N, 3, Hh, hd)
             outs = []
@@ -142,11 +166,11 @@ class VisionTowerRtx:
                 outs.append(F.scaled_dot_product_attention(f(0), f(1), f(2), scale=hd ** -0.5)
                             .transpose(1, 2).reshape(n_img * P, Hh * hd))
             o = outs[0] if len(outs) == 1 else torch.cat(outs)
-            a = F.linear(o, blk["proj_w"], blk["proj_b"])
+            a = _lin(o, blk["proj_w"], blk["proj_b"])
             hy.call("frt_hy_layernorm", x.data_ptr(), H, a.data_ptr(), H, blk["n2w"].data_ptr(),
                     blk["n2b"].data_ptr(), y.data_ptr(), H, N, H, 1e-6, sh, 0)
-            m = F.gelu(F.linear(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
-            x.add_(F.linear(m, blk["fc2_w"], blk["fc2_b"]))
+            m = F.gelu(_lin(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
+            x.add_(_lin(m, blk["fc2_w"], blk["fc2_b"]))
         hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, self.m_nw.data_ptr(), self.m_nb.data_ptr(), y.data_ptr(),
                 H, N, H, 1e-6, sh, 0)
         z = F.gelu(F.linear(y.view(-1, H * self.merge ** 2), self.m_fc1_w, self.m_fc1_b))
