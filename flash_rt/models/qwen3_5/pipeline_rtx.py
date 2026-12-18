@@ -38,7 +38,7 @@ GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 # long COMMIT runs row by row with tuned scheduling (frt_hy_gdn_recur_long variant; 0 = the decode kernel)
 GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
 # long COMMIT runs chunk-parallel on the BF16 tensor cores (q / k rounded to BF16 as the serving runtime's multi-row path)
-GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "0"))
+GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
