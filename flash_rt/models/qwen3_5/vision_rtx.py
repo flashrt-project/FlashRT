@@ -45,8 +45,10 @@ def mx8(t: torch.Tensor) -> torch.Tensor:
 # residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower: off by default.
 FP8 = int(os.environ.get("FRT_VISION_FP8", "0"))
 _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it with zero weights / bias
-# attention through FlashRT's 16 x 72 ViT kernel (QK over 80 padded dims, P.V over 72) instead of SDPA (FA2 pads to 96)
-ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "1"))
+# attention through FlashRT's 16 x 72 ViT kernel (QK over 80 padded dims, P.V over 72) instead of SDPA (FA2 pads to 96):
+# 1 BF16 P.V (145 us vs SDPA 132 at 3 x 1064 rows: 128-row query tiles), 2 FP16 P.V with FP16 accumulation inside a
+# 64-key tile (105 us; same error vs an FP32 reference as SDPA's)
+ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "0"))
 
 
 def _lin(x, w, b):
@@ -236,7 +238,8 @@ class VisionTowerRtx:
                 o = self.attn_out
                 for o0, n_img, P in self.groups:
                     hy.call("frt_hy_vit_attn_hd72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
-                            o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5, 0, sh)
+                            o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5,
+                            int(ATTN72 == 2), sh)
             else:
                 qkv = qkv.view(N, 3, Hh, hd)
                 outs = []
