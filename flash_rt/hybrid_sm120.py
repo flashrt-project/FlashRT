@@ -20,15 +20,37 @@ PDL = int(os.environ.get("FRT_HY_PDL", "1"))   # 0: launch every kernel without 
 _PDL_LAST = set()
 
 
+def library_path() -> str:
+    """The library this module binds: env FLASHRT_HYBRID_SM120_LIB, else the one beside this file."""
+    return os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so"))
+
+
+def available() -> bool:
+    """True if the library file is there (built with -DFLASHRT_ENABLE_HYBRID_SM120=ON)."""
+    return Path(library_path()).is_file()
+
+
+def require_device(device=None):
+    """Raise unless `device` is an SM 12.0 GPU: the library is built for sm_120a only."""
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (12, 0):
+        raise RuntimeError(f"libflashrt_hybrid_sm120 runs on SM 12.0 GPUs (RTX 50 series, RTX PRO Blackwell); "
+                           f"this device is SM {cap[0]}.{cap[1]}")
+
+
 def lib() -> ctypes.CDLL:
     if _LIB is None:
-        load(os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so")))
+        load(library_path())
     return _LIB
 
 
 def load(path: str) -> ctypes.CDLL:
     """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing)."""
     global _LIB
+    if not Path(path).is_file():
+        raise FileNotFoundError(
+            f"{path} not found. Build it with -DGPU_ARCH=120 -DFLASHRT_ENABLE_HYBRID_SM120=ON (CMake target "
+            f"flashrt_hybrid_sm120) or csrc/hybrid_sm120/build.sh, or name it in FLASHRT_HYBRID_SM120_LIB.")
     _LIB = ctypes.CDLL(path)
     _LIB.frt_hy_rows_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float

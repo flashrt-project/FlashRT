@@ -46,6 +46,10 @@ class _Fa2:
 
     def __init__(self):
         path = os.environ.get("FLASHRT_FA2_RAW_LIB") or str(Path(hy.__file__).with_name("libflashrt_fa2_raw.so"))
+        if not Path(path).is_file():
+            raise FileNotFoundError(
+                f"{path} not found. Build it with -DFLASHRT_ENABLE_NATIVE_CPP=ON -DFA2_HDIMS=256 -DFA2_DTYPES=bf16 "
+                f"(CMake target flashrt_fa2_raw), or name it in FLASHRT_FA2_RAW_LIB.")
         self.lib = ctypes.CDLL(path)
         f = self.lib.fvk_attention_fa2_fwd_bf16_causal
         P, I = ctypes.c_void_p, ctypes.c_int

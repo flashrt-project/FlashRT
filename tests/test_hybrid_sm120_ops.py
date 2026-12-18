@@ -5,9 +5,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-
 from flash_rt import hybrid_sm120 as hy
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0) or not hy.available(),
+    reason="needs an SM 12.0 GPU and libflashrt_hybrid_sm120 (-DFLASHRT_ENABLE_HYBRID_SM120=ON)")
 from flash_rt.models.qwen3_5.reference_torch import recurrent_gated_delta
 
 BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32

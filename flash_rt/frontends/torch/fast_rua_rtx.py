@@ -378,6 +378,8 @@ class FastRuaTorchFrontendRtx:
         from transformers import AutoProcessor
         self.ckpt = Path(ckpt_dir)
         self.dev = torch.device(device)
+        hy.require_device(self.dev)
+        hy.lib()
         self.proc = AutoProcessor.from_pretrained(str(ckpt_dir))
         self.tok = self.proc.tokenizer
         cfg = json.loads((self.ckpt / "config.json").read_text())
