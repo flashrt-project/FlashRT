@@ -175,6 +175,30 @@ class OraRtx:
         """The route was task-done: the turn stays in the context, the episode is over."""
         self._finish(preserve=True)
 
+    # ------------------------------------------------------------------------------------------ capsules
+    _CAPSULE_DEVICE = ("conv_state", "rec_state", "kv_len", "pos")
+
+    def capsule(self) -> dict:
+        """The episode state at a turn boundary: recurrent / conv state, counters, sampling state (device copies,
+        stream ordered) and host bookkeeping. K / V rows past the preserved prefix need no copy: restoring the
+        counters makes them invisible."""
+        d = self.dec
+        c = {k: getattr(d, k).clone() for k in self._CAPSULE_DEVICE}
+        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
+            c[k] = getattr(self, k).clone()
+        c["host"] = (d.host_len, self.preserved_len, self.preserved_end, self.opening, getattr(self, "turn_rows", 0),
+                     getattr(self, "decode_start", 0), self.t_base)
+        return c
+
+    def restore(self, c: dict):
+        d = self.dec
+        for k in self._CAPSULE_DEVICE:
+            getattr(d, k).copy_(c[k])
+        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
+            getattr(self, k).copy_(c[k])
+        (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,
+         self.t_base) = c["host"]
+
     def _set_len(self, n: int):
         self.dec.kv_len.fill_(n)
         self.dec.host_len = n
