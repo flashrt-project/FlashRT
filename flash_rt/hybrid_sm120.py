@@ -78,6 +78,8 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
+    LL = ctypes.c_longlong
+    sig["frt_hy_gdn_fold_layers"] = [P, LL, I, P, LL, I, P, LL, I, I, P, P, P, P, LL, I, P, I, P, I, I, I, I, P, I]
     _LIB.frt_hy_gdn_chunked.argtypes = [P, P, I, P, I, I, P, P, P, P, I, I, I, P, ctypes.c_longlong, P, I]
     _LIB.frt_hy_gdn_chunked.restype = ctypes.c_int
     _PDL_LAST.add("frt_hy_gdn_chunked")

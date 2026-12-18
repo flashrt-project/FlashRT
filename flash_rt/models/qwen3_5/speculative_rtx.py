@@ -4,9 +4,11 @@ One cycle (fixed shapes, captured as one CUDA graph):
   verify   rows [anchor, d1 .. d_{B-1}] in PEEK mode -> target argmax per row
   accept   n = leading drafts equal to the target's argmax; bonus = argmax[n]; EOS inside the accepted drafts
            cuts n there; the n + 1 committed rows are logged
-  commit   kv_len / pos += n + 1; the DeltaNet fold of the n + 1 rows is lazy: the next cycle's verification
-           kernels fold them first (verification rows alternate between two buffer sets, one graph per set), and
-           flush() folds the last cycle's rows when generation stops
+  commit   kv_len / pos += n + 1; the DeltaNet fold of the n + 1 rows (every layer, one launch) runs on a side
+           branch beside context / draft and joins before the cycle ends: layer l's fold needs only this cycle's
+           count and verification rows, and its reader is the next cycle's verification of layer l
+           (FRT_SPEC_SIDE_FOLD=0: lazy, the next cycle's verification kernels fold them first, two verification
+           buffer sets, one graph per set, flush() at the end; FRT_SPEC_LAZY_FOLD=0 as well: in the cycle)
   context  drafter K / V of the verified rows at their positions (rows past the commit are masked by position
            and overwritten by the next cycle)
   draft    anchor = bonus at position kv_len -> next drafts
@@ -25,6 +27,10 @@ from flash_rt.models.qwen3_5.pipeline_rtx import HybridDecoderRtx
 
 I32, I64 = torch.int32, torch.int64
 LAZY_FOLD = int(os.environ.get("FRT_SPEC_LAZY_FOLD", "1"))   # 0: fold at the end of every cycle
+# 1: fold the accepted rows on a side branch of the cycle, beside the drafter (the fold of layer l needs only this
+# cycle's count and verification buffers; its reader is the next cycle's verification of layer l)
+SIDE_FOLD = int(os.environ.get("FRT_SPEC_SIDE_FOLD", "1"))
+FOLD_HPB = int(os.environ.get("FRT_SPEC_FOLD_HPB", "24"))   # side fold: v-heads per block (blocks = layers x heads / this)
 
 
 class SpecDecoderRtx:
@@ -44,7 +50,11 @@ class SpecDecoderRtx:
         self.ar = torch.arange(self.B, device=dev, dtype=I64)
         self.graph = None
         self.graphs = {}
-        self.lazy = bool(LAZY_FOLD)
+        self.side_fold = bool(SIDE_FOLD)
+        self.lazy = bool(LAZY_FOLD) and not self.side_fold
+        self.zero = torch.zeros(1, dtype=I32, device=dev)   # side fold: nothing pending at verification
+        self.side = torch.cuda.Stream(device=dev)
+        self.fold_hpb = FOLD_HPB
         self.parity = 0          # verification set of the next cycle
         self.pending = False     # the last cycle's committed rows still wait for a fold
         self.feats = target.taps_buf.view(target.taps_buf.shape[0], -1)   # [rows][taps * H]
@@ -56,7 +66,8 @@ class SpecDecoderRtx:
         hy.call("frt_hy_embed", t.ids.data_ptr(), t.w.embed.data_ptr(), t.h.data_ptr(), t.g.hidden, B, t.g.hidden,
                 torch.cuda.current_stream().cuda_stream, 1)
         # lazy: n_commit still holds the previous cycle's count (0 after start()): its rows (other set) fold first
-        t.run(t.rows(B, hy.PEEK, parity=parity, pending=self.n_commit if self.lazy else None))
+        pending = self.n_commit if self.lazy else (self.zero if self.side_fold else None)
+        t.run(t.rows(B, hy.PEEK, parity=parity, pending=pending))
         t.run(t.head_rows(B))
         am = t.argmax_out[:B].to(I64)
         eq = (d.drafts == am[: B - 1])
@@ -74,7 +85,11 @@ class SpecDecoderRtx:
         self.done.copy_(stop_hit.any().view(1) | self.done)
         self.count.add_(n + 1)
         self.n_commit.copy_((n + 1).to(I32).view(1))
-        if not self.lazy:
+        if self.side_fold:
+            self.side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.side):
+                t.run(t.fold_layers(self.n_commit, parity, self.fold_hpb))
+        elif not self.lazy:
             t.run(t.fold(self.n_commit, parity))
         self.old_len.copy_(t.kv_len.to(I64))
         d.context(self.feats, B, self.old_len)
@@ -90,6 +105,8 @@ class SpecDecoderRtx:
         # asynchronous device-to-host copy (a session capsule) and stall the cycle
         hy.call("frt_hy_put_host", self.stat.data_ptr(), self.host.data_ptr(), self.stat.numel(),
                 torch.cuda.current_stream().cuda_stream, 1)
+        if self.side_fold:
+            torch.cuda.current_stream().wait_stream(self.side)
 
     def capture(self):
         """Capture the cycle (after a first eager run warmed every kernel): one graph per verification set."""

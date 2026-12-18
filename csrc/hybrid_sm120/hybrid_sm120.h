@@ -128,6 +128,13 @@ int frt_hy_gdn_recur_lazy(const float* qk, const void* v, int ldv, const void* a
                           const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                           const float* qk_p, const void* v_p, const void* ab_p, const int* pn, const void* cx, int ldcx,
                           void* cstate, int C, cudaStream_t s, int pdl);
+
+// Fold the first *nrows verification rows of every layer (FOLD of gdn_conv + gdn_recur for all layers, one
+// launch): per-layer strides for the row buffers, nea / dtb stacked [layer][vh]; block per (layer, hpb v-heads).
+int frt_hy_gdn_fold_layers(const float* qk, long long qk_ls, int qk_ld, const void* v, long long v_ls, int ldv,
+                           const void* ab, long long ab_ls, int lda, int ab_lo, const float* nea, const float* dtb,
+                           float* state, const void* cx, long long cx_ls, int ldcx, void* cstate, int C,
+                           const int* nrows, int layers, int kh, int vh, int hpb, cudaStream_t s, int pdl);
 // Long rows (prefill, COMMIT): the same recurrence over chunks of 16 rows (gdn_chunk.cu); writes outputs and the
 // final state. scratch: 16-byte aligned, at least frt_hy_gdn_chunked_scratch(R, kh, vh) floats.
 long long frt_hy_gdn_chunked_scratch(int R, int kh, int vh);

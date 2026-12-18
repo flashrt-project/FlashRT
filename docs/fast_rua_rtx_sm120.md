@@ -150,7 +150,9 @@ Environment variables. Defaults are the validated configuration; the rest are tu
 | `FRT_FASTRUA_PROJ_FP4_SRC` | unset | default of `proj_fp4_src` |
 | `FLASHRT_HYBRID_SM120_LIB`, `FLASHRT_FA2_RAW_LIB` | beside `flash_rt/` | library paths |
 | `FRT_GDN_CHUNK_MIN` | 48 | committed DeltaNet runs of this many rows or more use the chunked tensor-core kernel (0: always the row recurrence) |
-| `FRT_SPEC_LAZY_FOLD` | 1 | the next cycle's verification folds the accepted rows. 0 folds at the end of each cycle instead (same tokens, slightly slower). |
+| `FRT_SPEC_SIDE_FOLD` | 1 | the accepted rows are folded into the DeltaNet states of all layers in one launch, on a side branch of the cycle graph beside the drafter. 0 goes back to `FRT_SPEC_LAZY_FOLD`. Same tokens in every mode. |
+| `FRT_SPEC_FOLD_HPB` | 24 | side fold: v-heads per block (48 layers x 48 heads / this = blocks) |
+| `FRT_SPEC_LAZY_FOLD` | 1 | with the side fold off: the next cycle's verification folds the accepted rows. 0 folds at the end of each cycle instead (slower). |
 | `FRT_HY_PDL` | 1 | programmatic dependent launch for the small kernels |
 | `FRT_HY_GEMM_PDL` | 0 | rows GEMMs with PDL (measured slower) |
 | `FRT_HY_TPB`, `FRT_HY_KB` | 0 (by shape) | rows GEMM: 16-row tiles per block; K split across blocks |

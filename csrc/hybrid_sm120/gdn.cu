@@ -272,6 +272,123 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
   }
 }
 
+
+// Fold the first *nrows verification rows into the states of every layer in one launch (the work of FOLD:
+// gdn_conv_state_kernel + gdn_recur_kernel per layer, the same per-row arithmetic, so the same bytes). Block per
+// (layer, hpb consecutive v-heads); a head's k / v / gate rows are staged once and its 8 column blocks folded in
+// turn, the next column block's state loaded while the current one is folded. Few blocks on purpose: it runs on a
+// side branch beside other work and should take little of the SMs.
+struct FoldLayers {
+  const float* qk; long long qk_ls; int qk_ld;           // [layer][row][qk_ld]: k of k-head x at (kh + x) * Dk
+  const __nv_bfloat16* v; long long v_ls; int ldv;        // [layer][row][ldv]
+  const __nv_bfloat16* ab; long long ab_ls; int lda; int ab_lo;
+  const float* nea; const float* dtb;                     // [layer][vh]
+  float* state;                                           // [layer][vh][Dv][Dk]
+  const __nv_bfloat16* cx; long long cx_ls; int ldcx;     // pre-conv rows [layer][row][ldcx]
+  __nv_bfloat16* cstate; int C;                           // [layer][3][C]
+  const int* nrows;
+  int kh, vh, hpb;
+};
+
+__global__ void __launch_bounds__(128) gdn_fold_layers_kernel(const __grid_constant__ FoldLayers p) {
+  constexpr int kRows = 16;   // verification rows at most
+  __shared__ __align__(16) float kn[kRows][8 * kSegLd];
+  __shared__ float vv[kRows][kDv];
+  __shared__ float gg[kRows], bb[kRows];
+  const int bpl = p.vh / p.hpb, layer = blockIdx.x / bpl, part = blockIdx.x % bpl;
+  const int tid = threadIdx.x, col = tid >> 3, seg = tid & 7;
+  pdl_wait();
+  const int n = min(*p.nrows, kRows);
+  if (n <= 0) return;
+  // conv state: the last 3 inputs after the n rows (this layer's channels split over its blocks)
+  {
+    const __nv_bfloat16* cx = p.cx + (size_t)layer * p.cx_ls;
+    __nv_bfloat16* cs = p.cstate + (size_t)layer * 3 * p.C;
+    for (int c = part * 128 + tid; c < p.C; c += bpl * 128) {
+      __nv_bfloat16 v[3];
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const int src = n - 3 + j;
+        v[j] = src >= 0 ? cx[(size_t)src * p.ldcx + c] : cs[(size_t)(3 + src) * p.C + c];
+      }
+#pragma unroll
+      for (int j = 0; j < 3; ++j) cs[(size_t)j * p.C + c] = v[j];
+    }
+  }
+  const float* qk = p.qk + (size_t)layer * p.qk_ls;
+  const __nv_bfloat16* vrow = p.v + (size_t)layer * p.v_ls;
+  const __nv_bfloat16* ab = p.ab + (size_t)layer * p.ab_ls;
+  float* st_l = p.state + (size_t)layer * p.vh * kDv * kDk;
+  constexpr int kBlocks = kDv / kCols;
+  for (int hh = 0; hh < p.hpb; ++hh) {
+    const int h = part * p.hpb + hh, khead = h / (p.vh / p.kh);
+    const float nea = p.nea[layer * p.vh + h], dtb = p.dtb[layer * p.vh + h];
+    __syncthreads();
+    for (int c = tid; c < n * 32; c += 128) {   // k rows of the k-head: n x 32 chunks of 16 bytes
+      const int j = c >> 5, cc = c & 31;
+      const float* src = qk + (size_t)j * p.qk_ld + ((size_t)p.kh + khead) * kDk + cc * 4;
+      cp_async16(&kn[j][(cc >> 2) * kSegLd + (cc & 3) * 4], src);
+    }
+    asm volatile("cp.async.commit_group;");
+    if (tid < n) {
+      const __nv_bfloat16* abr = ab + (size_t)tid * p.lda;
+      float a = bf2f(abr[h]), b = bf2f(abr[p.vh + h]);
+      if (p.ab_lo) { a += bf2f(abr[p.ab_lo + h]); b += bf2f(abr[p.ab_lo + p.vh + h]); }
+      const float xa = a + dtb;
+      const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+      gg[tid] = expf(nea * sp);
+      bb[tid] = round_bf16(1.f / (1.f + expf(-b)));
+    }
+    for (int c = tid; c < n * kDv; c += 128) vv[c / kDv][c % kDv] = bf2f(vrow[(size_t)(c / kDv) * p.ldv + h * kDv + c % kDv]);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    float S[16], Sn[16];
+    auto load = [&](int cb, float (&dst)[16]) {
+      const float4* s4 = reinterpret_cast<const float4*>(st_l + ((size_t)h * kDv + cb * kCols + col) * kDk + seg * 16);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float4 v = s4[i];
+        dst[4 * i] = v.x; dst[4 * i + 1] = v.y; dst[4 * i + 2] = v.z; dst[4 * i + 3] = v.w;
+      }
+    };
+    load(0, S);
+    for (int cb = 0; cb < kBlocks; ++cb) {
+      if (cb + 1 < kBlocks) load(cb + 1, Sn);
+      for (int j = 0; j < n; ++j) {
+        const float dec = gg[j];
+        const float4* k4 = reinterpret_cast<const float4*>(&kn[j][seg * kSegLd]);
+        float kk[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float4 a = k4[i];
+          kk[4 * i] = a.x; kk[4 * i + 1] = a.y; kk[4 * i + 2] = a.z; kk[4 * i + 3] = a.w;
+        }
+        float kv0 = 0.f, kv1 = 0.f, kv2 = 0.f, kv3 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; i += 4) {
+          S[i] *= dec; S[i + 1] *= dec; S[i + 2] *= dec; S[i + 3] *= dec;
+          kv0 = fmaf(S[i], kk[i], kv0);
+          kv1 = fmaf(S[i + 1], kk[i + 1], kv1);
+          kv2 = fmaf(S[i + 2], kk[i + 2], kv2);
+          kv3 = fmaf(S[i + 3], kk[i + 3], kv3);
+        }
+        float kv = (kv0 + kv1) + (kv2 + kv3);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 4);
+        const float delta = (vv[j][cb * kCols + col] - kv) * bb[j];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) S[i] = fmaf(kk[i], delta, S[i]);
+      }
+      float4* s4 = reinterpret_cast<float4*>(st_l + ((size_t)h * kDv + cb * kCols + col) * kDk + seg * 16);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) s4[i] = make_float4(S[4 * i], S[4 * i + 1], S[4 * i + 2], S[4 * i + 3]);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) S[i] = Sn[i];
+    }
+  }
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
@@ -319,6 +436,17 @@ int frt_hy_gdn_recur_lazy(const float* qk, const void* v, int ldv, const void* a
           (__nv_bfloat16*)out, R, nullptr, kh, vh, FRT_HY_PEEK, qk_p, (const __nv_bfloat16*)v_p,
           (const __nv_bfloat16*)ab_p, pn, (const __nv_bfloat16*)cx, ldcx, (__nv_bfloat16*)cstate, C};
   return rc_of(launch_k(gdn_recur_kernel, dim3(vh, kDv / kCols), dim3(128), 0, s, pdl, p));
+}
+
+
+int frt_hy_gdn_fold_layers(const float* qk, long long qk_ls, int qk_ld, const void* v, long long v_ls, int ldv,
+                           const void* ab, long long ab_ls, int lda, int ab_lo, const float* nea, const float* dtb,
+                           float* state, const void* cx, long long cx_ls, int ldcx, void* cstate, int C,
+                           const int* nrows, int layers, int kh, int vh, int hpb, cudaStream_t s, int pdl) {
+  if (hpb <= 0 || vh % hpb || vh % kh || layers <= 0) return 1;
+  FoldLayers p{qk, qk_ls, qk_ld, (const __nv_bfloat16*)v, v_ls, ldv, (const __nv_bfloat16*)ab, ab_ls, lda, ab_lo,
+               nea, dtb, state, (const __nv_bfloat16*)cx, cx_ls, ldcx, (__nv_bfloat16*)cstate, C, nrows, kh, vh, hpb};
+  return rc_of(launch_k(gdn_fold_layers_kernel, dim3(layers * (vh / hpb)), dim3(128), 0, s, pdl, p));
 }
 
 }  // extern "C"

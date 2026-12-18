@@ -114,6 +114,10 @@ class HybridDecoderRtx:
                             v=z(nG, V, g.lin_v), ab=z(nG, V, 2 * g.lin_v_heads)) for _ in range(2)]
         self.v_qkvz, self.v_qk, self.v_v, self.v_ab = (self.v_sets[0][k] for k in ("qkvz", "qk", "v", "ab"))
         self.n_fold = z(1, dt=I32)
+        # per-layer gate parameters stacked [layer][v_heads] for the all-layer fold
+        gl = [w.layers[i] for i in g.gdn_layers]
+        self.nea_all = torch.stack([L.neg_exp_a for L in gl]).contiguous() if gl else None
+        self.dtb_all = torch.stack([L.dt_bias for L in gl]).contiguous() if gl else None
         # chunked DeltaNet for long committed rows (prefill): FP32 / FP16 scratch for one prefill chunk
         self.gdn_chunk_min = GDN_CHUNK_MIN
         self.gdn_scratch = None
@@ -327,6 +331,25 @@ class HybridDecoderRtx:
                 hy.call("frt_hy_gdn_recur", _p(vs["qk"][j]), _p(vs["v"][j]), g.lin_v, ab, lda, ab_lo,
                         _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), None, VERIFY_ROWS,
                         _p(nrows), g.lin_k_heads, g.lin_v_heads, hy.FOLD, s, 1)
+        return [run]
+
+    def fold_layers(self, nrows: torch.Tensor, parity: int = 0, hpb: int = 24):
+        """fold() for every DeltaNet layer in one launch (same bytes): block per (layer, hpb v-heads)."""
+        g = self.g
+        vs = self.v_sets[parity]
+        V, qkvz_n = VERIFY_ROWS, self.qkvz_n
+        abo = g.lin_qkv + g.lin_v
+        if self.ab_fused:
+            ab, ab_ls, lda, ab_lo = _p(vs["qkvz"]) + 2 * abo, V * qkvz_n, qkvz_n, 2 * g.lin_v_heads
+        else:
+            ab, ab_ls, lda, ab_lo = _p(vs["ab"]), V * 2 * g.lin_v_heads, 2 * g.lin_v_heads, 0
+        qk_ld = 2 * g.lin_k_heads * g.lin_k_dim
+
+        def run():
+            hy.call("frt_hy_gdn_fold_layers", _p(vs["qk"]), V * qk_ld, qk_ld, _p(vs["v"]), V * g.lin_v, g.lin_v,
+                    ab, ab_ls, lda, ab_lo, _p(self.nea_all), _p(self.dtb_all), _p(self.rec_state), _p(vs["qkvz"]),
+                    V * qkvz_n, qkvz_n, _p(self.conv_state), g.lin_qkv, _p(nrows), len(g.gdn_layers),
+                    g.lin_k_heads, g.lin_v_heads, hpb, torch.cuda.current_stream().cuda_stream, 1)
         return [run]
 
     # ------------------------------------------------------------------------------------------ eager helpers

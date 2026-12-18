@@ -215,6 +215,43 @@ def test_gdn_lazy_fold(n):
     assert torch.equal(rA, rB) and torch.equal(cA, cB)
 
 
+@pytest.mark.parametrize("n", [0, 1, 5, 8, 16])
+@pytest.mark.parametrize("hpb", [1, 6, 24, 48])
+@pytest.mark.parametrize("ab_lo", [0, 1])
+def test_gdn_fold_layers(n, hpb, ab_lo):
+    """One launch folding n verification rows into every layer == FOLD (conv + recurrence) layer by layer, bitwise."""
+    g = torch.Generator(device="cuda").manual_seed(1000 * n + hpb + ab_lo)
+    nl, kh, vh, Dk, Dv, V = 3, 16, 48, 128, 128, 16
+    C = 2 * kh * Dk + vh * Dv                # conv channels: q | k | v
+    abo = C + vh * Dv                        # then z, then a / b (and their second terms)
+    qkvz_n = abo + 4 * vh
+    x = (torch.randn(nl, V, qkvz_n, device="cuda", generator=g) * 2).to(BF16)
+    qk = torch.nn.functional.normalize(torch.randn(nl, V, 2 * kh, Dk, device="cuda", generator=g), dim=-1)
+    qk = qk.reshape(nl, V, 2 * kh * Dk).contiguous()
+    vv = torch.randn(nl, V, vh * Dv, device="cuda", generator=g).to(BF16)
+    nea = -torch.rand(nl, vh, device="cuda", generator=g) * 8
+    dtb = torch.randn(nl, vh, device="cuda", generator=g)
+    rec0 = torch.randn(nl, vh, Dv, Dk, device="cuda", generator=g) * 0.1
+    cst0 = torch.randn(nl, 3, C, device="cuda", generator=g).to(BF16)
+    nt = torch.tensor([n], dtype=I32, device="cuda")
+    lo = 2 * vh if ab_lo else 0
+    s = torch.cuda.current_stream().cuda_stream
+    rA, cA = rec0.clone(), cst0.clone()
+    for l in range(nl):
+        hy.call("frt_hy_gdn_conv", x[l].data_ptr(), qkvz_n, None, cA[l].data_ptr(), None, None, vh * Dv, V,
+                nt.data_ptr(), C, kh, hy.FOLD, s, 1)
+        hy.call("frt_hy_gdn_recur", qk[l].data_ptr(), vv[l].data_ptr(), vh * Dv, x[l].data_ptr() + 2 * abo, qkvz_n, lo,
+                nea[l].data_ptr(), dtb[l].data_ptr(), rA[l].data_ptr(), None, V, nt.data_ptr(), kh, vh, hy.FOLD, s, 1)
+    rB, cB = rec0.clone(), cst0.clone()
+    hy.call("frt_hy_gdn_fold_layers", qk.data_ptr(), V * 2 * kh * Dk, 2 * kh * Dk, vv.data_ptr(), V * vh * Dv, vh * Dv,
+            x.data_ptr() + 2 * abo, V * qkvz_n, qkvz_n, lo, nea.data_ptr(), dtb.data_ptr(), rB.data_ptr(), x.data_ptr(),
+            V * qkvz_n, qkvz_n, cB.data_ptr(), C, nt.data_ptr(), nl, kh, vh, hpb, s, 1)
+    torch.cuda.synchronize()
+    assert torch.equal(rA, rB) and torch.equal(cA, cB)
+    if n:
+        assert not torch.equal(rB, rec0)
+
+
 @pytest.mark.parametrize("R", [17, 48, 100, 1024])
 @pytest.mark.parametrize("ab_lo", [0, 1])
 def test_gdn_chunked(R, ab_lo):
