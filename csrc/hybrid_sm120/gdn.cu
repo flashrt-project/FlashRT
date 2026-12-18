@@ -13,6 +13,10 @@
 //   state only for *n rows.
 // The same arithmetic serves prefill, decode and verification, so a verification followed by a FOLD of the
 // accepted rows leaves exactly the state that committing those rows would have left.
+// Lazy fold (frt_hy_gdn_conv_lazy / frt_hy_gdn_recur_lazy): a verification first folds the *pn rows the previous
+// verification accepted (kept in another buffer) and then peeks its own rows, in the same kernels: the same
+// per-row arithmetic as FOLD then PEEK, without the separate fold launches. The recurrence kernel also folds the
+// conv state (after the conv kernel, which reads it, has finished).
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -30,7 +34,9 @@ __global__ void __launch_bounds__(64) gdn_conv_kernel(const __nv_bfloat16* __res
                                                       const __nv_bfloat16* __restrict__ w,  // [C][4]
                                                       const __nv_bfloat16* __restrict__ state,  // [3][C]
                                                       float* __restrict__ qk, __nv_bfloat16* __restrict__ vout,
-                                                      int ldv, int C, int kh) {
+                                                      int ldv, int C, int kh,
+                                                      const __nv_bfloat16* __restrict__ px, int ldpx,  // pending rows
+                                                      const int* __restrict__ pn) {
   __shared__ float red[2];
   const int grp = blockIdx.x, r = blockIdx.y;
   const int c = grp * 128 + threadIdx.x * 2;
@@ -40,12 +46,14 @@ __global__ void __launch_bounds__(64) gdn_conv_kernel(const __nv_bfloat16* __res
 #pragma unroll
     for (int i = 0; i < 4; ++i) wv[j][i] = bf2f(w[(c + j) * 4 + i]);
   pdl_wait();
+  const int n = pn ? *pn : 0;   // inputs before row 0: [state (3), pending (n)]
   float s[4][2];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const int rr = r - 3 + i;
+    const int rr = r - 3 + i, pi = n + rr;
     const __nv_bfloat162 v = rr >= 0 ? *reinterpret_cast<const __nv_bfloat162*>(x + (size_t)rr * ldx + c)
-                                     : *reinterpret_cast<const __nv_bfloat162*>(state + (size_t)(3 + rr) * C + c);
+                             : pi >= 0 ? *reinterpret_cast<const __nv_bfloat162*>(px + (size_t)pi * ldpx + c)
+                                       : *reinterpret_cast<const __nv_bfloat162*>(state + (size_t)(3 + pi) * C + c);
     s[i][0] = __low2float(v);
     s[i][1] = __high2float(v);
   }
@@ -104,6 +112,16 @@ struct Recur {
   int R;
   const int* nrows;
   int kh, vh, mode;
+  // lazy fold (PEEK only): *pn rows of the previous verification first (same layouts as qk / v / ab), and the conv
+  // state folded by the same rows (pre-conv inputs cx [n][ldcx], state cstate [3][C])
+  const float* qk_p;
+  const __nv_bfloat16* v_p;
+  const __nv_bfloat16* ab_p;
+  const int* pn;
+  const __nv_bfloat16* cx;
+  int ldcx;
+  __nv_bfloat16* cstate;
+  int C;
 };
 
 constexpr int kSegLd = 20;  // 16 floats per k-segment + 4 pad: the 8 segments' float4 reads hit distinct banks
@@ -121,31 +139,39 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
   const int khead = h / (p.vh / p.kh);
   const float nea = p.neg_exp_a[h], dtb = p.dt_bias[h];
   float* st = p.state + ((size_t)h * kDv + cb * kCols + col) * kDk + seg * 16;
-  // The state is written by earlier kernels of the stream (the previous chunk's COMMIT, a FOLD): read after the wait.
-  pdl_wait();
+  // The state is written by earlier kernels of the stream (the previous chunk's COMMIT, a FOLD): read after the
+  // wait. Lazy fold (verification cycles, each ended by a host synchronization): the last writer of the state is a
+  // previous cycle's kernel, so it is read before the wait.
   float S[16];
-  {
+  auto load_state = [&] {
     const float4* s4 = reinterpret_cast<const float4*>(st);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float4 v = s4[i];
       S[4 * i] = v.x; S[4 * i + 1] = v.y; S[4 * i + 2] = v.z; S[4 * i + 3] = v.w;
     }
-  }
-  const int R = p.mode == FRT_HY_FOLD ? *p.nrows : p.R;
+  };
+  if (p.pn) load_state();
+  pdl_wait();
+  if (!p.pn) load_state();
+  // rows 0 .. np-1: the pending rows (lazy fold), then the call's own rows
+  const int np = p.pn ? *p.pn : 0;
+  const int R = np + (p.mode == FRT_HY_FOLD ? *p.nrows : p.R);
   auto stage = [&](int buf, int r0) {
     const int nr = min(kChunk, R - r0);
     RecurSmem& m = sm[buf];
     // q, k rows of this k-head: 2 x nr x 32 chunks of 16 bytes
     for (int c = tid; c < nr * 64; c += 128) {
       const int j = c >> 6, part = c & 63, which = part >> 5, cc = part & 31;
-      const float* src = p.qk + ((size_t)(r0 + j) * 2 * p.kh + which * p.kh + khead) * kDk + cc * 4;
+      const int vr = r0 + j;
+      const float* qkb = vr < np ? p.qk_p + (size_t)vr * 2 * p.kh * kDk : p.qk + (size_t)(vr - np) * 2 * p.kh * kDk;
+      const float* src = qkb + ((size_t)which * p.kh + khead) * kDk + cc * 4;
       const int off = (cc >> 2) * kSegLd + (cc & 3) * 4;
       cp_async16((which ? &m.kn[j][off] : &m.qn[j][off]), src);
     }
     if (tid < nr) {
-      const int j = tid;
-      const __nv_bfloat16* abr = p.ab + (size_t)(r0 + j) * p.lda;
+      const int j = tid, vr = r0 + j;
+      const __nv_bfloat16* abr = vr < np ? p.ab_p + (size_t)vr * p.lda : p.ab + (size_t)(vr - np) * p.lda;
       float a = bf2f(abr[h]), b = bf2f(abr[p.vh + h]);
       if (p.ab_lo) { a += bf2f(abr[p.ab_lo + h]); b += bf2f(abr[p.ab_lo + p.vh + h]); }
       const float xa = a + dtb;
@@ -154,8 +180,9 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
       m.bb[j] = round_bf16(1.f / (1.f + expf(-b)));
     }
     for (int c = tid; c < nr * kCols; c += 128) {
-      const int j = c / kCols, k = c % kCols;
-      m.vv[j][k] = bf2f(p.v[(size_t)(r0 + j) * p.ldv + h * kDv + cb * kCols + k]);
+      const int j = c / kCols, k = c % kCols, vr = r0 + j;
+      const __nv_bfloat16* vb = vr < np ? p.v_p + (size_t)vr * p.ldv : p.v + (size_t)(vr - np) * p.ldv;
+      m.vv[j][k] = bf2f(vb[h * kDv + cb * kCols + k]);
     }
     asm volatile("cp.async.commit_group;");
   };
@@ -208,12 +235,18 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
         o2 = fmaf(S[i + 2], qq[i + 2], o2);
         o3 = fmaf(S[i + 3], qq[i + 3], o3);
       }
-      if (p.mode != FRT_HY_FOLD) {
+      const int vr = r0 + j;
+      if (p.mode != FRT_HY_FOLD && vr >= np) {
         float o = (o0 + o1) + (o2 + o3);
         o += __shfl_xor_sync(0xffffffffu, o, 1);
         o += __shfl_xor_sync(0xffffffffu, o, 2);
         o += __shfl_xor_sync(0xffffffffu, o, 4);
-        if (seg == 0) p.out[((size_t)(r0 + j) * p.vh + h) * kDv + cb * kCols + col] = __float2bfloat16_rn(o);
+        if (seg == 0) p.out[((size_t)(vr - np) * p.vh + h) * kDv + cb * kCols + col] = __float2bfloat16_rn(o);
+      }
+      if (vr == np - 1) {   // the pending rows are folded: their state is committed
+        float4* s4 = reinterpret_cast<float4*>(st);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s4[i] = make_float4(S[4 * i], S[4 * i + 1], S[4 * i + 2], S[4 * i + 3]);
       }
     }
     __syncthreads();
@@ -222,6 +255,20 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
     float4* s4 = reinterpret_cast<float4*>(st);
 #pragma unroll
     for (int i = 0; i < 4; ++i) s4[i] = make_float4(S[4 * i], S[4 * i + 1], S[4 * i + 2], S[4 * i + 3]);
+  }
+  if (np > 0) {   // conv state folded by the pending rows (the conv kernel before this one has read it): every
+                  // channel once across the grid
+    const int nthr = gridDim.x * gridDim.y * 128;
+    for (int c = (blockIdx.y * gridDim.x + blockIdx.x) * 128 + tid; c < p.C; c += nthr) {
+      __nv_bfloat16 v[3];
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const int src = np - 3 + j;
+        v[j] = src >= 0 ? p.cx[(size_t)src * p.ldcx + c] : p.cstate[(size_t)(3 + src) * p.C + c];
+      }
+#pragma unroll
+      for (int j = 0; j < 3; ++j) p.cstate[(size_t)j * p.C + c] = v[j];
+    }
   }
 }
 
@@ -238,7 +285,7 @@ int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* q
   if (mode != FRT_HY_FOLD) {
     const int rc = rc_of(launch_k(gdn_conv_kernel, dim3(C / 128, R), dim3(64), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
                                   (const __nv_bfloat16*)w, (const __nv_bfloat16*)state, qk, (__nv_bfloat16*)v_out, ldv,
-                                  C, kh));
+                                  C, kh, (const __nv_bfloat16*)nullptr, 0, (const int*)nullptr));
     if (rc) return rc;
   }
   if (mode != FRT_HY_PEEK)
@@ -251,7 +298,26 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl) {
   Recur p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
-          (__nv_bfloat16*)out, R, nrows, kh, vh, mode};
+          (__nv_bfloat16*)out, R, nrows, kh, vh, mode, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0};
+  return rc_of(launch_k(gdn_recur_kernel, dim3(vh, kDv / kCols), dim3(128), 0, s, pdl, p));
+}
+
+int frt_hy_gdn_conv_lazy(const void* x, int ldx, const void* w, const void* state, float* qk, void* v_out, int ldv,
+                         int R, int C, int kh, const void* px, int ldpx, const int* pn, cudaStream_t s, int pdl) {
+  if (C % 128 || !px || !pn) return 1;
+  return rc_of(launch_k(gdn_conv_kernel, dim3(C / 128, R), dim3(64), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
+                        (const __nv_bfloat16*)w, (const __nv_bfloat16*)state, qk, (__nv_bfloat16*)v_out, ldv, C, kh,
+                        (const __nv_bfloat16*)px, ldpx, pn));
+}
+
+int frt_hy_gdn_recur_lazy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                          const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                          const float* qk_p, const void* v_p, const void* ab_p, const int* pn, const void* cx, int ldcx,
+                          void* cstate, int C, cudaStream_t s, int pdl) {
+  if (!qk_p || !v_p || !ab_p || !pn || !cx || !cstate) return 1;
+  Recur p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
+          (__nv_bfloat16*)out, R, nullptr, kh, vh, FRT_HY_PEEK, qk_p, (const __nv_bfloat16*)v_p,
+          (const __nv_bfloat16*)ab_p, pn, (const __nv_bfloat16*)cx, ldcx, (__nv_bfloat16*)cstate, C};
   return rc_of(launch_k(gdn_recur_kernel, dim3(vh, kDv / kCols), dim3(128), 0, s, pdl, p));
 }
 

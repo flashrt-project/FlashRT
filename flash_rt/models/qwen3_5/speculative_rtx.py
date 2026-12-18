@@ -4,7 +4,9 @@ One cycle (fixed shapes, captured as one CUDA graph):
   verify   rows [anchor, d1 .. d_{B-1}] in PEEK mode -> target argmax per row
   accept   n = leading drafts equal to the target's argmax; bonus = argmax[n]; EOS inside the accepted drafts
            cuts n there; the n + 1 committed rows are logged
-  commit   DeltaNet fold of n + 1 rows, kv_len / pos += n + 1
+  commit   kv_len / pos += n + 1; the DeltaNet fold of the n + 1 rows is lazy: the next cycle's verification
+           kernels fold them first (verification rows alternate between two buffer sets, one graph per set), and
+           flush() folds the last cycle's rows when generation stops
   context  drafter K / V of the verified rows at their positions (rows past the commit are masked by position
            and overwritten by the next cycle)
   draft    anchor = bonus at position kv_len -> next drafts
@@ -15,11 +17,14 @@ from __future__ import annotations
 
 import torch
 
+import os
+
 from flash_rt import hybrid_sm120 as hy
 from flash_rt.models.dflash2.drafter_rtx import DFlash2DrafterRtx
 from flash_rt.models.qwen3_5.pipeline_rtx import HybridDecoderRtx
 
 I32, I64 = torch.int32, torch.int64
+LAZY_FOLD = int(os.environ.get("FRT_SPEC_LAZY_FOLD", "1"))   # 0: fold at the end of every cycle
 
 
 class SpecDecoderRtx:
@@ -38,15 +43,20 @@ class SpecDecoderRtx:
         self.stat = torch.zeros(2 + self.B, dtype=I64, device=dev)
         self.ar = torch.arange(self.B, device=dev, dtype=I64)
         self.graph = None
+        self.graphs = {}
+        self.lazy = bool(LAZY_FOLD)
+        self.parity = 0          # verification set of the next cycle
+        self.pending = False     # the last cycle's committed rows still wait for a fold
         self.feats = target.taps_buf.view(target.taps_buf.shape[0], -1)   # [rows][taps * H]
 
     # ------------------------------------------------------------------------------------------- pieces
-    def _cycle(self):
+    def _cycle(self, parity: int = 0):
         t, d, B = self.t, self.d, self.B
         t.ids[:B].copy_(torch.cat([d.anchor, d.drafts]).to(I32))
         hy.call("frt_hy_embed", t.ids.data_ptr(), t.w.embed.data_ptr(), t.h.data_ptr(), t.g.hidden, B, t.g.hidden,
                 torch.cuda.current_stream().cuda_stream, 1)
-        t.run(t.rows(B, hy.PEEK))
+        # lazy: n_commit still holds the previous cycle's count (0 after start()): its rows (other set) fold first
+        t.run(t.rows(B, hy.PEEK, parity=parity, pending=self.n_commit if self.lazy else None))
         t.run(t.head_rows(B))
         am = t.argmax_out[:B].to(I64)
         eq = (d.drafts == am[: B - 1])
@@ -64,7 +74,8 @@ class SpecDecoderRtx:
         self.done.copy_(stop_hit.any().view(1) | self.done)
         self.count.add_(n + 1)
         self.n_commit.copy_((n + 1).to(I32).view(1))
-        t.run(t.fold(self.n_commit))
+        if not self.lazy:
+            t.run(t.fold(self.n_commit, parity))
         self.old_len.copy_(t.kv_len.to(I64))
         d.context(self.feats, B, self.old_len)
         t.kv_len.add_(self.n_commit)
@@ -81,22 +92,34 @@ class SpecDecoderRtx:
                 torch.cuda.current_stream().cuda_stream, 1)
 
     def capture(self):
-        """Capture the cycle (after a first eager run warmed every kernel)."""
+        """Capture the cycle (after a first eager run warmed every kernel): one graph per verification set."""
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(s):
-            with torch.cuda.graph(g, stream=s):
-                self._cycle()
+        for par in ((0, 1) if self.lazy else (0,)):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(s):
+                with torch.cuda.graph(g, stream=s):
+                    self._cycle(par)
+            self.graphs[par] = g
         torch.cuda.current_stream().wait_stream(s)
-        self.graph = g
+        self.graph = self.graphs[0]
+
+    def flush(self):
+        """Fold the last cycle's committed rows into the DeltaNet states (lazy fold): call before anything else
+        reads or captures the target state."""
+        if self.pending:
+            self.t.run(self.t.fold(self.n_commit, 1 - self.parity))
+            self.pending = False
 
     # ------------------------------------------------------------------------------------------- driving
     def start(self, first_token: int):
         """After the prompt is committed: anchor = first generated token at position kv_len, first drafts."""
         t, d = self.t, self.d
+        self.flush()
         self.count.zero_()
         self.done.zero_()
+        self.n_commit.zero_()    # nothing pending for the first cycle
+        self.parity = 0
         d.anchor.fill_(first_token)
         d.anchor_pos.copy_(t.kv_len.to(I64))
         d.draft()
@@ -105,6 +128,12 @@ class SpecDecoderRtx:
         """Greedy tokens after the prompt (first_token included), cut after the first stop token.
         Returns (tokens, cycles, emitted): emitted = every token the cycles produced (the device state has
         committed all of them but the last)."""
+        try:
+            return self._generate(first_token, max_new, use_graph, on_tokens)
+        finally:
+            self.flush()
+
+    def _generate(self, first_token: int, max_new: int, use_graph, on_tokens):
         self.start(first_token)
         toks = [first_token]
         self.emitted = [first_token]
@@ -113,9 +142,14 @@ class SpecDecoderRtx:
             return toks, 0
         while len(toks) < max_new:
             if use_graph and self.graph is not None:
-                self.graph.replay()
+                self.graphs[self.parity].replay()
             else:
-                self._cycle()
+                self._cycle(self.parity)
+            if self.lazy:
+                self.parity ^= 1
+                self.pending = True
+            else:
+                self.parity = 0
             torch.cuda.current_stream().synchronize()
             cycles += 1
             h = self.host.tolist()

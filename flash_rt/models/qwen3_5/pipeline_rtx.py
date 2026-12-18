@@ -102,12 +102,12 @@ class HybridDecoderRtx:
         self.pos3 = z(Rm, 3, dt=I32)
         self.lse = z(g.heads, Rm, dt=F32)
         self.taps_buf = z(Rm, max(len(self.taps), 1), H)   # [row][tap][H]: a row's features are contiguous
-        # per-layer verification buffers (PEEK rows kept for fold)
+        # per-layer verification buffers (PEEK rows kept for the fold), two sets: a verification may first fold the
+        # rows the previous one (in the other set) accepted (lazy fold)
         V = VERIFY_ROWS
-        self.v_qkvz = z(nG, V, qkvz_n)
-        self.v_qk = z(nG, V, 2 * g.lin_k_heads * g.lin_k_dim, dt=F32)
-        self.v_v = z(nG, V, g.lin_v)
-        self.v_ab = z(nG, V, 2 * g.lin_v_heads)
+        self.v_sets = [dict(qkvz=z(nG, V, qkvz_n), qk=z(nG, V, 2 * g.lin_k_heads * g.lin_k_dim, dt=F32),
+                            v=z(nG, V, g.lin_v), ab=z(nG, V, 2 * g.lin_v_heads)) for _ in range(2)]
+        self.v_qkvz, self.v_qk, self.v_v, self.v_ab = (self.v_sets[0][k] for k in ("qkvz", "qk", "v", "ab"))
         self.n_fold = z(1, dt=I32)
         # chunked DeltaNet for long committed rows (prefill): FP32 / FP16 scratch for one prefill chunk
         self.gdn_chunk_min = GDN_CHUNK_MIN
@@ -166,9 +166,10 @@ class HybridDecoderRtx:
         lin(x, y, R, epi, s)
 
     # ------------------------------------------------------------------------------------------ programs
-    def rows(self, R: int, mode: int, pos3: bool = False):
+    def rows(self, R: int, mode: int, pos3: bool = False, parity: int = 0, pending: torch.Tensor | None = None):
         """Kernel calls appending R rows (embeddings in self.h[:R]). pos3: per-row (T, H, W) positions in
-        self.pos3 (prompt rows with images); else text rows at self.pos + r."""
+        self.pos3 (prompt rows with images); else text rows at self.pos + r. PEEK: the rows are kept in
+        verification set `parity`; pending (device int): first fold that many rows of the other set (lazy fold)."""
         g, w, H = self.g, self.w, self.g.hidden
         if mode == hy.PEEK and R > VERIFY_ROWS:
             raise ValueError("PEEK rows are verification rows (<= 16)")
@@ -187,7 +188,8 @@ class HybridDecoderRtx:
                 if L.kind == "linear_attention":
                     j = self.gdn_index[i]
                     if mode == hy.PEEK:
-                        qkvz, qk, vb, ab = self.v_qkvz[j], self.v_qk[j], self.v_v[j], self.v_ab[j]
+                        vs = self.v_sets[parity]
+                        qkvz, qk, vb, ab = vs["qkvz"][j], vs["qk"][j], vs["v"][j], vs["ab"][j]
                     else:
                         qkvz, qk, vb, ab = self.big[:, :qkvz_n], self.qk, self.vbuf, self.ab
                     self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
@@ -196,9 +198,23 @@ class HybridDecoderRtx:
                     else:
                         self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
                         ab_lo = 0
-                    hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
-                            _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    if mode == hy.COMMIT and self.gdn_scratch is not None and R >= self.gdn_chunk_min:
+                    lazy = mode == hy.PEEK and pending is not None
+                    if lazy:   # previous verification's accepted rows (other set) folded first
+                        ps = self.v_sets[1 - parity]
+                        pq = ps["qkvz"][j]
+                        p_ab = _p(pq) + 2 * abo if self.ab_fused else _p(ps["ab"][j])
+                        hy.call("frt_hy_gdn_conv_lazy", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
+                                _p(qk), _p(vb), vb.stride(0), R, g.lin_qkv, g.lin_k_heads, _p(pq), pq.stride(0),
+                                _p(pending), sh, 1)
+                    else:
+                        hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
+                                _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
+                    if lazy:
+                        hy.call("frt_hy_gdn_recur_lazy", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
+                                g.lin_k_heads, g.lin_v_heads, _p(ps["qk"][j]), _p(ps["v"][j]), p_ab, _p(pending),
+                                _p(pq), pq.stride(0), _p(self.conv_state[j]), g.lin_qkv, sh, 1)
+                    elif mode == hy.COMMIT and self.gdn_scratch is not None and R >= self.gdn_chunk_min:
                         hy.call("frt_hy_gdn_chunked", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                 g.lin_k_heads, g.lin_v_heads, _p(self.gdn_scratch), self.gdn_scratch.numel(), sh, 1)
@@ -254,24 +270,26 @@ class HybridDecoderRtx:
                         _p(self.am_pi), _p(self.am_cnt), self.am_slices, s, 1)
         return [run]
 
-    def fold(self, nrows: torch.Tensor):
-        """Commit the first nrows (device int) rows of the last PEEK call into the DeltaNet states."""
+    def fold(self, nrows: torch.Tensor, parity: int = 0):
+        """Commit the first nrows (device int) rows of the last PEEK call (verification set `parity`) into the
+        DeltaNet states."""
         g = self.g
         qkvz_n = self.qkvz_n
         abo = g.lin_qkv + g.lin_v
+        vs = self.v_sets[parity]
 
         def run():
             s = torch.cuda.current_stream().cuda_stream
             for i in g.gdn_layers:
                 j = self.gdn_index[i]
                 L = self.w.layers[i]
-                hy.call("frt_hy_gdn_conv", _p(self.v_qkvz[j]), qkvz_n, _p(L.conv_w), _p(self.conv_state[j]), None,
+                hy.call("frt_hy_gdn_conv", _p(vs["qkvz"][j]), qkvz_n, _p(L.conv_w), _p(self.conv_state[j]), None,
                         None, g.lin_v, VERIFY_ROWS, _p(nrows), g.lin_qkv, g.lin_k_heads, hy.FOLD, s, 1)
                 if self.ab_fused:
-                    ab, lda, ab_lo = _p(self.v_qkvz[j]) + 2 * abo, qkvz_n, 2 * g.lin_v_heads
+                    ab, lda, ab_lo = _p(vs["qkvz"][j]) + 2 * abo, qkvz_n, 2 * g.lin_v_heads
                 else:
-                    ab, lda, ab_lo = _p(self.v_ab[j]), 2 * g.lin_v_heads, 0
-                hy.call("frt_hy_gdn_recur", _p(self.v_qk[j]), _p(self.v_v[j]), g.lin_v, ab, lda, ab_lo,
+                    ab, lda, ab_lo = _p(vs["ab"][j]), 2 * g.lin_v_heads, 0
+                hy.call("frt_hy_gdn_recur", _p(vs["qk"][j]), _p(vs["v"][j]), g.lin_v, ab, lda, ab_lo,
                         _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), None, VERIFY_ROWS,
                         _p(nrows), g.lin_k_heads, g.lin_v_heads, hy.FOLD, s, 1)
         return [run]

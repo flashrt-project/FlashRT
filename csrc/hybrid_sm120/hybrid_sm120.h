@@ -106,6 +106,15 @@ int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* q
 int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl);
+// Lazy fold: verification rows (PEEK) after first folding the *pn rows the previous verification accepted (pending
+// rows: pre-conv inputs px [n][ldpx]; q / k, v, a / b in qk_p / v_p / ab_p, same layouts as the call's own rows).
+// The conv kernel reads the conv state and the pending rows; the recurrence kernel then folds both states.
+int frt_hy_gdn_conv_lazy(const void* x, int ldx, const void* w, const void* state, float* qk, void* v_out, int ldv,
+                         int R, int C, int kh, const void* px, int ldpx, const int* pn, cudaStream_t s, int pdl);
+int frt_hy_gdn_recur_lazy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                          const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                          const float* qk_p, const void* v_p, const void* ab_p, const int* pn, const void* cx, int ldcx,
+                          void* cstate, int C, cudaStream_t s, int pdl);
 // Long rows (prefill, COMMIT): the same recurrence over chunks of 16 rows (gdn_chunk.cu); writes outputs and the
 // final state. scratch: 16-byte aligned, at least frt_hy_gdn_chunked_scratch(R, kh, vh) floats.
 long long frt_hy_gdn_chunked_scratch(int R, int kh, int vh);

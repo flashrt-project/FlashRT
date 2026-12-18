@@ -102,6 +102,52 @@ def test_gdn(R):
     assert torch.equal(st2, st) and torch.equal(rec2, rec)
 
 
+@pytest.mark.parametrize("n", [0, 1, 2, 3, 5, 8])
+def test_gdn_lazy_fold(n):
+    """Verification that first folds the previous verification's n accepted rows == FOLD then PEEK, bitwise."""
+    g = torch.Generator(device="cuda").manual_seed(100 + n)
+    kh, vh, Dk, Dv, B = 16, 48, 128, 128, 8
+    C = 2 * kh * Dk + vh * Dv
+    x0 = (torch.randn(B, C, device="cuda", generator=g) * 2).to(BF16)     # previous verification (pre-conv)
+    x1 = (torch.randn(B, C, device="cuda", generator=g) * 2).to(BF16)     # this verification
+    w = (torch.randn(C, 4, device="cuda", generator=g) * 0.5).to(BF16)
+    cst0 = torch.randn(3, C, device="cuda", generator=g).to(BF16)
+    ab0 = torch.randn(B, 2 * vh, device="cuda", generator=g).to(BF16)
+    ab1 = torch.randn(B, 2 * vh, device="cuda", generator=g).to(BF16)
+    nea = -torch.rand(vh, device="cuda", generator=g) * 8
+    dtb = torch.randn(vh, device="cuda", generator=g)
+    rec0 = torch.randn(vh, Dv, Dk, device="cuda", generator=g) * 0.1
+    nt = torch.tensor([n], dtype=I32, device="cuda")
+    s = torch.cuda.current_stream().cuda_stream
+    def conv_peek(x, cst):
+        qk = torch.empty(B, 2 * kh * Dk, dtype=F32, device="cuda"); vb = torch.empty(B, vh * Dv, dtype=BF16, device="cuda")
+        hy.call("frt_hy_gdn_conv", x.data_ptr(), C, w.data_ptr(), cst.data_ptr(), qk.data_ptr(), vb.data_ptr(), vh * Dv,
+                B, None, C, kh, hy.PEEK, s, 1)
+        return qk, vb
+    qk0, v0 = conv_peek(x0, cst0)                 # the previous verification's rows (kept)
+    # A: FOLD n rows, then PEEK
+    cA, rA = cst0.clone(), rec0.clone()
+    hy.call("frt_hy_gdn_conv", x0.data_ptr(), C, w.data_ptr(), cA.data_ptr(), None, None, vh * Dv, B, nt.data_ptr(), C,
+            kh, hy.FOLD, s, 1)
+    hy.call("frt_hy_gdn_recur", qk0.data_ptr(), v0.data_ptr(), vh * Dv, ab0.data_ptr(), 2 * vh, 0, nea.data_ptr(),
+            dtb.data_ptr(), rA.data_ptr(), None, B, nt.data_ptr(), kh, vh, hy.FOLD, s, 1)
+    qkA, vA = conv_peek(x1, cA)
+    oA = torch.empty(B, vh, Dv, dtype=BF16, device="cuda")
+    hy.call("frt_hy_gdn_recur", qkA.data_ptr(), vA.data_ptr(), vh * Dv, ab1.data_ptr(), 2 * vh, 0, nea.data_ptr(),
+            dtb.data_ptr(), rA.data_ptr(), oA.data_ptr(), B, None, kh, vh, hy.PEEK, s, 1)
+    # B: lazy
+    cB, rB = cst0.clone(), rec0.clone()
+    qkB = torch.empty_like(qkA); vB = torch.empty_like(vA); oB = torch.empty_like(oA)
+    hy.call("frt_hy_gdn_conv_lazy", x1.data_ptr(), C, w.data_ptr(), cB.data_ptr(), qkB.data_ptr(), vB.data_ptr(),
+            vh * Dv, B, C, kh, x0.data_ptr(), C, nt.data_ptr(), s, 1)
+    hy.call("frt_hy_gdn_recur_lazy", qkB.data_ptr(), vB.data_ptr(), vh * Dv, ab1.data_ptr(), 2 * vh, 0, nea.data_ptr(),
+            dtb.data_ptr(), rB.data_ptr(), oB.data_ptr(), B, kh, vh, qk0.data_ptr(), v0.data_ptr(), ab0.data_ptr(),
+            nt.data_ptr(), x0.data_ptr(), C, cB.data_ptr(), C, s, 1)
+    torch.cuda.synchronize()
+    assert torch.equal(qkA, qkB) and torch.equal(vA, vB) and torch.equal(oA, oB)
+    assert torch.equal(rA, rB) and torch.equal(cA, cB)
+
+
 @pytest.mark.parametrize("R", [17, 48, 100, 1024])
 @pytest.mark.parametrize("ab_lo", [0, 1])
 def test_gdn_chunked(R, ab_lo):
