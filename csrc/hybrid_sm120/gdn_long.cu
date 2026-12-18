@@ -28,7 +28,7 @@ struct RecurL {
   int kh, vh, mode;
 };
 
-constexpr int kSegLdLL = 20;  // 16 floats per k-segment + 4 pad: the 8 segments' float4 reads hit distinct banks
+constexpr int kSegLdL = 20;  // 16 floats per k-segment + 4 pad: the 8 segments' float4 reads hit distinct banks
 template <int ST>
 struct RecurSmemL {
   float qn[ST][8 * kSegLdL];
