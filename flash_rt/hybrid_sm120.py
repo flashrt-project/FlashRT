@@ -122,6 +122,10 @@ class PackedWeight:
         self.row_scale = row_scale
         self.rowbytes = ROW_BYTES[fmt](K)
         self.kb_tiles = (K // 16 + 3) // 4
+        # optional (first_row, BF16 [n, K]): on the long-row path output rows first_row .. first_row + n of a
+        # per-row segment come from a BF16 product instead, the segment's other rows are zero (two-term encodings
+        # whose BF16 source is exact and small)
+        self.dense_rows = None
 
     @property
     def seg_end(self) -> list:
@@ -359,7 +363,16 @@ class Linear:
             a.x, a.ldx, a.x_sf = xp, ldx, xsf
             a.alpha = alpha_of(i, 1.0 if sc is None else sc)
             a.M, a.N, a.K = R, n, pw.K
-            if sc is None:   # per-row scales: FP32 product, then scale rows into y
+            if sc is None and pw.dense_rows is not None and start <= pw.dense_rows[0] < end:
+                r0, wd = pw.dense_rows
+                t = torch.mm(x[:R], wd.t())
+                if epi == EPI_ADD:
+                    y[:R, r0:r0 + wd.shape[0]] += t
+                else:
+                    y[:R, r0:r0 + wd.shape[0]].copy_(t)
+                    y[:R, start:r0].zero_()
+                    y[:R, r0 + wd.shape[0]:end].zero_()
+            elif sc is None:   # per-row scales: FP32 product, then scale rows into y
                 if n * R > d.acc.numel():
                     raise ValueError("long-row path: per-row segment exceeds the FP32 scratch")
                 a.y, a.ldy, a.out_f32, a.accumulate = d.acc.data_ptr(), n, 1, 0

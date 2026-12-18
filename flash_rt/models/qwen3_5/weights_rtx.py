@@ -126,7 +126,9 @@ def qkvz_ab(ck: Checkpoint, a: str, dev) -> list:
     rs = torch.cat([torch.full((nq,), parts[0][2], device=dev), torch.full((nz,), parts[1][2], device=dev),
                     s_hi, s_lo]).float()
     segs = [(nq, parts[0][2]), (nq + nz, parts[1][2]), (w.shape[0], None)]
-    return [hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)]
+    pw = hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)
+    pw.dense_rows = (nq + nz, ab.contiguous())   # long rows: a, b from BF16 (hi rows), lo rows zero
+    return [pw]
 
 
 @dataclass
