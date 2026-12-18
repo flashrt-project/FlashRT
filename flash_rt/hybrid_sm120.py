@@ -50,6 +50,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
     sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
+    sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
@@ -120,6 +121,7 @@ class PackedWeight:
         if fmt == NVFP4 and any(e % 128 for e, _ in self.segments[:-1]):
             raise ValueError("PackedWeight: NVFP4 segment boundaries must be multiples of 128 rows")
         self.row_scale = row_scale
+        self.act_scale = None   # NVFP4: calibrated activation global scale (device FP32 [1]) for the long-row W4A4
         self.rowbytes = ROW_BYTES[fmt](K)
         self.kb_tiles = (K // 16 + 3) // 4
 
@@ -190,6 +192,9 @@ def fp8_two_term(w: torch.Tensor):
     return hi, lo, s_hi, s_lo
 
 
+# long-row NVFP4 activations: "static" uses a weight's calibrated act_scale when it has one (W4A4 as exported),
+# "dynamic" always takes amax / (448 * 6) of the tensor
+NVFP4_ACT = os.environ.get("FRT_HY_NVFP4_ACT", "static")
 TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per block (1, 2, 4; 0 = by shape)
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
@@ -282,8 +287,12 @@ class Linear:
             alpha_of = lambda i, sc: _const_alpha(d, sc)
         else:
             seg = (ctypes.c_float * 4)(*pw.seg_scale)
-            call("frt_hy_lt_quant", pw.fmt, x.data_ptr(), x.stride(0), R, pw.K, d.rmax.data_ptr(), d.xq.data_ptr(),
-                 d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(), s.cuda_stream, 1)
+            if pw.fmt == NVFP4 and pw.act_scale is not None and NVFP4_ACT == "static":
+                call("frt_hy_lt_quant_static", x.data_ptr(), x.stride(0), R, pw.K, pw.act_scale.data_ptr(),
+                     d.xq.data_ptr(), d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(), s.cuda_stream, 1)
+            else:
+                call("frt_hy_lt_quant", pw.fmt, x.data_ptr(), x.stride(0), R, pw.K, d.rmax.data_ptr(), d.xq.data_ptr(),
+                     d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(), s.cuda_stream, 1)
             xp, ldx, xsf = d.xq.data_ptr(), pw.K, d.xsf.data_ptr()
             alpha_of = lambda i, sc: d.alpha.data_ptr() + 4 * i
         start = 0

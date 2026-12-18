@@ -135,6 +135,17 @@ def qkvz_ab(ck: Checkpoint, a: str, dev) -> tuple:
     return [hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)], 2
 
 
+def _act_scale(ck: Checkpoint, packed: list, names: list, dev):
+    """Attach the calibrated activation global scale (NVFP4 ``input_scale``) to a single packed NVFP4 weight; fused
+    linears must agree on it (as the W4A4 export does)."""
+    if len(packed) != 1 or packed[0].fmt != hy.NVFP4 or not all(ck.has(n + ".input_scale") for n in names):
+        return
+    vals = [float(ck.get(n + ".input_scale", "cpu")) for n in names]
+    if max(vals) - min(vals) > 1e-6 * max(abs(v) for v in vals):
+        raise ValueError(f"{names}: fused NVFP4 linears with different input scales {vals}")
+    packed[0].act_scale = torch.tensor([vals[0]], dtype=torch.float32, device=dev)
+
+
 @dataclass
 class LayerWeights:
     kind: str
@@ -192,6 +203,8 @@ def load_decoder(ckpt_dir, device="cuda", progress=None) -> DecoderWeights:
         for n in ("gate_proj", "up_proj"):
             if ck.has(lp + f"mlp.{n}.pre_quant_scale"):
                 raise ValueError(f"{lp}mlp.{n}: input pre_quant_scale not supported (expected folded into the norm)")
+        _act_scale(ck, L.gu, [lp + "mlp.gate_proj", lp + "mlp.up_proj"], dev)
+        _act_scale(ck, L.down, [lp + "mlp.down_proj"], dev)
         if ck.has(lp + "mlp.down_proj.pre_quant_scale"):
             L.down_pqs = ck.get(lp + "mlp.down_proj.pre_quant_scale", dev).to(BF16).contiguous()
         if L.kind == "linear_attention":

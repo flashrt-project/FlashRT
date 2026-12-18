@@ -53,24 +53,32 @@ __global__ void __launch_bounds__(256) amax_rows_kernel(const __nv_bfloat16* __r
 }
 
 // grid: rows (NVFP4: padded to 128; the padding rows write zero block scales)
-template <int FMT>
+// STATIC (NVFP4): the global scale is the calibrated device scalar *gscale (a checkpoint's input_scale), not the
+// tensor's amax / (448 * 6); block scales saturate to E4M3 like the calibrated W4A4 path
+template <int FMT, bool STATIC = false>
 __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K,
                                                        const float* __restrict__ rmax, uint8_t* __restrict__ xq,
                                                        uint8_t* __restrict__ xsf, int kb_tiles,
                                                        float* __restrict__ xscale, float4 seg_scale,
-                                                       float* __restrict__ alpha) {
+                                                       float* __restrict__ alpha,
+                                                       const float* __restrict__ gscale = nullptr) {
   __shared__ float red[8];
   pdl_wait_only();
   const int r = blockIdx.x;
-  float mx = 0.f;
-  for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
-  mx = warp_max(mx);
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
-  __syncthreads();
-  mx = 0.f;
+  float s;
+  if constexpr (STATIC) {
+    s = *gscale;
+  } else {
+    float mx = 0.f;
+    for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
+    mx = warp_max(mx);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = 0.f;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) mx = fmaxf(mx, red[i]);
-  const float s = FMT == FRT_HY_FP8 ? 1.f : (mx > 0.f ? mx / (448.f * 6.f) : 1.f);
+    for (int i = 0; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    s = FMT == FRT_HY_FP8 ? 1.f : (mx > 0.f ? mx / (448.f * 6.f) : 1.f);
+  }
   if (r == 0 && threadIdx.x == 0) {
     xscale[0] = s;
     if (alpha) {
@@ -253,11 +261,25 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
   if (format == FRT_HY_FP8) {
     if (K % 32) return 1;
     return rc_of(launch_k(lt_quant_kernel<FRT_HY_FP8>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M,
-                          K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha));
+                          K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha,
+                          (const float*)nullptr));
   }
   const int kb_tiles = (K / 16 + 3) / 4;
   return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
-                        M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha));
+                        M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha,
+                        (const float*)nullptr));
+}
+
+int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
+                           float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl) {
+  float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
+  if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
+  if (K % 16 || ldx % 8 || M < 1 || !gscale) return 1;
+  const int Mp = (M + 127) / 128 * 128;
+  const int kb_tiles = (K / 16 + 3) / 4;
+  return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4, true>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x,
+                        ldx, M, K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha,
+                        gscale));
 }
 
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {

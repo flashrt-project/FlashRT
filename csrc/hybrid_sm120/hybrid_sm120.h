@@ -68,6 +68,10 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // writes xscale[0] and, when alpha is set, alpha[i] = xscale * seg_scale[i] (i < 4; seg_scale host, null = 1).
 int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rmax, void* xq, void* xsf,
                     float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// NVFP4 activations with a calibrated global scale (device scalar gscale, e.g. a checkpoint's input_scale; W4A4 as
+// exported): E4M3 per 16 relative to it; alpha[i] = gscale * seg_scale[i]
+int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
+                           float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
 // y[m, n] = acc[m, n] * rs[n]: per-row weight scales after an FP32-output frt_hy_lt_gemm.
 // mode 0: BF16 y; 1: BF16 y += (one rounding); 2: FP32 y.
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,
