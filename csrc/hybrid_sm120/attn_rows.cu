@@ -9,6 +9,8 @@
 // memory, scores and P.V on mma.m16n8k16 (BF16 in, FP32 accumulate, P rounded to BF16 as in the reference),
 // online softmax in FP32. Partials (unnormalised O, running max, sum) go to a scratch; attn_rows_combine merges
 // the splits in order (deterministic).
+#include <cstdlib>
+
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -266,10 +268,64 @@ __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_con
   out[(size_t)item * kD + d] = __float2bfloat16_rn(acc / L);
 }
 
+// Many splits (short chunks for decode-size calls): the same merge spread over blocks of (item, 32 dims) and 8
+// groups of splits per block (attn_rows_combine_kernel walks every split in one thread: a long dependent chain).
+// Values differ from attn_rows_combine_kernel only in the FP32 summation order of the weighted partials.
+template <int kD, int MODE>
+__global__ void __launch_bounds__(256) attn_rows_combine_wide_kernel(const __grid_constant__ AttnRows p,
+                                                                     __nv_bfloat16* __restrict__ out) {
+  pdl_wait();
+  const int R = p.R, heads = p.heads;
+  const int item = blockIdx.x, dg = blockIdx.y;   // item = r * heads + h; dims dg * 32 ..
+  const int tid = threadIdx.x, dd = tid & 31, sgp = tid >> 5;
+  int lo, T;
+  key_range<MODE>(p, *p.base, lo, T);
+  const int ns = (T - lo + p.chunk - 1) / p.chunk;
+  __shared__ float sw[512];
+  __shared__ float s_red[2];
+  __shared__ float part[8][33];
+  for (int s = tid; s < ns; s += 256) sw[s] = p.ml_part[((size_t)s * R * heads + item) * 2];
+  __syncthreads();
+  if (tid < 32) {
+    float m = -INFINITY;
+    for (int s = tid; s < ns; s += 32) m = fmaxf(m, sw[s]);
+    m = warp_max(m);
+    if (tid == 0) s_red[0] = m;
+  }
+  __syncthreads();
+  const float M = s_red[0];
+  for (int s = tid; s < ns; s += 256) {
+    const float m = sw[s];
+    sw[s] = m == -INFINITY ? 0.f : exp2f(m - M);
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float L = 0.f;
+    for (int s = tid; s < ns; s += 32) L += sw[s] * p.ml_part[((size_t)s * R * heads + item) * 2 + 1];
+    L = warp_sum(L);
+    if (tid == 0) s_red[1] = L;
+  }
+  const size_t stride = (size_t)R * heads * kD;
+  const float* op = p.o_part + (size_t)item * kD + dg * 32 + dd;
+  float acc = 0.f;
+#pragma unroll 4
+  for (int s = sgp; s < ns; s += 8) acc += sw[s] * op[s * stride];
+  part[sgp][dd] = acc;
+  __syncthreads();
+  if (sgp == 0) {
+    float a = 0.f;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) a += part[g][dd];
+    out[(size_t)item * kD + dg * 32 + dd] = __float2bfloat16_rn(a / s_red[1]);
+  }
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
 using namespace frt_hybrid;
+
+static int g_combine_wide_from = -1;   // splits at which decode-size calls take the wide merge (FRT_HY_COMBINE_WIDE)
 
 template <int kD, int MODE>
 static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl) {
@@ -296,6 +352,13 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
     default: return 2;
   }
   if (e != cudaSuccess) return rc_of(e);
+  if (g_combine_wide_from < 0) {
+    const char* e = getenv("FRT_HY_COMBINE_WIDE");
+    g_combine_wide_from = e ? atoi(e) : 128;   // decode-size calls (32-key chunks: 512 splits); verify keeps the narrow merge
+  }
+  if (g_combine_wide_from > 0 && p.max_splits >= g_combine_wide_from && kD % 32 == 0)
+    return rc_of(launch_k(attn_rows_combine_wide_kernel<kD, MODE>, dim3(p.R * p.heads, kD / 32), dim3(256), 0, s, pdl,
+                          p, (__nv_bfloat16*)out));
   return rc_of(launch_k(attn_rows_combine_kernel<kD, MODE>, dim3(p.R * p.heads), dim3(kD), 0, s, pdl, p,
                         (__nv_bfloat16*)out));
 }
