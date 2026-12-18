@@ -155,6 +155,24 @@ class OraRtx:
         self.repeat_slot.fill_(self.L.horizon - 1)
         self.triggered.zero_()
 
+    def set_action_sampling(self, temperature: float, top_k: int | None):
+        """Base action temperature / top-k of later action turns (top-k is part of the captured action graph)."""
+        if top_k is not None and top_k != self.k_action:
+            if "action" in self.graphs:
+                raise ValueError("action top-k changes need a new action graph")
+            self.k_action = top_k
+        if temperature != self.t_base:
+            self.t_base = float(temperature)
+            self.temp.clamp_(min=self.t_base)
+
+    def sampling_state(self) -> tuple:
+        """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""
+        return float(self.temp.item()), int(self.repeat_slot.item())
+
+    def finish_done(self):
+        """The route was task-done: the turn stays in the context, the episode is over."""
+        self._finish(preserve=True)
+
     def _set_len(self, n: int):
         self.dec.kv_len.fill_(n)
         self.dec.host_len = n
@@ -244,9 +262,11 @@ class OraRtx:
 
     # ------------------------------------------------------------------------------------------ turn
     @torch.no_grad()
-    def observe(self, images, state: np.ndarray, prompt: str | None = None, timing: dict | None = None):
-        """Append an observation turn and select the route token. images: 3 HWC uint8 arrays (or a device
-        tensor [3, H, W, 3]). Returns the route token id (host int)."""
+    def observe(self, images, state: np.ndarray, prompt: str | None = None, timing: dict | None = None,
+                reuse_vision: bool = False):
+        """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
+        camera. reuse_vision: the frames are byte-equal to the last encoded ones (the tower output is reused).
+        Returns the route token id (host int)."""
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
         d, L = self.dec, self.L
@@ -258,16 +278,17 @@ class OraRtx:
         if self.preserved_len + R + 2 * L.horizon > d.max_seq:
             raise RuntimeError("token_limit: context full")
         ev[0].record()
-        for i, im in enumerate(images):
-            if torch.is_tensor(im):
-                self.prep.frames[i].copy_(im, non_blocking=True)
+        if not reuse_vision:
+            for i, im in enumerate(images):
+                if torch.is_tensor(im):
+                    self.prep.frames[i].copy_(im, non_blocking=True)
+                else:
+                    self.frames_host[i].numpy()[...] = im
+                    self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
+            if "vision" in self.graphs:
+                self.graphs["vision"].replay()
             else:
-                self.frames_host[i].numpy()[...] = im
-                self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
-        if "vision" in self.graphs:
-            self.graphs["vision"].replay()
-        else:
-            self._vision()
+                self._vision()
         ev[1].record()
         # rows: token embeddings, image rows from the tower
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
