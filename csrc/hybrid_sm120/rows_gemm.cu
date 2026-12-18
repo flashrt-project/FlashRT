@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(kThreads) rows_gemm2_kernel(const __grid_const
 }
 
 #ifndef FRT_HY_TPB
-#define FRT_HY_TPB 2
+#define FRT_HY_TPB 1
 #endif
 template <int FMT, int NT>
 cudaError_t launch2(const Params& p, cudaStream_t stream, int pdl) {
