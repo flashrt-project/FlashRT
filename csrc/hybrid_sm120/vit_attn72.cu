@@ -2,14 +2,14 @@
 //
 // Vision-tower attention, 16 heads of 72, non-causal per image, stream-K over the SMs.
 //
-// qkv [images * L][ld]: Q | K | V sections of 16 x 72 each; out [images * L][ldo]. A block (8 warps) works on 128
-// query rows of one (image, head): a warp holds Q[16][80] (72 + zero pad) in registers. Per 64-key tile: S = Q K^T on
+// qkv [images * L][ld]: Q | K | V sections of 16 x 72 each; out [images * L][ldo]. A block (kWarps warps) works on
+// kWarps * 16 query rows of one (image, head): a warp holds Q[16][80] (72 + zero pad) in registers. Per 64-key tile: S = Q K^T on
 // BF16 tensor cores with FP32 accumulation (K over 80 padded dims), online softmax in FP32 (base 2), and P.V with FP16
 // P and V (V converted exactly from BF16 in the normal range) into an FP16 accumulator that is added to the FP32
 // output (the arithmetic of the FP16-P.V mode of FlashRT's 16 x 72 ViT kernel); K / V single-buffered and
 // interleaved (V(t) lands during QK(t), K(t + 1) during PV(t)).
 //
-// The grid has one block per SM; the work units (one 64-key tile of one 128-row (image, head) item, items in order,
+// The grid has 8 / kWarps blocks per SM (default 4 warps x 16 rows, two blocks: independent barriers); the work units (one 64-key tile of one 128-row (image, head) item, items in order,
 // an item's units consecutive) are split into equal runs. An item inside a run is finished in place; an item cut by
 // run boundaries leaves partials (unnormalised O, running max, sum; slot 0 = the run's first item, slot 1 = its
 // last) and the run that completes it merges them in run order (deterministic) and resets its counter.
@@ -22,7 +22,11 @@
 namespace frt_hybrid {
 namespace {
 
-constexpr int kH = 16, kHd = 72, kHdP = 80, kLd = 88, kKT = 64, kQT = 128, kWarps = 8;
+constexpr int kH = 16, kHd = 72, kHdP = 80, kLd = 88, kKT = 64;
+#ifndef VIT72_WARPS
+#define VIT72_WARPS 4
+#endif
+constexpr int kWarps = VIT72_WARPS, kThr = kWarps * 32, kQT = kWarps * 16, kPerSm = 8 / kWarps;
 constexpr int kNO = kHd / 8;   // 9 output dim tiles
 constexpr size_t kSmV = (size_t)kKT * kLd * 2 * 2 + (size_t)kKT * kHd * 2;   // K, V (fp16), V raw
 static_assert(kSmV + 16 <= 101376, "sm_120: <= 99 KB per block");
@@ -62,7 +66,7 @@ __device__ __forceinline__ uint32_t h2u(float a, float b) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__global__ void __launch_bounds__(256, 1) vit_attn72_kernel(const __grid_constant__ VitAttn p) {
+__global__ void __launch_bounds__(kThr, kPerSm) vit_attn72_kernel(const __grid_constant__ VitAttn p) {
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sK = reinterpret_cast<__nv_bfloat16*>(smem);   // [64][kLd] (cols 72..79 zero)
   __half* sV = reinterpret_cast<__half*>(sK + kKT * kLd);        // [64][kLd] fp16
@@ -70,7 +74,7 @@ __global__ void __launch_bounds__(256, 1) vit_attn72_kernel(const __grid_constan
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
   const int c = blockIdx.x, share = p.share;
   pdl_wait_only();
-  for (int i = tid; i < kKT * (kLd - kHd); i += 256) {   // K pad columns stay zero
+  for (int i = tid; i < kKT * (kLd - kHd); i += kThr) {   // K pad columns stay zero
     const int r = i / (kLd - kHd), cc = kHd + i % (kLd - kHd);
     sK[r * kLd + cc] = __float2bfloat16(0.f);
   }
@@ -89,14 +93,14 @@ __global__ void __launch_bounds__(256, 1) vit_attn72_kernel(const __grid_constan
     const int ra = r0 + g, rb = r0 + g + 8;
     __syncthreads();   // previous item's shared-memory use is over
     auto load_k = [&](int t) {
-      for (int e = tid; e < kKT * (kHd / 8); e += 256) {
+      for (int e = tid; e < kKT * (kHd / 8); e += kThr) {
         const int r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8, key = t * kKT + r;
         if (key < p.L) cp_async16(sK + r * kLd + c8, kp + (size_t)key * p.ld + c8);
         else *reinterpret_cast<uint4*>(sK + r * kLd + c8) = make_uint4(0u, 0u, 0u, 0u);
       }
     };
     auto load_v = [&](int t) {
-      for (int e = tid; e < kKT * (kHd / 8); e += 256) {
+      for (int e = tid; e < kKT * (kHd / 8); e += kThr) {
         const int r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8, key = t * kKT + r;
         if (key < p.L) cp_async16(sVr + r * kHd + c8, vp + (size_t)key * p.ld + c8);
         else *reinterpret_cast<uint4*>(sVr + r * kHd + c8) = make_uint4(0u, 0u, 0u, 0u);
@@ -190,7 +194,7 @@ __global__ void __launch_bounds__(256, 1) vit_attn72_kernel(const __grid_constan
       __syncthreads();   // V(t) raw in; every warp past QK(t): K free
       if (t + 1 < t_end) load_k(t + 1);
       cp_async_commit();
-      for (int e = tid; e < kKT * (kHd / 8); e += 256) {   // V raw (bf16) -> fp16 rows
+      for (int e = tid; e < kKT * (kHd / 8); e += kThr) {   // V raw (bf16) -> fp16 rows
         const int r = e / (kHd / 8), c8 = (e % (kHd / 8)) * 8;
         const uint4 x = *reinterpret_cast<const uint4*>(sVr + r * kHd + c8);
         const uint32_t w[4] = {x.x, x.y, x.z, x.w};
@@ -305,8 +309,8 @@ __global__ void __launch_bounds__(256, 1) vit_attn72_kernel(const __grid_constan
 
 using namespace frt_hybrid;
 
-// Scratch: o_part >= 2 * SMs * 128 * 72 FP32, ml_part >= 2 * SMs * 128 * 2, counters >= images * 16 * ceil(L / 128)
-// ints zeroed once (left zero). blocks 0: one per SM.
+// Scratch: o_part >= 2 * 2 * SMs * 64 * 72 FP32 (2 slots per block), ml_part the same x 2 / 72, counters >= images * 16 *
+// ceil(L / 64) ints zeroed once (left zero). blocks 0: 8 / kWarps per SM.
 extern "C" int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, int L, float scale,
                                  float* o_part, float* ml_part, int* counters, int blocks, cudaStream_t s, int pdl) {
   if (images < 1 || L < 1 || ld % 8 || ldo % 2 || !o_part || !ml_part || !counters) return 1;
@@ -319,10 +323,10 @@ extern "C" int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, in
   }
   const int qtiles = (L + kQT - 1) / kQT, ktiles = (L + kKT - 1) / kKT;
   const int units = images * kH * qtiles * ktiles;
-  const int nb0 = std::min(blocks > 0 ? std::min(blocks, sms) : sms, units);
+  const int nb0 = std::min(blocks > 0 ? std::min(blocks, kPerSm * sms) : kPerSm * sms, units);
   const int share = (units + nb0 - 1) / nb0;
   const int nb = (units + share - 1) / share;
   VitAttn p{(const __nv_bfloat16*)qkv, ld, (__nv_bfloat16*)out, ldo, images, L, qtiles, ktiles, units, share,
             scale * 1.4426950408889634f, o_part, ml_part, counters};
-  return rc_of(launch_k(vit_attn72_kernel, dim3(nb), dim3(256), kSmV + 16, s, pdl, p));
+  return rc_of(launch_k(vit_attn72_kernel, dim3(nb), dim3(kThr), kSmV + 16, s, pdl, p));
 }
