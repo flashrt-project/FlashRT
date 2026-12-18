@@ -89,7 +89,6 @@ __global__ void __launch_bounds__(256) df_conv_kernel(const __grid_constant__ Df
       if (c < p.H) p.out_norm[(size_t)r * p.H + c] = __float2bfloat16_rn(round_bf16(v[i] * inv) * bf2f(p.norm_w[c]));
     }
   }
-  pdl_launch();
 }
 
 // ---------------------------------------------------------------------------------------------- q / k prep
@@ -140,7 +139,6 @@ __global__ void __launch_bounds__(128) df_qk_kernel(const __grid_constant__ DfQk
     p.v_ring[((size_t)slot * p.nkv + h) * p.D + d] = p.qkv[(size_t)r * p.ldq + (size_t)p.v_off + (size_t)h * p.D + d];
     if (p.ring_pos && h == 0 && d == 0) p.ring_pos[slot] = pos;
   }
-  pdl_launch();
 }
 
 // ---------------------------------------------------------------------------------------------- top-k
@@ -197,7 +195,6 @@ __global__ void __launch_bounds__(256) df_topk1_kernel(const float* __restrict__
     }
     __syncthreads();
   }
-  pdl_launch();
 }
 
 // pass 2 + selector: one block of 512 threads. Merge the slices' top-16 per row, then walk.
@@ -284,7 +281,6 @@ __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ 
     __syncthreads();
     prev_tok = prev_s;
   }
-  pdl_launch();
 }
 
 }  // namespace

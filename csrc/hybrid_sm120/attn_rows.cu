@@ -263,7 +263,6 @@ __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_con
 #pragma unroll 8
   for (int s = 0; s < ns; ++s) acc += sw[s] * op[s * stride];
   out[(size_t)item * kD + d] = __float2bfloat16_rn(acc / L);
-  pdl_launch();
 }
 
 }  // namespace

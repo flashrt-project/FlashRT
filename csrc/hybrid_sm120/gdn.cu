@@ -69,7 +69,6 @@ __global__ void __launch_bounds__(64) gdn_conv_kernel(const __nv_bfloat16* __res
   } else {
     *reinterpret_cast<__nv_bfloat162*>(vout + (size_t)r * ldv + (c - 2 * kh * 128)) = __floats2bfloat162_rn(o[0], o[1]);
   }
-  pdl_launch();
 }
 
 // State: the last 3 inputs after folding the first n rows of x (n = *nrows or R).
@@ -89,7 +88,6 @@ __global__ void __launch_bounds__(256) gdn_conv_state_kernel(const __nv_bfloat16
 #pragma unroll
     for (int j = 0; j < 3; ++j) state[(size_t)j * C + c] = v[j];
   }
-  pdl_launch();
 }
 
 struct Recur {
@@ -123,6 +121,8 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
   const int khead = h / (p.vh / p.kh);
   const float nea = p.neg_exp_a[h], dtb = p.dt_bias[h];
   float* st = p.state + ((size_t)h * kDv + cb * kCols + col) * kDk + seg * 16;
+  // The state is written by earlier kernels of the stream (the previous chunk's COMMIT, a FOLD): read after the wait.
+  pdl_wait();
   float S[16];
   {
     const float4* s4 = reinterpret_cast<const float4*>(st);
@@ -132,7 +132,6 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
       S[4 * i] = v.x; S[4 * i + 1] = v.y; S[4 * i + 2] = v.z; S[4 * i + 3] = v.w;
     }
   }
-  pdl_wait();
   const int R = p.mode == FRT_HY_FOLD ? *p.nrows : p.R;
   auto stage = [&](int buf, int r0) {
     const int nr = min(kChunk, R - r0);
@@ -224,7 +223,6 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(const __grid_constant__ 
 #pragma unroll
     for (int i = 0; i < 4; ++i) s4[i] = make_float4(S[4 * i], S[4 * i + 1], S[4 * i + 2], S[4 * i + 3]);
   }
-  pdl_launch();
 }
 
 }  // namespace

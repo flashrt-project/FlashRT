@@ -188,7 +188,6 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   // stage x[0..R-1][u0*UK .. +kspan] (rows >= R are left as they are: their columns are never stored)
   stage_x<FMT>(sx, ldsx, p.x, p.ldx, p.R, u0 * UK, nu * UK, threadIdx.x, kThreads);
   __syncthreads();
-  pdl_launch();
 
   float c[NT][4];
 #pragma unroll
@@ -359,7 +358,6 @@ __global__ void __launch_bounds__(kThreads) rows_gemm2_kernel(const __grid_const
       }
     }
   }
-  pdl_launch();
 #pragma unroll
   for (int t = 0; t < TPB; ++t)
 #pragma unroll

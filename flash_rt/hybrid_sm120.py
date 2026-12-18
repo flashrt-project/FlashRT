@@ -22,40 +22,45 @@ _PDL_LAST = set()
 
 
 def lib() -> ctypes.CDLL:
-    global _LIB
     if _LIB is None:
-        path = os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so"))
-        _LIB = ctypes.CDLL(path)
-        _LIB.frt_hy_rows_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        _LIB.frt_hy_repack.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                                       ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-        P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-        sig = {
-            "frt_hy_unpack": [I, P, P, P, I, I, P],
-            "frt_hy_embed": [P, P, P, I, I, I, P, I],
-            "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
-            "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
-            "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
-            "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
-            "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
-            "frt_hy_argmax": [P, I, I, I, P, P, P, P, I, P, I],
-            "frt_hy_gdn_conv": [P, I, P, P, P, P, I, I, P, I, I, I, P, I],
-            "frt_hy_gdn_recur": [P, P, I, P, I, I, P, P, P, P, I, P, I, I, I, P, I],
-            "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, F, P, I],
-            "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
-        }
-        sig["frt_hy_quant_rows"] = [I, P, I, I, I, P, P, P, P, I]
-        sig["frt_hy_df_conv"] = [P, I, P, I, I, P, P, P, P, P, I, I, I, F, P, I]
-        sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
-        sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
-        _LIB.frt_hy_lp_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        _LIB.frt_hy_lp_gemm.restype = ctypes.c_int
-        for name, args in sig.items():
-            f = getattr(_LIB, name)
-            f.argtypes = args
-            f.restype = ctypes.c_int
-            if name not in ("frt_hy_unpack",):
-                _PDL_LAST.add(name)
+        load(os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so")))
+    return _LIB
+
+
+def load(path: str) -> ctypes.CDLL:
+    """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing)."""
+    global _LIB
+    _LIB = ctypes.CDLL(path)
+    _LIB.frt_hy_rows_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_repack.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    sig = {
+        "frt_hy_unpack": [I, P, P, P, I, I, P],
+        "frt_hy_embed": [P, P, P, I, I, I, P, I],
+        "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
+        "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
+        "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
+        "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
+        "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
+        "frt_hy_argmax": [P, I, I, I, P, P, P, P, I, P, I],
+        "frt_hy_gdn_conv": [P, I, P, P, P, P, I, I, P, I, I, I, P, I],
+        "frt_hy_gdn_recur": [P, P, I, P, I, I, P, P, P, P, I, P, I, I, I, P, I],
+        "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, F, P, I],
+        "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
+    }
+    sig["frt_hy_quant_rows"] = [I, P, I, I, I, P, P, P, P, I]
+    sig["frt_hy_df_conv"] = [P, I, P, I, I, P, P, P, P, P, I, I, I, F, P, I]
+    sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
+    sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
+    _LIB.frt_hy_lp_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_lp_gemm.restype = ctypes.c_int
+    for name, args in sig.items():
+        f = getattr(_LIB, name)
+        f.argtypes = args
+        f.restype = ctypes.c_int
+        if name not in ("frt_hy_unpack",):
+            _PDL_LAST.add(name)
     return _LIB
 
 

@@ -51,10 +51,15 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
   return d;
 }
 
-// Programmatic dependent launch: before pdl_wait() a kernel reads only static data (weights); pdl_launch()
-// lets the next kernel of the stream start its own static prologue.
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+// Programmatic dependent launch. Contract for every kernel launched with PDL: each block calls pdl_wait()
+// unconditionally, and before it reads only static data (weights, constants) and writes nothing global.
+// pdl_wait() first releases the next kernel of the stream, so its static prologue (weight loads) overlaps this
+// kernel's whole run; correctness is transitive: a grid completes only after its wait returned, i.e. after its
+// predecessor completed.
+__device__ __forceinline__ void pdl_wait() {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
 
 // E4M3 byte (non-negative scale) -> FP32, exact (normal and subnormal).
 __device__ __forceinline__ float e4m3_to_f32(uint32_t b) {

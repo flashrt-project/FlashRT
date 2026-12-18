@@ -33,7 +33,6 @@ __global__ void __launch_bounds__(256) embed_kernel(const int* __restrict__ ids,
   const uint4* src = reinterpret_cast<const uint4*>(table + id * H);
   uint4* dst = reinterpret_cast<uint4*>(out + (size_t)r * ldo);
   for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
-  pdl_launch();
 }
 
 // ------------------------------------------------------------------------------------------------ RMSNorm
@@ -65,7 +64,6 @@ __global__ void __launch_bounds__(256) rmsnorm_kernel(const __nv_bfloat16* __res
     const int c = threadIdx.x + i * 256;
     if (c < H) out[(size_t)r * ldo + c] = __float2bfloat16_rn(v[i] * inv * wv[i]);
   }
-  pdl_launch();
 }
 
 // ------------------------------------------------------------------------------------------------ SiLU x up
@@ -81,7 +79,6 @@ __global__ void __launch_bounds__(256) silu_mul_kernel(const __nv_bfloat16* __re
     const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
     *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * ldo + c) = __floats2bfloat162_rn(s0 * __low2float(u), s1 * __high2float(u));
   }
-  pdl_launch();
 }
 
 // ------------------------------------------------------------------------------------------------ attention gate
@@ -108,7 +105,6 @@ __global__ void __launch_bounds__(256) attn_gate_kernel(const __nv_bfloat16* __r
     }
     *reinterpret_cast<uint4*>(out + (size_t)r * heads * D + e) = res;
   }
-  pdl_launch();
 }
 
 // ------------------------------------------------------------------------------------------------ attention prep
@@ -167,7 +163,6 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const __grid_constant__ 
     const __nv_bfloat16* vsrc = p.qkv + (size_t)r * p.ldq + (size_t)p.heads * 2 * p.D + (size_t)(p.kv_heads + h) * p.D;
     p.v_cache[((size_t)slot * p.kv_heads + h) * p.D + d] = vsrc[d];
   }
-  pdl_launch();
 }
 
 // ------------------------------------------------------------------------------------------------ gated RMSNorm
@@ -200,7 +195,6 @@ __global__ void __launch_bounds__(256) gated_norm_kernel(const __nv_bfloat16* __
       dst[i] = __float2bfloat16_rn(y * (zz / (1.f + expf(-zz))));
     }
   }
-  pdl_launch();
 }
 
 // ------------------------------------------------------------------------------------------------ argmax
@@ -249,7 +243,6 @@ __global__ void __launch_bounds__(256) argmax_kernel(const float* __restrict__ x
     out[r] = ix;
     counters[r] = 0;
   }
-  pdl_launch();
 }
 
 }  // namespace

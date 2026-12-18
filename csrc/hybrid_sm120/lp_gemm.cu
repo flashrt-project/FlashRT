@@ -180,7 +180,6 @@ __global__ void __launch_bounds__(kWarps * 32) lp_gemm_kernel(const __grid_const
     }
     __syncthreads();
   }
-  pdl_launch();
   if (!active) return;
   // epilogue: rows (16 tile + g, + 8), tokens n*8 + 2l, +1
   const int row0 = tile * 16 + g, row1 = row0 + 8;
@@ -322,7 +321,6 @@ __global__ void __launch_bounds__(kWarps * 32) lp_gemm2_kernel(const __grid_cons
     }
     __syncthreads();
   }
-  pdl_launch();
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
     if (m == 0 ? !act0 : !act1) continue;
@@ -452,7 +450,6 @@ __global__ void __launch_bounds__(256) quant_rows_kernel(const __nv_bfloat16* __
       xsf[(size_t)r * (K / 16) + b] = sq;
     }
   }
-  pdl_launch();
 }
 
 template <int FMT, int TOK>
