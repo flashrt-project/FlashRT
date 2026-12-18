@@ -162,10 +162,16 @@ class HybridDecoderRtx:
         lin(x, y, R, epi, s)
 
     # ------------------------------------------------------------------------------------------ programs
-    def rows(self, R: int, mode: int, pos3: bool = False):
+    def rows(self, R: int, mode: int, pos3: bool = False, last_row_out: bool = False):
         """Kernel calls appending R rows (embeddings in self.h[:R]). pos3: per-row (T, H, W) positions in
-        self.pos3 (prompt rows with images); else text rows at self.pos + r."""
+        self.pos3 (prompt rows with images); else text rows at self.pos + r.
+        last_row_out: only the last row's output is wanted (a prompt whose logits are read at its end): the last
+        layer's MLP runs for that row alone, which ends in self.h[0] (the other rows' outputs have no reader: later
+        rows read the cached K / V and the recurrent state, both fixed before the last MLP)."""
         g, w, H = self.g, self.w, self.g.hidden
+        last = g.layers - 1
+        if last_row_out and (last in self.taps or R < 2):
+            last_row_out = False
         if mode == hy.PEEK and R > VERIFY_ROWS:
             raise ValueError("PEEK rows are verification rows (<= 16)")
         calls = []
@@ -238,17 +244,21 @@ class HybridDecoderRtx:
                     hy.call("frt_hy_attn_gate", _p(self.mix), _p(big), big.stride(0), _p(self.gated), R, g.heads,
                             g.head_dim, sh, 1)
                     self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
-                hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
+                rr = R
+                if last_row_out and i == last:          # dead rows: only the last row's MLP has a reader
+                    self.h[:1].copy_(self.h[R - 1:R])
+                    rr = 1
+                hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh, 1)
                 gu = self.big[:, : 2 * g.inter]
-                self._gemm(gm["gu"], self.xn, gu, R, hy.EPI_BF16, s)
+                self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
                 if L.down_pqs is not None:
-                    hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act), g.inter, R,
+                    hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act), g.inter, rr,
                             g.inter, sh, 1)
                 else:
-                    hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, R, g.inter, sh, 1)
-                self._gemm(gm["down"], self.act, self.h, R, hy.EPI_ADD, s)
+                    hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
+                self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 if i in self.taps:
-                    self.taps_buf[:R, self.taps.index(i)].copy_(self.h[:R])
+                    self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
             calls.append(layer)
         return calls
 

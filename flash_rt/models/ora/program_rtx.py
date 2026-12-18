@@ -356,7 +356,7 @@ class OraRtx:
             o += n
         d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
         self._set_len(self.preserved_len)
-        d.run(d.rows(R, hy.COMMIT, pos3=True))
+        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
         d.kv_len.add_(R)
         d.host_len += R
         self.turn_rows = R
@@ -364,7 +364,7 @@ class OraRtx:
         d.pos.fill_(self.decode_start)
         ev[2].record()
         # route: FP32 restricted scores, greedy; opening turn forced to <think> unless task-done
-        self._final_norm_row(R - 1)
+        self._final_norm_row(0)                        # last_row_out: the turn's last row is row 0
         self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
         sc = self.route_scores[:, : self.n_route]
         r = sc.argmax(-1).reshape(1)
