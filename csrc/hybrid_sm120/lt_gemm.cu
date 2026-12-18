@@ -368,7 +368,22 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   const char* env = getenv("FRT_HY_LT_ALGO");
   const int pick = env ? atoi(env) : 0;
   p.algo = res[pick < n ? pick : 0].algo;
-  if (getenv("FRT_HY_LT_VERBOSE")) fprintf(stderr, "lt plan fmt %d M %d N %d K %d: %d algos, using %d\n", a.format, a.M, a.N, a.K, n, pick < n ? pick : 0);
+  if (getenv("FRT_HY_LT_VERBOSE")) {
+    fprintf(stderr, "lt plan fmt %d M %d N %d K %d: %d algos, using %d\n", a.format, a.M, a.N, a.K, n, pick < n ? pick : 0);
+    for (int i = 0; i < n; ++i) {
+      int tile = -1, splitk = -1, red = -1, swz = -1, stages = -1, cluster = -1, custom = -1;
+      size_t w;
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof tile, &w);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof splitk, &w);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof red, &w);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swz, sizeof swz, &w);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages, sizeof stages, &w);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cluster, sizeof cluster, &w);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom, sizeof custom, &w);
+      fprintf(stderr, "  [%d] tile %d splitk %d red %d swizzle %d stages %d cluster %d custom %d ws %zu\n", i, tile, splitk,
+              red, swz, stages, cluster, custom, res[i].workspaceSize);
+    }
+  }
   return &(L.plans[key] = p);
 }
 
