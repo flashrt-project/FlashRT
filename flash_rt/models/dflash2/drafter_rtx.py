@@ -32,9 +32,9 @@ RING = 4096
 
 class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
-                 dense: "hy.DenseScratch | None" = None, max_ctx_rows: int = 1024):
+                 scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024):
         """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM).
-        Linears are FP8 E4M3 with one scale per output row (rows GEMM); dense: scratch for long contexts."""
+        Linears are FP8 E4M3 with one scale per output row (rows GEMM); scratch: for long contexts."""
         d = Path(drafter_dir)
         cfg = json.loads((d / "config.json").read_text())
         dc = cfg["dflash_config"]
@@ -65,7 +65,7 @@ class DFlash2DrafterRtx:
         with safe_open(str(d / "model.safetensors"), "pt", device=str(self.dev)) as f:
             t = {k: f.get_tensor(k) for k in f.keys()}
         g = lambda l, n: t[f"layers.{l}.{n}"]
-        lin = lambda w: hy.Linear([w], hy.Linear.ROWS_MAX, dense, device=self.dev)
+        lin = lambda w: hy.Linear([w], hy.Linear.ROWS_MAX, scratch, device=self.dev)
         self.fc = lin(hy.pack_fp8_rows(t["fc.weight"]))
         self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
         self.sel_proj = lin(hy.pack_fp8_rows(t["candidate_selector.hidden_projection.weight"]))
@@ -78,7 +78,7 @@ class DFlash2DrafterRtx:
                                                g(l, "self_attn.v_proj.weight")], 0))
             self.layers.append(dict(
                 in_norm=g(l, "input_layernorm.weight"), post_norm=g(l, "post_attention_layernorm.weight"),
-                qkv=lin(qkv), kv=lin(_rows_view(qkv, nq)),
+                qkv=lin(qkv), kv=lin(hy.rows_view(qkv, nq)),
                 o=lin(hy.pack_fp8_rows(g(l, "self_attn.o_proj.weight"))), q_norm=g(l, "self_attn.q_norm.weight"),
                 k_norm=g(l, "self_attn.k_norm.weight"),
                 gu=lin(hy.pack_fp8_rows(torch.cat([g(l, "mlp.gate_proj.weight"), g(l, "mlp.up_proj.weight")], 0))),
@@ -311,13 +311,3 @@ class DFlash2DrafterRtx:
             prev = idx
         self.drafts.copy_(torch.cat(out))
         return self.drafts
-
-
-def _rows_view(pw: "hy.PackedWeight", first_row: int) -> "hy.PackedWeight":
-    """The packed rows first_row .. N-1 of an FP8 per-row-scaled weight, without copying (tiles are contiguous)."""
-    if first_row % 16 or pw.fmt != hy.FP8:
-        raise ValueError("rows view: FP8, 16-row aligned")
-    units = pw.K // hy.UNIT_K[pw.fmt]
-    start = (first_row // 16) * units * 512
-    return hy.PackedWeight(pw.fmt, pw.data[start:], None, pw.N - first_row, pw.K, [1 << 30] * 4, [1.0] * 4,
-                           row_scale=pw.row_scale[first_row:])

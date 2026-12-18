@@ -60,6 +60,37 @@ __device__ __forceinline__ void pdl_wait() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   asm volatile("griddepcontrol.wait;" ::: "memory");
 }
+// For a kernel whose successor is a library kernel (cuBLASLt): those read some inputs (the device alpha) before
+// their own wait, so the successor is released only at this kernel's completion.
+__device__ __forceinline__ void pdl_wait_only() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+
+// FP32 -> E2M1 x 8 (round to nearest, saturating), element 0 in the low nibble of byte 0.
+__device__ __forceinline__ uint32_t cvt_e2m1x8(const float* v) {
+  uint32_t out;
+  asm volatile(
+      "{\n.reg .b8 b0, b1, b2, b3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+      "mov.b32 %0, {b0, b1, b2, b3};\n}"
+      : "=r"(out)
+      : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+  return out;
+}
+
+// FP32 -> E4M3 byte (round to nearest, saturating).
+__device__ __forceinline__ uint8_t cvt_e4m3(float f) {
+  uint16_t r;
+  asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.f), "f"(f));
+  return (uint8_t)(r & 0xFF);
+}
+
+// Byte offset of block scale (row r, 16-element block kb) in the 128 x 4 tiled layout of cuBLASLt / CUTLASS
+// (VEC16_UE4M3): tiles of 128 rows x 4 blocks, row-major over tiles; inside a tile [r % 32][r / 32 % 4][kb % 4].
+__device__ __forceinline__ size_t sf_offset(int r, int kb, int kb_tiles) {
+  return ((size_t)(r >> 7) * kb_tiles + (kb >> 2)) * 512 + (r & 31) * 16 + ((r >> 5) & 3) * 4 + (kb & 3);
+}
 
 // E4M3 byte (non-negative scale) -> FP32, exact (normal and subnormal).
 __device__ __forceinline__ float e4m3_to_f32(uint32_t b) {
@@ -141,5 +172,12 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(gmem));
 }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {
+  uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(a), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 
 }  // namespace frt_hybrid

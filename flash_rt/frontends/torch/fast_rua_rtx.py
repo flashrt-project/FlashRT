@@ -237,7 +237,7 @@ class FastRuaTorchFrontendRtx:
         self.target = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=prefill_chunk, taps=taps, device=device)
         t = self.target
         head = lambda x, logits, R: t.head(x, logits, R, hy.EPI_F32)
-        self.drafter = DFlash2DrafterRtx(drafter_dir, w.embed, head, w.geo.vocab, device, dense=t.dense,
+        self.drafter = DFlash2DrafterRtx(drafter_dir, w.embed, head, w.geo.vocab, device, scratch=t.scratch,
                                          max_ctx_rows=t.Rm)
         self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
         self.max_seq = max_seq

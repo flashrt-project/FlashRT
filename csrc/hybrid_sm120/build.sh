@@ -16,5 +16,5 @@ for s in $srcs; do
   objs+=($o)
 done
 wait
-/usr/local/cuda/bin/nvcc -shared -gencode arch=compute_120a,code=sm_120a -o $out "${objs[@]}" -lcudart
+/usr/local/cuda/bin/nvcc -shared -gencode arch=compute_120a,code=sm_120a -o $out "${objs[@]}" -lcudart -lcublasLt
 echo "built $out"

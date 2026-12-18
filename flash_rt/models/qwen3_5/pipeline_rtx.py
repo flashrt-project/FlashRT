@@ -11,7 +11,8 @@ embeddings are in ``self.h[:R]``) to the sequence:
 Attention keys / values of new rows land in the cache at slots ``kv_len ..`` either way; rows past the committed
 length are invisible and overwritten by the next append. Rows of 16 or fewer use the rows GEMM (weight-only
 quantized, mma) and the split-KV rows attention, so a call can be captured in a CUDA graph and replayed while
-the device counters move. Longer rows (prefill chunks) run dense BF16 GEMMs on unpacked weights and FA2.
+the device counters move. Longer rows (prefill chunks) run cuBLASLt on the same weights (activations quantized per
+tensor to the weight's format) and FA2.
 
 State (all on the device): BF16 KV [attention layers][slots][kv_heads][head_dim]; DeltaNet conv state
 [layers][3][channels] BF16 and recurrent state [layers][v_heads][Dv][Dk] FP32; counters ``kv_len`` (cache slots
@@ -118,14 +119,11 @@ class HybridDecoderRtx:
         self.am_pv = z(V * self.am_slices, dt=F32)
         self.am_pi = z(V * self.am_slices, dt=I32)
         self.am_cnt = z(V, dt=I32)
-        # ---- linears (rows GEMM <= 16 rows, dense BF16 beyond)
-        # unpack scratch only for BF16 weights (the low-precision path reads the units directly)
-        bf16_big = max([p.N * p.K for L in w.layers for grp in (L.gu, L.down, L.qkvz, L.ab, L.out, L.qkv, L.o)
-                        for p in grp if p.fmt == hy.BF16] + [1])
-        # max_k also covers a DFlash drafter's fc over 5 target layers (it shares this scratch)
-        self.dense = hy.DenseScratch(0, device=dev, max_rows=Rm, max_k=max(g.inter, g.hidden, g.lin_v, 5 * g.hidden),
-                                     unpack_elems=bf16_big)
-        mk = lambda pws: hy.Linear(pws, V, self.dense, device=dev)
+        # ---- linears (rows GEMM <= 16 rows, cuBLASLt beyond)
+        # max_k / max_rowscaled_n also cover a DFlash drafter's fc over 5 target layers (it shares this scratch)
+        self.scratch = hy.PrefillScratch(max_rows=Rm, max_k=max(g.inter, g.hidden, g.lin_v, 5 * g.hidden),
+                                         max_rowscaled_n=g.hidden, device=dev)
+        mk = lambda pws: hy.Linear(pws, V, self.scratch, device=dev)
         self.gemms = []
         for L in w.layers:
             d = {"gu": mk(L.gu), "down": mk(L.down)}

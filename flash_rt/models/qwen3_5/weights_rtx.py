@@ -122,10 +122,11 @@ def qkvz_ab(ck: Checkpoint, a: str, dev) -> list:
     ab = torch.cat([ck.get(a + "in_proj_a.weight", dev), ck.get(a + "in_proj_b.weight", dev)], 0).to(BF16)
     hi, lo, s_hi, s_lo = hy.fp8_two_term(ab)
     w = torch.cat([parts[0][0], parts[1][0], hi.view(torch.uint8), lo.view(torch.uint8)], 0)
-    rs = torch.cat([torch.full((parts[0][0].shape[0],), parts[0][2], device=dev),
-                    torch.full((parts[1][0].shape[0],), parts[1][2], device=dev), s_hi, s_lo]).float()
-    data, _ = hy.repack(hy.FP8, w)
-    return [hy.PackedWeight(hy.FP8, data, None, w.shape[0], w.shape[1], [1 << 30] * 4, [1.0] * 4, row_scale=rs)]
+    nq, nz = parts[0][0].shape[0], parts[1][0].shape[0]
+    rs = torch.cat([torch.full((nq,), parts[0][2], device=dev), torch.full((nz,), parts[1][2], device=dev),
+                    s_hi, s_lo]).float()
+    segs = [(nq, parts[0][2]), (nq + nz, parts[1][2]), (w.shape[0], None)]
+    return [hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)]
 
 
 @dataclass

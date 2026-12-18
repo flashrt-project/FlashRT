@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // C ABI of libflashrt_hybrid_sm120: kernels of hybrid decoders (gated DeltaNet + gated attention, Qwen3.5
-// family) and of the DFlash 2 drafter on SM120. Every entry takes device pointers and a stream, allocates
-// nothing, and returns 0 on success.
+// family) and of the DFlash 2 drafter on SM120. Every entry takes device pointers and a stream and returns 0 on
+// success; nothing allocates except frt_hy_lt_gemm (cuBLASLt handle, workspace) on its first call.
 #pragma once
 
 #include <cuda_runtime_api.h>
@@ -28,55 +28,51 @@ extern "C" {
 
 typedef struct {
   int format;            // FRT_HY_*
-  const void* w;         // repacked units
-  const void* sf;        // NVFP4 repacked block scales (else unused)
+  const void* w;         // [N, K] row-major (NVFP4: [N, K/2] bytes, low nibble = even column)
+  const void* sf;        // NVFP4: block scales [N, K/16] E4M3 in the 128 x 4 tiled layout (else unused)
   const void* x;         // BF16 [R][ldx]
   int ldx;
-  int N, K, R;           // R in 1..16, N % 16 == 0, K % unit_k == 0
-  int units_per_split;   // K units per block (unit_k = 64 / 32 / 16 for NVFP4 / FP8 / BF16)
+  int N, K, R;           // R in 1..16, N % 16 == 0, K a multiple of 256 / 128 / 64 (NVFP4 / FP8 / BF16)
   void* y;
   int ldy;
   int epilogue;          // FRT_HY_EPI_*
-  void* partial;         // FP32 [splits][R][N] when K is split
-  void* counters;        // int [ceil(N / 128)], zero before the first call (kept zero by the kernel)
   int seg_end[4];        // output rows [seg_end[i-1], seg_end[i]) use seg_scale[i]; unused entries: large
   float seg_scale[4];
   int pdl;               // launch with programmatic dependent launch
   const void* row_scale; // optional FP32 [N]: per-output-row scale (replaces the segment scales)
+  int tpb;               // 16-row tiles per block (1, 2, 4; 0 = by shape)
 } frt_hy_rows_gemm_args;
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);
 
-// Repack a checkpoint weight [N, K] into rows-GEMM units (and NVFP4 scales [N, K/16] into unit scales).
-// dst: N * K / unit_elems_per_byte bytes (NVFP4: N*K/2, FP8: N*K, BF16: 2*N*K); dst_sf: N * K / 16 bytes.
-int frt_hy_repack(int format, const void* src, const void* src_sf, void* dst, void* dst_sf, int N, int K,
-                  cudaStream_t stream);
 
-// Long rows (prefill) on the tensor cores: activations quantized per row (frt_hy_quant_rows), weights in units.
+// x BF16 [M][ldx] -> NVFP4 (codes [M][K/2], E4M3 per 16 [M][K/16], FP32 per row) or FP8 (E4M3 [M][K], FP32 per row)
+// Long rows through cuBLASLt on checkpoint-layout weights ([N, K] row-major; NVFP4 block scales 128 x 4 tiled).
 typedef struct {
-  int format;            // FRT_HY_NVFP4 (W4A4) or FRT_HY_FP8 (W8A8)
-  const void* w;         // units
-  const void* sf;        // NVFP4 unit scales
-  const void* xq;        // NVFP4 [M][K/2] / FP8 [M][K]
-  const void* xsf;       // NVFP4 [M][K/16] E4M3
-  const float* xgs;      // [M] per-row activation scale
-  int M, N, K;           // K % (4 * unit_k) == 0
+  int format;            // FRT_HY_NVFP4 / FRT_HY_FP8 / FRT_HY_BF16
+  const void* w;         // [N, K] (NVFP4: [N, K/2] bytes)
+  const void* w_sf;      // tiled block scales of w: NVFP4 E4M3 per 16; FP8 UE8M0 per 32 (unit scales: bytes 127)
+  const void* x;         // quantized activations [M, K] (frt_hy_lt_quant), or BF16 [M, ldx]
+  int ldx;
+  const void* x_sf;      // tiled block scales of x (frt_hy_lt_quant)
+  const float* alpha;    // device scalar multiplier of the FP32 accumulator
+  int M, N, K;
   void* y;
   int ldy;
-  int epilogue;          // FRT_HY_EPI_*
-  int seg_end[4];
-  float seg_scale[4];
-  const void* row_scale; // optional FP32 [N]
-  int pdl;
-} frt_hy_lp_gemm_args;
+  int out_f32;           // FP32 output instead of BF16
+  int accumulate;        // y = alpha * acc + y
+} frt_hy_lt_gemm_args;
+int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
+// Activation quantization for frt_hy_lt_gemm (NVFP4: per-tensor global + E4M3 per 16; FP8: MXFP8, UE8M0 per 32);
+// rmax: [M] scratch; xsf: tiled, rows padded to 128;
+// writes xscale[0] and, when alpha is set, alpha[i] = xscale * seg_scale[i] (i < 4; seg_scale host, null = 1).
+int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rmax, void* xq, void* xsf,
+                    float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// y[m, n] = acc[m, n] * rs[n]: per-row weight scales after an FP32-output frt_hy_lt_gemm.
+// mode 0: BF16 y; 1: BF16 y += (one rounding); 2: FP32 y.
+int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,
+                        int pdl);
 
-int frt_hy_lp_gemm(const frt_hy_lp_gemm_args* a, cudaStream_t s);
-// x BF16 [M][ldx] -> NVFP4 (codes [M][K/2], E4M3 per 16 [M][K/16], FP32 per row) or FP8 (E4M3 [M][K], FP32 per row)
-int frt_hy_quant_rows(int format, const void* x, int ldx, int M, int K, void* xq, void* xsf, float* xgs,
-                      cudaStream_t s, int pdl);
-
-// Units -> dense BF16 [N, K] of the exactly representable part (no per-tensor / segment scale).
-int frt_hy_unpack(int format, const void* w, const void* sf, void* dst, int N, int K, cudaStream_t stream);
 
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl);
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,

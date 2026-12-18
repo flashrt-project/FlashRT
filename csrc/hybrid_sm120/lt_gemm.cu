@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Long rows (prefill) through cuBLASLt on the weights' checkpoint layout: [N, K] row-major (NVFP4 packed [N, K/2],
+// low nibble = even element, block scales in the 128 x 4 tiled layout; FP8 E4M3; BF16).
+//
+// frt_hy_lt_quant: activations quantized for block-scaled GEMMs. NVFP4: global s = amax / (448 * 6) over the tensor
+//   (two passes: row amax, then every block reduces the row maxima itself, so the result does not depend on
+//   scheduling) and E4M3 scales of 16 elements; FP8: MXFP8, a power-of-two (UE8M0) scale per 32 elements, the
+//   smallest that keeps the block within E4M3 (s = 1). The same pass writes the GEMMs' scalar multipliers
+//   alpha[i] = s * seg_scale[i] (one per weight segment; cuBLASLt on sm_120 takes no per-channel alpha). FP8
+//   weights keep their per-tensor scale (alpha) and run as MXFP8 with unit block scales (UE8M0 127).
+// frt_hy_lt_gemm: y[M, N] = alpha * (x . w^T) (+ y), FP32 accumulate, BF16 or FP32 out (alpha: device scalar).
+//   Plans (descriptors and the heuristic's first algorithm) are cached per shape; the heuristic is deterministic,
+//   so is the algorithm.
+// frt_hy_rowscale_out: y = acc[m][n] * rs[n] (BF16, BF16 added to y, or FP32): per-row weight scales after an
+//   FP32-output GEMM.
+#include <cublasLt.h>
+
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "hybrid_sm120/common.cuh"
+#include "hybrid_sm120/hybrid_sm120.h"
+#include "hybrid_sm120/launch.cuh"
+
+namespace frt_hybrid {
+namespace {
+
+__global__ void __launch_bounds__(256) amax_rows_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int K,
+                                                        float* __restrict__ rmax) {
+  __shared__ float red[8];
+  pdl_wait();
+  const __nv_bfloat16* row = x + (size_t)blockIdx.x * ldx;
+  float mx = 0.f;
+  for (int i = threadIdx.x * 8; i < K; i += 256 * 8) {
+    const uint4 v = *reinterpret_cast<const uint4*>(row + i);
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(&v);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) mx = fmaxf(mx, fmaxf(fabsf(bf16lo(w[k])), fabsf(bf16hi(w[k]))));
+  }
+  mx = warp_max(mx);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float m = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, red[i]);
+    rmax[blockIdx.x] = m;
+  }
+}
+
+// grid: rows (NVFP4: padded to 128; the padding rows write zero block scales)
+template <int FMT>
+__global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K,
+                                                       const float* __restrict__ rmax, uint8_t* __restrict__ xq,
+                                                       uint8_t* __restrict__ xsf, int kb_tiles,
+                                                       float* __restrict__ xscale, float4 seg_scale,
+                                                       float* __restrict__ alpha) {
+  __shared__ float red[8];
+  pdl_wait_only();
+  const int r = blockIdx.x;
+  float mx = 0.f;
+  for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
+  mx = warp_max(mx);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+  __syncthreads();
+  mx = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) mx = fmaxf(mx, red[i]);
+  const float s = FMT == FRT_HY_FP8 ? 1.f : (mx > 0.f ? mx / (448.f * 6.f) : 1.f);
+  if (r == 0 && threadIdx.x == 0) {
+    xscale[0] = s;
+    if (alpha) {
+      alpha[0] = s * seg_scale.x;
+      alpha[1] = s * seg_scale.y;
+      alpha[2] = s * seg_scale.z;
+      alpha[3] = s * seg_scale.w;
+    }
+  }
+  const __nv_bfloat16* row = x + (size_t)r * ldx;
+  if constexpr (FMT == FRT_HY_FP8) {
+    // one 32-element block per thread per iteration
+    for (int b = threadIdx.x; b < K / 32; b += 256) {
+      if (r >= M) {
+        xsf[sf_offset(r, b, kb_tiles)] = 127;
+        continue;
+      }
+      uint32_t w[16];
+      float bm = 0.f;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const uint4 v = *reinterpret_cast<const uint4*>(row + b * 32 + 8 * q);
+        w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+      }
+#pragma unroll
+      for (int k = 0; k < 16; ++k) bm = fmaxf(bm, fmaxf(fabsf(bf16lo(w[k])), fabsf(bf16hi(w[k]))));
+      // smallest power of two 2^e with bm / 2^e <= 448
+      int e = bm > 0.f ? (int)ceilf(log2f(bm / 448.f)) : -127;
+      if (bm > 0.f && ldexpf(448.f, e - 1) >= bm) e -= 1;   // log2f rounding guard
+      if (bm > 0.f && ldexpf(448.f, e) < bm) e += 1;
+      e = max(-127, min(127, e));
+      const float inv = ldexpf(1.f, -e);
+      uint32_t o[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t a0 = cvt_e4m3(bf16lo(w[2 * k]) * inv), a1 = cvt_e4m3(bf16hi(w[2 * k]) * inv);
+        const uint32_t a2 = cvt_e4m3(bf16lo(w[2 * k + 1]) * inv), a3 = cvt_e4m3(bf16hi(w[2 * k + 1]) * inv);
+        o[k] = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24);
+      }
+      uint4* dst = reinterpret_cast<uint4*>(xq + (size_t)r * K + b * 32);
+      dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+      dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+      xsf[sf_offset(r, b, kb_tiles)] = (uint8_t)(e + 127);
+    }
+  } else {
+    for (int b = threadIdx.x; b < K / 16; b += 256) {
+      if (r >= M) {
+        xsf[sf_offset(r, b, kb_tiles)] = 0;
+        continue;
+      }
+      float v[16];
+      const uint4 v0 = *reinterpret_cast<const uint4*>(row + b * 16);
+      const uint4 v1 = *reinterpret_cast<const uint4*>(row + b * 16 + 8);
+      const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+      float bm = 0.f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        v[2 * k] = bf16lo(w[k]);
+        v[2 * k + 1] = bf16hi(w[k]);
+        bm = fmaxf(bm, fmaxf(fabsf(v[2 * k]), fabsf(v[2 * k + 1])));
+      }
+      const uint8_t sq = cvt_e4m3(bm / 6.f / s);
+      const float sd = e4m3_to_f32(sq) * s;
+      const float inv = sd > 0.f ? 1.f / sd : 0.f;
+#pragma unroll
+      for (int k = 0; k < 16; ++k) v[k] *= inv;
+      const uint32_t q0 = cvt_e2m1x8(v), q1 = cvt_e2m1x8(v + 8);
+      *reinterpret_cast<uint2*>(xq + (size_t)r * (K / 2) + b * 8) = make_uint2(q0, q1);
+      xsf[sf_offset(r, b, kb_tiles)] = sq;
+    }
+  }
+}
+
+// mode: 0 y = bf16(v), 1 y = bf16(y + v), 2 y = v (FP32 y)
+__global__ void __launch_bounds__(256) rowscale_out_kernel(const float* __restrict__ acc, int N,
+                                                           const float* __restrict__ rs, void* __restrict__ y,
+                                                           int ldy, int mode) {
+  pdl_wait();
+  const int m = blockIdx.y;
+  for (int n = blockIdx.x * 256 + threadIdx.x; n < N; n += gridDim.x * 256) {
+    float v = acc[(size_t)m * N + n] * rs[n];
+    if (mode == 2) {
+      reinterpret_cast<float*>(y)[(size_t)m * ldy + n] = v;
+      continue;
+    }
+    __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(y) + (size_t)m * ldy + n;
+    if (mode == 1) v += bf2f(*yb);
+    *yb = __float2bfloat16_rn(v);
+  }
+}
+
+// ------------------------------------------------------------------------------------------------- cuBLASLt
+struct Plan {
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+  cublasLtMatmulAlgo_t algo;
+};
+
+struct Lt {
+  std::mutex mu;
+  cublasLtHandle_t h = nullptr;
+  void* ws = nullptr;
+  float* consts = nullptr;  // device {0, 1}: beta
+  size_t ws_bytes = 32u << 20;
+  std::unordered_map<std::string, Plan> plans;
+};
+
+Lt& lt() {
+  static Lt s;
+  return s;
+}
+
+cudaDataType_t dtype_of(int fmt) {
+  return fmt == FRT_HY_NVFP4 ? CUDA_R_4F_E2M1 : fmt == FRT_HY_FP8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+}
+
+#define LT_OK(x)                     \
+  do {                               \
+    if ((x) != CUBLAS_STATUS_SUCCESS) \
+      return nullptr;                \
+  } while (0)
+
+Plan* plan_for(const frt_hy_lt_gemm_args& a) {
+  Lt& L = lt();
+  char key[160];
+  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
+           a.accumulate);
+  auto it = L.plans.find(key);
+  if (it != L.plans.end()) return &it->second;
+  Plan p;
+  LT_OK(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+  LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
+  LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
+  const cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+  LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof pm));
+  if (a.format != FRT_HY_BF16) {
+    const cublasLtMatmulMatrixScale_t sm =
+        a.format == FRT_HY_NVFP4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof sm));
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof sm));
+    // placeholders so the heuristic sees a scaled problem; the real pointers are set per call
+    const void* dummy = L.ws;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy, sizeof dummy));
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy, sizeof dummy));
+  }
+  const cudaDataType_t t = dtype_of(a.format);
+  const int ldb = a.format == FRT_HY_BF16 ? a.ldx : a.K;
+  LT_OK(cublasLtMatrixLayoutCreate(&p.la, t, a.K, a.N, a.K));
+  LT_OK(cublasLtMatrixLayoutCreate(&p.lb, t, a.K, a.M, ldb));
+  LT_OK(cublasLtMatrixLayoutCreate(&p.lc, a.out_f32 ? CUDA_R_32F : CUDA_R_16BF, a.N, a.M, a.ldy));
+  cublasLtMatmulPreference_t pref;
+  LT_OK(cublasLtMatmulPreferenceCreate(&pref));
+  LT_OK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &L.ws_bytes,
+                                             sizeof L.ws_bytes));
+  cublasLtMatmulHeuristicResult_t res;
+  int n = 0;
+  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 1, &res, &n);
+  cublasLtMatmulPreferenceDestroy(pref);
+  if (st != CUBLAS_STATUS_SUCCESS || n < 1) return nullptr;
+  p.algo = res.algo;
+  return &(L.plans[key] = p);
+}
+
+}  // namespace
+}  // namespace frt_hybrid
+
+using namespace frt_hybrid;
+
+extern "C" {
+
+int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rmax, void* xq, void* xsf,
+                    float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl) {
+  float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
+  if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
+  if (K % 16 || ldx % 8 || M < 1 || (format != FRT_HY_NVFP4 && format != FRT_HY_FP8)) return 1;
+  int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K, rmax));
+  if (rc) return rc;
+  const int Mp = (M + 127) / 128 * 128;
+  if (format == FRT_HY_FP8) {
+    if (K % 32) return 1;
+    return rc_of(launch_k(lt_quant_kernel<FRT_HY_FP8>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M,
+                          K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha));
+  }
+  const int kb_tiles = (K / 16 + 3) / 4;
+  return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
+                        M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha));
+}
+
+int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
+  Lt& L = lt();
+  std::lock_guard<std::mutex> g(L.mu);
+  if (!L.h) {
+    if (cublasLtCreate(&L.h) != CUBLAS_STATUS_SUCCESS) return 20;
+    if (cudaMalloc(&L.ws, L.ws_bytes) != cudaSuccess) return 21;
+    const float c[2] = {0.f, 1.f};
+    if (cudaMalloc(&L.consts, sizeof c) != cudaSuccess) return 21;
+    if (cudaMemcpy(L.consts, c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess) return 21;
+  }
+  Plan* p = plan_for(*a);
+  if (!p) return 22;
+  if (a->format != FRT_HY_BF16) {
+    if (!a->w_sf || !a->x_sf) return 24;
+    if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a->w_sf, sizeof a->w_sf) ||
+        cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a->x_sf, sizeof a->x_sf))
+      return 23;
+  }
+  const float* beta = L.consts + (a->accumulate ? 1 : 0);
+  const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha, a->w, p->la, a->x, p->lb, beta, a->y, p->lc, a->y,
+                                           p->lc, &p->algo, L.ws, L.ws_bytes, s);
+  return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
+}
+
+int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,
+                        int pdl) {
+  if (mode < 0 || mode > 2) return 1;
+  return rc_of(launch_k(rowscale_out_kernel, dim3(min((N + 255) / 256, 16), M), dim3(256), 0, s, pdl, acc, N, rs, y,
+                        ldy, mode));
+}
+
+}  // extern "C"
