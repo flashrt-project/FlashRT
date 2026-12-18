@@ -35,6 +35,7 @@ def load(path: str) -> ctypes.CDLL:
     sig = {
         "frt_hy_embed": [P, P, P, I, I, I, P, I],
         "frt_hy_embed_skip": [P, P, P, I, I, I, I, P, I],
+        "frt_hy_embed_cached": [P, P, P, P, P, I, I, I, I, P, I],
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],

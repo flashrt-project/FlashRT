@@ -124,6 +124,10 @@ int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y
 
 
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl);
+// frt_hy_embed with a device copy of some rows: map [vocab] -> slot in cache [n, H] or -1 (row from table); rows
+// whose id is skip_id are left untouched (skip_id -1: none)
+int frt_hy_embed_cached(const int* ids, const int* map, const void* cache, const void* table, void* out, int ldo, int R,
+                        int H, int skip_id, cudaStream_t s, int pdl);
 // frt_hy_embed leaving rows whose id is skip_id untouched (placeholders another producer fills)
 int frt_hy_embed_skip(const int* ids, const void* table, void* out, int ldo, int R, int H, int skip_id, cudaStream_t s,
                       int pdl);

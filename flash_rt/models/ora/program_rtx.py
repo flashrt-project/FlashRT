@@ -131,6 +131,9 @@ class OraRtx:
         self.text_mask[L.done] = False
         self.frames_host = [torch.zeros(h, w, 3, dtype=torch.uint8, pin_memory=True) for h, w in camera_shapes]
         self.graphs = {}
+        self.embed_map = self.embed_cache = None
+        if embed_on_host:
+            self._embed_hot(L)
         self.drafter = None
         if drafter_dir is not None:
             from flash_rt.models.dflash2.drafter_rtx import DFlash2DrafterRtx
@@ -241,11 +244,33 @@ class OraRtx:
         self.triggered.logical_or_(active)
         return torch.where(active, self.action_ids.index_select(0, rep).reshape(()), candidate)
 
+    def _embed_hot(self, L):
+        """Device copy of the embedding rows every steady turn reads (observation template text, state digits,
+        action ids, turn tail, route tokens); the rest of the host table is gathered through UVA. +34 MB."""
+        tpl = L.turn(self.mgrids, None)
+        text = tpl.ids[tpl.ids != L.image_pad]
+        ids = np.unique(np.concatenate([text, L.digit0 + np.arange(10), np.arange(L.action0, L.action0 + L.n_action),
+                                        [L.im_end, L.newline, L.done], np.asarray(L.route_ids)]).astype(np.int64))
+        self.embed_map = torch.full((self.g.vocab,), -1, dtype=I32, device=self.dev)
+        self.embed_map[torch.from_numpy(ids).to(self.dev)] = torch.arange(len(ids), dtype=I32, device=self.dev)
+        self.embed_cache = self.w.embed[torch.from_numpy(ids)].to(self.dev)
+
+    def _embed(self, R: int, skip_id: int = -1):
+        """dec.h[:R] = embeddings of dec.ids[:R] (rows with id skip_id untouched)."""
+        d, s = self.dec, torch.cuda.current_stream().cuda_stream
+        if self.embed_map is not None:
+            hy.call("frt_hy_embed_cached", _p(d.ids), _p(self.embed_map), _p(self.embed_cache), _p(self.w.embed),
+                    _p(d.h), self.g.hidden, R, self.g.hidden, skip_id, s, 1)
+        elif skip_id >= 0:
+            hy.call("frt_hy_embed_skip", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden,
+                    skip_id, s, 1)
+        else:
+            hy.call("frt_hy_embed", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden, s, 1)
+
     def _append_rows(self, R: int):
         """Append R rows whose token ids are in dec.ids[:R] at positions dec.pos .. (text rows)."""
         d = self.dec
-        hy.call("frt_hy_embed", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden,
-                torch.cuda.current_stream().cuda_stream, 1)
+        self._embed(R)
         d.run(d.rows(R, hy.COMMIT))
         d.kv_len.add_(R)
         d.pos.add_(R)
@@ -347,8 +372,7 @@ class OraRtx:
         ev[1].record()
         # rows: token embeddings (text rows only: the image rows come from the tower)
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
-        hy.call("frt_hy_embed_skip", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden,
-                L.image_pad, torch.cuda.current_stream().cuda_stream, 1)
+        self._embed(R, L.image_pad)
         tok = self.vision.result
         o = 0
         for row, n in tpl.image_rows:
@@ -476,8 +500,7 @@ class OraRtx:
         prev_end = torch.cat([torch.zeros(1, dtype=torch.bool, device=self.dev), drafts[:-1] == im_end])
         drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))      # \n forced after <|im_end|>
         d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
-        hy.call("frt_hy_embed", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, B, self.g.hidden,
-                torch.cuda.current_stream().cuda_stream, 1)
+        self._embed(B)
         d.run(d.rows(B, hy.PEEK))
         d.run(d.head_rows(B, argmax=False))
         am = self._masked_argmax(B)                                       # [B]: target token after row i

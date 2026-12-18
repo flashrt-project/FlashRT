@@ -48,6 +48,22 @@ __global__ void __launch_bounds__(256) embed_skip_kernel(const int* __restrict__
   for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
 }
 
+// rows of ids with a device copy (slot = map[id] >= 0) read it; the rest come from the (host) table
+__global__ void __launch_bounds__(256) embed_cached_kernel(const int* __restrict__ ids, const int* __restrict__ map,
+                                                           const __nv_bfloat16* __restrict__ cache,
+                                                           const __nv_bfloat16* __restrict__ table,
+                                                           __nv_bfloat16* __restrict__ out, int ldo, int H,
+                                                           int skip_id) {
+  pdl_wait();
+  const int r = blockIdx.x;
+  const int id = ids[r];
+  if (id == skip_id) return;
+  const int slot = map[id];
+  const uint4* src = reinterpret_cast<const uint4*>(slot >= 0 ? cache + (size_t)slot * H : table + (size_t)id * H);
+  uint4* dst = reinterpret_cast<uint4*>(out + (size_t)r * ldo);
+  for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
+}
+
 // ------------------------------------------------------------------------------------------------ RMSNorm
 // out = bf16(x * rsqrt(mean(x^2) + eps) * (offset + w))   (offset 1: Qwen3.5 norms, 0: plain weight)
 template <int PER>
@@ -294,6 +310,13 @@ int frt_hy_embed_skip(const int* ids, const void* table, void* out, int ldo, int
   if (H % 8 || ldo % 8) return 1;
   return rc_of(launch_k(embed_skip_kernel, dim3(R), dim3(256), 0, s, pdl, ids, (const __nv_bfloat16*)table,
                         (__nv_bfloat16*)out, ldo, H, skip_id));
+}
+
+int frt_hy_embed_cached(const int* ids, const int* map, const void* cache, const void* table, void* out, int ldo, int R,
+                        int H, int skip_id, cudaStream_t s, int pdl) {
+  if (H % 8 || ldo % 8 || !map || !cache) return 1;
+  return rc_of(launch_k(embed_cached_kernel, dim3(R), dim3(256), 0, s, pdl, ids, map, (const __nv_bfloat16*)cache,
+                        (const __nv_bfloat16*)table, (__nv_bfloat16*)out, ldo, H, skip_id));
 }
 
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
