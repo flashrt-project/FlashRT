@@ -249,6 +249,16 @@ class OraRtx:
         self.graphs["action"] = g
         self.fsq.capture()
 
+    def capture_all(self):
+        """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), and the
+        DFlash 2 verify round. Device state is restored after each capture."""
+        torch.cuda.synchronize()
+        self.capture_vision()
+        self.capture_action()
+        if self.drafter is not None:
+            self.capture_spec()
+        torch.cuda.synchronize()
+
     def _snapshot(self):
         d = self.dec
         return [t.clone() for t in (d.conv_state, d.rec_state, d.kv_len, d.pos, self.temp, self.prev,
