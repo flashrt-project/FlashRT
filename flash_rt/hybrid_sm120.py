@@ -35,6 +35,9 @@ def load(path: str) -> ctypes.CDLL:
     sig = {
         "frt_hy_embed": [P, P, P, I, I, I, P, I],
         "frt_hy_put_host": [P, P, I, P, I],
+        "frt_hy_layernorm": [P, I, I, I, P, P, F, P, I, P, P, I, P, I],
+        "frt_hy_act_quant": [P, I, I, I, I, I, P, P, P, I],
+        "frt_hy_rotary_2d": [P, I, I, I, I, P, P, P, I],
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
@@ -97,7 +100,7 @@ class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
-                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int)]
+                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("bias", ctypes.c_void_p)]
 
 
 def to_blocked(sf: torch.Tensor) -> torch.Tensor:

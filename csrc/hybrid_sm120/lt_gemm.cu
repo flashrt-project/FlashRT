@@ -199,8 +199,8 @@ cudaDataType_t dtype_of(int fmt) {
 Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   Lt& L = lt();
   char key[160];
-  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
-           a.accumulate);
+  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
+           a.accumulate, a.bias ? 1 : 0);
   auto it = L.plans.find(key);
   if (it != L.plans.end()) return &it->second;
   Plan p;
@@ -219,6 +219,14 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     const void* dummy = L.ws;
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy, sizeof dummy));
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy, sizeof dummy));
+  }
+  if (a.bias) {   // bias epilogue (BF16 [N]); the pointer is set per call
+    const cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+    const cudaDataType_t bt = CUDA_R_16BF;
+    const void* dummy = L.ws;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof epi));
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy, sizeof dummy));
   }
   const cudaDataType_t t = dtype_of(a.format);
   const int ldb = a.format == FRT_HY_BF16 ? a.ldx : a.K;
@@ -273,8 +281,12 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
     if (cudaMalloc(&L.consts, sizeof c) != cudaSuccess) return 21;
     if (cudaMemcpy(L.consts, c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess) return 21;
   }
+  if (a->bias && a->out_f32) return 25;
   Plan* p = plan_for(*a);
   if (!p) return 22;
+  if (a->bias &&
+      cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &a->bias, sizeof a->bias))
+    return 23;
   if (a->format != FRT_HY_BF16) {
     if (!a->w_sf || !a->x_sf) return 24;
     if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a->w_sf, sizeof a->w_sf) ||

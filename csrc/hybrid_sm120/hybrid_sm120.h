@@ -69,6 +69,7 @@ typedef struct {
   int ldy;
   int out_f32;           // FP32 output instead of BF16
   int accumulate;        // y = alpha * acc + y
+  const void* bias;      // optional BF16 [N], added after alpha (BF16 output only)
 } frt_hy_lt_gemm_args;
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // Activation quantization for frt_hy_lt_gemm (NVFP4: per-tensor global + E4M3 per 16; FP8: MXFP8, UE8M0 per 32);
@@ -76,6 +77,16 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // writes xscale[0] and, when alpha is set, alpha[i] = xscale * seg_scale[i] (i < 4; seg_scale host, null = 1).
 int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rmax, void* xq, void* xsf,
                     float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// Vision tower pieces (vision.cu). LayerNorm of M rows of D (D % 32 == 0) to BF16 y and / or MXFP8 (xq [M][D] bytes,
+// xsf tiled for rows of merge * D: `merge` consecutive rows form one row of the quantized matrix).
+int frt_hy_layernorm(const void* x, int ldx, int M, int D, const void* w, const void* b, float eps, void* y, int ldy,
+                     void* xq, void* xsf, int merge, cudaStream_t s, int pdl);
+// act: 0 none, 1 GELU (tanh), 2 GELU (erf); BF16 result written back (write_bf16) and / or quantized to MXFP8.
+int frt_hy_act_quant(void* x, int ldx, int M, int K, int act, int write_bf16, void* xq, void* xsf, cudaStream_t s,
+                     int pdl);
+// 2D rotary in place on the q and k heads of qkv rows ([S][ld]: q heads, k heads, ...), cos / sin FP32 [S][Dh].
+int frt_hy_rotary_2d(void* qkv, int ld, int S, int H, int Dh, const float* cs, const float* sn, cudaStream_t s,
+                     int pdl);
 // y[m, n] = acc[m, n] * rs[n]: per-row weight scales after an FP32-output frt_hy_lt_gemm.
 // mode 0: BF16 y; 1: BF16 y += (one rounding); 2: FP32 y.
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,

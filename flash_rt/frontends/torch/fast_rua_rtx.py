@@ -17,6 +17,7 @@ the caller's policy (FlashRT Nexus ``PrefixSession``):
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import re
 import time
@@ -365,11 +366,13 @@ class VisionGraphs:
 
 class FastRuaTorchFrontendRtx:
     def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda", draft_vocab=None,
-                 drafter_fp4=False, proj_fp4_src=None):
+                 drafter_fp4=False, proj_fp4_src=None, vision=None):
         """draft_vocab: token ids (or a .pt / .npy file of them) the drafter proposes from; its LM head reads only
         those rows. None: the whole vocabulary. drafter_fp4: the drafter's large weights in NVFP4 (else FP8).
         proj_fp4_src: the unquantized checkpoint, to quantize the attention / DeltaNet projections to NVFP4 from
-        it (else the checkpoint's FP8); env FRT_FASTRUA_PROJ_FP4_SRC as the default."""
+        it (else the checkpoint's FP8); env FRT_FASTRUA_PROJ_FP4_SRC as the default. vision: "native" (FlashRT
+        kernels, BF16 GEMMs), "fp8" (the same with MXFP8 GEMMs) or "hf" (the transformers module in a graph);
+        env FRT_FASTRUA_VISION as the default."""
         import os
         proj_fp4_src = proj_fp4_src or os.environ.get("FRT_FASTRUA_PROJ_FP4_SRC") or None
         from transformers import AutoProcessor
@@ -386,7 +389,14 @@ class FastRuaTorchFrontendRtx:
             e = json.loads(gen.read_text()).get("eos_token_id")
             self.eos |= set(e if isinstance(e, list) else [e])
         self.vision = self._load_vision(cfg)
-        self.vision_graphs = VisionGraphs(self.vision, self.dev)
+        vision = vision or os.environ.get("FRT_FASTRUA_VISION", "native")
+        if vision == "hf":
+            self.vision_graphs = VisionGraphs(self.vision, self.dev)
+        elif vision in ("native", "fp8"):
+            from flash_rt.models.qwen3_5.vision_rtx import VisionRtx
+            self.vision_graphs = VisionRtx(self.vision, self.dev, fp8=vision == "fp8")
+        else:
+            raise ValueError(f"vision: native, fp8 or hf (got {vision!r})")
         self._vision_stream = torch.cuda.Stream(device=self.dev)
         w = load_decoder(ckpt_dir, device, fp4_proj_src=proj_fp4_src)
         dcfg = json.loads((Path(drafter_dir) / "config.json").read_text())

@@ -102,6 +102,71 @@ def test_gdn(R):
     assert torch.equal(st2, st) and torch.equal(rec2, rec)
 
 
+@pytest.mark.parametrize("merge", [1, 4])
+def test_layernorm_mxfp8(merge):
+    """LayerNorm == torch (BF16 out); its MXFP8 output == frt_hy_lt_quant of that BF16 output, bitwise, also in the
+    merged-row view."""
+    g = torch.Generator(device="cuda").manual_seed(merge)
+    M, D = 256, 1152
+    x = (torch.randn(M, D, device="cuda", generator=g) * 3 + 1).to(BF16)
+    w = (torch.randn(D, device="cuda", generator=g) * 0.2 + 1).to(BF16)
+    b = (torch.randn(D, device="cuda", generator=g) * 0.1).to(BF16)
+    s = torch.cuda.current_stream().cuda_stream
+    y = torch.empty(M, D, dtype=BF16, device="cuda")
+    Mq, K = M // merge, D * merge
+    sfb = (Mq + 127) // 128 * ((K // 32 + 3) // 4) * 512
+    q1, sf1 = torch.empty(M * D, dtype=torch.uint8, device="cuda"), torch.full((sfb,), 127, dtype=torch.uint8, device="cuda")
+    hy.call("frt_hy_layernorm", x.data_ptr(), D, M, D, w.data_ptr(), b.data_ptr(), 1e-6, y.data_ptr(), D,
+            q1.data_ptr(), sf1.data_ptr(), merge, s, 1)
+    ref = F.layer_norm(x.float(), (D,), w.float(), b.float(), 1e-6)
+    assert (y.float() - ref).abs().max().item() < 2e-2 * ref.abs().max().item()
+    q2, sf2 = torch.empty_like(q1), torch.full_like(sf1, 127)
+    rmax, xs = torch.empty(Mq, device="cuda"), torch.empty(1, device="cuda")
+    hy.call("frt_hy_lt_quant", hy.FP8, y.data_ptr(), K, Mq, K, rmax.data_ptr(), q2.data_ptr(), sf2.data_ptr(),
+            xs.data_ptr(), None, None, s, 1)
+    torch.cuda.synchronize()
+    assert torch.equal(q1, q2) and torch.equal(sf1, sf2)
+
+
+@pytest.mark.parametrize("act", [0, 1, 2])
+def test_act_quant(act):
+    g = torch.Generator(device="cuda").manual_seed(10 + act)
+    M, K = 64, 4320
+    x = (torch.randn(M, K, device="cuda", generator=g) * 2).to(BF16)
+    s = torch.cuda.current_stream().cuda_stream
+    y = x.clone()
+    hy.call("frt_hy_act_quant", y.data_ptr(), K, M, K, act, 1, None, None, s, 1)
+    ref = [x.float(), F.gelu(x.float(), approximate="tanh"), F.gelu(x.float())][act]
+    assert (y.float() - ref).abs().max().item() <= 1e-2 * max(1.0, ref.abs().max().item())
+    sfb = (M + 127) // 128 * ((K // 32 + 3) // 4) * 512
+    q1, sf1 = torch.empty(M * K, dtype=torch.uint8, device="cuda"), torch.full((sfb,), 127, dtype=torch.uint8, device="cuda")
+    z = x.clone()
+    hy.call("frt_hy_act_quant", z.data_ptr(), K, M, K, act, 0, q1.data_ptr(), sf1.data_ptr(), s, 1)
+    q2, sf2 = torch.empty_like(q1), torch.full_like(sf1, 127)
+    rmax, xs = torch.empty(M, device="cuda"), torch.empty(1, device="cuda")
+    hy.call("frt_hy_lt_quant", hy.FP8, y.data_ptr(), K, M, K, rmax.data_ptr(), q2.data_ptr(), sf2.data_ptr(),
+            xs.data_ptr(), None, None, s, 1)
+    torch.cuda.synchronize()
+    assert torch.equal(z, x) and torch.equal(q1, q2) and torch.equal(sf1, sf2)
+
+
+def test_rotary_2d():
+    g = torch.Generator(device="cuda").manual_seed(5)
+    S, H, Dh = 300, 16, 72
+    qkv = torch.randn(S, 3 * H * Dh, device="cuda", generator=g).to(BF16)
+    ang = torch.rand(S, Dh // 2, device="cuda", generator=g) * 6
+    cs, sn = torch.cat([ang.cos(), ang.cos()], 1).contiguous(), torch.cat([ang.sin(), ang.sin()], 1).contiguous()
+    out = qkv.clone()
+    hy.call("frt_hy_rotary_2d", out.data_ptr(), 3 * H * Dh, S, H, Dh, cs.data_ptr(), sn.data_ptr(),
+            torch.cuda.current_stream().cuda_stream, 1)
+    torch.cuda.synchronize()
+    x = qkv.view(S, 3, H, Dh).float()
+    rot = torch.cat([-x[..., Dh // 2:], x[..., : Dh // 2]], -1)
+    ref = (x * cs[:, None, None] + rot * sn[:, None, None]).to(BF16)
+    o = out.view(S, 3, H, Dh)
+    assert torch.equal(o[:, :2], ref[:, :2]) and torch.equal(o[:, 2], qkv.view(S, 3, H, Dh)[:, 2])
+
+
 @pytest.mark.parametrize("n", [0, 1, 2, 3, 5, 8])
 def test_gdn_lazy_fold(n):
     """Verification that first folds the previous verification's n accepted rows == FOLD then PEEK, bitwise."""
