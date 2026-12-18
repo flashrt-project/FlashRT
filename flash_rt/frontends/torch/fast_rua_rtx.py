@@ -587,6 +587,8 @@ class FastRuaTorchFrontendRtx:
         t0 = time.perf_counter()
         if use_graph and not self._graph_ready:
             self._warm_graph(first)
+        # the KV rows stay inside max_seq: each cycle writes B verification rows past the committed ones
+        max_tokens = max(1, min(max_tokens, self.max_seq - self.target.host_len - 2 * self.spec.B))
         toks, cycles = self.spec.generate(first, max_tokens, use_graph=use_graph)
         self.target.host_len = int(self.target.kv_len.item())
         if tm is not None:
