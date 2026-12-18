@@ -51,7 +51,7 @@ _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it
 # 1 BF16 P.V (145 us vs SDPA 132 at 3 x 1064 rows: 128-row query tiles), 2 FP16 P.V with FP16 accumulation inside a
 # 64-key tile (105 us; same error vs an FP32 reference as SDPA's), 3 the same arithmetic in frt_hy_vit_attn72 (stream-K
 # over the SMs: the 16 x 72 kernel's 432 blocks of 128 rows make 1.27 waves; 88 us)
-ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "2"))
+ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "3"))
 # FP8 blocks: LayerNorm straight into the MXFP8 operand of qkv / fc1 (bitwise the unfused LayerNorm + quantization)
 LN_MX8 = int(os.environ.get("FRT_VISION_LN_MX8", "1"))
 # 2D RoPE of q / k: block per row, 32-bit indices (the element kernel spends its time on 64-bit index divisions)
