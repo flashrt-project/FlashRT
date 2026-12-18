@@ -12,6 +12,7 @@
 // weight units (prefetch depth 3), read the activation fragments from L1, and the partial accumulators are summed
 // in warp order through shared memory (deterministic). Epilogue: FP32 accumulator x weight scale (segment or row)
 // x row scale; BF16, FP32 or BF16 residual add.
+#include <cstdlib>
 #include <cstring>
 
 #include "hybrid_sm120/common.cuh"
@@ -72,76 +73,93 @@ __device__ __forceinline__ float wscale(const Fp4Rows& p, int row) {
   return s;
 }
 
-template <int NT>
+// TPW feature tiles per warp: the activation fragments of a unit are loaded once and serve TPW tiles
+template <int NT, int TPW>
 __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant__ Fp4Rows p) {
-  __shared__ float red[kW][NT][4][32];
+  __shared__ float red[kW][TPW][NT][4][32];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int g = lane >> 2, l = lane & 3;
-  const int tile = blockIdx.x;
+  const int tile0 = blockIdx.x * TPW;
   const int units = p.K / 64;
   const int per = (units + kW - 1) / kW;
   const int u0 = warp * per, u1 = min(units, u0 + per);
-  const uint8_t* wt = p.w + (size_t)tile * units * 512 + lane * 16;
-  const uint8_t* ws = p.wsf + (size_t)tile * units * 64 + (l == 1 ? g + 8 : g) * 4;
-  // weights before the dependency wait (static data)
-  uint4 wq[kPF];
-  uint32_t wsf[kPF];
+  const uint8_t* wt[TPW];
+  const uint8_t* ws[TPW];
 #pragma unroll
-  for (int i = 0; i < kPF; ++i) {
-    if (u0 + i < u1) {
-      wq[i] = ldg_nc(wt + (size_t)(u0 + i) * 512);
-      wsf[i] = *reinterpret_cast<const uint32_t*>(ws + (size_t)(u0 + i) * 64);
-    }
+  for (int i = 0; i < TPW; ++i) {
+    wt[i] = p.w + (size_t)(tile0 + i) * units * 512 + lane * 16;
+    ws[i] = p.wsf + (size_t)(tile0 + i) * units * 64 + (l == 1 ? g + 8 : g) * 4;
   }
+  uint4 wq[kPF][TPW];
+  uint32_t wsf[kPF][TPW];
+#pragma unroll
+  for (int f = 0; f < kPF; ++f)
+#pragma unroll
+    for (int i = 0; i < TPW; ++i)
+      if (u0 + f < u1) {
+        wq[f][i] = ldg_nc(wt[i] + (size_t)(u0 + f) * 512);
+        wsf[f][i] = *reinterpret_cast<const uint32_t*>(ws[i] + (size_t)(u0 + f) * 64);
+      }
   pdl_wait();
   const int kb = p.K / 2, ks = p.K / 16;
-  // activation rows of this lane: B fragment column g of n-tile j -> row j*8 + g; B scales: lane group l of n-tile
-  // j provides row l*8 + g (only l < NT is consumed)
   const uint8_t* xr[NT];
 #pragma unroll
   for (int j = 0; j < NT; ++j) xr[j] = p.xq + (size_t)min(j * 8 + g, p.R - 1) * kb + 4 * l;
   const uint8_t* sr = p.xsf + (size_t)min(l * 8 + g, p.R - 1) * ks;
-  float acc[NT][4];
+  float acc[TPW][NT][4];
 #pragma unroll
-  for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+  for (int i = 0; i < TPW; ++i)
+#pragma unroll
+    for (int j = 0; j < NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
   for (int u = u0; u < u1; u += kPF) {
 #pragma unroll
-    for (int i = 0; i < kPF; ++i) {
-      const int uu = u + i;
+    for (int f = 0; f < kPF; ++f) {
+      const int uu = u + f;
       if (uu < u1) {
-        const uint4 a = wq[i];
-        const uint32_t sa = wsf[i];
+        uint4 a[TPW];
+        uint32_t sa[TPW];
+#pragma unroll
+        for (int i = 0; i < TPW; ++i) { a[i] = wq[f][i]; sa[i] = wsf[f][i]; }
         if (uu + kPF < u1) {
-          wq[i] = ldg_nc(wt + (size_t)(uu + kPF) * 512);
-          wsf[i] = *reinterpret_cast<const uint32_t*>(ws + (size_t)(uu + kPF) * 64);
+#pragma unroll
+          for (int i = 0; i < TPW; ++i) {
+            wq[f][i] = ldg_nc(wt[i] + (size_t)(uu + kPF) * 512);
+            wsf[f][i] = *reinterpret_cast<const uint32_t*>(ws[i] + (size_t)(uu + kPF) * 64);
+          }
         }
         const uint32_t sb = *reinterpret_cast<const uint32_t*>(sr + uu * 4);
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
           const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32);
           const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32 + 16);
-          mma_fp4(acc[j], a, b0, b1, sa, sb, j);
+#pragma unroll
+          for (int i = 0; i < TPW; ++i) mma_fp4(acc[i][j], a[i], b0, b1, sa[i], sb, j);
         }
       }
     }
   }
 #pragma unroll
-  for (int j = 0; j < NT; ++j)
+  for (int i = 0; i < TPW; ++i)
 #pragma unroll
-    for (int e = 0; e < 4; ++e) red[warp][j][e][lane] = acc[j][e];
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) red[warp][i][j][e][lane] = acc[i][j][e];
   __syncthreads();
-  if (warp != 0) return;
+  // warp i (< TPW) finishes tile i: partials summed in warp order
+  if (warp >= TPW) return;
+  const int i = warp;
+  float out[NT][4];
 #pragma unroll
   for (int j = 0; j < NT; ++j)
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-      float s = red[0][j][e][lane];
+      float s = red[0][i][j][e][lane];
 #pragma unroll
-      for (int w = 1; w < kW; ++w) s += red[w][j][e][lane];
-      acc[j][e] = s;
+      for (int w = 1; w < kW; ++w) s += red[w][i][j][e][lane];
+      out[j][e] = s;
     }
   // D fragment: rows g (c0, c1) and g + 8 (c2, c3); columns (rows of x) j*8 + 2l, +1
-  const int row0 = tile * 16 + g, row1 = row0 + 8;
+  const int row0 = (tile0 + i) * 16 + g, row1 = row0 + 8;
   const float ws0 = wscale(p, row0), ws1 = wscale(p, row1);
 #pragma unroll
   for (int j = 0; j < NT; ++j) {
@@ -150,7 +168,7 @@ __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant
       const int r = j * 8 + 2 * l + e;
       if (r >= p.R) continue;
       const float gs = p.xgs[r];
-      const float v0 = acc[j][e] * ws0 * gs, v1 = acc[j][2 + e] * ws1 * gs;
+      const float v0 = out[j][e] * ws0 * gs, v1 = out[j][2 + e] * ws1 * gs;
       if (p.epilogue == FRT_HY_EPI_F32) {
         float* y = reinterpret_cast<float*>(p.y) + (size_t)r * p.ldy;
         y[row0] = v0;
@@ -298,7 +316,15 @@ extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   Fp4Rows p{(const uint8_t*)a->units, (const uint8_t*)a->units_sf, (const uint8_t*)a->xq, (const uint8_t*)a->xsf,
             a->xgs, a->R, a->N, a->K, a->y, a->ldy, a->epilogue, {}, {}, (const float*)a->row_scale};
   for (int i = 0; i < 4; ++i) { p.seg_end[i] = a->seg_end[i]; p.seg_scale[i] = a->seg_scale[i]; }
-  const dim3 grid(a->N / 16);
-  if (a->R <= 8) return rc_of(launch_k(rows_fp4_kernel<1>, grid, dim3(kW * 32), 0, s, a->pdl, p));
-  return rc_of(launch_k(rows_fp4_kernel<2>, grid, dim3(kW * 32), 0, s, a->pdl, p));
+  const int tiles = a->N / 16;
+  // tiles per warp: as many as keep >= ~2 blocks per SM (the activation fragments are shared by them)
+  const int tpw = (tiles % 4 == 0 && tiles / 4 >= 340) ? 4 : (tiles % 2 == 0 && tiles / 2 >= 170) ? 2 : 1;
+  const int tpw_env = getenv("FRT_HY_FP4_TPW") ? atoi(getenv("FRT_HY_FP4_TPW")) : 0;
+  const int t = (tpw_env && tiles % tpw_env == 0) ? tpw_env : tpw;
+  const dim3 grid(tiles / t);
+  const bool two = a->R > 8;
+#define FRT_FP4_GO(NT, T) return rc_of(launch_k(rows_fp4_kernel<NT, T>, grid, dim3(kW * 32), 0, s, a->pdl, p));
+  if (two) { if (t == 4) FRT_FP4_GO(2, 4) if (t == 2) FRT_FP4_GO(2, 2) FRT_FP4_GO(2, 1) }
+  if (t == 4) FRT_FP4_GO(1, 4) if (t == 2) FRT_FP4_GO(1, 2) FRT_FP4_GO(1, 1)
+#undef FRT_FP4_GO
 }
