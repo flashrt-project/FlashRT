@@ -206,8 +206,8 @@ cudaDataType_t dtype_of(int fmt) {
 Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   Lt& L = lt();
   char key[160];
-  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
-           a.accumulate);
+  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
+           a.accumulate, a.alpha_vec ? 1 : 0);
   auto it = L.plans.find(key);
   if (it != L.plans.end()) return &it->second;
   Plan p;
@@ -215,7 +215,8 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
-  const cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+  const cublasLtPointerMode_t pm =
+      a.alpha_vec ? CUBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST : CUBLASLT_POINTER_MODE_DEVICE;
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof pm));
   if (a.format != FRT_HY_BF16) {
     const cublasLtMatmulMatrixScale_t sm =
@@ -261,8 +262,11 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
   float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
   if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
   if (K % 16 || ldx % 8 || M < 1 || (format != FRT_HY_NVFP4 && format != FRT_HY_FP8)) return 1;
-  int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K, rmax));
-  if (rc) return rc;
+  if (format == FRT_HY_NVFP4) {  // MXFP8 has no global scale: the row maxima have no reader
+    const int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K,
+                                  rmax));
+    if (rc) return rc;
+  }
   const int Mp = (M + 127) / 128 * 128;
   if (format == FRT_HY_FP8) {
     if (K % 32) return 1;
@@ -306,9 +310,10 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
         cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a->x_sf, sizeof a->x_sf))
       return 23;
   }
-  const float* beta = L.consts + (a->accumulate ? 1 : 0);
-  const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha, a->w, p->la, a->x, p->lb, beta, a->y, p->lc, a->y,
-                                           p->lc, &p->algo, L.ws, L.ws_bytes, s);
+  static const float host_beta[2] = {0.f, 1.f};
+  const float* beta = a->alpha_vec ? host_beta + (a->accumulate ? 1 : 0) : L.consts + (a->accumulate ? 1 : 0);
+  const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha_vec ? a->alpha_vec : a->alpha, a->w, p->la, a->x,
+                                           p->lb, beta, a->y, p->lc, a->y, p->lc, &p->algo, L.ws, L.ws_bytes, s);
   return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
 }
 

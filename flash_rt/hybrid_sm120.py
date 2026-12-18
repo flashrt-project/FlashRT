@@ -116,7 +116,7 @@ class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
-                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int)]
+                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("alpha_vec", ctypes.c_void_p)]
 
 
 def from_blocked(t: torch.Tensor, R: int, C: int) -> torch.Tensor:
@@ -270,6 +270,8 @@ TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per blo
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
+# long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
+LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "1"))
 
 
 class RowsGemm:
@@ -421,7 +423,12 @@ class Linear:
             a.x, a.ldx, a.x_sf = xp, ldx, xsf
             a.alpha = alpha_of(i, 1.0 if sc is None else sc)
             a.M, a.N, a.K = R, n, pw.K
-            if sc is None:   # per-row scales: FP32 product, then scale rows into y
+            if sc is None and LT_ROWSCALE and epi != EPI_F32:   # per-row scales in the cuBLASLt epilogue
+                a.alpha_vec = pw.row_scale.data_ptr() + 4 * start
+                a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
+                a.out_f32, a.accumulate = 0, int(epi == EPI_ADD)
+                _lt(a, s)
+            elif sc is None:   # per-row scales: FP32 product, then scale rows into y
                 if n * R > d.acc.numel():
                     raise ValueError("long-row path: per-row segment exceeds the FP32 scratch")
                 a.y, a.ldy, a.out_f32, a.accumulate = d.acc.data_ptr(), n, 1, 0
