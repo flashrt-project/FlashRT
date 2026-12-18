@@ -49,7 +49,8 @@ FP8 = int(os.environ.get("FRT_VISION_FP8", "1"))
 _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it with zero weights / bias
 # attention through FlashRT's 16 x 72 ViT kernel (QK over 80 padded dims, P.V over 72) instead of SDPA (FA2 pads to 96):
 # 1 BF16 P.V (145 us vs SDPA 132 at 3 x 1064 rows: 128-row query tiles), 2 FP16 P.V with FP16 accumulation inside a
-# 64-key tile (105 us; same error vs an FP32 reference as SDPA's)
+# 64-key tile (105 us; same error vs an FP32 reference as SDPA's), 3 the same arithmetic in frt_hy_vit_attn72 (stream-K
+# over the SMs: the 16 x 72 kernel's 432 blocks of 128 rows make 1.27 waves; 88 us)
 ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "2"))
 # FP8 blocks: LayerNorm straight into the MXFP8 operand of qkv / fc1 (bitwise the unfused LayerNorm + quantization)
 LN_MX8 = int(os.environ.get("FRT_VISION_LN_MX8", "1"))
@@ -164,6 +165,17 @@ class VisionTowerRtx:
                 res.stride(0) if res is not None else 0, w.data_ptr(), b.data_ptr(), x.shape[0], x.shape[1], 1e-6,
                 f["xq"].data_ptr(), f["xsf"].data_ptr(), torch.cuda.current_stream().cuda_stream, 0)
 
+    def _sk_scratch(self):
+        """Scratch of the stream-K attention: partials (2 slots x 2 blocks per SM x 64 rows x 72), max / sum, counters
+        (zero; the kernel leaves them zero)."""
+        if getattr(self, "sk", None) is None:
+            sms = torch.cuda.get_device_properties(self.dev).multi_processor_count
+            rows = 2 * 4 * sms * 64
+            items = max(n_img * self.heads * ((P + 63) // 64) for _, n_img, P in self.groups)
+            self.sk = (torch.empty(rows * 72, dtype=F32, device=self.dev), torch.empty(rows * 2, dtype=F32, device=self.dev),
+                       torch.zeros(items, dtype=torch.int32, device=self.dev))
+        return self.sk
+
     def _gemm8(self, x: torch.Tensor, w8, bias, y: torch.Tensor, gelu=0, accumulate=0, pre=False):
         """y [R, N] (BF16) = (+ y) epi(MXFP8(x) . w8^T + bias); pre: the operand is already in the buffers (x gives
         the shape only)."""
@@ -255,7 +267,14 @@ class VisionTowerRtx:
                 qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
             hy.call("frt_hy_rope2d_qk_rows" if ROPE_ROWS else "frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd,
                     self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
-            if ATTN72 and Hh == 16 and hd == 72 and qkv.is_contiguous():
+            if ATTN72 == 3 and Hh == 16 and hd == 72 and qkv.is_contiguous():
+                o = self.attn_out
+                sk = self._sk_scratch()
+                for o0, n_img, P in self.groups:
+                    hy.call("frt_hy_vit_attn72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
+                            o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5,
+                            sk[0].data_ptr(), sk[1].data_ptr(), sk[2].data_ptr(), 0, sh, 0)
+            elif ATTN72 and Hh == 16 and hd == 72 and qkv.is_contiguous():
                 o = self.attn_out
                 for o0, n_img, P in self.groups:
                     hy.call("frt_hy_vit_attn_hd72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
