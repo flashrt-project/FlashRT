@@ -47,7 +47,7 @@ def load(path: str) -> ctypes.CDLL:
     }
     sig["frt_hy_df_conv"] = [P, I, P, I, I, P, P, P, P, P, I, I, I, F, P, I]
     sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
-    sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
+    sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -137,6 +137,27 @@ class PackedWeight:
         return self.data.numel() * self.data.element_size() + (self.sf.numel() if self.sf is not None else 0)
 
 
+def from_blocked(t: torch.Tensor, R: int, C: int) -> torch.Tensor:
+    """Inverse of to_blocked: tiled block scales -> [R, C] uint8."""
+    Rp, Cp = (R + 127) // 128 * 128, (C + 3) // 4 * 4
+    x = t.view(-1, 32, 4, 4).transpose(1, 2).reshape(Rp // 128, Cp // 4, 128, 4).permute(0, 2, 1, 3)
+    return x.reshape(Rp, Cp)[:R, :C].contiguous()
+
+
+def gather_rows(pw: PackedWeight, rows: torch.Tensor) -> PackedWeight:
+    """A single-segment weight restricted to output rows `rows` (in that order), as a new packed weight."""
+    if len(pw.segments) != 1 or pw.row_scale is not None:
+        raise ValueError("gather_rows: single-segment weights with a scalar scale")
+    rows = rows.to(pw.data.device, torch.long)
+    data = pw.data.view(pw.N, pw.rowbytes)[rows]
+    sf = to_blocked(from_blocked(pw.sf, pw.N, pw.K // 16)[rows]) if pw.fmt == NVFP4 else None
+    if pw.fmt == BF16:
+        data = data.view(torch.bfloat16)
+    n = rows.numel()
+    return PackedWeight(pw.fmt, data.reshape(-1).view(torch.uint8) if pw.fmt != BF16 else data.reshape(-1), sf, n,
+                        pw.K, [(n, pw.segments[0][1])])
+
+
 def _flat(w: torch.Tensor) -> torch.Tensor:
     return w.contiguous().view(torch.uint8).reshape(-1)
 
@@ -164,11 +185,39 @@ def pack_fp8_rows(w: torch.Tensor) -> PackedWeight:
 
 
 def rows_view(pw: PackedWeight, first_row: int) -> PackedWeight:
-    """Rows first_row .. N-1 of a per-row-scaled weight, without copying."""
-    if first_row % 16 or pw.fmt == NVFP4 or pw.row_scale is None:
-        raise ValueError("rows view: FP8 / BF16 per-row-scaled weight, 16-row aligned")
-    return PackedWeight(pw.fmt, pw.data[first_row * pw.rowbytes:], None, pw.N - first_row, pw.K,
-                        [(pw.N - first_row, None)], row_scale=pw.row_scale[first_row:])
+    """Rows first_row .. N-1 of a per-row-scaled or single-scalar-segment weight, without copying (NVFP4: 128-row
+    aligned, so the block scales are whole tiles)."""
+    n = pw.N - first_row
+    data = pw.data[first_row * pw.rowbytes:]
+    if pw.row_scale is not None and pw.fmt != NVFP4 and first_row % 16 == 0:
+        return PackedWeight(pw.fmt, data, None, n, pw.K, [(n, None)], row_scale=pw.row_scale[first_row:])
+    if pw.row_scale is None and len(pw.segments) == 1 and first_row % (128 if pw.fmt == NVFP4 else 16) == 0:
+        sf = pw.sf[(first_row // 128) * pw.kb_tiles * 512:] if pw.fmt == NVFP4 else None
+        return PackedWeight(pw.fmt, data, sf, n, pw.K, [(n, pw.segments[0][1])])
+    raise ValueError("rows view: per-row-scaled FP8 / BF16 (16-row aligned) or one scalar segment "
+                     "(NVFP4: 128-row aligned)")
+
+
+_E2M1_MID = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)   # midpoints between E2M1 magnitudes 0 .5 1 1.5 2 3 4 6
+
+
+def pack_nvfp4(w: torch.Tensor) -> PackedWeight:
+    """BF16 [N, K] -> NVFP4: global scale amax / (448 * 6), E4M3 scales per 16 elements, E2M1 codes rounded to
+    nearest (ties to the even code, as cvt.rn.e2m1)."""
+    wf = w.float()
+    N, K = wf.shape
+    gs = max(wf.abs().max().item() / (448.0 * 6.0), 1e-30)
+    blk = wf.view(N, K // 16, 16)
+    sf = (blk.abs().amax(-1) / 6.0 / gs).to(torch.float8_e4m3fn)
+    d = sf.float() * gs
+    a = (blk / torch.where(d > 0, d, torch.ones_like(d))[..., None]).abs()
+    code = torch.zeros_like(a, dtype=torch.uint8)
+    for i, m in enumerate(_E2M1_MID):   # even codes take the tie (inclusive bound), odd codes not
+        code += (a > m) if i % 2 == 0 else (a >= m)
+    code |= ((blk < 0) & (code > 0)).to(torch.uint8) << 3
+    code = code.view(N, K)
+    packed = (code[:, 0::2] | (code[:, 1::2] << 4)).contiguous()
+    return PackedWeight(NVFP4, _flat(packed), to_blocked(sf.view(torch.uint8)), N, K, [(N, gs)])
 
 
 def fp8_two_term(w: torch.Tensor):

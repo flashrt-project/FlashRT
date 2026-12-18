@@ -32,9 +32,12 @@ RING = 4096
 
 class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
-                 scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024):
-        """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM).
-        Linears are FP8 E4M3 with one scale per output row (rows GEMM); scratch: for long contexts."""
+                 scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024, vocab_ids=None,
+                 fp4: bool = False):
+        """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM), or its rows of a
+        draft vocabulary: then vocab_ids [V] (ascending token ids) maps logit columns to tokens and V = len.
+        Linears are FP8 E4M3 with one scale per output row (rows GEMM); fp4: fc / attention / MLP weights NVFP4
+        instead. scratch: for long contexts."""
         d = Path(drafter_dir)
         cfg = json.loads((d / "config.json").read_text())
         dc = cfg["dflash_config"]
@@ -60,13 +63,15 @@ class DFlash2DrafterRtx:
         self.dev = torch.device(device)
         self.embed = target_embed
         self.head_fn = head_fn
-        self.V = target_vocab
+        self.V = target_vocab if vocab_ids is None else int(vocab_ids.numel())
+        self.vmap = None if vocab_ids is None else vocab_ids.to(device=device, dtype=torch.int32).contiguous()
         from safetensors import safe_open
         with safe_open(str(d / "model.safetensors"), "pt", device=str(self.dev)) as f:
             t = {k: f.get_tensor(k) for k in f.keys()}
         g = lambda l, n: t[f"layers.{l}.{n}"]
         lin = lambda w: hy.Linear([w], hy.Linear.ROWS_MAX, scratch, device=self.dev)
-        self.fc = lin(hy.pack_fp8_rows(t["fc.weight"]))
+        big = hy.pack_nvfp4 if fp4 else hy.pack_fp8_rows   # the weights that dominate the drafter's bytes
+        self.fc = lin(big(t["fc.weight"]))
         self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
         self.sel_proj = lin(hy.pack_fp8_rows(t["candidate_selector.hidden_projection.weight"]))
         self.pred_cb = t["candidate_selector.predecessor_codebook"]
@@ -74,15 +79,15 @@ class DFlash2DrafterRtx:
         self.layers = []
         nq = self.nh * self.hd
         for l in range(self.L):
-            qkv = hy.pack_fp8_rows(torch.cat([g(l, "self_attn.q_proj.weight"), g(l, "self_attn.k_proj.weight"),
-                                               g(l, "self_attn.v_proj.weight")], 0))
+            qkv = big(torch.cat([g(l, "self_attn.q_proj.weight"), g(l, "self_attn.k_proj.weight"),
+                                 g(l, "self_attn.v_proj.weight")], 0))
             self.layers.append(dict(
                 in_norm=g(l, "input_layernorm.weight"), post_norm=g(l, "post_attention_layernorm.weight"),
                 qkv=lin(qkv), kv=lin(hy.rows_view(qkv, nq)),
-                o=lin(hy.pack_fp8_rows(g(l, "self_attn.o_proj.weight"))), q_norm=g(l, "self_attn.q_norm.weight"),
+                o=lin(big(g(l, "self_attn.o_proj.weight"))), q_norm=g(l, "self_attn.q_norm.weight"),
                 k_norm=g(l, "self_attn.k_norm.weight"),
-                gu=lin(hy.pack_fp8_rows(torch.cat([g(l, "mlp.gate_proj.weight"), g(l, "mlp.up_proj.weight")], 0))),
-                down=lin(hy.pack_fp8_rows(g(l, "mlp.down_proj.weight"))),
+                gu=lin(big(torch.cat([g(l, "mlp.gate_proj.weight"), g(l, "mlp.up_proj.weight")], 0))),
+                down=lin(big(g(l, "mlp.down_proj.weight"))),
                 ac_base=g(l, "attention_conv.base_kernel"),
                 ac_proj=lin(hy.pack_fp8_rows(g(l, "attention_conv.kernel_projection.weight"))),
                 mc_base=g(l, "mlp_conv.base_kernel"),
@@ -246,7 +251,8 @@ class DFlash2DrafterRtx:
         self.sel_proj(hn, self.hid, B - 1)
         hy.call("frt_hy_df_topk", self.logits.data_ptr(), B - 1, self.V, self.top_slices, self.top_pv.data_ptr(),
                 self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(), self.succ_cb.data_ptr(),
-                self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap, sh, 1)
+                self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap,
+                self.vmap.data_ptr() if self.vmap is not None else None, sh, 1)
         return self.drafts
 
     @torch.no_grad()
@@ -297,6 +303,8 @@ class DFlash2DrafterRtx:
         if self.softcap > 0:
             lg = torch.tanh(lg / self.softcap) * self.softcap
         vals, cand = torch.topk(lg, self.topk, dim=-1)           # [B-1, k]
+        if self.vmap is not None:
+            cand = self.vmap[cand].long()
         hid = self._lin(self.sel_proj, hn, B - 1)                # [B-1, rank]
         succ = self.succ_cb[cand]                               # [B-1, k, rank]
         pred_ids = torch.cat([self.anchor.expand(1, self.topk), cand[:-1]], 0)

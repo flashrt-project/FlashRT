@@ -218,6 +218,7 @@ struct DfSelect {
   float* top_vals;              // optional [rows][16]
   int rank;
   float softcap;
+  const int* vmap;              // optional [V]: logit column -> token id (a draft vocabulary, ascending ids)
 };
 
 __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ DfSelect p) {
@@ -259,7 +260,7 @@ __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ 
         float val = wbv;
         if (p.softcap > 0.f) val = tanhf(val / p.softcap) * p.softcap;
         cv[warp][k] = val;
-        ci[warp][k] = wbi;
+        ci[warp][k] = p.vmap ? p.vmap[wbi] : wbi;
         if (p.top_vals) p.top_vals[warp * kTopK + k] = val;
       }
     }
@@ -321,12 +322,12 @@ int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_n
 
 int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                   float* top_vals, int rank, float softcap, cudaStream_t s, int pdl) {
+                   float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s, int pdl) {
   if (rows > 8 || slices > 128) return 1;
   int rc = rc_of(launch_k(df_topk1_kernel, dim3(slices, rows), dim3(256), 0, s, pdl, logits, V, slices, pv, pi));
   if (rc) return rc;
   DfSelect p{pv, pi, slices, rows, (const __nv_bfloat16*)hid, (const __nv_bfloat16*)pred_cb,
-             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap};
+             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap};
   return rc_of(launch_k(df_select_kernel, dim3(1), dim3(512), 0, s, pdl, p));
 }
 

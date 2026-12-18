@@ -118,9 +118,11 @@ int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_o
 int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_norm, const void* k_norm, void* q_out,
                  void* k_ring, void* v_ring, const long long* pos0, long long* ring_pos, int R, int nh, int nkv, int D,
                  int ring, const float* inv_freq, float eps, cudaStream_t s, int pdl);
+// vmap (optional): logit column -> token id when the logits cover a draft vocabulary (ascending token ids).
 int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                   float* top_vals, int rank, float softcap, cudaStream_t s, int pdl);
+                   float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s,
+                   int pdl);
 
 #ifdef __cplusplus
 }

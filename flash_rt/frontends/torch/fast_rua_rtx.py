@@ -265,6 +265,15 @@ class FastRuaRenderer:
 
 
 
+def _load_ids(src):
+    if src is None:
+        return None
+    if isinstance(src, (str, Path)):
+        src = Path(src)
+        return torch.as_tensor(np.load(src) if src.suffix == ".npy" else torch.load(src, weights_only=False))
+    return torch.as_tensor(src)
+
+
 class VisionGraphs:
     """The vision tower per image grid: the grid-dependent tensors (position interpolation, rotary ids, attention
     lengths) are computed once, patch embedding -> blocks -> merger is captured as a CUDA graph and replayed
@@ -325,7 +334,10 @@ class VisionGraphs:
 
 
 class FastRuaTorchFrontendRtx:
-    def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda"):
+    def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda", draft_vocab=None,
+                 drafter_fp4=False):
+        """draft_vocab: token ids (or a .pt / .npy file of them) the drafter proposes from; its LM head reads only
+        those rows. None: the whole vocabulary. drafter_fp4: the drafter's large weights in NVFP4 (else FP8)."""
         from transformers import AutoProcessor
         self.ckpt = Path(ckpt_dir)
         self.dev = torch.device(device)
@@ -347,9 +359,16 @@ class FastRuaTorchFrontendRtx:
         taps = dcfg["dflash_config"]["target_layer_ids"]
         self.target = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=prefill_chunk, taps=taps, device=device)
         t = self.target
-        head = lambda x, logits, R: t.head(x, logits, R, hy.EPI_F32)
+        vocab_ids = _load_ids(draft_vocab)
+        if vocab_ids is None:
+            head = lambda x, logits, R: t.head(x, logits, R, hy.EPI_F32)
+        else:
+            vocab_ids = torch.unique(vocab_ids.long())   # ascending
+            sub = hy.Linear([hy.gather_rows(w.head[0], vocab_ids)], hy.Linear.ROWS_MAX, t.scratch, device=self.dev)
+            head = lambda x, logits, R: sub(x, logits, R, hy.EPI_F32)
+            self._draft_head = sub
         self.drafter = DFlash2DrafterRtx(drafter_dir, w.embed, head, w.geo.vocab, device, scratch=t.scratch,
-                                         max_ctx_rows=t.Rm)
+                                         max_ctx_rows=t.Rm, vocab_ids=vocab_ids, fp4=drafter_fp4)
         self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
         self.max_seq = max_seq
         self._graph_ready = False
