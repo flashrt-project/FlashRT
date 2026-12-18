@@ -40,10 +40,11 @@ def _p(t: torch.Tensor) -> int:
     return t.data_ptr()
 
 
-@dataclass
 # steady-turn embedding rows from a device copy (the rest of the host table through UVA)
 EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
 
+
+@dataclass
 class TurnResult:
     route: str                      # "action" | "text" | "done"
     tokens: list                    # action tokens (5) or generated text tokens (incl. the route token)
