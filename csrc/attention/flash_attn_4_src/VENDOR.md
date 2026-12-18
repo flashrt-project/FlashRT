@@ -96,8 +96,8 @@ forward output is **bit-exact** vs the full upstream FA4 forward
 
 Preserve the opt-in `pi05_pdl` compile key and dependent launch handling
 in both forward kernels when updating this snapshot. The Pi0.5 SM110 path
-also enables the dedicated HD256 encoder kernel. Its two-image SigLIP
-configuration uses two Q stages for 256 tokens with head dimension 72.
+also enables the dedicated HD256 encoder kernel. Its two- and three-image
+SigLIP configurations use two Q stages for 256 tokens with head dimension 72.
 Keep `q_stage` in the compile key. Check both camera counts with the bundled
 sources and confirm the default path still dispatches independently.
 

@@ -22,7 +22,7 @@
 namespace flash_rt {
 namespace fused_fp4 {
 namespace {
-#define ARES_RAW 1
+constexpr int kResidentCTAs = 18;
 #define ARES_FAST_GELU 1
 using namespace cute;
 
@@ -107,9 +107,16 @@ __device__ __forceinline__ uint32_t mbar_test(uint64_t* bar, uint32_t parity) {
 }
 __device__ __forceinline__ uint32_t mbar_test_u(uint64_t* bar, uint32_t parity) { return __all_sync(0xffffffffu, mbar_test(bar, parity)); }
 __device__ __forceinline__ uint32_t mbar_try_u(uint64_t* bar, uint32_t parity) { return __all_sync(0xffffffffu, mbar_try(bar, parity)); }   // warp-uniform
-// raw block-scaled UMMA issue (single elected lane): D[tmem_c] (+)= A(desc) * B(desc) with SF from TMEM
-
-
+// One elected lane issues the complete K tile. The first MMA clears C.
+__device__ __forceinline__ void issue_mma(
+    uint32_t c, uint64_t a, uint64_t b, uint32_t desc, uint32_t accumulate,
+    uint32_t sfa, uint32_t sfb) {
+  asm volatile(
+      "{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n"
+      " tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 "
+      "[%0], %1, %2, %3, [%5], [%6], p;\n}"
+      :: "r"(c), "l"(a), "l"(b), "r"(desc), "r"(accumulate), "r"(sfa), "r"(sfb));
+}
 
 // CUTLASS SFA tile-atom layout (K-major, atom (32,4)x(16,4)) closed form: rows r, K-block blk, nb = K/16 blocks per row
 __device__ __host__ __forceinline__ size_t sf_idx(int r, int blk, int nb) {
@@ -124,14 +131,15 @@ __device__ __forceinline__ float gelu_tanh_dev(float g) {
 }
 
 __global__ void __launch_bounds__(NT, ARES_CTAS)
-pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __restrict__ packed, uint8_t* __restrict__ sf,
-                int M, int N, int K) {
+pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __restrict__ packed, uint8_t* __restrict__ sf) {
+  constexpr int M = 10, N = 8192, K = 1024;
   extern __shared__ __align__(1024) unsigned char smem_raw[];
   const uint32_t base_u32 = smem_u32(smem_raw);
   Smem& sm = *reinterpret_cast<Smem*>(smem_raw + ((1024u - (base_u32 & 1023u)) & 1023u));
   const int tid = threadIdx.x, warp = tid >> 5;
   const int ntiles = N / BN;
-  const int t0 = blockIdx.x, tstep = gridDim.x;   // persistent: tiles t0, t0+tstep, ...
+  const int t0 = blockIdx.x;
+  constexpr int tstep = kResidentCTAs;   // persistent: tiles t0, t0+tstep, ...
 
   if (tid == 0) {
     mbar_init(&sm.bar_a, 1);
@@ -226,7 +234,6 @@ pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __res
     auto thr_tCsSFB_s2t_ = thr_copy_s2t_SFB.partition_S(tCsSFB_compact);
     auto thr_tCsSFB_s2t = get_utccp_smem_desc_tensor<UtccpOp>(thr_tCsSFB_s2t_);
     auto thr_tCtSFB_s2t = thr_copy_s2t_SFB.partition_D(tCtSFB_compact);
-    Tensor acc = partition_fragment_C(tiled_mma, Shape<Int<BM>, Int<BN>>{});
 
     mbar_wait(&sm.bar_a, 0);
     tc_fence_after();
@@ -235,38 +242,61 @@ pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __res
       for (int kt = 0; kt < KTILES; ++kt) { auto d = thr_tCtSFA_s2t; d.data() = d.data().get() + kt * sf_cols; copy(tiled_copy_s2t_SFA, thr_tCsSFA_s2t(_, _, _, _, kt), d); }
     }
 
-    int it = 0, ti = 0;
-    uint32_t ready = 0;
-    for (int n = t0; n < ntiles; n += tstep, ++ti) {
-      const int b = ti % NACC;
-      mbar_wait(&sm.bar_acc_free[b], ((ti / NACC) & 1) ^ 1);
-      tc_fence_after();
-      acc.data() = tmem_base + b * ACC_COLS;
-      tiled_mma.accumulate_ = UMMA::ScaleOut::Zero;
-      CUTE_UNROLL
-      for (int kt = 0; kt < KTILES; ++kt, ++it) {
-        const int s = it % BSTAGES;
-        const uint32_t ph = (it / BSTAGES) & 1;
-        while (!ready) ready = mbar_try_u(&sm.bar_full[s], ph);
-        tc_fence_after();
-        if (cute::elect_one_sync()) { auto d = thr_tCtSFB_s2t; d.data() = d.data().get() + s * sf_cols; copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_, _, _, _, s), d); }
-        { const int it1 = it + 1; ready = mbar_test_u(&sm.bar_full[it1 % BSTAGES], (it1 / BSTAGES) & 1); }   // peek next stage: test_wait never suspends
-        auto sfa_kt = tCtSFA; sfa_kt.data() = sfa_kt.data().get() + kt * sf_cols;
-        auto sfb_s = tCtSFB; sfb_s.data() = sfb_s.data().get() + s * sf_cols;
-        {
-          CUTE_UNROLL
-          for (int kb = 0; kb < size<2>(tCrA); ++kb) {
-            cute::gemm(tiled_mma.with(tiled_mma.accumulate_, sfa_kt(_, _, kb), sfb_s(_, _, kb)), tCrA(_, _, kb, kt), tCrB(_, _, kb, s), acc);
-            tiled_mma.accumulate_ = UMMA::ScaleOut::One;
-          }
-        }
-        cutlass::arch::umma_arrive(&sm.bar_empty[s]);
-      }
-      cutlass::arch::umma_arrive(&sm.bar_acc_full[b]);
+    // CuTe defines the descriptors and scale layout. Make the K offsets
+    // constant so the issuer need not rebuild each descriptor per tile.
+    static_assert(KTILES == 1 && KB == 16 && BSTAGES == 2 && NACC == 2);
+    static_assert(BN == 128 && kResidentCTAs == 18);
+    uint64_t desc_a[KB], desc_b[BSTAGES];
+    uint32_t scale_a[KB], scale_b[BSTAGES];
+    CUTE_UNROLL
+    for (int k = 0; k < KB; ++k) {
+      desc_a[k] = uint64_t(tCrA(_, _, k, 0)(0));
+      scale_a[k] = raw_pointer_cast(tCtSFA(_, _, k).data());
     }
+    CUTE_UNROLL
+    for (int s = 0; s < BSTAGES; ++s) {
+      auto sf = tCtSFB;
+      sf.data() = sf.data().get() + s * sf_cols;
+      desc_b[s] = uint64_t(tCrB(_, _, 0, s)(0));
+      scale_b[s] = raw_pointer_cast(sf(_, _, 0).data());
+    }
+    const uint64_t step = uint64_t(tCrB(_, _, 1, 0)(0)) - desc_b[0];
+    const uint64_t atom = uint64_t(tCrB(_, _, 4, 0)(0)) - desc_b[0];
+    const uint32_t sf_step = raw_pointer_cast(tCtSFB(_, _, 1).data()) - scale_b[0];
+    const uint32_t desc = uint32_t(UMMA::make_runtime_instr_desc_block_scaled<>(
+        tiled_mma.idesc_, scale_a[0], scale_b[0]) >> 32);
 
+    // 64 output tiles across 18 CTAs. The first ten CTAs own four tiles
+    // and the other eight own three. B and accumulator rings advance together.
+    uint32_t ready = 0;
+    CUTE_UNROLL
+    for (int ti = 0; ti < 4; ++ti) {
+      if (t0 + ti * tstep >= ntiles) break;
+      const int s = ti % BSTAGES;
+      const uint32_t phase = (ti / BSTAGES) & 1;
+      mbar_wait(&sm.bar_acc_free[s], phase ^ 1);
+      tc_fence_after();
+      while (!ready) ready = mbar_try_u(&sm.bar_full[s], phase);
+      tc_fence_after();
+      if (cute::elect_one_sync()) {
+        auto dst = thr_tCtSFB_s2t;
+        dst.data() = dst.data().get() + s * sf_cols;
+        copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_, _, _, _, s), dst);
+      }
+      ready = mbar_test_u(&sm.bar_full[(ti + 1) % BSTAGES], ((ti + 1) / BSTAGES) & 1);
+      if (cute::elect_one_sync()) {
+        CUTE_UNROLL
+        for (int k = 0; k < KB; ++k) {
+          const uint64_t b = desc_b[s] + (k & 3) * step + (k >> 2) * atom;
+          issue_mma(tmem_base + s * ACC_COLS, desc_a[k], b, desc, k != 0,
+                    scale_a[k], scale_b[s] + k * sf_step);
+        }
+      }
+      cutlass::arch::umma_arrive(&sm.bar_empty[s]);
+      cutlass::arch::umma_arrive(&sm.bar_acc_full[s]);
+    }
   } else if (warp >= W_EPI0) {
-    // ── epilogue: TMEM -> registers -> (fp16 | GeGLU + NVFP4 compact) ──
+    // ── epilogue: TMEM -> registers -> GeGLU + NVFP4 compact ──
     const int ctid = ((warp & 3) << 5) | (tid & 31);   // warp may only touch TMEM lane quarter warp%4
     const int chalf = (warp - W_EPI0) >> 2;             // column part: warps 4..7 -> part 0, 8..11 -> 1, ...
     TiledMma tiled_mma;
@@ -290,6 +320,7 @@ pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __res
     const int nb_hidden = N / 32;                 // hidden K-blocks per row (N_il/2/16)
     const int row = get<0>(tTMc(0));
     int ti = 0;
+    CUTE_UNROLL
     for (int n = t0; n < ntiles; n += tstep, ++ti) {
       const int b = ti % NACC;
       mbar_wait(&sm.bar_acc_full[b], (ti / NACC) & 1);
@@ -351,7 +382,7 @@ int pi05_dec_ares_geglu(const void* A_packed, const void* SFA, const void* B_pac
                                  reinterpret_cast<ElementSF const*>(SFA), layout_SFA, reinterpret_cast<ElementSF const*>(SFB), layout_SFB};
   Params params = MainA::to_underlying_arguments(make_shape(M, N_il, K, 1), args, nullptr);
   // One cluster (two SMs) remains available to prefetch weights.
-  constexpr int grid_n = 18;
+  constexpr int grid_n = kResidentCTAs;
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(grid_n); cfg.blockDim = dim3(NT); cfg.dynamicSmemBytes = smem_bytes; cfg.stream = stream;
   cudaLaunchAttribute at[1];
@@ -359,8 +390,7 @@ int pi05_dec_ares_geglu(const void* A_packed, const void* SFA, const void* B_pac
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at; cfg.numAttrs = 1;
   cudaError_t e = cudaLaunchKernelEx(&cfg, pi05_dec_ares_geglu_kernel, params,
-                                     static_cast<uint8_t*>(compact_packed), static_cast<uint8_t*>(compact_sfa),
-                                     M, N_il, K);
+                                     static_cast<uint8_t*>(compact_packed), static_cast<uint8_t*>(compact_sfa));
   return e == cudaSuccess ? 0 : int(e);
 }
 

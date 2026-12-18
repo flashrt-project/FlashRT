@@ -538,7 +538,7 @@ def _flash_attn_fwd(
     # Select this pipeline locally without changing the SM110 dispatch key.
     thor_siglip = (
         pi05_pdl and arch // 10 == 11 and head_dim == head_dim_v == 72
-        and batch_size == 2 and max_seqlen_q == max_seqlen_k == 256
+        and batch_size in (2, 3) and max_seqlen_q == max_seqlen_k == 256
     )
     if arch // 10 == 10 or thor_siglip:
         q_stage = 2 if seqlen_q_packgqa > tile_m else 1

@@ -152,13 +152,13 @@ def test_preloaded_action_head_matches_serial(device):
         assert torch.equal(actual, expected)
 
 
-def test_schedule_replay_on_caller_stream(device):
+@pytest.mark.parametrize("rows", [526, 782])
+def test_schedule_replay_on_caller_stream(device, rows):
     import numpy as np
     from flash_rt.models.pi05.thor_schedule import ThorSchedule
 
     torch, _, _ = device
-    assert ThorSchedule(782).replay_io is None
-    schedule = ThorSchedule(526).replay_io
+    schedule = ThorSchedule(rows).replay_io
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         noise = torch.empty((10, 32), dtype=torch.float16, device="cuda")
@@ -178,3 +178,31 @@ def test_schedule_replay_on_caller_stream(device):
     np.testing.assert_array_equal(first, -values)
     np.testing.assert_array_equal(second, values)
     assert not np.shares_memory(first, second)
+
+
+def test_resident_gu_tile_ownership(device):
+    """Check all four visits, including the ten CTAs with a final tile."""
+    torch, ext, stream = device
+    kw = {"device": "cuda", "dtype": torch.uint8}
+    # Packed E2M1 ones with E4M3 scales 1/32 give a dot product of 1.
+    # Negate Up on alternating visits to expose swapped ring stages.
+    x = torch.full((10, 512), 0x22, **kw)
+    w = torch.full((8192, 512), 0x22, **kw)
+    weights = w.view(64, 128, 512)
+    weights[18:36, 1::2] = 0xAA
+    weights[54:, 1::2] = 0xAA
+    sx = torch.full((128, 64), 0x10, **kw)
+    sw = torch.full((8192, 64), 0x10, **kw)
+    packed = torch.full((11, 64, 32), 0x55, **kw)
+    scales = torch.full((65, 32, 4, 4), 0x55, **kw)
+    ext.pi05_resident_gu(*(t.data_ptr() for t in (x, sx, w, sw, packed, scales)), stream)
+
+    # GELU(1) / 6 rounds to 0.140625. Its normalized magnitude rounds to 6.
+    assert (packed[:10, :18] == 0x77).all()
+    assert (packed[:10, 18:36] == 0xFF).all()
+    assert (packed[:10, 36:54] == 0x77).all()
+    assert (packed[:10, 54:] == 0xFF).all()
+    assert (packed[10] == 0x55).all()
+    expected = torch.full_like(scales, 0x55)
+    expected[:64, :10, 0, :] = 0x21
+    assert torch.equal(scales, expected)

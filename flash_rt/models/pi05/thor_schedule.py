@@ -31,7 +31,7 @@ class ThorSchedule:
         import torch
         from .thor_kernels import _optimized
 
-        self.replay_io = _ReplayIO() if rows == 526 else None
+        self.replay_io = _ReplayIO()
         self.rows = rows
         self.ops = _optimized
         self.attention_plan = _optimized.pi05_attention_plan()
@@ -65,7 +65,7 @@ class ThorSchedule:
 
 
 class _ReplayIO:
-    """Pinned staging for one in-flight request on the two-camera plan."""
+    """Pinned staging for one in-flight request on the fixed Thor schedule."""
 
     def __init__(self):
         import torch
