@@ -1,6 +1,6 @@
 # FlashRT on RTX 5090 (Blackwell, SM120)
 
-[Run Fast-RUA 27B on one RTX 5090](fast_rua/README.md) with the Nexus LIBERO scenario.
+[Fast-RUA 27B experimental text target](fast_rua/README.md) covers the SM120 decoder and target verification. GPU validation is pending.
 
 ## Prerequisites
 

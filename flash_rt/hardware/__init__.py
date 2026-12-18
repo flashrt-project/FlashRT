@@ -133,6 +133,9 @@ def detect_arch() -> str:
 # drag in every backend. External plugins may add entries to this dict
 # to register new models — see ``docs/plugin_model_template.md``.
 _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
+    # Experimental language target only. The VLA API requires camera-to-action support.
+    ("fast_rua", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.fast_rua_rtx", "FastRuaTorchFrontendRtx"),
     # Higgs is TTS, constructed directly through its factory rather than the
     # VLA wrapper. RDNA capabilities bind precision implementations at setup.
     ("higgs_audio_v3", "torch", "rtx_sm120"):

@@ -640,6 +640,12 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
              "See docs/chameleon7b_rtx_sm87.md, docs/chameleon_thor_sm110.md "
              "and docs/chameleon_usage.md.")
 
+    if config == "fast_rua":
+        raise NotImplementedError(
+            "Fast-RUA currently exposes only the experimental SM120 text target. "
+            "Use FastRuaTorchFrontendRtx directly. See examples/blackwell/fast_rua/README.md."
+        )
+
     if framework == "jetson_pi":
         if config not in ("pi0", "pi05", "llm", "mllm"):
             raise ValueError(

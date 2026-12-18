@@ -1,9 +1,0 @@
-vllm==0.32.0
-torch==2.13.0
-torchvision==0.28.0
-transformers==5.20.2
-triton==3.7.1
-flashinfer-python==0.7.2
-safetensors==0.8.0
-huggingface-hub==2.2.0
-tokenizers==0.23.3

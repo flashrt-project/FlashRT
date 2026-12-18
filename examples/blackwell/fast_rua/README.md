@@ -1,73 +1,67 @@
-# Fast-RUA 27B on a single RTX 5090
+# Experimental Fast-RUA 27B target on RTX 5090
 
-This opt-in example is the producer for the [Nexus LIBERO scenario](https://github.com/LiangSu8899/FlashRT-Nexus/tree/feat/resident-prefix-admission/scenarios/fast_rua). The scenario starts and stops the model and SAM3 for you. Use that entry point to see an actual closed-loop episode.
+This draft covers the language target in the mixed Fast-RUA-27B-Real checkpoint. It implements text ID input, one-row decode, causal eight-row evaluation and greedy verification of **supplied** candidate IDs. The visual tower, image position mapping, DFlash2 candidate generation and robot control remain outside this target. Keep the public VLA API disabled until those components and precision checks are complete.
 
-The target is **Fast-RUA-27B-Real**, with a mixed local quantization and the Qwen3.8-27B-DFlash2 draft. The model emits Python tool calls. vLLM owns weight execution, prefix matching and recurrent state. FlashRT's Python RTC runner prepares tool continuations in the host. Nexus decides when a speculative job can run and whether its result still belongs to the current action. This example supports offline simulation only.
+**Validation status** — host checks only. No native GPU token, precision, speed or LIBERO success result is available. The earlier [Nexus simulation](https://github.com/LiangSu8899/FlashRT-Nexus/tree/feat/resident-prefix-admission/scenarios/fast_rua) uses a [pinned vLLM experiment](https://github.com/flashrt-project/FlashRT/tree/d0ea14546d0ac67b85b05a0cddd540e0dc3316cb/examples/blackwell/fast_rua). Keep that checkout separate. Its timing data cannot establish FlashRT performance.
 
-## Prepare a checkout
+## Check a prepared target on CPU
 
-Use Linux x86-64, Python 3.12, CUDA 13 with NVCC and a dedicated 32 GB RTX 5090 on physical GPU 0. Allow space for two source checkpoints, the draft, the 19.63 GiB conversion, simulator assets and JIT caches. Begin with an empty project directory. All Python installs below target private environments.
-
-```bash
-set -euo pipefail
-export ROOT="$PWD"
-git clone --branch feat/feedback-gated-action-handoff https://github.com/flashrt-project/FlashRT.git
-git clone --branch feat/resident-prefix-admission https://github.com/LiangSu8899/FlashRT-Nexus.git
-export EX="$ROOT/FlashRT/examples/blackwell/fast_rua"
-python3.12 -m venv "$ROOT/engine"
-"$ROOT/engine/bin/python" -m pip install uv
-"$ROOT/engine/bin/uv" pip install --python "$ROOT/engine/bin/python" \
-  --override "$EX/overrides.txt" -r "$EX/requirements.txt"
-```
-
-The override file records the tested stack's deliberate departures from the wheel metadata, especially Transformers and FlashInfer. Use a dedicated environment for this combination. The integration uses specific internal streaming and hybrid cache APIs. The producer checks the attention source hash and rejects an untested build. Keep this environment separate from a production vLLM installation. If the hash fails, verify the installed wheel and local patches before enabling the path.
-
-## Prepare local weights
-
-Read the upstream terms and obtain access to [SAM3](https://huggingface.co/facebook/sam3) first. Use a Hugging Face login with the required access for downloads only. Set the cache before calling the CLI. No checkpoints are distributed here.
+Use a private Python environment with PyTorch and safetensors. Run from the repository root. The header check opens local shards and reads the scalar scales. Neither command creates a CUDA context or launches a simulator.
 
 ```bash
-export HF_HOME="$ROOT/hf"
-mkdir -p "$ROOT/weights"
-hf="$ROOT/engine/bin/hf"
-"$hf" download Haodong082399/Fast-RUA-27B-Real --local-dir "$ROOT/weights/real"
-"$hf" download RadixArk/Qwen3.8-27B-NVFP4 --local-dir "$ROOT/weights/reference"
-"$hf" download z-lab/Qwen3.8-27B-DFlash2 --local-dir "$ROOT/weights/draft"
-"$hf" download facebook/sam3 sam3.pt --local-dir "$ROOT/weights/sam"
-"$ROOT/engine/bin/python" "$EX/quantize.py" \
-  --source "$ROOT/weights/real" --reference "$ROOT/weights/reference" \
-  --output "$ROOT/weights/mixed"
+export PYTHONPATH="$PWD"
+export TARGET=/path/to/Fast-RUA-27B-Real-mixed
+python -m unittest discover -s tests -p test_fast_rua_rtx.py
+CUDA_VISIBLE_DEVICES="" python examples/blackwell/fast_rua/check_target.py "$TARGET"
 ```
 
-Skip conversion if you already have this mixed checkpoint. The converter reads all 1,184 Fast-RUA tensors. It borrows the reference format and input scales, recomputes weight scales and packs the MLP and output head into NVFP4. Selected attention projections use FP8. The vision tower stays BF16. It requires more than 45 GiB of free disk at conversion time and refuses to overwrite a directory. Accuracy relative to full precision has not been established.
+The tested conversion has 17 shards, 1,846 target tensors and 802 scalar scales. The loader excludes the visual tower. It checks shapes, dtypes, positive finite scales and the shared gate/up scale before uploading weights.
 
-## Run
+## Prepare weights only when needed
 
-Continue with the [Nexus setup and one-episode command](https://github.com/LiangSu8899/FlashRT-Nexus/blob/feat/resident-prefix-admission/scenarios/fast_rua/README.md#run-one-episode). No second server is needed. For a standalone text and image API on loopback, use a fresh directory and run this process alone.
+The converter expects local copies of [Fast-RUA-27B-Real](https://huggingface.co/Haodong082399/Fast-RUA-27B-Real) and [the reference layout](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4). Check the respective licenses. Conversion uses CUDA, requires more than 45 GiB of free disk and writes to a new directory.
 
 ```bash
-"$ROOT/engine/bin/python" "$EX/server.py" --model "$ROOT/weights/mixed" \
-  --draft "$ROOT/weights/draft" --run "$ROOT/standalone" --port 23483
-# In another terminal
-curl -fsS http://127.0.0.1:23483/v1/models
+python examples/blackwell/fast_rua/quantize.py \
+  --source /path/to/Fast-RUA-27B-Real --reference /path/to/Qwen3.8-27B-NVFP4 \
+  --output "$TARGET"
 ```
 
-The standalone API does not drive the robot. The Nexus host enables the feedback socket after service readiness. Do not share this server between clients. The process temporarily installs scheduler hooks and an image decoder cache for one session at a time. Keep the Unix socket and trace directory private. Logs can contain prompts, generated code and images.
+The converter recomputes weight scales and takes activation ranges from the reference. The FP8 projections use those ranges. The NVFP4 path quantizes activations by group with FlashRT kernels. Fresh calibration on Fast-RUA observations and comparisons against the unquantized model remain open.
 
-## Producer layout
+## Optional device check
 
-| Module | Responsibility |
+Follow [the build instructions](../../../docs/INSTALL.md) in an isolated environment. Use the full SM120 build with NVFP4, Qwen hybrid kernels and vendored causal FA2 at head dimension 256. A slim build omits required bindings. The following check loads the decoder on an idle 32 GB card and evaluates a short text sequence. It requests no model download, draft service, camera, simulator or suite.
+
+```bash
+python examples/blackwell/fast_rua/check_target.py "$TARGET" --gpu-token-test
+```
+
+The device check compares greedy token IDs across direct execution, fixed-position graph replay and target verification. It compares the first continuation after prefix selection with serial decode. Passing those checks still requires independent reference-token and per-layer error measurements before release.
+
+```python
+from flash_rt.hardware import resolve_pipeline_class
+
+Target = resolve_pipeline_class("fast_rua", "torch", "rtx_sm120")
+model = Target("/path/to/Fast-RUA-27B-Real-mixed", max_seq=2048, enable_verify=True)
+pending = model.predict([1511, 257, 312])
+accepted, bonus = model.verify(pending, [703, 88, 14, 52, 17, 83, 51])
+model.reset()
+```
+
+The example supplies arbitrary candidate IDs to exercise the verifier. Use a single CUDA stream and one sequence per instance. The frontend owns a preallocated buffer set, BF16 KV, FP32 recurrent state, BF16 convolution state and an optional seven-prefix scratch region (about 1.01 GiB). A verification step commits the pending token plus the accepted prefix. KV beyond the new cursor is invisible. The next append overwrites that tail. The optional graph is valid at position zero for one fixed shape. Later positions execute explicit kernel calls.
+
+## Source and execution path
+
+| Stage | Implementation |
 | --- | --- |
-| `server.py` | Local vLLM plugin metadata, engine shape, device checks and loopback service |
-| `rua_engine/bridge.py`, `duplex.py` | Verify message prefix, send deltas, abort on new observations, keep each episode salted |
-| `retention.py`, `rollback.py`, `residency.py` | Protect exact hybrid prefix hits, validate real hash and token matches, return references under pressure |
-| `attention.py`, `edges.py` | Guarded SM120 eight-row verification and DFlash2 edge scoring with native fallback for other shapes |
-| `vision.py` | Host-pinned SAM3 block storage with pressure-sensitive GPU retention |
+| Route | `flash_rt/hardware/__init__.py` resolves only `fast_rua / torch / rtx_sm120` |
+| Checkpoint | `flash_rt/frontends/torch/_fast_rua_rtx_spec.py` owns WEIGHT_SPEC and the device upload. NVFP4 E2M1 packed bytes use E4M3 block scales and multiplicative `weight_scale_2`. Qwen offset norms are folded once. |
+| Ownership | `flash_rt/frontends/torch/fast_rua_rtx.py` owns scratch, state, stream, shape capture and the existing Qwen36 RTX attention geometry. |
+| Forward | `flash_rt/models/fast_rua/pipeline_rtx.py` uses device addresses with the caller's stream. No framework operators or tensor allocations in the model forward. |
+| 48 linear layers | Static FP8 NT projections, BF16 AB96, causal convolution, QKV broadcast, FP32-state gated DeltaNet, gated RMSNorm |
+| 16 full layers | Split query/gate, per-head RMSNorm, 64-channel partial RoPE, causal FA2 at 24 Q heads and 4 KV heads, output gating |
+| 64 MLPs and untied head | Fused residual RMSNorm packing, merged NVFP4 gate/up, fused SiLU packing, small-M warp-split projection, residual add and final token selection |
+| Verify | Post-layer taps at 5, 19, 33, 47 and 61. Greedy prefix selection restores the saved convolution and recurrent rows together. Candidate generation remains external. |
 
-The 16K context uses FP8 KV, an aligned Mamba cache, one main session and one speculative request. The default KV reservation is 4,290,515,328 bytes including 256 MiB above the earlier pool. A declined branch leaves the foreground policy in control. The reclaim path tries ordinary pages before recurrent pages, then retries the native allocator with all borrowed space returned. The image service can keep up to four blocks in spare GPU memory. It releases those optional blocks below 512 MiB free. The driver cannot protect against a competing process allocating memory after startup.
-
-[Measured history, paired times and caveats](https://github.com/LiangSu8899/FlashRT-Nexus/blob/feat/resident-prefix-admission/scenarios/fast_rua/PERFORMANCE.md) distinguish earlier experiments from this source snapshot. Run the CPU lease tests with `python -m unittest discover -s "$EX" -p test_residency.py`.
-
-## Upstream projects
-
-The service configuration follows [Fast-RUA](https://github.com/roboterax/Fast-RUA/tree/51f1db0f397e14f58b8ea71bb647a7cfe8ed28bd/serving). The attention adapter selects the installed [vLLM](https://github.com/vllm-project/vllm) Triton path within this process. The segmentation process subclasses the pinned Fast-RUA service and uses [SAM3](https://github.com/facebookresearch/sam3). Check each upstream license before use or redistribution.
+A complete closed-loop integration still needs vision parity, a separately verified DFlash2 proposal path, interruption tests, and an explicit serving boundary to Nexus. No changes to the runtime or execution ABI are required by this draft.

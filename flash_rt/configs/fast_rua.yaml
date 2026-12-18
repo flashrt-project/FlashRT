@@ -1,0 +1,25 @@
+name: fast_rua
+backbone_type: qwen3_5
+backbone_hidden: 5120
+llm:
+  hidden_size: 5120
+  intermediate_size: 17408
+  num_hidden_layers: 64
+  vocab_size: 248320
+  full_attention_interval: 4
+  num_attention_heads: 24
+  num_key_value_heads: 4
+  head_dim: 256
+  rotary_dim: 64
+  rope_theta: 10000000
+  linear_num_key_heads: 16
+  linear_num_value_heads: 48
+  linear_key_head_dim: 128
+  linear_value_head_dim: 128
+  linear_conv_kernel_dim: 4
+  rms_norm_eps: 1.0e-6
+  tie_word_embeddings: false
+  mtp_num_hidden_layers: 0
+target_verify:
+  block_size: 8
+  target_layer_ids: [5, 19, 33, 47, 61]
