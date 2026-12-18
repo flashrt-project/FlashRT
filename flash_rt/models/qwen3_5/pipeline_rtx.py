@@ -54,6 +54,10 @@ MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
 # the residual update (2 is bitwise frt_hy_rowscale_out: its multiply-add is contracted)
 NORM_QUANT = int(os.environ.get("FRT_HY_NORM_QUANT", "1"))
 NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "2"))
+# long rows: causal attention by frt_hy_attn_prefill (GQA-packed blocks, heavy tiles first, key chunks merged in
+# order) instead of FA2; PF_SPLITS > 0 forces the chunk count (0: by shape)
+PREFILL_ATTN = int(os.environ.get("FRT_HY_PREFILL_ATTN", "1"))
+PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -190,6 +194,26 @@ class HybridDecoderRtx:
         return (len(lin.parts) == 1 and pw.row_scale is not None and len(pw.segments) == 1 and pw.fmt == hy.FP8
                 and hy.FP8_LONG != "w8a16" and lin.scratch is not None)
 
+    def _prefill_attn(self, j, R, T, sh):
+        g = self.g
+        if getattr(self, "pf_o", None) is None:
+            Rm = self.Rm
+            self.pf_o = torch.empty(4 * Rm * g.heads * g.head_dim, dtype=F32, device=self.dev)
+            self.pf_ml = torch.empty(4 * Rm * g.heads * 2, dtype=F32, device=self.dev)
+            self.pf_ctr = torch.zeros(((Rm + 15) // 16) * g.kv_heads, dtype=I32, device=self.dev)
+            self.sms = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        if PF_SPLITS:
+            sp = PF_SPLITS
+        else:
+            ctas = (R + 15) // 16 * g.kv_heads
+            if ctas >= self.sms:   # measured at 917 rows: chunks pay off once the cached prefix is long
+                sp = 1 if T <= 3000 else 3 if T <= 6000 else 2
+            else:                  # few tiles: chunks up to one wave
+                sp = max(1, min(4, self.sms // ctas))
+        hy.call("frt_hy_attn_prefill", _p(self.q), g.heads * g.head_dim, _p(self.k_cache[j]), _p(self.v_cache[j]),
+                _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
+                g.kv_heads, g.head_dim, sp, self.scale, sh, 1)
+
     def _attn_split(self, R):
         """(keys per split, splits) of the rows attention for R rows."""
         if R <= ATTN_SMALL_ROWS:
@@ -301,6 +325,9 @@ class HybridDecoderRtx:
                         hy.call("frt_hy_attn_rows", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
                                 _p(self.kv_len), _p(self.mix), _p(self.o_part), _p(self.ml_part), R, g.heads,
                                 g.kv_heads, g.head_dim, *self._attn_split(R), self.scale, sh, 1)
+                    elif PREFILL_ATTN and g.heads == 4 * g.kv_heads and g.head_dim == 256:
+                        T = self.host_len + R
+                        self._prefill_attn(j, R, T, sh)
                     else:
                         if self.fa2 is None:
                             self.fa2 = _Fa2()
