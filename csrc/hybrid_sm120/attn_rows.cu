@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Causal attention of R <= 16 new rows over a KV cache (decode / verification), head_dim 256, GQA.
+//
+// The new rows' keys / values are already in the cache at slots kv_len .. kv_len + R - 1 (*kv_len read on the
+// device, so the call can sit in a CUDA graph whose length changes every replay). Row r sees slots
+// 0 .. kv_len + r. Split-KV: block (kv head, split) covers keys [split * chunk, +chunk); its warps each take 16 of
+// the group's query rows (query index = row * group + head in group), 16-key tiles double-buffered through shared
+// memory, scores and P.V on mma.m16n8k16 (BF16 in, FP32 accumulate, P rounded to BF16 as in the reference),
+// online softmax in FP32. Partials (unnormalised O, running max, sum) go to a scratch; attn_rows_combine merges
+// the splits in order (deterministic).
+#include "hybrid_sm120/common.cuh"
+#include "hybrid_sm120/hybrid_sm120.h"
+#include "hybrid_sm120/launch.cuh"
+
+namespace frt_hybrid {
+namespace {
+
+constexpr int kKeys = 16;  // keys per tile
+
+// Key ranges: MODE 0 (cache, causal): keys [0, *base + R), row r sees keys <= *base + r.
+//             MODE 1 (ring, window, block bidirectional): keys [max(0, p - window), p + R) with p = *base, row r
+//             sees keys >= p + r - window; key k lives in slot k & ring_mask.
+struct AttnRows {
+  const __nv_bfloat16* q;  // [R][heads][D]
+  const __nv_bfloat16* k;  // [slots][kv_heads][D]
+  const __nv_bfloat16* v;
+  const int* base;
+  float* o_part;    // [splits][R * heads][D]
+  float* ml_part;   // [splits][R * heads][2]  (max in log2 units, sum)
+  int R, heads, kv_heads, chunk, max_splits;
+  float scale_log2;  // softmax scale * log2(e)
+  int window, ring_mask;
+};
+
+template <int MODE>
+__device__ __forceinline__ void key_range(const AttnRows& p, int base, int& lo, int& hi) {
+  if (MODE == 0) { lo = 0; hi = base + p.R; }
+  else { lo = max(0, base - p.window); hi = base + p.R; }
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t r[4], const void* smem) {
+  uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(a));
+}
+
+template <int MT, int kD, int MODE>
+__global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constant__ AttnRows p) {
+  constexpr int kLd = kD + 8;  // padded smem row (bf16)
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  __nv_bfloat16* sq = reinterpret_cast<__nv_bfloat16*>(smem_raw);              // [MT*16][kLd]
+  __nv_bfloat16* sk = sq + MT * 16 * kLd;                                      // [2][kKeys][kLd]
+  __nv_bfloat16* sv = sk + 2 * kKeys * kLd;                                    // [2][kKeys][kLd]
+  const int g = blockIdx.x, split = blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int group = p.heads / p.kv_heads;
+  const int nq = p.R * group;
+  pdl_wait();
+  const int base = *p.base;
+  int lo, T;
+  key_range<MODE>(p, base, lo, T);
+  const int k0 = lo + split * p.chunk;
+  if (k0 >= T) return;
+  const int k1 = min(T, k0 + p.chunk);
+  // stage Q rows of this kv head: query index qi = r * group + j -> q[r][g * group + j]
+  for (int c = threadIdx.x; c < MT * 16 * (kD / 8); c += MT * 32) {
+    const int qi = c / (kD / 8), cc = c % (kD / 8);
+    uint4 val = make_uint4(0, 0, 0, 0);
+    if (qi < nq) {
+      const int r = qi / group, j = qi % group;
+      val = *reinterpret_cast<const uint4*>(p.q + ((size_t)r * p.heads + g * group + j) * kD + cc * 8);
+    }
+    *reinterpret_cast<uint4*>(sq + qi * kLd + cc * 8) = val;
+  }
+  auto load_tile = [&](int buf, int kt) {
+    for (int c = threadIdx.x; c < kKeys * (kD / 8); c += MT * 32) {
+      const int kk = c / (kD / 8), cc = c % (kD / 8);
+      int key = min(kt + kk, T - 1);
+      if (MODE == 1) key &= p.ring_mask;
+      cp_async16(sk + (buf * kKeys + kk) * kLd + cc * 8, p.k + ((size_t)key * p.kv_heads + g) * kD + cc * 8);
+      cp_async16(sv + (buf * kKeys + kk) * kLd + cc * 8, p.v + ((size_t)key * p.kv_heads + g) * kD + cc * 8);
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+  load_tile(0, k0);
+
+  const int gid = lane >> 2, t = lane & 3;
+  const int qr0 = warp * 16 + gid, qr1 = qr0 + 8;  // this thread's two query rows
+  // visible keys per row: [low, lim]; rows past nq see nothing useful
+  int low0, low1, lim0, lim1;
+  if (MODE == 0) {
+    low0 = low1 = 0;
+    lim0 = qr0 < nq ? base + qr0 / group : -1;
+    lim1 = qr1 < nq ? base + qr1 / group : -1;
+  } else {
+    low0 = base + qr0 / group - p.window;
+    low1 = base + qr1 / group - p.window;
+    lim0 = qr0 < nq ? T - 1 : -1;
+    lim1 = qr1 < nq ? T - 1 : -1;
+  }
+  constexpr int NO = kD / 8;
+  float o[NO][4];
+#pragma unroll
+  for (int i = 0; i < NO; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+  const __nv_bfloat16* qa = sq + (warp * 16 + (lane & 15)) * kLd + 8 * (lane >> 4);
+
+  int buf = 0;
+  for (int kt = k0; kt < k1; kt += kKeys, buf ^= 1) {
+    if (kt + kKeys < k1) {
+      load_tile(buf ^ 1, kt + kKeys);
+      asm volatile("cp.async.wait_group 1;" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    __syncthreads();
+    // scores: 16 query rows x 16 keys (2 n-tiles of 8)
+    float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    const __nv_bfloat16* kb = sk + (buf * kKeys + (lane & 7) + 8 * (lane >> 4)) * kLd + 8 * ((lane >> 3) & 1);
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      uint32_t a[4], b[4];
+      ldmatrix_x4(a, qa + ks * 16);
+      // b: keys 0..7 (dims ks*16 + 0..7, 8..15), keys 8..15 (same dims)
+      ldmatrix_x4(b, kb + ks * 16);
+      mma_bf16_16816(s[0], a, b[0], b[1]);
+      mma_bf16_16816(s[1], a, b[2], b[3]);
+    }
+    // mask + online softmax (log2 domain)
+    float mx0 = m0, mx1 = m1;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int key = kt + n * 8 + 2 * t + e;
+        s[n][e] = (key >= low0 && key <= lim0 && key < k1) ? s[n][e] * p.scale_log2 : -INFINITY;
+        s[n][2 + e] = (key >= low1 && key <= lim1 && key < k1) ? s[n][2 + e] * p.scale_log2 : -INFINITY;
+        mx0 = fmaxf(mx0, s[n][e]);
+        mx1 = fmaxf(mx1, s[n][2 + e]);
+      }
+    }
+    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+    const float c0 = mx0 == -INFINITY ? 1.f : exp2f(m0 - mx0);
+    const float c1 = mx1 == -INFINITY ? 1.f : exp2f(m1 - mx1);
+    m0 = mx0;
+    m1 = mx1;
+    float ps0 = 0.f, ps1 = 0.f;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        s[n][e] = mx0 == -INFINITY ? 0.f : exp2f(s[n][e] - mx0);
+        s[n][2 + e] = mx1 == -INFINITY ? 0.f : exp2f(s[n][2 + e] - mx1);
+        ps0 += s[n][e];
+        ps1 += s[n][2 + e];
+      }
+    }
+    l0 = l0 * c0 + ps0;  // per-thread partial sums (quad-reduced at the end)
+    l1 = l1 * c1 + ps1;
+#pragma unroll
+    for (int i = 0; i < NO; ++i) {
+      o[i][0] *= c0; o[i][1] *= c0; o[i][2] *= c1; o[i][3] *= c1;
+    }
+    // P (BF16) as the A operand over the 16 keys
+    uint32_t pa[4];
+    pa[0] = pack_bf16x2(s[0][0], s[0][1]);
+    pa[1] = pack_bf16x2(s[0][2], s[0][3]);
+    pa[2] = pack_bf16x2(s[1][0], s[1][1]);
+    pa[3] = pack_bf16x2(s[1][2], s[1][3]);
+    // V as B (keys x dims): ldmatrix.trans of the [key][dim] tile, 2 n-tiles (16 dims) per x4
+    const __nv_bfloat16* vb = sv + (buf * kKeys + (lane & 7) + 8 * ((lane >> 3) & 1)) * kLd + 8 * (lane >> 4);
+#pragma unroll
+    for (int nd = 0; nd < kD / 16; ++nd) {
+      uint32_t b[4];
+      ldmatrix_x4_trans(b, vb + nd * 16);
+      mma_bf16_16816(o[2 * nd], pa, b[0], b[1]);
+      mma_bf16_16816(o[2 * nd + 1], pa, b[2], b[3]);
+    }
+    __syncthreads();
+  }
+  l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+  l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+  l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+  l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+  // partials: query index qi -> (r, head g*group + j) -> flat r * heads + head
+  auto flat = [&](int qi) { return (qi / group) * p.heads + g * group + qi % group; };
+  if (qr0 < nq) {
+    float* dst = p.o_part + ((size_t)split * p.R * p.heads + flat(qr0)) * kD;
+#pragma unroll
+    for (int i = 0; i < NO; ++i) *reinterpret_cast<float2*>(dst + i * 8 + 2 * t) = make_float2(o[i][0], o[i][1]);
+    if (t == 0) *reinterpret_cast<float2*>(p.ml_part + ((size_t)split * p.R * p.heads + flat(qr0)) * 2) = make_float2(m0, l0);
+  }
+  if (qr1 < nq) {
+    float* dst = p.o_part + ((size_t)split * p.R * p.heads + flat(qr1)) * kD;
+#pragma unroll
+    for (int i = 0; i < NO; ++i) *reinterpret_cast<float2*>(dst + i * 8 + 2 * t) = make_float2(o[i][2], o[i][3]);
+    if (t == 0) *reinterpret_cast<float2*>(p.ml_part + ((size_t)split * p.R * p.heads + flat(qr1)) * 2) = make_float2(m1, l1);
+  }
+}
+
+// out[r][h][d] = sum_s exp2(m_s - M) O_s / sum_s exp2(m_s - M) l_s over the splits that saw keys
+template <int kD, int MODE>
+__global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_constant__ AttnRows p,
+                                                                __nv_bfloat16* __restrict__ out) {
+  pdl_wait();
+  const float* o_part = p.o_part;
+  const float* ml_part = p.ml_part;
+  const int R = p.R, heads = p.heads;
+  const int item = blockIdx.x;  // r * heads + h
+  int lo, T;
+  key_range<MODE>(p, *p.base, lo, T);
+  const int ns = (T - lo + p.chunk - 1) / p.chunk;
+  float M = -INFINITY;
+  for (int s = 0; s < ns; ++s) M = fmaxf(M, ml_part[((size_t)s * R * heads + item) * 2]);
+  float L = 0.f, acc = 0.f;
+  const int d = threadIdx.x;
+  for (int s = 0; s < ns; ++s) {
+    const float m = ml_part[((size_t)s * R * heads + item) * 2];
+    if (m == -INFINITY) continue;
+    const float w = exp2f(m - M);
+    L += w * ml_part[((size_t)s * R * heads + item) * 2 + 1];
+    acc += w * o_part[((size_t)s * R * heads + item) * kD + d];
+  }
+  out[(size_t)item * kD + d] = __float2bfloat16_rn(acc / L);
+  pdl_launch();
+}
+
+}  // namespace
+}  // namespace frt_hybrid
+
+using namespace frt_hybrid;
+
+template <int kD, int MODE>
+static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl) {
+  const int group = p.heads / p.kv_heads;
+  const int mt = (p.R * group + 15) / 16;
+  const dim3 grid(p.kv_heads, p.max_splits);
+  static bool attr_done[7] = {false, false, false, false, false, false, false};
+  cudaError_t e;
+  auto go = [&](auto kern, int MT) {
+    const size_t smem = (size_t)(MT * 16 + 4 * kKeys) * (kD + 8) * sizeof(__nv_bfloat16);
+    if (!attr_done[MT]) {
+      cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+      attr_done[MT] = true;
+    }
+    return launch_k(kern, grid, dim3(MT * 32), smem, s, pdl, p);
+  };
+  switch (mt) {
+    case 1: e = go(attn_rows_kernel<1, kD, MODE>, 1); break;
+    case 2: e = go(attn_rows_kernel<2, kD, MODE>, 2); break;
+    case 3: e = go(attn_rows_kernel<3, kD, MODE>, 3); break;
+    case 4: e = go(attn_rows_kernel<4, kD, MODE>, 4); break;
+    case 5: e = go(attn_rows_kernel<5, kD, MODE>, 5); break;
+    case 6: e = go(attn_rows_kernel<6, kD, MODE>, 6); break;
+    default: return 2;
+  }
+  if (e != cudaSuccess) return rc_of(e);
+  return rc_of(launch_k(attn_rows_combine_kernel<kD, MODE>, dim3(p.R * p.heads), dim3(kD), 0, s, pdl, p,
+                        (__nv_bfloat16*)out));
+}
+
+extern "C" int frt_hy_attn_rows(const void* q, const void* k_cache, const void* v_cache, const int* kv_len, void* out,
+                                float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int chunk,
+                                int max_splits, float scale, cudaStream_t s, int pdl) {
+  if (D != 256 || R < 1 || R > 16 || heads % kv_heads || chunk % kKeys) return 1;
+  AttnRows p{(const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, kv_len, o_part,
+             ml_part, R, heads, kv_heads, chunk, max_splits, scale * 1.4426950408889634f, 0, 0};
+  return attn_rows_launch<256, 0>(p, out, s, pdl);
+}
+
+// Ring + sliding window, block keys bidirectional (DFlash drafters): keys at positions
+// [max(0, *pos - window), *pos + R), stored in slot (position & (ring - 1)); row r sees positions >= *pos + r - window.
+extern "C" int frt_hy_attn_ring(const void* q, const void* k_ring, const void* v_ring, const int* pos, void* out,
+                                float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window,
+                                int ring, int chunk, int max_splits, float scale, cudaStream_t s, int pdl) {
+  if (R < 1 || R > 16 || heads % kv_heads || chunk % kKeys || (ring & (ring - 1))) return 1;
+  if ((long)max_splits * chunk < window + R) return 3;
+  AttnRows p{(const __nv_bfloat16*)q, (const __nv_bfloat16*)k_ring, (const __nv_bfloat16*)v_ring, pos, o_part,
+             ml_part, R, heads, kv_heads, chunk, max_splits, scale * 1.4426950408889634f, window, ring - 1};
+  if (D == 128) return attn_rows_launch<128, 1>(p, out, s, pdl);
+  if (D == 256) return attn_rows_launch<256, 1>(p, out, s, pdl);
+  return 1;
+}

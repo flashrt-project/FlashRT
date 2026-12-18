@@ -1,0 +1,100 @@
+"""Rows attention and gated DeltaNet kernels of libflashrt_hybrid_sm120 against PyTorch references."""
+import sys
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+
+from flash_rt import hybrid_sm120 as hy
+from flash_rt.models.qwen3_5.reference_torch import recurrent_gated_delta
+
+BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
+
+
+@pytest.mark.parametrize("R", [1, 3, 8, 16])
+@pytest.mark.parametrize("kv_len", [0, 5, 300, 1000])
+def test_attn_rows(R, kv_len):
+    g = torch.Generator(device="cuda").manual_seed(R * 1000 + kv_len)
+    H, KV, D, slots, chunk = 24, 4, 256, 2048, 256
+    q = torch.randn(R, H, D, device="cuda", generator=g).to(BF16)
+    k = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
+    v = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
+    kl = torch.tensor([kv_len], dtype=I32, device="cuda")
+    max_splits = slots // chunk
+    o_part = torch.empty(max_splits * R * H * D, dtype=F32, device="cuda")
+    ml = torch.empty(max_splits * R * H * 2, dtype=F32, device="cuda")
+    out = torch.empty(R, H, D, dtype=BF16, device="cuda")
+    hy.call("frt_hy_attn_rows", q.data_ptr(), k.data_ptr(), v.data_ptr(), kl.data_ptr(), out.data_ptr(),
+            o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, D ** -0.5,
+            torch.cuda.current_stream().cuda_stream, 0)
+    T = kv_len + R
+    qq = q.float().transpose(0, 1)                                  # [H, R, D]
+    kk = k[:T].float().transpose(0, 1).repeat_interleave(H // KV, 0)
+    vv = v[:T].float().transpose(0, 1).repeat_interleave(H // KV, 0)
+    s = qq @ kk.transpose(1, 2) * D ** -0.5
+    mask = torch.ones(R, T, dtype=torch.bool, device="cuda").tril(kv_len)
+    s = s.masked_fill(~mask, float("-inf"))
+    ref = (torch.softmax(s, -1) @ vv).transpose(0, 1)
+    err = (out.float() - ref).abs().max().item()
+    assert err < 3e-2, err
+
+
+@pytest.mark.parametrize("R", [1, 5, 16, 40])
+def test_gdn(R):
+    g = torch.Generator(device="cuda").manual_seed(R)
+    kh, vh, Dk, Dv = 16, 48, 128, 128
+    C = 2 * kh * Dk + vh * Dv
+    x = (torch.randn(R, C, device="cuda", generator=g) * 2).to(BF16)       # pre-conv
+    w = (torch.randn(C, 4, device="cuda", generator=g) * 0.5).to(BF16)
+    st0 = (torch.randn(3, C, device="cuda", generator=g)).to(BF16)
+    ab = torch.randn(R, 2 * vh, device="cuda", generator=g).to(BF16)
+    nea = -torch.rand(vh, device="cuda", generator=g) * 8
+    dtb = torch.randn(vh, device="cuda", generator=g)
+    rec0 = torch.randn(vh, Dv, Dk, device="cuda", generator=g) * 0.1
+    # kernels (COMMIT)
+    st = st0.clone()
+    conv = torch.empty(R, C, dtype=BF16, device="cuda")
+    s = torch.cuda.current_stream().cuda_stream
+    hy.call("frt_hy_gdn_conv", x.data_ptr(), C, w.data_ptr(), st.data_ptr(), conv.data_ptr(), C, R, None, C,
+            hy.COMMIT, s, 0)
+    rec = rec0.clone()
+    out = torch.empty(R, vh, Dv, dtype=BF16, device="cuda")
+    hy.call("frt_hy_gdn_recur", conv.data_ptr(), C, ab.data_ptr(), 2 * vh, nea.data_ptr(), dtb.data_ptr(),
+            rec.data_ptr(), out.data_ptr(), R, None, kh, vh, hy.COMMIT, s, 0)
+    # reference
+    seq = torch.cat([st0, x], 0).t()                                  # [C, 3+R]
+    y = F.conv1d(seq[None].float(), w.float()[:, None, :], groups=C)[0].to(BF16)
+    y = F.silu(y.float()).to(BF16).t()
+    assert (y.float() - conv.float()).abs().max().item() <= 0.02 * y.float().abs().max().item()
+    q, k, v = torch.split(conv, [kh * Dk, kh * Dk, vh * Dv], -1)
+    q = q.reshape(R, kh, Dk).repeat_interleave(vh // kh, 1)
+    k = k.reshape(R, kh, Dk).repeat_interleave(vh // kh, 1)
+    v = v.reshape(R, vh, Dv)
+    a, b = ab[:, :vh].float(), ab[:, vh:]
+    gg = nea * F.softplus(a + dtb)
+    beta = b.sigmoid()
+    ref, rst = recurrent_gated_delta(q, k, v, gg, beta, rec0.transpose(1, 2))  # reference state is [h, Dk, Dv]
+    assert (out.float() - ref.float()).abs().max().item() < 2e-2 * max(1.0, ref.float().abs().max().item())
+    assert (rec.transpose(1, 2) - rst).abs().max().item() < 1e-3 * max(1.0, rst.abs().max().item())
+    assert torch.equal(st, torch.cat([st0, x], 0)[-3:])
+    # PEEK leaves the state; FOLD of all rows == COMMIT
+    st2, rec2 = st0.clone(), rec0.clone()
+    out2 = torch.empty_like(out)
+    hy.call("frt_hy_gdn_conv", x.data_ptr(), C, w.data_ptr(), st2.data_ptr(), conv.data_ptr(), C, R, None, C,
+            hy.PEEK, s, 0)
+    hy.call("frt_hy_gdn_recur", conv.data_ptr(), C, ab.data_ptr(), 2 * vh, nea.data_ptr(), dtb.data_ptr(),
+            rec2.data_ptr(), out2.data_ptr(), R, None, kh, vh, hy.PEEK, s, 0)
+    assert torch.equal(st2, st0) and torch.equal(rec2, rec0) and torch.equal(out2, out)
+    n = torch.tensor([R], dtype=I32, device="cuda")
+    hy.call("frt_hy_gdn_conv", x.data_ptr(), C, w.data_ptr(), st2.data_ptr(), None, C, R, n.data_ptr(), C,
+            hy.FOLD, s, 0)
+    hy.call("frt_hy_gdn_recur", conv.data_ptr(), C, ab.data_ptr(), 2 * vh, nea.data_ptr(), dtb.data_ptr(),
+            rec2.data_ptr(), None, R, n.data_ptr(), kh, vh, hy.FOLD, s, 0)
+    torch.cuda.synchronize()
+    assert torch.equal(st2, st) and torch.equal(rec2, rec)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
