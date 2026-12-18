@@ -54,6 +54,11 @@ typedef struct {
   int* counter;
 } frt_hy_tail_norm;
 int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
+// Decode-size gate|up -> MLP activation (rows_gu.cu): w = NVFP4 [2I][K/2] (gate rows, then up rows), units_sf its
+// frt_hy_repack_fp4 scales; act[r][c] = bf16(bf16(bf16(silu(g)) * u) * pqs[c]) (pqs null: no last product) with g, u
+// the rows GEMM's BF16 outputs (segment scales scale_gate / scale_up). R <= 16, K / 256 <= 16.
+int frt_hy_rows_gu(const void* w, const void* units_sf, const void* x, int ldx, int R, int I, int K, float scale_gate,
+                   float scale_up, const void* pqs, void* act, int lda, cudaStream_t s, int pdl);
 // frt_hy_rows_gemm(_tn) with the weight stream marked L2 evict-first (tn may be null)
 int frt_hy_rows_gemm_ef(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
 

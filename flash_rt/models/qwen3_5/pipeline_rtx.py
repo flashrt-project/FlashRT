@@ -367,6 +367,7 @@ class HybridDecoderRtx:
                     self.h[:1].copy_(self.h[R - 1:R])
                     rr = 1
                 gu = self.big[:, : 2 * g.inter]
+                small_gu = not fuse_mid and gm["gu"].rows_gu_ok(rr)
                 if fuse_mid:
                     self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
@@ -374,20 +375,26 @@ class HybridDecoderRtx:
                     if not tail_post:
                         hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0,
                                 sh, 1)
-                    self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
-                if (MLP_FUSED_QUANT and L.down_pqs is not None
-                        and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
+                    if small_gu:   # gate|up straight into the activation (rows_gu.cu)
+                        gm["gu"].rows_gu(self.xn, rr, L.down_pqs, self.act, s)
+                    else:
+                        self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
+                down_tail = i < last and tail_in[i + 1]
+                if not small_gu and (MLP_FUSED_QUANT and L.down_pqs is not None
+                                     and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
                     pass
-                elif L.down_pqs is not None:
-                    hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act), g.inter, rr,
-                            g.inter, sh, 1)
-                    if i < last and tail_in[i + 1]:
-                        gm["down"].call_tail(self.act, self.h, rr, self._tail(w.layers[i + 1].in_norm, self.xn, ("in", i + 1)), s)
+                else:
+                    if not small_gu:
+                        if L.down_pqs is not None:
+                            hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act),
+                                    g.inter, rr, g.inter, sh, 1)
+                        else:
+                            hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
+                    if down_tail:
+                        gm["down"].call_tail(self.act, self.h, rr,
+                                             self._tail(w.layers[i + 1].in_norm, self.xn, ("in", i + 1)), s)
                     else:
                         self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
-                else:
-                    hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
-                    self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 if i in self.taps:
                     self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
             calls.append(layer)

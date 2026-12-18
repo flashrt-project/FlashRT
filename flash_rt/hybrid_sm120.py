@@ -66,6 +66,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_vit_attn_hd72"] = [P, I, P, I, I, I, F, I, P, I]
     sig["frt_hy_attn_prefill"] = [P, I, P, P, P, I, P, P, P, I, I, I, I, I, I, F, P, I]
     sig["frt_hy_vit_attn72"] = [P, I, P, I, I, I, F, P, P, P, I, P, I]
+    sig["frt_hy_rows_gu"] = [P, P, P, I, I, I, I, F, F, P, P, I, P, I]
     sig["frt_hy_layernorm_mx8"] = [P, I, P, I, P, P, I, I, F, P, P, P, I]
     sig["frt_hy_rope2d_qk_rows"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
@@ -301,6 +302,8 @@ GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 # reused every pass)
 ROWS_EF = int(os.environ.get("FRT_HY_ROWS_EF", "0"))
 ROWS_TN = int(os.environ.get("FRT_HY_ROWS_TN", "0"))   # experiments: rows GEMMs through the rows_gemm_tn copy
+# decode-size gate|up straight into the MLP activation (rows_gu.cu, bitwise the rows GEMM + SiLU at R <= 4)
+ROWS_GU = int(os.environ.get("FRT_HY_ROWS_GU", "1"))
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
 # (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
 LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
@@ -410,6 +413,26 @@ class Linear:
     @property
     def nbytes(self) -> int:
         return sum(g.w.nbytes for g in self.parts)
+
+    def rows_gu_ok(self, R: int) -> bool:
+        """rows_gu applies: one NVFP4 weight of two scalar segments [gate | up] with its units copy, R <= 8."""
+        if len(self.parts) != 1 or R > 8 or not ROWS_GU:
+            return False
+        pw = self.parts[0].w
+        segs = pw.segments
+        return not (pw.fmt != NVFP4 or pw.units_sf is None or pw.row_scale is not None or len(segs) != 2
+                    or segs[0][0] * 2 != pw.N or segs[1][0] != pw.N or segs[0][1] is None or segs[1][1] is None
+                    or pw.K % 256 or pw.K // 256 > 16)
+
+    def rows_gu(self, x: torch.Tensor, R: int, pqs, act: torch.Tensor, stream=None):
+        """Decode-size gate|up straight into the MLP activation (frt_hy_rows_gu: the rows GEMM's gate / up values and
+        the SiLU of silu_mul_scale, one kernel); requires rows_gu_ok(R)."""
+        pw = self.parts[0].w
+        s = stream or torch.cuda.current_stream()
+        I = pw.N // 2
+        call("frt_hy_rows_gu", pw.data.data_ptr(), pw.units_sf.data_ptr(), x.data_ptr(), x.stride(0), R, I, pw.K,
+             ctypes.c_float(pw.seg_scale[0]), ctypes.c_float(pw.seg_scale[1]),
+             pqs.data_ptr() if pqs is not None else None, act.data_ptr(), act.stride(0), s.cuda_stream, 1)
 
     def tail_ok(self, R: int) -> bool:
         """This weight's R-row call can carry an RMSNorm tail (one part on the rows GEMM, residual-add epilogue)."""
