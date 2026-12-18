@@ -50,6 +50,11 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
+    _LIB.frt_hy_gdn_chunked.argtypes = [P, P, I, P, I, I, P, P, P, P, I, I, I, P, ctypes.c_longlong, P, I]
+    _LIB.frt_hy_gdn_chunked.restype = ctypes.c_int
+    _PDL_LAST.add("frt_hy_gdn_chunked")
+    _LIB.frt_hy_gdn_chunked_scratch.argtypes = [I, I, I]
+    _LIB.frt_hy_gdn_chunked_scratch.restype = ctypes.c_longlong
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
     for name, args in sig.items():

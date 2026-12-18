@@ -100,6 +100,12 @@ int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* q
 int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl);
+// Long rows (prefill, COMMIT): the same recurrence over chunks of 16 rows (gdn_chunk.cu); writes outputs and the
+// final state. scratch: 16-byte aligned, at least frt_hy_gdn_chunked_scratch(R, kh, vh) floats.
+long long frt_hy_gdn_chunked_scratch(int R, int kh, int vh);
+int frt_hy_gdn_chunked(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                       const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                       float* scratch, long long scratch_floats, cudaStream_t s, int pdl);
 
 // Causal attention of R <= 16 new rows (already written to the cache at *kv_len ..) over the cache; split-KV
 // with `chunk` keys per split (max_splits * chunk >= slots). o_part: FP32 [max_splits][R*heads][D],

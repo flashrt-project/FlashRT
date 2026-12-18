@@ -102,5 +102,51 @@ def test_gdn(R):
     assert torch.equal(st2, st) and torch.equal(rec2, rec)
 
 
+@pytest.mark.parametrize("R", [17, 48, 100, 1024])
+@pytest.mark.parametrize("ab_lo", [0, 1])
+def test_gdn_chunked(R, ab_lo):
+    """Chunked DeltaNet (COMMIT, tensor cores) == the row recurrence up to rounding; two calls chain the state."""
+    g = torch.Generator(device="cuda").manual_seed(R + 7 * ab_lo)
+    kh, vh, D = 16, 48, 128
+    q = F.normalize(torch.randn(R, kh, D, device="cuda", generator=g), dim=-1) * D ** -0.5
+    k = F.normalize(torch.randn(R, kh, D, device="cuda", generator=g), dim=-1)
+    qk = torch.cat([q, k], 1).contiguous()
+    v = (torch.randn(R, vh * D, device="cuda", generator=g) * 2).to(BF16)
+    lda = 4 * vh if ab_lo else 2 * vh
+    ab = (torch.randn(R, lda, device="cuda", generator=g) * 2).to(BF16)
+    lo = 2 * vh if ab_lo else 0
+    nea = -(torch.rand(vh, device="cuda", generator=g) * 4 + 0.05)
+    dtb = torch.randn(vh, device="cuda", generator=g) * 0.5
+    st0 = torch.randn(vh, D, D, device="cuda", generator=g) * 0.1
+    s = torch.cuda.current_stream().cuda_stream
+    need = hy.lib().frt_hy_gdn_chunked_scratch(R, kh, vh)
+    sc = torch.empty(need, dtype=F32, device="cuda")
+    ra, ca = st0.clone(), st0.clone()
+    oa = torch.empty(R, vh, D, dtype=BF16, device="cuda")
+    ob = torch.empty_like(oa)
+    hy.call("frt_hy_gdn_recur", qk.data_ptr(), v.data_ptr(), vh * D, ab.data_ptr(), lda, lo, nea.data_ptr(),
+            dtb.data_ptr(), ra.data_ptr(), oa.data_ptr(), R, None, kh, vh, hy.COMMIT, s, 0)
+    hy.call("frt_hy_gdn_chunked", qk.data_ptr(), v.data_ptr(), vh * D, ab.data_ptr(), lda, lo, nea.data_ptr(),
+            dtb.data_ptr(), ca.data_ptr(), ob.data_ptr(), R, kh, vh, sc.data_ptr(), sc.numel(), s, 0)
+    torch.cuda.synchronize()
+    rel = lambda x, y: ((x.float() - y.float()).norm() / y.float().norm()).item()
+    assert rel(ob, oa) < 2e-3 and rel(ca, ra) < 1e-3, (rel(ob, oa), rel(ca, ra))
+    # too little scratch: refused, nothing written
+    assert hy.lib().frt_hy_gdn_chunked(qk.data_ptr(), v.data_ptr(), vh * D, ab.data_ptr(), lda, lo, nea.data_ptr(),
+                                       dtb.data_ptr(), ca.data_ptr(), ob.data_ptr(), R, kh, vh, sc.data_ptr(),
+                                       need - 64 - 1, s, 0) == 2
+    # two calls (split at a row that is not a chunk boundary) == one
+    if R >= 48:
+        h1 = R // 2 + 3
+        cb = st0.clone()
+        oc = torch.empty_like(oa)
+        for a0, a1 in ((0, h1), (h1, R)):
+            hy.call("frt_hy_gdn_chunked", qk[a0:].data_ptr(), v[a0:].data_ptr(), vh * D, ab[a0:].data_ptr(), lda, lo,
+                    nea.data_ptr(), dtb.data_ptr(), cb.data_ptr(), oc[a0:].data_ptr(), a1 - a0, kh, vh,
+                    sc.data_ptr(), sc.numel(), s, 0)
+        torch.cuda.synchronize()
+        assert rel(oc, oa) < 2e-3 and rel(cb, ra) < 1e-3, (rel(oc, oa), rel(cb, ra))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
