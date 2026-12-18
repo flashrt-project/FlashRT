@@ -91,8 +91,14 @@ def load(path: str) -> ctypes.CDLL:
     return _LIB
 
 
+# timing experiments only: entries named here are not run (results are wrong), e.g. FRT_HY_DBG_SKIP=frt_hy_rmsnorm
+_DBG_SKIP = set(filter(None, os.environ.get("FRT_HY_DBG_SKIP", "").split(",")))
+
+
 def call(name: str, *args):
     """Call a C entry; raise on a non-zero return."""
+    if _DBG_SKIP and name in _DBG_SKIP:
+        return
     if not PDL and name in _PDL_LAST:
         args = args[:-1] + (0,)
     rc = getattr(lib(), name)(*args)
