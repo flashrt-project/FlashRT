@@ -210,7 +210,7 @@ NVFP4_ACT = os.environ.get("FRT_HY_NVFP4_ACT", "static")
 # arithmetic of runtimes that dequantize FP8 rows)
 FP8_LONG = os.environ.get("FRT_HY_FP8_LONG", "w8a8")
 # NVFP4 weights with at least this many rows run W4A4 through cuBLASLt (FP4 tensor cores) instead of the rows GEMM
-LT_NVFP4_FROM = int(os.environ.get("FRT_HY_LT_NVFP4_FROM", "1000000"))
+LT_NVFP4_FROM = int(os.environ.get("FRT_HY_LT_NVFP4_FROM", "16"))
 TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per block (1, 2, 4; 0 = by shape)
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
