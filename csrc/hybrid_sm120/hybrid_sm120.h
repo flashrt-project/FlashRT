@@ -104,6 +104,13 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl);
 
+// Chunked (C = 64, WY form) DeltaNet recurrence over R rows in COMMIT mode: the same arithmetic as frt_hy_gdn_recur up
+// to FP32 summation order, chunk-parallel. ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
+size_t frt_hy_gdn_chunk_ws_bytes(int R, int vh);
+int frt_hy_gdn_recur_chunked(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                             const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh,
+                             int vh, float* ws, cudaStream_t s, int pdl);
+
 // Causal attention of R <= 16 new rows (already written to the cache at *kv_len ..) over the cache; split-KV
 // with `chunk` keys per split (max_splits * chunk >= slots). o_part: FP32 [max_splits][R*heads][D],
 // ml_part: FP32 [max_splits][R*heads][2]. out: BF16 [R][heads][D].

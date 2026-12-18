@@ -39,6 +39,7 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
         "frt_hy_layernorm": [P, I, P, I, P, P, P, I, I, I, F, P, I],
         "frt_hy_rope2d_qk": [P, I, I, I, P, P, P, I],
+        "frt_hy_gdn_recur_chunked": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
         "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
         "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
@@ -58,6 +59,8 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
+    _LIB.frt_hy_gdn_chunk_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
+    _LIB.frt_hy_gdn_chunk_ws_bytes.restype = ctypes.c_size_t
     for name, args in sig.items():
         f = getattr(_LIB, name)
         f.argtypes = args

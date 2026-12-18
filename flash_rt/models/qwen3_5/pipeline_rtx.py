@@ -33,6 +33,8 @@ from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 VERIFY_ROWS = 16
 ATTN_CHUNK = 256
+# long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel (WY form) instead of row by row
+GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -107,6 +109,7 @@ class HybridDecoderRtx:
         self.v_v = z(nG, V, g.lin_v)
         self.v_ab = z(nG, V, 2 * g.lin_v_heads)
         self.n_fold = z(1, dt=I32)
+        self.gdn_ws = z(max(1, hy.lib().frt_hy_gdn_chunk_ws_bytes(Rm, g.lin_v_heads) // 4), dt=F32)
         # attention rows scratch
         self.max_splits = (max_seq + ATTN_CHUNK - 1) // ATTN_CHUNK
         self.o_part = z(self.max_splits * V * g.heads * g.head_dim, dt=F32)
@@ -184,9 +187,14 @@ class HybridDecoderRtx:
                         ab_lo = 0
                     hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
                             _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
-                            _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
-                            g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
+                    if GDN_CHUNKED and mode == hy.COMMIT and R > VERIFY_ROWS:
+                        hy.call("frt_hy_gdn_recur_chunked", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
+                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_ws), sh, 1)
+                    else:
+                        hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
+                                g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
                     hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0), _p(L.norm_w),
                             _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
                     self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
