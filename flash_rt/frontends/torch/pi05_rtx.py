@@ -729,7 +729,8 @@ class Pi05TorchFrontendRtx:
             raise ValueError(f"prefix_precision must be fp8 or nvfp4, got {self._prefix_precision!r}")
         # Decoder GEMM family for the calibrated FP8 decoder: "auto" picks
         # the skinny K-split kernels on sm_120a builds, "cublaslt" keeps
-        # the library GEMMs, "skinny" requires the kernels. The environment
+        # the library GEMMs, "skinny" requires the kernels, "mega" runs the
+        # NVFP4 decoder as one kernel on top of them. The environment
         # variable FLASHRT_PI05_DECODER_KERNEL overrides the default.
         self._lifecycle_lock = threading.RLock()
         self._reload_failed = False
@@ -739,16 +740,20 @@ class Pi05TorchFrontendRtx:
         # (block-scaled 4-bit weights and activations on the skinny decoder
         # family, sm_120a only; activation global scales reuse the FP8
         # calibration). FLASHRT_PI05_DECODER_PRECISION overrides the default.
+        default_precision = "nvfp4" if self._decoder_kernel == "mega" else "fp8"
         self._decoder_precision = (decoder_precision
-                                   or os.environ.get("FLASHRT_PI05_DECODER_PRECISION", "fp8")).lower()
+                                   or os.environ.get("FLASHRT_PI05_DECODER_PRECISION", default_precision)).lower()
         if self._decoder_precision not in ("fp8", "nvfp4"):
             raise ValueError(f"decoder_precision must be fp8 or nvfp4, got {self._decoder_precision!r}")
+        if self._decoder_kernel == "mega" and self._decoder_precision != "nvfp4":
+            raise ValueError("decoder_kernel='mega' runs the NVFP4 decoder: it needs decoder_precision='nvfp4'")
         if self._decoder_precision == "nvfp4":
             if decoder_kernel is None and "FLASHRT_PI05_DECODER_KERNEL" not in os.environ:
                 self._decoder_kernel = "skinny"
-            elif self._decoder_kernel != "skinny":
+            elif self._decoder_kernel not in ("skinny", "mega"):
                 raise ValueError("decoder_precision='nvfp4' runs on the skinny decoder family "
-                                 f"(decoder_kernel='skinny'), got decoder_kernel={self._decoder_kernel!r}")
+                                 "(decoder_kernel='skinny' or 'mega'), "
+                                 f"got decoder_kernel={self._decoder_kernel!r}")
         # Batched-mode width; set_batched_mode(batch_size=N) changes it.
         self._batch_size = PI05_BATCH_SIZE
         # Prefix features: pipelines export the encoder's final hidden
@@ -2430,6 +2435,8 @@ class Pi05TorchFrontendRtx:
         self.latency_records.append(latency_ms)
 
         raw_actions = self._noise_out.float().cpu().numpy()  # (chunk, 32)
+        if getattr(self.pipeline, "_mega", None) is not None:
+            self.pipeline.check_decoder_run(raw_actions)
         unnorm = unnormalize_actions(raw_actions, self.norm_stats)
         robot_actions = unnorm[:, :LIBERO_ACTION_DIM]
 

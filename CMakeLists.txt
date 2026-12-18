@@ -2733,6 +2733,12 @@ if(FLASHRT_ENABLE_PI05_NVFP4)
     $<TARGET_OBJECTS:pi05_decoder_skinny_fp4_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_PI05_DECODER_FP4_SM120=1)
+  # The persistent decoder needs both families and the same FP4 math flags.
+  if(FLASHRT_ENABLE_PI05_SKINNY)
+    target_sources(pi05_decoder_skinny_fp4_sm120_obj PRIVATE
+      csrc/kernels/pi05/pi05_mega_decoder_sm120.cu)
+    target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_PI05_MEGA_SM120=1)
+  endif()
 else()
   message(STATUS "Pi0.5 NVFP4 prefix kernels: DISABLED")
 endif()
