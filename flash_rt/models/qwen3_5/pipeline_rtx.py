@@ -36,7 +36,7 @@ ATTN_CHUNK = 256
 # long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel (WY form) instead of row by row
 GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 # long COMMIT runs row by row with tuned scheduling (frt_hy_gdn_recur_long variant; 0 = the decode kernel)
-GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "0"))
+GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
 
 
 def _p(t: torch.Tensor) -> int:

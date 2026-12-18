@@ -17,6 +17,8 @@
 #include <cublasLt.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -234,12 +236,16 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   LT_OK(cublasLtMatmulPreferenceCreate(&pref));
   LT_OK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &L.ws_bytes,
                                              sizeof L.ws_bytes));
-  cublasLtMatmulHeuristicResult_t res;
+  // FRT_HY_LT_ALGO=k (experiments): the k-th heuristic result when there are that many (default: the first)
+  cublasLtMatmulHeuristicResult_t res[8];
   int n = 0;
-  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 1, &res, &n);
+  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 8, res, &n);
   cublasLtMatmulPreferenceDestroy(pref);
   if (st != CUBLAS_STATUS_SUCCESS || n < 1) return nullptr;
-  p.algo = res.algo;
+  const char* env = getenv("FRT_HY_LT_ALGO");
+  const int pick = env ? atoi(env) : 0;
+  p.algo = res[pick < n ? pick : 0].algo;
+  if (getenv("FRT_HY_LT_VERBOSE")) fprintf(stderr, "lt plan fmt %d M %d N %d K %d: %d algos, using %d\n", a.format, a.M, a.N, a.K, n, pick < n ? pick : 0);
   return &(L.plans[key] = p);
 }
 
