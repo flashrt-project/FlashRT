@@ -17,6 +17,7 @@ namespace frt_hybrid {
 namespace {
 
 constexpr int kKeys = 16;  // keys per tile
+constexpr int kNS = 2;     // K / V pipeline stages
 
 // Key ranges: MODE 0 (cache, causal): keys [0, *base + R), row r sees keys <= *base + r.
 //             MODE 1 (ring, window, block bidirectional): keys [max(0, p - window), p + R) with p = *base, row r
@@ -50,9 +51,10 @@ template <int MT, int kD, int MODE>
 __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constant__ AttnRows p) {
   constexpr int kLd = kD + 8;  // padded smem row (bf16)
   extern __shared__ __align__(16) uint8_t smem_raw[];
-  __nv_bfloat16* sq = reinterpret_cast<__nv_bfloat16*>(smem_raw);              // [MT*16][kLd]
-  __nv_bfloat16* sk = sq + MT * 16 * kLd;                                      // [2][kKeys][kLd]
-  __nv_bfloat16* sv = sk + 2 * kKeys * kLd;                                    // [2][kKeys][kLd]
+  // Q is staged through the start of the K / V area once, then held in registers (A fragments)
+  __nv_bfloat16* sq = reinterpret_cast<__nv_bfloat16*>(smem_raw);              // [MT*16][kLd] (transient)
+  __nv_bfloat16* sk = reinterpret_cast<__nv_bfloat16*>(smem_raw);             // [kNS][kKeys][kLd]
+  __nv_bfloat16* sv = sk + kNS * kKeys * kLd;                                  // [kNS][kKeys][kLd]
   const int g = blockIdx.x, split = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int group = p.heads / p.kv_heads;
@@ -74,6 +76,14 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
     }
     *reinterpret_cast<uint4*>(sq + qi * kLd + cc * 8) = val;
   }
+  __syncthreads();
+  uint32_t qf[kD / 16][4];
+  {
+    const __nv_bfloat16* qa0 = sq + (warp * 16 + (lane & 15)) * kLd + 8 * (lane >> 4);
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) ldmatrix_x4(qf[ks], qa0 + ks * 16);
+  }
+  __syncthreads();
   auto load_tile = [&](int buf, int kt) {
     for (int c = threadIdx.x; c < kKeys * (kD / 8); c += MT * 32) {
       const int kk = c / (kD / 8), cc = c % (kD / 8);
@@ -84,7 +94,12 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
     }
     asm volatile("cp.async.commit_group;");
   };
-  load_tile(0, k0);
+  // prologue: kNS - 1 tiles in flight (empty groups keep the group count uniform)
+#pragma unroll
+  for (int st = 0; st < kNS - 1; ++st) {
+    if (k0 + st * kKeys < k1) load_tile(st, k0 + st * kKeys);
+    else asm volatile("cp.async.commit_group;");
+  }
 
   const int gid = lane >> 2, t = lane & 3;
   const int qr0 = warp * 16 + gid, qr1 = qr0 + 8;  // this thread's two query rows
@@ -105,15 +120,15 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
 #pragma unroll
   for (int i = 0; i < NO; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
-  const __nv_bfloat16* qa = sq + (warp * 16 + (lane & 15)) * kLd + 8 * (lane >> 4);
 
-  int buf = 0;
-  for (int kt = k0; kt < k1; kt += kKeys, buf ^= 1) {
-    if (kt + kKeys < k1) {
-      load_tile(buf ^ 1, kt + kKeys);
-      asm volatile("cp.async.wait_group 1;" ::: "memory");
-    } else {
-      asm volatile("cp.async.wait_group 0;" ::: "memory");
+  int buf = 0, it = 0;
+  for (int kt = k0; kt < k1; kt += kKeys, ++it, buf = (buf + 1 == kNS ? 0 : buf + 1)) {
+    {
+      const int nk = kt + (kNS - 1) * kKeys;
+      const int nb = (it + kNS - 1) % kNS;
+      if (nk < k1) load_tile(nb, nk);
+      else asm volatile("cp.async.commit_group;");
+      asm volatile("cp.async.wait_group %0;" ::"n"(kNS - 1) : "memory");
     }
     __syncthreads();
     // scores: 16 query rows x 16 keys (2 n-tiles of 8)
@@ -121,8 +136,8 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
     const __nv_bfloat16* kb = sk + (buf * kKeys + (lane & 7) + 8 * (lane >> 4)) * kLd + 8 * ((lane >> 3) & 1);
 #pragma unroll
     for (int ks = 0; ks < kD / 16; ++ks) {
-      uint32_t a[4], b[4];
-      ldmatrix_x4(a, qa + ks * 16);
+      uint32_t b[4];
+      const uint32_t* a = qf[ks];
       // b: keys 0..7 (dims ks*16 + 0..7, 8..15), keys 8..15 (same dims)
       ldmatrix_x4(b, kb + ks * 16);
       mma_bf16_16816(s[0], a, b[0], b[1]);
@@ -264,7 +279,7 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
   static bool attr_done[7] = {false, false, false, false, false, false, false};
   cudaError_t e;
   auto go = [&](auto kern, int MT) {
-    const size_t smem = (size_t)(MT * 16 + 4 * kKeys) * (kD + 8) * sizeof(__nv_bfloat16);
+    const size_t smem = (size_t)(max(MT * 16, 2 * kNS * kKeys)) * (kD + 8) * sizeof(__nv_bfloat16);
     if (!attr_done[MT]) {
       cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
       attr_done[MT] = true;

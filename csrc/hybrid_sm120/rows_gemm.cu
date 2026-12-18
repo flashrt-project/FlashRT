@@ -301,74 +301,94 @@ __device__ __forceinline__ void load_b(const __nv_bfloat16* xr, int k0, int l, u
   }
 }
 
-template <int FMT, int NT>
+template <int FMT, int NT, int TPB>
 __global__ void __launch_bounds__(kThreads) rows_gemm2_kernel(const __grid_constant__ Params p) {
   constexpr int UK = Fmt<FMT>::unit_k;
   constexpr int KS = UK / 16;
   constexpr int kPre = 4;
-  __shared__ float red[kWarps][NT * 4 * 32];
+  __shared__ float red[kWarps][TPB * NT * 4 * 32];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int g = lane >> 2, l = lane & 3;
-  const int tile = blockIdx.x;
+  const int tiles = p.N / 16;
+  const int tile0 = blockIdx.x * TPB;
   const int units = p.K / UK;
   const int per = units / kWarps, extra = units % kWarps;
   const int u0 = warp * per + min(warp, extra);
   const int nu = per + (warp < extra ? 1 : 0);
-  const uint8_t* wt = p.w + ((size_t)tile * units + u0) * kUnitBytes + lane * 16;
-  const uint8_t* st = (FMT == FRT_HY_NVFP4) ? p.sf + ((size_t)tile * units + u0) * 64 : nullptr;
-  uint4 q[kPre];
+  const uint8_t* wt[TPB];
+  const uint8_t* st[TPB];
+#pragma unroll
+  for (int t = 0; t < TPB; ++t) {
+    const int tile = min(tile0 + t, tiles - 1);
+    wt[t] = p.w + ((size_t)tile * units + u0) * kUnitBytes + lane * 16;
+    st[t] = (FMT == FRT_HY_NVFP4) ? p.sf + ((size_t)tile * units + u0) * 64 : nullptr;
+  }
+  uint4 q[TPB][kPre];
 #pragma unroll
   for (int i = 0; i < kPre; ++i)
-    if (i < nu) q[i] = ldg_stream(wt + (size_t)i * kUnitBytes);
+#pragma unroll
+    for (int t = 0; t < TPB; ++t)
+      if (i < nu) q[t][i] = ldg_stream(wt[t] + (size_t)i * kUnitBytes);
   pdl_wait();
-  // activation rows of this lane's B columns (rows >= R clamp to R - 1: their columns are never stored)
   const __nv_bfloat16* xr[NT];
 #pragma unroll
   for (int n = 0; n < NT; ++n) xr[n] = p.x + (size_t)min(n * 8 + g, p.R - 1) * p.ldx;
-  float c[NT][4];
+  float c[TPB][NT][4];
 #pragma unroll
-  for (int n = 0; n < NT; ++n) c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.f;
+  for (int t = 0; t < TPB; ++t)
+#pragma unroll
+    for (int n = 0; n < NT; ++n) c[t][n][0] = c[t][n][1] = c[t][n][2] = c[t][n][3] = 0.f;
   for (int u = 0; u < nu; u += kPre) {
 #pragma unroll
     for (int i = 0; i < kPre; ++i) {
       if (u + i < nu) {
-        uint32_t a[KS][4];
-        decode_unit<FMT>(q[i], st + (size_t)(u + i) * 64, g, l, a);
-        if (u + i + kPre < nu) q[i] = ldg_stream(wt + (size_t)(u + i + kPre) * kUnitBytes);
         const int k0 = (u0 + u + i) * UK;
+        uint32_t b[NT][KS][2];
 #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          uint32_t b[KS][2];
-          load_b<FMT>(xr[n], k0, l, b);
+        for (int n = 0; n < NT; ++n) load_b<FMT>(xr[n], k0, l, b[n]);
 #pragma unroll
-          for (int s = 0; s < KS; ++s) mma_bf16_16816(c[n], a[s], b[s][0], b[s][1]);
+        for (int t = 0; t < TPB; ++t) {
+          uint32_t a[KS][4];
+          decode_unit<FMT>(q[t][i], st[t] + (size_t)(u + i) * 64, g, l, a);
+          if (u + i + kPre < nu) q[t][i] = ldg_stream(wt[t] + (size_t)(u + i + kPre) * kUnitBytes);
+#pragma unroll
+          for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int s = 0; s < KS; ++s) mma_bf16_16816(c[t][n], a[s], b[n][s][0], b[n][s][1]);
         }
       }
     }
   }
   pdl_launch();
 #pragma unroll
-  for (int n = 0; n < NT; ++n)
+  for (int t = 0; t < TPB; ++t)
 #pragma unroll
-    for (int e = 0; e < 4; ++e) red[warp][(n * 4 + e) * 32 + lane] = c[n][e];
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) red[warp][((t * NT + n) * 4 + e) * 32 + lane] = c[t][n][e];
   __syncthreads();
-  // thread -> (n, e, lane) of warp 0's layout; sum warps in order
-  for (int idx = threadIdx.x; idx < NT * 4 * 32; idx += kThreads) {
+  for (int idx = threadIdx.x; idx < TPB * NT * 4 * 32; idx += kThreads) {
     float v = 0.f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) v += red[w][idx];
-    const int n = idx / 128, e = (idx / 32) & 3, ln = idx & 31;
+    const int t = idx / (NT * 128), n = (idx / 128) % NT, e = (idx / 32) & 3, ln = idx & 31;
     const int gg = ln >> 2, ll = ln & 3;
+    const int tile = tile0 + t;
+    if (tile >= tiles) continue;
     const int row = tile * 16 + gg + (e >= 2 ? 8 : 0);
     const int tk = n * 8 + 2 * ll + (e & 1);
     if (tk < p.R) store_out(p, tk, row, v);
   }
 }
 
+#ifndef FRT_HY_TPB
+#define FRT_HY_TPB 2
+#endif
 template <int FMT, int NT>
 cudaError_t launch2(const Params& p, cudaStream_t stream, int pdl) {
+  constexpr int TPB = FRT_HY_TPB;
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(p.N / 16);
+  cfg.gridDim = dim3((p.N / 16 + TPB - 1) / TPB);
   cfg.blockDim = dim3(kThreads);
   cfg.dynamicSmemBytes = 0;
   cfg.stream = stream;
@@ -377,7 +397,7 @@ cudaError_t launch2(const Params& p, cudaStream_t stream, int pdl) {
   attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  return cudaLaunchKernelEx(&cfg, rows_gemm2_kernel<FMT, NT>, p);
+  return cudaLaunchKernelEx(&cfg, rows_gemm2_kernel<FMT, NT, TPB>, p);
 }
 
 template <int FMT, int NT>

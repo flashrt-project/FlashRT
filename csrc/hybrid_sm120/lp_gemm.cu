@@ -14,12 +14,14 @@
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
 
+#include <cstdlib>
+
 namespace frt_hybrid {
 namespace {
 
 constexpr int kWarps = 8;
 constexpr int kU = 4;          // units per stage
-constexpr int kStages = 3;
+constexpr int kStages = 2;
 constexpr int kRowB = kU * 32 + 16;   // bytes per token row per stage (data + pad)
 constexpr int kSfW = kU + 1;          // scale words per token per stage
 
@@ -209,6 +211,163 @@ __global__ void __launch_bounds__(kWarps * 32) lp_gemm_kernel(const __grid_const
   }
 }
 
+// Variant 2: warp tile = 2 weight tiles (32 features) x WN n-tiles (WN * 8 tokens); block = 8 warps along features
+// (256) x WN * 8 tokens. Every weight byte is read by one warp; B fragments serve both m-tiles (one ldmatrix per
+// 4 mma).
+template <int FMT, int WN>
+__global__ void __launch_bounds__(kWarps * 32) lp_gemm2_kernel(const __grid_constant__ LpParams p) {
+  constexpr int TOK = WN * 8;
+  extern __shared__ __align__(16) uint8_t smem[];
+  uint8_t* sx = smem;                                                         // [kStages][TOK][kRowB]
+  uint32_t* ssf = reinterpret_cast<uint32_t*>(smem + kStages * TOK * kRowB);  // [kStages][TOK][kSfW]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = lane >> 2, l = lane & 3;
+  const int wt = 0;
+  const int tok0 = blockIdx.x * TOK;
+  const int tiles = p.N / 16;
+  const int t0 = (blockIdx.y * kWarps + warp) * 2;    // this warp's two weight tiles
+  const bool act0 = t0 < tiles, act1 = t0 + 1 < tiles;
+  constexpr int UK = FMT == FRT_HY_NVFP4 ? 64 : 32;
+  const int units = p.K / UK;
+  const int stages = units / kU;
+  const int rowbytes = FMT == FRT_HY_NVFP4 ? p.K / 2 : p.K;
+  const uint8_t* wt0 = p.w + ((size_t)(act0 ? t0 : 0) * units) * 512 + lane * 16;
+  const uint8_t* wt1 = p.w + ((size_t)(act1 ? t0 + 1 : 0) * units) * 512 + lane * 16;
+  const int sfr = (l == 1 ? g + 8 : g) * 4;
+  const uint8_t* ws0 = FMT == FRT_HY_NVFP4 ? p.wsf + (size_t)(act0 ? t0 : 0) * units * 64 + sfr : nullptr;
+  const uint8_t* ws1 = FMT == FRT_HY_NVFP4 ? p.wsf + (size_t)(act1 ? t0 + 1 : 0) * units * 64 + sfr : nullptr;
+
+  auto load_x = [&](int buf, int st) {
+    for (int c = threadIdx.x; c < TOK * kU * 2; c += kWarps * 32) {
+      const int r = c / (kU * 2), cc = c % (kU * 2);
+      const int tok = min(tok0 + r, p.M - 1);
+      cp_async16(sx + (buf * TOK + r) * kRowB + cc * 16, p.xq + (size_t)tok * rowbytes + (size_t)st * kU * 32 + cc * 16);
+    }
+    if constexpr (FMT == FRT_HY_NVFP4) {
+      for (int r = threadIdx.x; r < TOK; r += kWarps * 32) {
+        const int tok = min(tok0 + r, p.M - 1);
+        const uint4 v = *reinterpret_cast<const uint4*>(p.xsf + (size_t)tok * (p.K / 16) + st * kU * 4);
+        uint32_t* d = ssf + (buf * TOK + r) * kSfW;
+        d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+      }
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+
+  float acc[2][WN][4];
+#pragma unroll
+  for (int m = 0; m < 2; ++m)
+#pragma unroll
+    for (int n = 0; n < WN; ++n) acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.f;
+  uint4 wq[2][2][kU];
+  uint32_t wsf[2][2][kU];
+#pragma unroll
+  for (int u = 0; u < kU; ++u) {
+    wq[0][0][u] = ldg_stream(wt0 + (size_t)u * 512);
+    wq[0][1][u] = ldg_stream(wt1 + (size_t)u * 512);
+    if constexpr (FMT == FRT_HY_NVFP4) {
+      wsf[0][0][u] = *reinterpret_cast<const uint32_t*>(ws0 + (size_t)u * 64);
+      wsf[0][1][u] = *reinterpret_cast<const uint32_t*>(ws1 + (size_t)u * 64);
+    }
+  }
+  pdl_wait();
+  for (int s = 0; s < kStages - 1 && s < stages; ++s) load_x(s, s);
+  for (int st = 0; st < stages; ++st) {
+    const int cur = st & 1;
+    if (st + 1 < stages) {
+#pragma unroll
+      for (int u = 0; u < kU; ++u) {
+        wq[cur ^ 1][0][u] = ldg_stream(wt0 + (size_t)((st + 1) * kU + u) * 512);
+        wq[cur ^ 1][1][u] = ldg_stream(wt1 + (size_t)((st + 1) * kU + u) * 512);
+        if constexpr (FMT == FRT_HY_NVFP4) {
+          wsf[cur ^ 1][0][u] = *reinterpret_cast<const uint32_t*>(ws0 + (size_t)((st + 1) * kU + u) * 64);
+          wsf[cur ^ 1][1][u] = *reinterpret_cast<const uint32_t*>(ws1 + (size_t)((st + 1) * kU + u) * 64);
+        }
+      }
+    }
+    if (st + kStages - 1 < stages) {
+      load_x((st + kStages - 1) % kStages, st + kStages - 1);
+      asm volatile("cp.async.wait_group %0;" ::"n"(kStages - 1) : "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    __syncthreads();
+    const int buf = st % kStages;
+    const uint8_t* xs = sx + (size_t)buf * TOK * kRowB + (size_t)wt * WN * 8 * kRowB;
+    if (act0) {
+#pragma unroll
+      for (int u = 0; u < kU; ++u) {
+        const uint32_t a0[4] = {wq[cur][0][u].x, wq[cur][0][u].y, wq[cur][0][u].z, wq[cur][0][u].w};
+        const uint32_t a1[4] = {wq[cur][1][u].x, wq[cur][1][u].y, wq[cur][1][u].z, wq[cur][1][u].w};
+#pragma unroll
+        for (int n = 0; n < WN; n += 2) {
+          uint32_t b[4];
+          ldmatrix_x4(b, xs + (n * 8 + (lane & 7) + 8 * (lane >> 4)) * kRowB + u * 32 + 16 * ((lane >> 3) & 1));
+          if constexpr (FMT == FRT_HY_NVFP4) {
+            // scale group of 4 n-tiles: this lane's token grp*32 + l*8 + g of the warp's token range
+            const int grp = n >> 2;
+            const uint32_t sfb = ssf[(buf * TOK + wt * WN * 8 + grp * 32 + l * 8 + g) * kSfW + u];
+            mma_fp4(acc[0][n], a0, b[0], b[1], wsf[cur][0][u], sfb, n & 3);
+            mma_fp4(acc[0][n + 1], a0, b[2], b[3], wsf[cur][0][u], sfb, (n + 1) & 3);
+            mma_fp4(acc[1][n], a1, b[0], b[1], wsf[cur][1][u], sfb, n & 3);
+            mma_fp4(acc[1][n + 1], a1, b[2], b[3], wsf[cur][1][u], sfb, (n + 1) & 3);
+          } else {
+            mma_fp8(acc[0][n], a0, b[0], b[1]);
+            mma_fp8(acc[0][n + 1], a0, b[2], b[3]);
+            mma_fp8(acc[1][n], a1, b[0], b[1]);
+            mma_fp8(acc[1][n + 1], a1, b[2], b[3]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+  pdl_launch();
+#pragma unroll
+  for (int m = 0; m < 2; ++m) {
+    if (m == 0 ? !act0 : !act1) continue;
+    const int row0 = (t0 + m) * 16 + g, row1 = row0 + 8;
+    const float ws0_ = wscale(p, row0), ws1_ = wscale(p, row1);
+#pragma unroll
+    for (int n = 0; n < WN; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int tok = tok0 + wt * WN * 8 + n * 8 + 2 * l + e;
+        if (tok >= p.M) continue;
+        const float xs_ = p.xgs[tok];
+        const float v0 = acc[m][n][e] * ws0_ * xs_, v1 = acc[m][n][2 + e] * ws1_ * xs_;
+        if (p.epilogue == FRT_HY_EPI_F32) {
+          float* y = reinterpret_cast<float*>(p.y) + (size_t)tok * p.ldy;
+          y[row0] = v0;
+          y[row1] = v1;
+        } else {
+          __nv_bfloat16* y = reinterpret_cast<__nv_bfloat16*>(p.y) + (size_t)tok * p.ldy;
+          if (p.epilogue == FRT_HY_EPI_ADD) {
+            y[row0] = __float2bfloat16_rn(bf2f(y[row0]) + round_bf16(v0));
+            y[row1] = __float2bfloat16_rn(bf2f(y[row1]) + round_bf16(v1));
+          } else {
+            y[row0] = __float2bfloat16_rn(v0);
+            y[row1] = __float2bfloat16_rn(v1);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int FMT, int WN>
+cudaError_t lp2_launch(const LpParams& p, cudaStream_t s, int pdl) {
+  constexpr int TOK = WN * 8;
+  const size_t smem = (size_t)kStages * TOK * kRowB + (FMT == FRT_HY_NVFP4 ? (size_t)kStages * TOK * kSfW * 4 : 0);
+  static bool attr = false;
+  if (!attr) {
+    cudaFuncSetAttribute(lp_gemm2_kernel<FMT, WN>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    attr = true;
+  }
+  const dim3 grid((p.M + TOK - 1) / TOK, (p.N / 16 + 15) / 16);
+  return launch_k(lp_gemm2_kernel<FMT, WN>, grid, dim3(kWarps * 32), smem, s, pdl, p);
+}
+
 // ---------------------------------------------------------------------------------------------- quantization
 // NVFP4 per row: gs = amax / (448 * 6); block scale = e4m3(block_amax / 6 / gs); code = e2m1(x / (scale * gs)).
 __device__ __forceinline__ uint32_t cvt_e2m1x8(const float* v) {
@@ -335,13 +494,30 @@ int frt_hy_lp_gemm(const frt_hy_lp_gemm_args* a, cudaStream_t s) {
              static_cast<const float*>(a->row_scale)};
   for (int i = 0; i < 4; ++i) { p.seg_end[i] = a->seg_end[i]; p.seg_scale[i] = a->seg_scale[i]; }
   cudaError_t e;
-  const bool big = a->M > 64;
-  if (a->format == FRT_HY_NVFP4)
-    e = big ? lp_launch<FRT_HY_NVFP4, 128>(p, s, a->pdl) : lp_launch<FRT_HY_NVFP4, 64>(p, s, a->pdl);
-  else if (a->format == FRT_HY_FP8)
-    e = big ? lp_launch<FRT_HY_FP8, 128>(p, s, a->pdl) : lp_launch<FRT_HY_FP8, 64>(p, s, a->pdl);
-  else
-    return 2;
+  static const int variant = [] { const char* v = getenv("FRT_HY_LP_VARIANT"); return v ? atoi(v) : 1; }();
+  // token tile: enough blocks to fill the GPU (N / 128 feature blocks x M / TOK token blocks)
+  const bool big = (long)(a->N / 256) * ((a->M + 63) / 64) >= 340;
+  if (variant == 2) {
+    if (a->format == FRT_HY_NVFP4)
+      e = big ? lp2_launch<FRT_HY_NVFP4, 8>(p, s, a->pdl) : lp2_launch<FRT_HY_NVFP4, 4>(p, s, a->pdl);
+    else if (a->format == FRT_HY_FP8)
+      e = big ? lp2_launch<FRT_HY_FP8, 8>(p, s, a->pdl) : lp2_launch<FRT_HY_FP8, 4>(p, s, a->pdl);
+    else
+      return 2;
+  } else {
+    // token tile: the largest that still gives ~2 blocks per SM (weights are re-read once per token block)
+    const long fblk = (a->N / 16 + kWarps - 1) / kWarps;
+    // (a 256-token tile measured slower: one block per SM and register pressure)
+    const int tok = fblk * ((a->M + 127) / 128) >= 200 ? 128 : 64;
+    if (a->format == FRT_HY_NVFP4)
+      e = tok == 256 ? lp_launch<FRT_HY_NVFP4, 256>(p, s, a->pdl) : tok == 128 ? lp_launch<FRT_HY_NVFP4, 128>(p, s, a->pdl)
+                                                                             : lp_launch<FRT_HY_NVFP4, 64>(p, s, a->pdl);
+    else if (a->format == FRT_HY_FP8)
+      e = tok == 256 ? lp_launch<FRT_HY_FP8, 256>(p, s, a->pdl) : tok == 128 ? lp_launch<FRT_HY_FP8, 128>(p, s, a->pdl)
+                                                                           : lp_launch<FRT_HY_FP8, 64>(p, s, a->pdl);
+    else
+      return 2;
+  }
   return rc_of(e);
 }
 
