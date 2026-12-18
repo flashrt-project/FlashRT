@@ -40,6 +40,7 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_layernorm": [P, I, P, I, P, P, P, I, I, I, F, P, I],
         "frt_hy_rope2d_qk": [P, I, I, I, P, P, P, I],
         "frt_hy_gdn_recur_chunked": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
+        "frt_hy_gdn_recur_long": [P, P, I, P, I, I, P, P, P, P, I, I, I, I, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
         "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
         "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
