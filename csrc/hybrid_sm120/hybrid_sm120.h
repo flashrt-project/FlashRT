@@ -45,6 +45,29 @@ typedef struct {
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);
 
+// Rows FP4 GEMM (rows_fp4.cu): W4A4 for R <= 16 on the FP4 tensor cores. Weights as units (frt_hy_repack_fp4 of a
+// checkpoint NVFP4 weight [N, K/2] with linear E4M3 scales [N, K/16]); activations per row from
+// frt_hy_quant_rows_fp4 (E2M1 [R][K/2], E4M3 per 16 [R][K/16], FP32 per row).
+typedef struct {
+  const void* units;
+  const void* units_sf;
+  const void* xq;
+  const void* xsf;
+  const float* xgs;
+  int R, N, K;
+  void* y;
+  int ldy;
+  int epilogue;
+  int seg_end[4];
+  float seg_scale[4];
+  int pdl;
+  const void* row_scale;
+} frt_hy_rows_fp4_args;
+int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s);
+int frt_hy_quant_rows_fp4(const void* x, int ldx, int R, int K, void* xq, void* xsf, float* xgs, cudaStream_t s,
+                          int pdl);
+int frt_hy_repack_fp4(const void* w, const void* sf, void* units, void* units_sf, int N, int K, cudaStream_t s);
+
 
 // x BF16 [M][ldx] -> NVFP4 (codes [M][K/2], E4M3 per 16 [M][K/16], FP32 per row) or FP8 (E4M3 [M][K], FP32 per row)
 // Long rows through cuBLASLt on checkpoint-layout weights ([N, K] row-major; NVFP4 block scales 128 x 4 tiled).

@@ -162,7 +162,7 @@ class DFlash2DrafterRtx:
             pw = hy.PackedWeight(hy.NVFP4, hy._flat(w), t[name + ".block_scale"].contiguous(), N, K,
                                  [(N, 1.0 / float(t[name + ".weight_quant"]))])
             pw.act_scale = (1.0 / t[name + ".input_quant"].float()).reshape(1).contiguous()
-            return pw
+            return hy.make_units(pw)
 
         self.fc = lin(fp8_rows("fc"))
         self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]

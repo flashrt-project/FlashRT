@@ -55,8 +55,13 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
     sig["frt_hy_df_topk_v"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
+    sig["frt_hy_quant_rows_fp4"] = [P, I, I, I, P, P, P, P, I]
     sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
+    _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
+    _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    _LIB.frt_hy_repack_fp4.restype = ctypes.c_int
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
     _LIB.frt_hy_gdn_chunk_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -91,11 +96,26 @@ class RowsGemmArgs(ctypes.Structure):
                 ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int)]
 
 
+class RowsFp4Args(ctypes.Structure):
+    _fields_ = [("units", ctypes.c_void_p), ("units_sf", ctypes.c_void_p), ("xq", ctypes.c_void_p),
+                ("xsf", ctypes.c_void_p), ("xgs", ctypes.c_void_p), ("R", ctypes.c_int), ("N", ctypes.c_int),
+                ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
+                ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
+                ("row_scale", ctypes.c_void_p)]
+
+
 class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
                 ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int)]
+
+
+def from_blocked(t: torch.Tensor, R: int, C: int) -> torch.Tensor:
+    """Inverse of to_blocked: the 128 x 4 tiled block scales -> [R, C]."""
+    Rp, Cp = (R + 127) // 128 * 128, (C + 3) // 4 * 4
+    x = t.view(-1, 32, 4, 4).transpose(1, 2).reshape(Rp // 128, Cp // 4, 128, 4).permute(0, 2, 1, 3)
+    return x.reshape(Rp, Cp)[:R, :C].contiguous()
 
 
 def to_blocked(sf: torch.Tensor) -> torch.Tensor:
@@ -129,6 +149,7 @@ class PackedWeight:
             raise ValueError("PackedWeight: NVFP4 segment boundaries must be multiples of 128 rows")
         self.row_scale = row_scale
         self.act_scale = None   # NVFP4: calibrated activation global scale (device FP32 [1]) for the long-row W4A4
+        self.units = self.units_sf = None   # NVFP4: rows-FP4 copy (A-fragment units), see make_units
         self.rowbytes = ROW_BYTES[fmt](K)
         self.kb_tiles = (K // 16 + 3) // 4
 
@@ -176,7 +197,28 @@ def pack_segments(fmt: int, parts: list) -> PackedWeight:
     for r, (_, _, sc) in zip(rows, parts):
         n += r
         ends.append((n, float(sc)))
-    return PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
+    pw = PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
+    if fmt == NVFP4:
+        make_units(pw, torch.cat([p[1] for p in parts], 0).view(torch.uint8))
+    return pw
+
+
+# NVFP4 weights also get an A-fragment copy for the rows FP4 GEMM (W4A4 on the tensor cores at <= 16 rows)
+FP4_UNITS = int(os.environ.get("FRT_HY_FP4_UNITS", "1"))
+
+
+def make_units(pw: PackedWeight, w_linear_sf: torch.Tensor | None = None):
+    """Rows-FP4 units of an NVFP4 weight (checkpoint layout data + linear scales; tiled scales are untiled)."""
+    if pw.fmt != NVFP4 or not FP4_UNITS:
+        return pw
+    sf = w_linear_sf if w_linear_sf is not None else from_blocked(pw.sf, pw.N, pw.K // 16)
+    pw.units = torch.empty(pw.N * pw.K // 2, dtype=torch.uint8, device=pw.data.device)
+    pw.units_sf = torch.empty(pw.N * pw.K // 16, dtype=torch.uint8, device=pw.data.device)
+    rc = lib().frt_hy_repack_fp4(pw.data.data_ptr(), sf.contiguous().data_ptr(), pw.units.data_ptr(),
+                                 pw.units_sf.data_ptr(), pw.N, pw.K, torch.cuda.current_stream().cuda_stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_repack_fp4 failed ({rc})")
+    return pw
 
 
 def pack_fp8_rows(w: torch.Tensor) -> PackedWeight:
@@ -245,6 +287,27 @@ class RowsGemm:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
 
 
+FP4_ROWS = int(os.environ.get("FRT_HY_FP4_ROWS", "1"))   # NVFP4 at <= 16 rows: rows FP4 GEMM when units exist
+
+
+class _Fp4Scratch:
+    def __init__(self, max_k: int, device):
+        self.xq = torch.empty(16 * max_k // 2, dtype=torch.uint8, device=device)
+        self.xsf = torch.empty(16 * max_k // 16, dtype=torch.uint8, device=device)
+        self.xgs = torch.empty(16, dtype=torch.float32, device=device)
+
+
+_FP4S: dict = {}
+
+
+def _fp4_scratch(K: int, device) -> _Fp4Scratch:
+    key = (str(device), K)
+    s = _FP4S.get(key)
+    if s is None:
+        s = _FP4S[key] = _Fp4Scratch(K, device)
+    return s
+
+
 class PrefillScratch:
     """Scratch of the long-row path (cuBLASLt): per-tensor quantized activations, their block scales, the
     per-segment multipliers and an FP32 product for per-row-scaled segments."""
@@ -287,10 +350,17 @@ class Linear:
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
         s = stream or torch.cuda.current_stream()
         col = 0
+        quantized = None
         for gm in self.parts:
             pw = gm.w
             yy = y[:, col:col + pw.N]
-            if R <= self.ROWS_MAX and not (pw.fmt == NVFP4 and R >= LT_NVFP4_FROM):
+            if R <= self.ROWS_MAX and pw.fmt == NVFP4 and FP4_ROWS and pw.units is not None:
+                if quantized is None:
+                    quantized = _fp4_scratch(pw.K, x.device)
+                    call("frt_hy_quant_rows_fp4", x.data_ptr(), x.stride(0), R, pw.K, quantized.xq.data_ptr(),
+                         quantized.xsf.data_ptr(), quantized.xgs.data_ptr(), s.cuda_stream, 1)
+                _rows_fp4(pw, quantized, yy, R, epi, s)
+            elif R <= self.ROWS_MAX and not (pw.fmt == NVFP4 and R >= LT_NVFP4_FROM):
                 gm(x.data_ptr(), x.stride(0), yy.data_ptr(), yy.stride(0), R, epi, stream=s)
             else:
                 self._long(pw, x, yy, R, epi, s)
@@ -358,6 +428,21 @@ class _Bf16View:
         self.fmt, self.data, self.sf, self.N, self.K = BF16, pw.bf16, None, pw.N, pw.K
         self.segments, self.row_scale, self.act_scale = pw.segments, pw.row_scale, None
         self.rowbytes, self.kb_tiles, self.seg_scale = 2 * pw.K, 0, pw.seg_scale
+
+
+def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: int, s):
+    a = RowsFp4Args()
+    a.units, a.units_sf = pw.units.data_ptr(), pw.units_sf.data_ptr()
+    a.xq, a.xsf, a.xgs = q.xq.data_ptr(), q.xsf.data_ptr(), q.xgs.data_ptr()
+    a.R, a.N, a.K = R, pw.N, pw.K
+    a.y, a.ldy, a.epilogue = y.data_ptr(), y.stride(0), epi
+    for i, (e, sc) in enumerate(zip(pw.seg_end, pw.seg_scale)):
+        a.seg_end[i], a.seg_scale[i] = e, sc
+    a.pdl = 0
+    a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
+    rc = lib().frt_hy_rows_fp4(ctypes.byref(a), s.cuda_stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_rows_fp4 failed ({rc})")
 
 
 def _lt(a: LtGemmArgs, s):
