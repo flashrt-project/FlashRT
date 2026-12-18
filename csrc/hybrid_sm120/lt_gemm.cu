@@ -154,6 +154,63 @@ __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __re
   }
 }
 
+// MLP activation straight into the static-scale NVFP4 operand of the down projection: per 16-element block the
+// values bf16(bf16(bf16(silu(g)) * u) * pqs) of silu_mul_scale_kernel, quantized as lt_quant_kernel<NVFP4, true>
+// (the BF16 activation never goes to memory). grid: rows padded to 128 (padding rows: zero block scales).
+__global__ void __launch_bounds__(256) silu_mul_quant_static_kernel(const __nv_bfloat16* __restrict__ gu, int ldg,
+                                                                    const __nv_bfloat16* __restrict__ pqs, int M,
+                                                                    int I, const float* __restrict__ gscale,
+                                                                    uint8_t* __restrict__ xq, uint8_t* __restrict__ xsf,
+                                                                    int kb_tiles, float* __restrict__ xscale,
+                                                                    float4 seg_scale, float* __restrict__ alpha) {
+  pdl_wait_only();
+  const int r = blockIdx.x;
+  const float s = *gscale;
+  if (r == 0 && threadIdx.x == 0) {
+    xscale[0] = s;
+    alpha[0] = s * seg_scale.x;
+    alpha[1] = s * seg_scale.y;
+    alpha[2] = s * seg_scale.z;
+    alpha[3] = s * seg_scale.w;
+  }
+  const __nv_bfloat16* row = gu + (size_t)r * ldg;
+  for (int b = threadIdx.x; b < I / 16; b += 256) {
+    if (r >= M) {
+      xsf[sf_offset(r, b, kb_tiles)] = 0;
+      continue;
+    }
+    uint32_t gw[8], uw[8], sw[8];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint4 g4 = *reinterpret_cast<const uint4*>(row + b * 16 + 8 * h);
+      const uint4 u4 = *reinterpret_cast<const uint4*>(row + I + b * 16 + 8 * h);
+      const uint4 s4 = *reinterpret_cast<const uint4*>(pqs + b * 16 + 8 * h);
+      gw[4 * h] = g4.x; gw[4 * h + 1] = g4.y; gw[4 * h + 2] = g4.z; gw[4 * h + 3] = g4.w;
+      uw[4 * h] = u4.x; uw[4 * h + 1] = u4.y; uw[4 * h + 2] = u4.z; uw[4 * h + 3] = u4.w;
+      sw[4 * h] = s4.x; sw[4 * h + 1] = s4.y; sw[4 * h + 2] = s4.z; sw[4 * h + 3] = s4.w;
+    }
+    float v[16];
+    float bm = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float g0 = bf16lo(gw[k]), g1 = bf16hi(gw[k]);
+      const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
+      const float m0 = round_bf16(s0 * bf16lo(uw[k])), m1 = round_bf16(s1 * bf16hi(uw[k]));
+      v[2 * k] = round_bf16(m0 * bf16lo(sw[k]));
+      v[2 * k + 1] = round_bf16(m1 * bf16hi(sw[k]));
+      bm = fmaxf(bm, fmaxf(fabsf(v[2 * k]), fabsf(v[2 * k + 1])));
+    }
+    const uint8_t sq = cvt_e4m3(bm / 6.f / s);
+    const float sd = e4m3_to_f32(sq) * s;
+    const float inv = sd > 0.f ? 1.f / sd : 0.f;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) v[k] *= inv;
+    const uint32_t q0 = cvt_e2m1x8(v), q1 = cvt_e2m1x8(v + 8);
+    *reinterpret_cast<uint2*>(xq + (size_t)r * (I / 2) + b * 8) = make_uint2(q0, q1);
+    xsf[sf_offset(r, b, kb_tiles)] = sq;
+  }
+}
+
 // mode: 0 y = bf16(v), 1 y = bf16(y + v), 2 y = v (FP32 y)
 __global__ void __launch_bounds__(256) rowscale_out_kernel(const float* __restrict__ acc, int N,
                                                            const float* __restrict__ rs, void* __restrict__ y,
@@ -290,6 +347,19 @@ int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gs
   return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4, true>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x,
                         ldx, M, K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha,
                         gscale));
+}
+
+int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M, int I, const float* gscale, void* xq,
+                                 void* xsf, float* xscale, const float* seg_scale, float* alpha, cudaStream_t s,
+                                 int pdl) {
+  float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
+  if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
+  if (I % 16 || ldg % 8 || M < 1 || !gscale || !alpha) return 1;
+  const int Mp = (M + 127) / 128 * 128;
+  const int kb_tiles = (I / 16 + 3) / 4;
+  return rc_of(launch_k(silu_mul_quant_static_kernel, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
+                        (const __nv_bfloat16*)pqs, M, I, gscale, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss,
+                        alpha));
 }
 
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {

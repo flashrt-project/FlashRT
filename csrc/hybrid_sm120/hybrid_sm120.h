@@ -100,6 +100,11 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
 // exported): E4M3 per 16 relative to it; alpha[i] = gscale * seg_scale[i]
 int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
                            float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// MLP activation bf16(silu(g) * u * pqs) (gu = [g | u], I columns each, as frt_hy_silu_mul_scaled) quantized straight
+// to the static-scale NVFP4 operand of frt_hy_lt_gemm (as frt_hy_lt_quant_static of that activation).
+int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M, int I, const float* gscale, void* xq,
+                                 void* xsf, float* xscale, const float* seg_scale, float* alpha, cudaStream_t s,
+                                 int pdl);
 // y[m, n] = acc[m, n] * rs[n]: per-row weight scales after an FP32-output frt_hy_lt_gemm.
 // mode 0: BF16 y; 1: BF16 y += (one rounding); 2: FP32 y.
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,
@@ -107,6 +112,9 @@ int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y
 
 
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl);
+// frt_hy_embed leaving rows whose id is skip_id untouched (placeholders another producer fills)
+int frt_hy_embed_skip(const int* ids, const void* table, void* out, int ldo, int R, int H, int skip_id, cudaStream_t s,
+                      int pdl);
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
                    cudaStream_t s, int pdl);
 int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, cudaStream_t s, int pdl);

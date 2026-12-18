@@ -34,6 +34,7 @@ def load(path: str) -> ctypes.CDLL:
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {
         "frt_hy_embed": [P, P, P, I, I, I, P, I],
+        "frt_hy_embed_skip": [P, P, P, I, I, I, I, P, I],
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
@@ -63,6 +64,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_quant_rows_fp4"] = [P, I, I, I, P, P, P, P, I]
     sig["frt_hy_quant_rows_fp4_static"] = [P, I, I, I, P, P, P, P, P, I]
     sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
+    sig["frt_hy_silu_mul_quant_static"] = [P, I, P, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
@@ -383,7 +385,24 @@ class Linear:
                 self._long(pw, x, yy, R, epi, s)
             col += pw.N
 
-    def _long(self, pw: PackedWeight, x: torch.Tensor, y: torch.Tensor, R: int, epi: int, s):
+    def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
+        """The down projection of R > 16 rows straight from the gate|up product gu: the activation
+        bf16(silu(g) * u * pqs) is quantized to the static NVFP4 operand in one kernel (never stored in BF16), then
+        the GEMM. False (nothing done) when this weight does not take that operand."""
+        pw = self.parts[0].w if len(self.parts) == 1 else None
+        if (pw is None or pw.fmt != NVFP4 or pw.act_scale is None or NVFP4_ACT != "static" or R <= self.ROWS_MAX
+                or self.scratch is None):
+            return False
+        s = stream or torch.cuda.current_stream()
+        d = self.scratch
+        seg = (ctypes.c_float * 4)(*pw.seg_scale)
+        call("frt_hy_silu_mul_quant_static", gu.data_ptr(), gu.stride(0), pqs.data_ptr(), R, pw.K,
+             pw.act_scale.data_ptr(), d.xq.data_ptr(), d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(),
+             s.cuda_stream, 1)
+        self._long(pw, None, y, R, epi, s, quantized=True)
+        return True
+
+    def _long(self, pw: PackedWeight, x: torch.Tensor, y: torch.Tensor, R: int, epi: int, s, quantized=False):
         d = self.scratch
         if d is None:
             raise RuntimeError("Linear: rows > 16 need a PrefillScratch")
@@ -399,7 +418,9 @@ class Linear:
             alpha_of = lambda i, sc: _const_alpha(d, sc)
         else:
             seg = (ctypes.c_float * 4)(*pw.seg_scale)
-            if pw.fmt == NVFP4 and pw.act_scale is not None and NVFP4_ACT == "static":
+            if quantized:   # d.xq / d.xsf / d.alpha already hold this input (mlp_down)
+                pass
+            elif pw.fmt == NVFP4 and pw.act_scale is not None and NVFP4_ACT == "static":
                 call("frt_hy_lt_quant_static", x.data_ptr(), x.stride(0), R, pw.K, pw.act_scale.data_ptr(),
                      d.xq.data_ptr(), d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(), s.cuda_stream, 1)
             else:

@@ -345,10 +345,10 @@ class OraRtx:
             else:
                 self._vision()
         ev[1].record()
-        # rows: token embeddings, image rows from the tower
+        # rows: token embeddings (text rows only: the image rows come from the tower)
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
-        hy.call("frt_hy_embed", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden,
-                torch.cuda.current_stream().cuda_stream, 1)
+        hy.call("frt_hy_embed_skip", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden,
+                L.image_pad, torch.cuda.current_stream().cuda_stream, 1)
         tok = self.vision.result
         o = 0
         for row, n in tpl.image_rows:

@@ -35,6 +35,19 @@ __global__ void __launch_bounds__(256) embed_kernel(const int* __restrict__ ids,
   for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
 }
 
+// rows whose id is skip_id (e.g. image placeholders, overwritten by the vision tower) are left untouched
+__global__ void __launch_bounds__(256) embed_skip_kernel(const int* __restrict__ ids,
+                                                         const __nv_bfloat16* __restrict__ table,
+                                                         __nv_bfloat16* __restrict__ out, int ldo, int H, int skip_id) {
+  pdl_wait();
+  const int r = blockIdx.x;
+  const long id = ids[r];
+  if (id == skip_id) return;
+  const uint4* src = reinterpret_cast<const uint4*>(table + id * H);
+  uint4* dst = reinterpret_cast<uint4*>(out + (size_t)r * ldo);
+  for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
+}
+
 // ------------------------------------------------------------------------------------------------ RMSNorm
 // out = bf16(x * rsqrt(mean(x^2) + eps) * (offset + w))   (offset 1: Qwen3.5 norms, 0: plain weight)
 template <int PER>
@@ -274,6 +287,13 @@ extern "C" {
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl) {
   return rc_of(launch_k(embed_kernel, dim3(R), dim3(256), 0, s, pdl, ids, (const __nv_bfloat16*)table,
                         (__nv_bfloat16*)out, ldo, H));
+}
+
+int frt_hy_embed_skip(const int* ids, const void* table, void* out, int ldo, int R, int H, int skip_id, cudaStream_t s,
+                      int pdl) {
+  if (H % 8 || ldo % 8) return 1;
+  return rc_of(launch_k(embed_skip_kernel, dim3(R), dim3(256), 0, s, pdl, ids, (const __nv_bfloat16*)table,
+                        (__nv_bfloat16*)out, ldo, H, skip_id));
 }
 
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,

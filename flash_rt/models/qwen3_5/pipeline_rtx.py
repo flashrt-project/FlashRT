@@ -43,6 +43,8 @@ GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "1"))
 GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "1"))
 # long COMMIT runs: conv by sliding row windows (bitwise the row conv); with GDN_WY q / k go out in BF16
 GDN_CONV_RUN = int(os.environ.get("FRT_HY_GDN_CONV_RUN", "1"))
+# long rows: MLP activation quantized straight to the down projection's static NVFP4 operand (no BF16 activation)
+MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -260,12 +262,16 @@ class HybridDecoderRtx:
                 hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh, 1)
                 gu = self.big[:, : 2 * g.inter]
                 self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
-                if L.down_pqs is not None:
+                if (MLP_FUSED_QUANT and L.down_pqs is not None
+                        and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
+                    pass
+                elif L.down_pqs is not None:
                     hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act), g.inter, rr,
                             g.inter, sh, 1)
+                    self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 else:
                     hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
-                self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
+                    self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 if i in self.taps:
                     self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
             calls.append(layer)
