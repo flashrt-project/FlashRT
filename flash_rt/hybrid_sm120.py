@@ -42,6 +42,7 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_gdn_recur_chunked": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
         "frt_hy_gdn_recur_long": [P, P, I, P, I, I, P, P, P, P, I, I, I, I, P, I],
         "frt_hy_gdn_recur_mma": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
+        "frt_hy_gdn_recur_wy": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
         "frt_hy_attn_prep": [P, I, P, P, P, P, P, P, P, P, P, I, I, I, I, I, F, P, I],
         "frt_hy_gated_norm": [P, P, I, P, P, I, I, F, P, I],
@@ -69,6 +70,8 @@ def load(path: str) -> ctypes.CDLL:
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
     _LIB.frt_hy_gdn_chunk_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
     _LIB.frt_hy_gdn_chunk_ws_bytes.restype = ctypes.c_size_t
+    _LIB.frt_hy_gdn_wy_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
+    _LIB.frt_hy_gdn_wy_ws_bytes.restype = ctypes.c_size_t
     for name, args in sig.items():
         f = getattr(_LIB, name)
         f.argtypes = args

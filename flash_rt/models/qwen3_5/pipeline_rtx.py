@@ -39,6 +39,8 @@ GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
 # long COMMIT runs chunk-parallel on the BF16 tensor cores (q / k rounded to BF16 as the serving runtime's multi-row path)
 GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "1"))
+# long COMMIT runs as prep (parallel) / state scan (sequential) / output (parallel) kernels (gdn_wy.cu)
+GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "0"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -114,6 +116,7 @@ class HybridDecoderRtx:
         self.v_ab = z(nG, V, 2 * g.lin_v_heads)
         self.n_fold = z(1, dt=I32)
         self.gdn_ws = z(max(1, hy.lib().frt_hy_gdn_chunk_ws_bytes(Rm, g.lin_v_heads) // 4), dt=F32)
+        self.gdn_wy_ws = z(max(16, hy.lib().frt_hy_gdn_wy_ws_bytes(Rm, g.lin_v_heads)), dt=torch.uint8)
         # attention rows scratch
         self.max_splits = (max_seq + ATTN_CHUNK - 1) // ATTN_CHUNK
         self.o_part = z(self.max_splits * V * g.heads * g.head_dim, dt=F32)
@@ -191,7 +194,11 @@ class HybridDecoderRtx:
                         ab_lo = 0
                     hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
                             _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    if GDN_MMA and mode == hy.COMMIT and R > VERIFY_ROWS:
+                    if GDN_WY and mode == hy.COMMIT and R > VERIFY_ROWS:
+                        hy.call("frt_hy_gdn_recur_wy", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
+                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_wy_ws), sh, 1)
+                    elif GDN_MMA and mode == hy.COMMIT and R > VERIFY_ROWS:
                         hy.call("frt_hy_gdn_recur_mma", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                 g.lin_k_heads, g.lin_v_heads, _p(self.gdn_ws), sh, 1)
