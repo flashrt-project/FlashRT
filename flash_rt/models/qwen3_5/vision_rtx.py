@@ -42,13 +42,15 @@ def mx8(t: torch.Tensor) -> torch.Tensor:
 
 
 # block GEMMs as MXFP8 W8A8 on cuBLASLt (E4M3 weights and activations, UE8M0 scale per 32 inputs; bias / GELU-bias /
-# residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower: off by default.
-FP8 = int(os.environ.get("FRT_VISION_FP8", "0"))
+# residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower, on by default after the
+# gates: 82 real probes (action error vs recorded future actions within the self-control band of a 2^-9 perturbation)
+# and closed loop (seeds 2-4: 7/9 both, episode for episode; seeds 0-1: 4/6 vs 5/6).
+FP8 = int(os.environ.get("FRT_VISION_FP8", "1"))
 _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it with zero weights / bias
 # attention through FlashRT's 16 x 72 ViT kernel (QK over 80 padded dims, P.V over 72) instead of SDPA (FA2 pads to 96):
 # 1 BF16 P.V (145 us vs SDPA 132 at 3 x 1064 rows: 128-row query tiles), 2 FP16 P.V with FP16 accumulation inside a
 # 64-key tile (105 us; same error vs an FP32 reference as SDPA's)
-ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "0"))
+ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "2"))
 
 
 def _lin(x, w, b):
