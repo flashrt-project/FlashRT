@@ -131,7 +131,7 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
                      cudaStream_t s, int pdl);
 
 // The recurrence of frt_hy_gdn_recur for long COMMIT runs, bit-identical, with tuned row scheduling
-// (variant = staging rows * 10 + unroll: 81, 82, 161, 162, 164, 322, 324).
+// (variant = staging rows * 10 + unroll: 81, 82, 161, 162, 164).
 int frt_hy_gdn_recur_long(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
                           const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                           int variant, cudaStream_t s, int pdl);

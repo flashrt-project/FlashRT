@@ -167,8 +167,6 @@ extern "C" int frt_hy_gdn_recur_long(const float* qk, const void* v, int ldv, co
     case 161: return rc_of(launch_k(gdn_recur_long_kernel<16, 1>, grid, block, 0, s, pdl, p));
     case 162: return rc_of(launch_k(gdn_recur_long_kernel<16, 2>, grid, block, 0, s, pdl, p));
     case 164: return rc_of(launch_k(gdn_recur_long_kernel<16, 4>, grid, block, 0, s, pdl, p));
-    case 322: return rc_of(launch_k(gdn_recur_long_kernel<32, 2>, grid, block, 0, s, pdl, p));
-    case 324: return rc_of(launch_k(gdn_recur_long_kernel<32, 4>, grid, block, 0, s, pdl, p));
     default: return 1;
   }
 }
