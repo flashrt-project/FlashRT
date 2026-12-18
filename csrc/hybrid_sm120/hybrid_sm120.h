@@ -66,6 +66,9 @@ typedef struct {
 int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s);
 int frt_hy_quant_rows_fp4(const void* x, int ldx, int R, int K, void* xq, void* xsf, float* xgs, cudaStream_t s,
                           int pdl);
+// as frt_hy_quant_rows_fp4 with a calibrated global (device scalar gs: a checkpoint's input_scale) for every row
+int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K, const float* gs, void* xq, void* xsf, float* xgs,
+                                 cudaStream_t s, int pdl);
 int frt_hy_repack_fp4(const void* w, const void* sf, void* units, void* units_sf, int N, int K, cudaStream_t s);
 
 

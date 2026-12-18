@@ -56,6 +56,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_topk_v"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_rows_fp4"] = [P, I, I, I, P, P, P, P, I]
+    sig["frt_hy_quant_rows_fp4_static"] = [P, I, I, I, P, P, P, P, P, I]
     sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -359,8 +360,13 @@ class Linear:
             if FP4_ROWS and FP4_ROWS <= R <= self.ROWS_MAX and pw.fmt == NVFP4 and pw.units is not None:
                 if quantized is None:
                     quantized = _fp4_scratch(pw.K, x.device)
-                    call("frt_hy_quant_rows_fp4", x.data_ptr(), x.stride(0), R, pw.K, quantized.xq.data_ptr(),
-                         quantized.xsf.data_ptr(), quantized.xgs.data_ptr(), s.cuda_stream, 1)
+                    if pw.act_scale is not None and NVFP4_ACT == "static":     # W4A4 as exported (calibrated global)
+                        call("frt_hy_quant_rows_fp4_static", x.data_ptr(), x.stride(0), R, pw.K, pw.act_scale.data_ptr(),
+                             quantized.xq.data_ptr(), quantized.xsf.data_ptr(), quantized.xgs.data_ptr(),
+                             s.cuda_stream, 1)
+                    else:
+                        call("frt_hy_quant_rows_fp4", x.data_ptr(), x.stride(0), R, pw.K, quantized.xq.data_ptr(),
+                             quantized.xsf.data_ptr(), quantized.xgs.data_ptr(), s.cuda_stream, 1)
                 _rows_fp4(pw, quantized, yy, R, epi, s)
             elif R <= self.ROWS_MAX and not (pw.fmt == NVFP4 and R >= LT_NVFP4_FROM):
                 gm(x.data_ptr(), x.stride(0), yy.data_ptr(), yy.stride(0), R, epi, stream=s)

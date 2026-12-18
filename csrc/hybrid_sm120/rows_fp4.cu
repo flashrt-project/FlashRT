@@ -252,6 +252,38 @@ __global__ void __launch_bounds__(256) quant_rows_fp4_kernel(const __nv_bfloat16
   }
 }
 
+// Static global (a checkpoint's calibrated input_scale, device scalar): one thread per 16-element block, no reduction
+__global__ void __launch_bounds__(256) quant_rows_fp4_static_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int R,
+                                                                    int K, const float* __restrict__ gsp,
+                                                                    uint8_t* __restrict__ xq, uint8_t* __restrict__ xsf,
+                                                                    float* __restrict__ xgs) {
+  pdl_wait();
+  const float gs = *gsp;
+  const int nb = K / 16;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= R * nb) return;
+  const int r = i / nb, b = i - r * nb;
+  if (b == 0) xgs[r] = gs;
+  const __nv_bfloat16* row = x + (size_t)r * ldx + b * 16;
+  const uint4 v0 = *reinterpret_cast<const uint4*>(row);
+  const uint4 v1 = *reinterpret_cast<const uint4*>(row + 8);
+  const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+  float v[16], bm = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    v[2 * k] = bf16lo(w[k]);
+    v[2 * k + 1] = bf16hi(w[k]);
+    bm = fmaxf(bm, fmaxf(fabsf(v[2 * k]), fabsf(v[2 * k + 1])));
+  }
+  const uint8_t sq = e4m3_of(bm / 6.f / gs);
+  const float sd = e4m3_to_f32(sq) * gs;
+  const float inv = sd > 0.f ? 1.f / sd : 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) v[k] *= inv;
+  *reinterpret_cast<uint2*>(xq + (size_t)r * (K / 2) + b * 8) = make_uint2(e2m1x8(v), e2m1x8(v + 8));
+  xsf[(size_t)r * nb + b] = sq;
+}
+
 // One thread per (tile, unit, lane): the lane's 16 bytes of the unit (A fragment order).
 __global__ void repack_fp4_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int K) {
   const int units = K / 64;
@@ -309,6 +341,14 @@ extern "C" int frt_hy_quant_rows_fp4(const void* x, int ldx, int R, int K, void*
   if (K % 16 || ldx % 8 || R < 1) return 1;
   return rc_of(launch_k(quant_rows_fp4_kernel, dim3(R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K,
                         (uint8_t*)xq, (uint8_t*)xsf, xgs));
+}
+
+extern "C" int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K, const float* gs, void* xq, void* xsf,
+                                            float* xgs, cudaStream_t s, int pdl) {
+  if (K % 16 || ldx % 8 || R < 1 || !gs) return 1;
+  const int n = R * (K / 16);
+  return rc_of(launch_k(quant_rows_fp4_static_kernel, dim3((n + 255) / 256), dim3(256), 0, s, pdl,
+                        (const __nv_bfloat16*)x, ldx, R, K, gs, (uint8_t*)xq, (uint8_t*)xsf, xgs));
 }
 
 extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
