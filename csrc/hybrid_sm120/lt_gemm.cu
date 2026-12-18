@@ -369,10 +369,10 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   int pick = env ? atoi(env) : 0;
   // narrow outputs (N <= FRT_HY_LT_SPLIT_N, default 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
   // the first split-K candidate (FP32 partial sums, deterministic reduction) is 7-13% faster there (959 rows:
-  // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0)
+  // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0; vision fc2 1152 x 4352 at 3192 rows 70.0 -> 58.9)
   const char* sn = getenv("FRT_HY_LT_SPLIT_N");
   const int split_n = sn ? atoi(sn) : 4096;
-  if (!env && a.N <= split_n && a.N >= 2048 && a.K >= 4096 && a.M >= 256) {   // (vision shapes are slower split)
+  if (!env && a.N <= split_n && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
     for (int i = 0; i < n; ++i) {
       int sk = 1;
       size_t w;
