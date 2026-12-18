@@ -257,13 +257,127 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   if (!s_last) return;
   __threadfence();
   const int rows_here = min(kWarps * 16, p.N - blockIdx.x * kWarps * 16);
+  // fixed split order (deterministic); loads of 8 splits issued together
   for (int idx = threadIdx.x; idx < rows_here * p.R; idx += kThreads) {
     const int tk = idx / rows_here, row = blockIdx.x * kWarps * 16 + (idx - tk * rows_here);
+    const float* src = p.partial + (size_t)tk * p.N + row;
+    const size_t stride = (size_t)p.R * p.N;
     float v = 0.f;
-    for (int s = 0; s < p.splits; ++s) v += __ldcg(p.partial + ((size_t)s * p.R + tk) * p.N + row);
+    int s = 0;
+    for (; s + 8 <= p.splits; s += 8) {
+      float t[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) t[j] = __ldcg(src + (size_t)(s + j) * stride);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) v += t[j];
+    }
+    for (; s < p.splits; ++s) v += __ldcg(src + (size_t)s * stride);
     store_out(p, tk, row, v);
   }
   if (threadIdx.x == 0) p.counters[blockIdx.x] = 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v2: one 16-row tile per block, its 8 warps split K (contiguous unit ranges); activations read straight from
+// global memory (L1): with the units' k permutation a lane's B fragments of a whole unit are 2 loads (NVFP4: 16 B
+// at k 8l and 32 + 8l; FP8: 8 B at 4l and 16 + 4l; BF16: 4 B at 2l, 8 + 2l per k-step). The 8 partial
+// accumulators are summed in warp order through shared memory: no global partials, deterministic.
+// ---------------------------------------------------------------------------------------------------------------
+template <int FMT>
+__device__ __forceinline__ void load_b(const __nv_bfloat16* xr, int k0, int l, uint32_t b[][2]) {
+  if constexpr (FMT == FRT_HY_NVFP4) {
+    const uint4 lo = __ldg(reinterpret_cast<const uint4*>(xr + k0 + 8 * l));
+    const uint4 hi = __ldg(reinterpret_cast<const uint4*>(xr + k0 + 32 + 8 * l));
+    b[0][0] = lo.x; b[1][0] = lo.y; b[2][0] = lo.z; b[3][0] = lo.w;
+    b[0][1] = hi.x; b[1][1] = hi.y; b[2][1] = hi.z; b[3][1] = hi.w;
+  } else if constexpr (FMT == FRT_HY_FP8) {
+    const uint2 lo = __ldg(reinterpret_cast<const uint2*>(xr + k0 + 4 * l));
+    const uint2 hi = __ldg(reinterpret_cast<const uint2*>(xr + k0 + 16 + 4 * l));
+    b[0][0] = lo.x; b[1][0] = lo.y;
+    b[0][1] = hi.x; b[1][1] = hi.y;
+  } else {
+    b[0][0] = __ldg(reinterpret_cast<const uint32_t*>(xr + k0 + 2 * l));
+    b[0][1] = __ldg(reinterpret_cast<const uint32_t*>(xr + k0 + 8 + 2 * l));
+  }
+}
+
+template <int FMT, int NT>
+__global__ void __launch_bounds__(kThreads) rows_gemm2_kernel(const __grid_constant__ Params p) {
+  constexpr int UK = Fmt<FMT>::unit_k;
+  constexpr int KS = UK / 16;
+  constexpr int kPre = 4;
+  __shared__ float red[kWarps][NT * 4 * 32];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = lane >> 2, l = lane & 3;
+  const int tile = blockIdx.x;
+  const int units = p.K / UK;
+  const int per = units / kWarps, extra = units % kWarps;
+  const int u0 = warp * per + min(warp, extra);
+  const int nu = per + (warp < extra ? 1 : 0);
+  const uint8_t* wt = p.w + ((size_t)tile * units + u0) * kUnitBytes + lane * 16;
+  const uint8_t* st = (FMT == FRT_HY_NVFP4) ? p.sf + ((size_t)tile * units + u0) * 64 : nullptr;
+  uint4 q[kPre];
+#pragma unroll
+  for (int i = 0; i < kPre; ++i)
+    if (i < nu) q[i] = ldg_stream(wt + (size_t)i * kUnitBytes);
+  pdl_wait();
+  // activation rows of this lane's B columns (rows >= R clamp to R - 1: their columns are never stored)
+  const __nv_bfloat16* xr[NT];
+#pragma unroll
+  for (int n = 0; n < NT; ++n) xr[n] = p.x + (size_t)min(n * 8 + g, p.R - 1) * p.ldx;
+  float c[NT][4];
+#pragma unroll
+  for (int n = 0; n < NT; ++n) c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.f;
+  for (int u = 0; u < nu; u += kPre) {
+#pragma unroll
+    for (int i = 0; i < kPre; ++i) {
+      if (u + i < nu) {
+        uint32_t a[KS][4];
+        decode_unit<FMT>(q[i], st + (size_t)(u + i) * 64, g, l, a);
+        if (u + i + kPre < nu) q[i] = ldg_stream(wt + (size_t)(u + i + kPre) * kUnitBytes);
+        const int k0 = (u0 + u + i) * UK;
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          uint32_t b[KS][2];
+          load_b<FMT>(xr[n], k0, l, b);
+#pragma unroll
+          for (int s = 0; s < KS; ++s) mma_bf16_16816(c[n], a[s], b[s][0], b[s][1]);
+        }
+      }
+    }
+  }
+  pdl_launch();
+#pragma unroll
+  for (int n = 0; n < NT; ++n)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) red[warp][(n * 4 + e) * 32 + lane] = c[n][e];
+  __syncthreads();
+  // thread -> (n, e, lane) of warp 0's layout; sum warps in order
+  for (int idx = threadIdx.x; idx < NT * 4 * 32; idx += kThreads) {
+    float v = 0.f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) v += red[w][idx];
+    const int n = idx / 128, e = (idx / 32) & 3, ln = idx & 31;
+    const int gg = ln >> 2, ll = ln & 3;
+    const int row = tile * 16 + gg + (e >= 2 ? 8 : 0);
+    const int tk = n * 8 + 2 * ll + (e & 1);
+    if (tk < p.R) store_out(p, tk, row, v);
+  }
+}
+
+template <int FMT, int NT>
+cudaError_t launch2(const Params& p, cudaStream_t stream, int pdl) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(p.N / 16);
+  cfg.blockDim = dim3(kThreads);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  return cudaLaunchKernelEx(&cfg, rows_gemm2_kernel<FMT, NT>, p);
 }
 
 template <int FMT, int NT>
@@ -296,7 +410,28 @@ cudaError_t launch(const Params& p, int groups, cudaStream_t stream, int pdl) {
 using namespace frt_hybrid;
 
 extern "C" int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream) {
-  if (a->R < 1 || a->R > 16 || a->N % 16 || a->units_per_split < 1) return 1;
+  if (a->R < 1 || a->R > 16 || a->N % 16 || a->units_per_split < 0) return 1;
+  if (a->units_per_split == 0) {  // v2: block per tile, K split across the block's warps
+    Params p = {};
+    p.w = static_cast<const uint8_t*>(a->w);
+    p.sf = static_cast<const uint8_t*>(a->sf);
+    p.x = static_cast<const __nv_bfloat16*>(a->x);
+    p.ldx = a->ldx; p.N = a->N; p.K = a->K; p.R = a->R;
+    p.y = a->y; p.ldy = a->ldy; p.epilogue = a->epilogue;
+    for (int i = 0; i < 4; ++i) { p.seg_end[i] = a->seg_end[i]; p.seg_scale[i] = a->seg_scale[i]; }
+    p.row_scale = static_cast<const float*>(a->row_scale);
+    const int uk = a->format == FRT_HY_NVFP4 ? 64 : a->format == FRT_HY_FP8 ? 32 : 16;
+    if (a->K % uk || (a->ldx % 8)) return 2;
+    const bool two = a->R > 8;
+    cudaError_t e;
+    switch (a->format) {
+      case FRT_HY_NVFP4: e = two ? launch2<FRT_HY_NVFP4, 2>(p, stream, a->pdl) : launch2<FRT_HY_NVFP4, 1>(p, stream, a->pdl); break;
+      case FRT_HY_FP8: e = two ? launch2<FRT_HY_FP8, 2>(p, stream, a->pdl) : launch2<FRT_HY_FP8, 1>(p, stream, a->pdl); break;
+      case FRT_HY_BF16: e = two ? launch2<FRT_HY_BF16, 2>(p, stream, a->pdl) : launch2<FRT_HY_BF16, 1>(p, stream, a->pdl); break;
+      default: return 4;
+    }
+    return e == cudaSuccess ? 0 : 100 + (int)e;
+  }
   Params p = {};
   p.w = static_cast<const uint8_t*>(a->w);
   p.sf = static_cast<const uint8_t*>(a->sf);

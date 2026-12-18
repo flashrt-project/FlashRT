@@ -170,8 +170,15 @@ class RowsGemm:
         self.w = w
         uk = UNIT_K[w.fmt]
         units = w.K // uk
-        # default: about 1024 K elements per block
-        self.units_per_split = split_k or max(1, min(units, 1024 // uk))
+        # default: the v2 kernel (block per 16-row tile, K split across its warps); split_k > 0: v1 split-K blocks
+        if split_k is None:
+            split_k = int(os.environ.get("FRT_HY_ROWS_SPLIT", "0"))
+        self.units_per_split = split_k if split_k > 0 else 0
+        if self.units_per_split == 0:
+            self.splits = 1
+            self.partial = None
+            self.counters = torch.zeros(1, dtype=torch.int32, device=device)
+            return
         self.splits = (units + self.units_per_split - 1) // self.units_per_split
         self.partial = (torch.empty(self.splits * max_rows * w.N, dtype=torch.float32, device=device)
                         if self.splits > 1 else None)

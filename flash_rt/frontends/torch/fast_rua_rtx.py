@@ -139,7 +139,7 @@ class FastRuaRenderer:
         if len(pieces) - 1 != len(imgs):
             raise ValueError(f"{len(pieces) - 1} image placeholders for {len(imgs)} images")
         out = [pieces[0]]
-        for (pix, grid), piece in zip(imgs, pieces[1:]):
+        for (pix, grid, *_), piece in zip(imgs, pieces[1:]):
             out.append(self.image_pad * (int(grid.prod()) // (self.merge * self.merge)))
             out.append(piece)
         ids = torch.tensor(self.tok("".join(out), add_special_tokens=False)["input_ids"], dtype=I64)
@@ -152,7 +152,9 @@ class FastRuaRenderer:
         if hit is None:
             img = _load_image(url)
             out = self.proc.image_processor(images=[img], return_tensors="pt")
-            hit = (out["pixel_values"], out["image_grid_thw"][0])
+            pix = out["pixel_values"]
+            hsh = int.from_bytes(hashlib.blake2b(pix.numpy().tobytes(), digest_size=7).digest(), "little")
+            hit = (pix, out["image_grid_thw"][0], hsh)
             if len(self._img_cache) > 256:
                 self._img_cache.pop(next(iter(self._img_cache)))
             self._img_cache[key] = hit
@@ -180,11 +182,12 @@ class FastRuaRenderer:
                 cur += n
                 i = j
             else:
-                pix, grid = imgs[img_i]
+                pix, grid, *rest = imgs[img_i]
                 gt, gh, gw = [int(x) for x in grid]
                 lh, lw = gh // self.merge, gw // self.merge
                 n = gt * lh * lw
-                hsh = int.from_bytes(hashlib.blake2b(pix.numpy().tobytes(), digest_size=7).digest(), "little")
+                hsh = rest[0] if rest else int.from_bytes(hashlib.blake2b(pix.numpy().tobytes(), digest_size=7).digest(),
+                                                          "little")
                 t_ = torch.arange(gt, dtype=I32).view(-1, 1, 1).expand(gt, lh, lw).reshape(-1)
                 h_ = torch.arange(lh, dtype=I32).view(1, -1, 1).expand(gt, lh, lw).reshape(-1)
                 w_ = torch.arange(lw, dtype=I32).view(1, 1, -1).expand(gt, lh, lw).reshape(-1)
