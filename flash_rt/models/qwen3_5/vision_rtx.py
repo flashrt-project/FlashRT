@@ -51,6 +51,8 @@ _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it
 # 1 BF16 P.V (145 us vs SDPA 132 at 3 x 1064 rows: 128-row query tiles), 2 FP16 P.V with FP16 accumulation inside a
 # 64-key tile (105 us; same error vs an FP32 reference as SDPA's)
 ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "2"))
+# FP8 blocks: LayerNorm straight into the MXFP8 operand of qkv / fc1 (bitwise the unfused LayerNorm + quantization)
+LN_MX8 = int(os.environ.get("FRT_VISION_LN_MX8", "1"))
 
 
 def _lin(x, w, b):
@@ -152,14 +154,24 @@ class VisionTowerRtx:
                         m=torch.empty(N, Ip, dtype=BF16, device=self.dev))
         torch.cuda.synchronize()
 
-    def _gemm8(self, x: torch.Tensor, w8, bias, y: torch.Tensor, gelu=0, accumulate=0):
-        """y [R, N] (BF16) = (+ y) epi(MXFP8(x) . w8^T + bias)."""
+    def _ln8(self, x: torch.Tensor, w, b, res=None):
+        """LayerNorm of x (after x += res) into the FP8 operand buffers (for the next _gemm8(..., pre=True))."""
+        from flash_rt import hybrid_sm120 as hy
+        f = self.fp8
+        hy.call("frt_hy_layernorm_mx8", x.data_ptr(), x.stride(0), res.data_ptr() if res is not None else None,
+                res.stride(0) if res is not None else 0, w.data_ptr(), b.data_ptr(), x.shape[0], x.shape[1], 1e-6,
+                f["xq"].data_ptr(), f["xsf"].data_ptr(), torch.cuda.current_stream().cuda_stream, 0)
+
+    def _gemm8(self, x: torch.Tensor, w8, bias, y: torch.Tensor, gelu=0, accumulate=0, pre=False):
+        """y [R, N] (BF16) = (+ y) epi(MXFP8(x) . w8^T + bias); pre: the operand is already in the buffers (x gives
+        the shape only)."""
         from flash_rt import hybrid_sm120 as hy
         f = self.fp8
         R, K = x.shape
         s = torch.cuda.current_stream()
-        hy.call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, K, f["xq"].data_ptr(), f["xsf"].data_ptr(),
-                s.cuda_stream, 0)
+        if not pre:
+            hy.call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, K, f["xq"].data_ptr(), f["xsf"].data_ptr(),
+                    s.cuda_stream, 0)
         wq, wsf = w8
         a = hy.LtGemmArgs()
         a.format, a.w, a.w_sf = hy.FP8, wq.data_ptr(), wsf.data_ptr()
@@ -228,11 +240,15 @@ class VisionTowerRtx:
         f8 = self.fp8 if FP8 else None
         for bi, blk in enumerate(self.blocks):
             b8 = f8["blocks"][bi] if f8 else None
-            hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, blk["n1w"].data_ptr(), blk["n1b"].data_ptr(),
-                    y.data_ptr(), H, N, H, 1e-6, sh, 0)
+            ln8 = b8 is not None and LN_MX8
+            if ln8:
+                self._ln8(x, blk["n1w"], blk["n1b"])
+            else:
+                hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, blk["n1w"].data_ptr(), blk["n1b"].data_ptr(),
+                        y.data_ptr(), H, N, H, 1e-6, sh, 0)
             if b8:
                 qkv = f8["qkv"]
-                self._gemm8(y, b8["qkv"], b8["qkv_b"], qkv)
+                self._gemm8(y, b8["qkv"], b8["qkv_b"], qkv, pre=ln8)
             else:
                 qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
             hy.call("frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd, self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
@@ -255,11 +271,14 @@ class VisionTowerRtx:
                 self._gemm8(o, b8["proj"], b8["proj_b"], a)
             else:
                 a = _lin(o, blk["proj_w"], blk["proj_b"])
-            hy.call("frt_hy_layernorm", x.data_ptr(), H, a.data_ptr(), H, blk["n2w"].data_ptr(),
-                    blk["n2b"].data_ptr(), y.data_ptr(), H, N, H, 1e-6, sh, 0)
+            if ln8:
+                self._ln8(x, blk["n2w"], blk["n2b"], res=a)
+            else:
+                hy.call("frt_hy_layernorm", x.data_ptr(), H, a.data_ptr(), H, blk["n2w"].data_ptr(),
+                        blk["n2b"].data_ptr(), y.data_ptr(), H, N, H, 1e-6, sh, 0)
             if b8:
                 m = f8["m"]
-                self._gemm8(y, b8["fc1"], b8["fc1_b"], m, gelu=1)
+                self._gemm8(y, b8["fc1"], b8["fc1_b"], m, gelu=1, pre=ln8)
                 self._gemm8(m, b8["fc2"], b8["fc2_b"], x, accumulate=1)
             else:
                 m = F.gelu(_lin(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
