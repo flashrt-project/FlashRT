@@ -135,6 +135,11 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
 int frt_hy_gdn_recur_long(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
                           const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                           int variant, cudaStream_t s, int pdl);
+// Chunked DeltaNet recurrence on the BF16 tensor cores (gdn_mma.cu): long COMMIT runs, q / k rounded to BF16, FP32
+// state; ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
+int frt_hy_gdn_recur_mma(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                         const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                         float* ws, cudaStream_t s, int pdl);
 // Chunked (C = 64, WY form) DeltaNet recurrence over R rows in COMMIT mode: the same arithmetic as frt_hy_gdn_recur up
 // to FP32 summation order, chunk-parallel. ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
 size_t frt_hy_gdn_chunk_ws_bytes(int R, int vh);

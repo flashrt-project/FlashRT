@@ -37,6 +37,8 @@ ATTN_CHUNK = 256
 GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
 # long COMMIT runs row by row with tuned scheduling (frt_hy_gdn_recur_long variant; 0 = the decode kernel)
 GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
+# long COMMIT runs chunk-parallel on the BF16 tensor cores (q / k rounded to BF16 as the serving runtime's multi-row path)
+GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "0"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -189,7 +191,11 @@ class HybridDecoderRtx:
                         ab_lo = 0
                     hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]), _p(qk),
                             _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    if GDN_LONG and mode == hy.COMMIT and R > VERIFY_ROWS:
+                    if GDN_MMA and mode == hy.COMMIT and R > VERIFY_ROWS:
+                        hy.call("frt_hy_gdn_recur_mma", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
+                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_ws), sh, 1)
+                    elif GDN_LONG and mode == hy.COMMIT and R > VERIFY_ROWS:
                         hy.call("frt_hy_gdn_recur_long", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                 g.lin_k_heads, g.lin_v_heads, GDN_LONG, sh, 1)
