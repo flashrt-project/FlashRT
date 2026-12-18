@@ -118,7 +118,8 @@ class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
-                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("alpha_vec", ctypes.c_void_p)]
+                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("alpha_vec", ctypes.c_void_p),
+                ("bias", ctypes.c_void_p), ("gelu", ctypes.c_int)]
 
 
 def from_blocked(t: torch.Tensor, R: int, C: int) -> torch.Tensor:

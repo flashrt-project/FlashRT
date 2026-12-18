@@ -89,6 +89,8 @@ typedef struct {
   int accumulate;        // y = alpha * acc + y
   const float* alpha_vec;  // non-null: per output column multiplier [N] (device) instead of alpha (per-row weight
                            // scales in the epilogue: BF16 y = bf16(alpha_vec[n] * acc (+ y)))
+  const void* bias;        // non-null: BF16 bias [N] added in the epilogue (y = alpha * acc (+ y) + bias)
+  int gelu;                // with bias: y = gelu_tanh(alpha * acc + bias) (cuBLASLt GELU_BIAS)
 } frt_hy_lt_gemm_args;
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // Activation quantization for frt_hy_lt_gemm (NVFP4: per-tensor global + E4M3 per 16; FP8: MXFP8, UE8M0 per 32);

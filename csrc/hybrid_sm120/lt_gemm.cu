@@ -263,8 +263,8 @@ cudaDataType_t dtype_of(int fmt) {
 Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   Lt& L = lt();
   char key[160];
-  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
-           a.accumulate, a.alpha_vec ? 1 : 0);
+  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
+           a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0);
   auto it = L.plans.find(key);
   if (it != L.plans.end()) return &it->second;
   Plan p;
@@ -275,6 +275,14 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   const cublasLtPointerMode_t pm =
       a.alpha_vec ? CUBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST : CUBLASLT_POINTER_MODE_DEVICE;
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof pm));
+  if (a.bias) {
+    const cublasLtEpilogue_t ep = a.gelu ? CUBLASLT_EPILOGUE_GELU_BIAS : CUBLASLT_EPILOGUE_BIAS;
+    const cudaDataType_t bt = CUDA_R_16BF;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof ep));
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
+    const void* dummy = L.ws;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy, sizeof dummy));
+  }
   if (a.format != FRT_HY_BF16) {
     const cublasLtMatmulMatrixScale_t sm =
         a.format == FRT_HY_NVFP4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
@@ -380,6 +388,8 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
         cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a->x_sf, sizeof a->x_sf))
       return 23;
   }
+  if (a->bias && cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &a->bias, sizeof a->bias))
+    return 23;
   static const float host_beta[2] = {0.f, 1.f};
   const float* beta = a->alpha_vec ? host_beta + (a->accumulate ? 1 : 0) : L.consts + (a->accumulate ? 1 : 0);
   const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha_vec ? a->alpha_vec : a->alpha, a->w, p->la, a->x,
