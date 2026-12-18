@@ -73,7 +73,8 @@ class Prepared:
     ids: torch.Tensor            # [S] int64 (CPU)
     keys: np.ndarray             # [S] int64: token ids, image tokens replaced by per-image keys
     pos3: torch.Tensor           # [S, 3] int32 (CPU) rotary positions
-    images: list                 # [(start, n_tokens, pixel_values [P, C], grid_thw [3], hash)]
+    images: list                 # [(start, n_tokens, pixels, grid_thw [3], hash)]; pixels: pixel_values [P, C] or a
+                                 # callable returning them (computed on the device on demand)
     next_pos: int                # rotary position after the prompt
     boundaries: list             # rows where a user message starts (later turns may diverge there)
     system_end: int              # first user message start (end of system + tools): shared across episodes
@@ -96,18 +97,21 @@ class FastRuaRenderer:
     the checkpoint's image processor (cached by content), M-RoPE positions, token keys for prefix reuse (image
     tokens keyed by their image's hash) and the message boundaries where later turns may diverge."""
 
-    def __init__(self, processor, image_token: int, merge: int):
+    def __init__(self, processor, image_token: int, merge: int, device="cuda"):
         self.proc = processor
         self.tok = processor.tokenizer
         self.image_token = image_token
         self.merge = merge
-        self._img_cache = {}                      # data URL digest -> (pixel_values, grid_thw)
+        self.device = device
+        self._img_cache = {}                      # data URL digest -> (grid_thw, hash, url)
+        self._pix_cache = {}                      # data URL digest -> pixel_values on the device (most recent few)
         self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
         self.user_tok = self.tok.encode("user", add_special_tokens=False)[0]
         self.image_pad = "<|image_pad|>"
+        self._last = None                         # (text, ids, <|im_start|> char offsets, their token indices)
 
     def render_ids(self, messages: list, tools: list | None, add_generation_prompt=True):
-        """Token ids and the (pixel_values, grid) of each image, in order."""
+        """Token ids and the (pixels, grid, hash) of each image, in order."""
         msgs, imgs = [], []
         for m in messages:
             m = dict(m)
@@ -139,26 +143,72 @@ class FastRuaRenderer:
         if len(pieces) - 1 != len(imgs):
             raise ValueError(f"{len(pieces) - 1} image placeholders for {len(imgs)} images")
         out = [pieces[0]]
-        for (pix, grid, *_), piece in zip(imgs, pieces[1:]):
+        for (_, grid, _), piece in zip(imgs, pieces[1:]):
             out.append(self.image_pad * (int(grid.prod()) // (self.merge * self.merge)))
             out.append(piece)
-        ids = torch.tensor(self.tok("".join(out), add_special_tokens=False)["input_ids"], dtype=I64)
-        return ids, imgs
+        return torch.tensor(self._tokenize("".join(out)), dtype=I64), imgs
+
+    def _tokenize(self, text: str) -> np.ndarray:
+        """Token ids of text, reusing the previous call's ids up to the last <|im_start|> inside the common prefix:
+        <|im_start|> is a special token, so the tokenization never merges across it."""
+        mark = "<|im_start|>"
+        start, ids = 0, np.empty(0, dtype=np.int64)
+        if self._last is not None:
+            ptext, pids, pchars, ptoks = self._last
+            lo, hi = 0, min(len(text), len(ptext))      # longest common prefix (C-speed comparisons)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if text[:mid] == ptext[:mid]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            k = int(np.searchsorted(pchars, lo, side="right")) - 1
+            if k >= 0:
+                start, ids = int(pchars[k]), pids[: ptoks[k]]
+        tail = np.asarray(self.tok(text[start:], add_special_tokens=False)["input_ids"], dtype=np.int64)
+        ids = np.concatenate([ids, tail])
+        chars = np.array([m.start() for m in re.finditer(re.escape(mark), text)], dtype=np.int64)
+        toks = np.nonzero(ids == self.im_start)[0]
+        if len(chars) == len(toks):
+            self._last = (text, ids, chars, toks)
+        else:                                   # literal marks that did not become the special token: no reuse
+            self._last = None
+        return ids
 
     def _image(self, url: str):
-        """(pixel_values [P, C], grid_thw [3]) of an image, cached by content."""
+        """(pixels, grid_thw [3], hash) of an image: pixels() gives pixel_values [P, C] on the device (preprocessed
+        there, bitwise equal to the CPU processor); grid and hash are cached by content."""
         key = hashlib.blake2b(url.encode() if isinstance(url, str) else url, digest_size=16).digest()
         hit = self._img_cache.get(key)
         if hit is None:
-            img = _load_image(url)
-            out = self.proc.image_processor(images=[img], return_tensors="pt")
-            pix = out["pixel_values"]
-            hsh = int.from_bytes(hashlib.blake2b(pix.numpy().tobytes(), digest_size=7).digest(), "little")
-            hit = (pix, out["image_grid_thw"][0], hsh)
-            if len(self._img_cache) > 256:
+            _, grid = self._preprocess(key, url)
+            hit = (grid, int.from_bytes(key[:7], "little"), url)
+            if len(self._img_cache) > 64:
                 self._img_cache.pop(next(iter(self._img_cache)))
             self._img_cache[key] = hit
-        return hit
+        grid, hsh, src = hit
+        return (lambda k=key, u=src: self._pixels(k, u)), grid, hsh
+
+    def _preprocess(self, key, url):
+        """(pixel_values on the device, grid_thw on the host); keeps the pixels of the most recent images.
+        Without resizing the device path is bitwise equal to the CPU processor; images that need resizing go
+        through the CPU processor (its resampling differs from the device one)."""
+        ip = self.proc.image_processor
+        img = _load_image(url)
+        out = ip(images=[img], return_tensors="pt", device=self.device)
+        g = out["image_grid_thw"][0]
+        if int(g[1]) * ip.patch_size != img.height or int(g[2]) * ip.patch_size != img.width:
+            out = ip(images=[img], return_tensors="pt")
+            out["pixel_values"] = out["pixel_values"].to(self.device)
+        pix = out["pixel_values"]
+        self._pix_cache[key] = pix
+        while len(self._pix_cache) > 8:
+            self._pix_cache.pop(next(iter(self._pix_cache)))
+        return pix, out["image_grid_thw"][0].cpu()
+
+    def _pixels(self, key, url):
+        pix = self._pix_cache.get(key)
+        return pix if pix is not None else self._preprocess(key, url)[0]
 
     def prepare(self, messages: list, tools: list | None) -> Prepared:
         ids, imgs = self.render_ids(messages, tools)
@@ -186,8 +236,8 @@ class FastRuaRenderer:
                 gt, gh, gw = [int(x) for x in grid]
                 lh, lw = gh // self.merge, gw // self.merge
                 n = gt * lh * lw
-                hsh = rest[0] if rest else int.from_bytes(hashlib.blake2b(pix.numpy().tobytes(), digest_size=7).digest(),
-                                                          "little")
+                hsh = rest[0] if rest else int.from_bytes(hashlib.blake2b(pix.cpu().numpy().tobytes(), digest_size=7)
+                                                          .digest(), "little")
                 t_ = torch.arange(gt, dtype=I32).view(-1, 1, 1).expand(gt, lh, lw).reshape(-1)
                 h_ = torch.arange(lh, dtype=I32).view(1, -1, 1).expand(gt, lh, lw).reshape(-1)
                 w_ = torch.arange(lw, dtype=I32).view(1, 1, -1).expand(gt, lh, lw).reshape(-1)
@@ -215,6 +265,65 @@ class FastRuaRenderer:
 
 
 
+class VisionGraphs:
+    """The vision tower per image grid: the grid-dependent tensors (position interpolation, rotary ids, attention
+    lengths) are computed once, patch embedding -> blocks -> merger is captured as a CUDA graph and replayed
+    (same kernels as the eager module, so the same bits)."""
+
+    def __init__(self, model, device, max_grids=4):
+        self.m, self.dev, self.max_grids = model, device, max_grids
+        self.graphs = {}
+        self.pool = None
+
+    @torch.no_grad()
+    def __call__(self, pixel_values: torch.Tensor, grid) -> torch.Tensor:
+        key = tuple(int(x) for x in grid)
+        g = self.graphs.get(key)
+        if g is None:
+            if len(self.graphs) >= self.max_grids:
+                self.graphs.pop(next(iter(self.graphs)))
+            g = self.graphs[key] = self._capture(key, pixel_values.shape[1])
+        buf, out, graph, _keep = g
+        buf.copy_(pixel_values)
+        graph.replay()
+        return out
+
+    def _capture(self, key, channels):
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as M
+        m = self.m
+        grid = torch.tensor([key], device=self.dev)
+        idx, wts = M.get_vision_interpolation_indices_and_weights(
+            grid, num_grid_per_side=m.num_grid_per_side, mode=m.interpolation_mode,
+            align_corners=m.interpolation_align_corners, spatial_merge_size=m.config.spatial_merge_size, kwargs={})
+        position_ids = M.get_vision_position_ids(grid, m.spatial_merge_size, kwargs={})
+        cu, max_len = M.get_vision_attention_seqlens(grid, m.config, kwargs={})
+        cu = cu.cpu()   # the SDPA path splits by cu_seqlens on the host
+        pos = (m.pos_embed(idx) * wts[:, :, None]).sum(1)
+        buf = torch.zeros(key[0] * key[1] * key[2], channels, dtype=BF16, device=self.dev)
+
+        def fwd():
+            h = m.patch_embed(buf)
+            h = h + pos.to(h.dtype)
+            pe = m.rotary_pos_emb(h, position_ids)
+            h = h.reshape(h.shape[0], -1)
+            for blk in m.blocks:
+                h = blk(h, cu_seqlens=cu, max_seqlen=max_len, position_embeddings=pe)
+            return m.merger(h)
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            fwd()
+        torch.cuda.current_stream().wait_stream(s)
+        graph = torch.cuda.CUDAGraph()
+        if self.pool is None:
+            self.pool = torch.cuda.graph_pool_handle()
+        with torch.cuda.graph(graph, pool=self.pool):
+            out = fwd()
+        # tensors made outside the capture that the graph reads must outlive it
+        return buf, out, graph, (pos, position_ids, idx, wts)
+
+
 class FastRuaTorchFrontendRtx:
     def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda"):
         from transformers import AutoProcessor
@@ -231,6 +340,8 @@ class FastRuaTorchFrontendRtx:
             e = json.loads(gen.read_text()).get("eos_token_id")
             self.eos |= set(e if isinstance(e, list) else [e])
         self.vision = self._load_vision(cfg)
+        self.vision_graphs = VisionGraphs(self.vision, self.dev)
+        self._vision_stream = torch.cuda.Stream(device=self.dev)
         w = load_decoder(ckpt_dir, device)
         dcfg = json.loads((Path(drafter_dir) / "config.json").read_text())
         taps = dcfg["dflash_config"]["target_layer_ids"]
@@ -242,7 +353,7 @@ class FastRuaTorchFrontendRtx:
         self.spec = SpecDecoderRtx(t, self.drafter, stop_ids=self.eos, max_new=2048)
         self.max_seq = max_seq
         self._graph_ready = False
-        self.renderer = FastRuaRenderer(self.proc, self.image_token, self.merge)
+        self.renderer = FastRuaRenderer(self.proc, self.image_token, self.merge, device=self.dev)
 
     # ------------------------------------------------------------------------------------------ vision
     def _load_vision(self, cfg):
@@ -265,8 +376,8 @@ class FastRuaTorchFrontendRtx:
 
     @torch.no_grad()
     def _vision(self, pixel_values: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
-        out = self.vision(pixel_values.to(self.dev, BF16), grid.to(self.dev))
-        return out.pooler_output if hasattr(out, "pooler_output") else out
+        """Merged image embeddings [tokens, H] of one image (grid [1, 3])."""
+        return self.vision_graphs(pixel_values.to(self.dev, BF16), grid.view(-1))
 
     # ------------------------------------------------------------------------------------------ rendering
     def prepare(self, messages: list, tools: list | None) -> Prepared:
@@ -304,18 +415,24 @@ class FastRuaTorchFrontendRtx:
         S = prep.ids.numel()
         if S + 16 > self.max_seq:
             raise ValueError(f"prompt {S} exceeds max_seq {self.max_seq}")
-        t0 = time.perf_counter()
-        emb = t.w.embed[prep.ids[start:].to(self.dev)]
-        for (i, ntok, pix, grid, _) in prep.images:
-            if i + ntok <= start:
-                continue
-            if i < start:
-                raise RuntimeError("an image straddles the reuse point")
-            emb[i - start:i - start + ntok] = self._vision(pix, grid.view(1, 3)).to(BF16)
-        if tm is not None:
-            torch.cuda.synchronize()
-            tm.vision_ms += (time.perf_counter() - t0) * 1e3
         t1 = time.perf_counter()
+        emb = t.w.embed[prep.ids[start:].to(self.dev)]
+        # images on a side stream, overlapping the prefill of the rows before the first of them
+        todo = [(i, ntok, pix, grid) for (i, ntok, pix, grid, _) in prep.images if i + ntok > start]
+        if any(i < start for i, *_ in todo):
+            raise RuntimeError("an image straddles the reuse point")
+        first_img, ready, ev = (todo[0][0] if todo else S), None, None
+        if todo:
+            vs = self._vision_stream
+            vs.wait_stream(torch.cuda.current_stream())
+            ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            with torch.cuda.stream(vs):
+                ev[0].record()
+                for (i, ntok, pix, grid) in todo:
+                    emb[i - start:i - start + ntok] = self._vision(pix() if callable(pix) else pix, grid.view(1, 3))
+                ev[1].record()
+            emb.record_stream(vs)
+            ready = ev[1]
         pos3 = prep.pos3[start:].to(self.dev)
         window = d.window or (1 << 30)
         lo_ctx = S - window - d.B
@@ -325,6 +442,9 @@ class FastRuaTorchFrontendRtx:
         a = start
         logits = None
         for b in bounds:
+            if ready is not None and b > first_img:      # this segment holds image rows
+                torch.cuda.current_stream().wait_event(ready)
+                ready = None
             def after_chunk(off, R, base=a):
                 first = base + off
                 lo = max(first, lo_ctx)
@@ -339,8 +459,10 @@ class FastRuaTorchFrontendRtx:
             a = b
         if tm is not None:
             torch.cuda.synchronize()
-            tm.prefill_ms += (time.perf_counter() - t1) * 1e3
+            tm.prefill_ms += (time.perf_counter() - t1) * 1e3   # includes the overlapped images
             tm.prefill_tokens += S - start
+            if ev is not None:
+                tm.vision_ms += ev[0].elapsed_time(ev[1])        # device time of the images (overlapped)
         return int(torch.argmax(logits))
 
     @torch.no_grad()
