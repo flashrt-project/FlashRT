@@ -58,6 +58,7 @@ NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "2"))
 # order) instead of FA2; PF_SPLITS > 0 forces the chunk count (0: by shape)
 PREFILL_ATTN = int(os.environ.get("FRT_HY_PREFILL_ATTN", "1"))
 PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
+PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "1"))
 
 
 def _p(t: torch.Tensor) -> int:
@@ -212,7 +213,7 @@ class HybridDecoderRtx:
                 sp = max(1, min(4, self.sms // ctas))
         hy.call("frt_hy_attn_prefill", _p(self.q), g.heads * g.head_dim, _p(self.k_cache[j]), _p(self.v_cache[j]),
                 _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
-                g.kv_heads, g.head_dim, sp, self.scale, sh, 1)
+                g.kv_heads, g.head_dim, sp, self.scale, sh, PF_PDL)
 
     def _attn_split(self, R):
         """(keys per split, splits) of the rows attention for R rows."""
