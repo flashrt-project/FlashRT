@@ -117,6 +117,8 @@ class OraRtx:
         self.route_ids_dev = torch.from_numpy(L.route_ids).to(self.dev)
         self.tail_ids = torch.tensor([L.im_end, L.newline], dtype=I32, device=self.dev)
         self.host_tok = torch.zeros(L.horizon + 2, dtype=I64, pin_memory=True)
+        self.host_chunk = torch.zeros(L.horizon, 20, dtype=F32, pin_memory=True)
+        self.host_trig = torch.zeros((), dtype=torch.bool, pin_memory=True)
         self.max_text = max_text_tokens
         # text head mask (ids >= text_vocab except done)
         self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
@@ -221,6 +223,11 @@ class OraRtx:
 
     def _action_program(self):
         """Slots 1..4 and the tail, from self.tokens[0] (the guarded route token); device only."""
+        self._action_slots()
+        self._action_tail()
+
+    def _action_slots(self):
+        """Slots 1..4 from self.tokens[0] (the guarded route token); the FSQ decoder's input."""
         d, zero = self.dec, torch.zeros((), dtype=F32, device=self.dev)
         for s in range(1, self.L.horizon):
             d.ids[:1].copy_(self.tokens[s - 1:s].to(I32))
@@ -231,6 +238,10 @@ class OraRtx:
                                                 .reshape(1)).reshape(())
             self.tokens[s] = self._guard(self.action_scores, s, cand, self.temp, self.k_action)
         self.fsq.tokens.copy_(self.tokens)
+
+    def _action_tail(self):
+        """The turn's last rows [token 4, <|im_end|>, \\n] (state only: the action is already decided)."""
+        d = self.dec
         d.ids[:1].copy_(self.tokens[-1:].to(I32))
         d.ids[1:3].copy_(self.tail_ids)
         self._append_rows(3)
@@ -240,13 +251,18 @@ class OraRtx:
         s.wait_stream(torch.cuda.current_stream())
         snap = self._snapshot()
         with torch.cuda.stream(s):
-            self._action_program()
+            self._action_slots()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
-                self._action_program()
+                self._action_slots()
+            self._action_tail()
+            gt = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gt, stream=s):
+                self._action_tail()
         torch.cuda.current_stream().wait_stream(s)
         self._restore(snap)
         self.graphs["action"] = g
+        self.graphs["tail"] = gt
         self.fsq.capture()
 
     def capture_all(self):
@@ -352,14 +368,21 @@ class OraRtx:
         if "action" in self.graphs:
             self.graphs["action"].replay()
         else:
-            self._action_program()
+            self._action_slots()
         ev[1].record()
         chunk = self.fsq.decode()
-        ev[2].record()
         self.host_tok[: self.L.horizon].copy_(self.tokens, non_blocking=True)
-        host_chunk = chunk.to("cpu", non_blocking=True)
-        trig = self.triggered.to("cpu", non_blocking=True)
-        torch.cuda.current_stream().synchronize()
+        host_chunk = self.host_chunk
+        host_chunk.copy_(chunk, non_blocking=True)
+        trig = self.host_trig
+        trig.copy_(self.triggered, non_blocking=True)
+        ev[2].record()
+        # the turn's tail rows run while the action is published (stream order keeps the next turn after them)
+        if "tail" in self.graphs:
+            self.graphs["tail"].replay()
+        else:
+            self._action_tail()
+        ev[2].synchronize()
         tm["action_ms"] = ev[0].elapsed_time(ev[1])
         tm["fsq_ms"] = ev[1].elapsed_time(ev[2])
         toks = self.host_tok[: self.L.horizon].tolist()
