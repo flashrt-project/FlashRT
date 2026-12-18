@@ -283,6 +283,15 @@ class RowsGemm:
     def __init__(self, w: PackedWeight):
         self.w = w
 
+    def _tpb(self, R: int) -> int:
+        """Tiles per block where the kernel's shape rule is off (measured on the real weights, one call per layer):
+        short NVFP4 rows (<= 16 chunks, e.g. [24576, 4096]) stream best with 1 tile per block at R <= 4
+        (38.8 vs 43.8 us at R = 1), 2 tiles at R 5..8 (45.1 vs 48.0 us at R = 8). 0: the kernel's rule."""
+        w = self.w
+        if w.fmt == NVFP4 and w.K // 256 <= 16 and w.N // 16 >= 1024:
+            return 1 if R <= 4 else 2
+        return 0
+
     def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1):
         a = RowsGemmArgs()
         w = self.w
@@ -294,7 +303,7 @@ class RowsGemm:
             a.seg_end[i], a.seg_scale[i] = e, sc
         a.pdl = pdl if (PDL and GEMM_PDL) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
-        a.tpb = TPB
+        a.tpb = TPB or self._tpb(R)
         rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
