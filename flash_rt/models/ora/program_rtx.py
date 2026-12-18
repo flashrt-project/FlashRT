@@ -17,6 +17,7 @@ text row). Host mirrors: ``preserved_len`` / ``preserved_end``.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,9 @@ def _p(t: torch.Tensor) -> int:
 
 
 @dataclass
+# steady-turn embedding rows from a device copy (the rest of the host table through UVA)
+EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
+
 class TurnResult:
     route: str                      # "action" | "text" | "done"
     tokens: list                    # action tokens (5) or generated text tokens (incl. the route token)
@@ -258,7 +262,7 @@ class OraRtx:
     def _embed(self, R: int, skip_id: int = -1):
         """dec.h[:R] = embeddings of dec.ids[:R] (rows with id skip_id untouched)."""
         d, s = self.dec, torch.cuda.current_stream().cuda_stream
-        if self.embed_map is not None:
+        if EMBED_CACHE and self.embed_map is not None:
             hy.call("frt_hy_embed_cached", _p(d.ids), _p(self.embed_map), _p(self.embed_cache), _p(self.w.embed),
                     _p(d.h), self.g.hidden, R, self.g.hidden, skip_id, s, 1)
         elif skip_id >= 0:
