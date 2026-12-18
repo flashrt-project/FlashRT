@@ -83,6 +83,9 @@
 #ifdef FLASHRT_PI05_DECODER_FP4_SM120
 #include "kernels/pi05/pi05_decoder_skinny_fp4_sm120.cuh"
 #endif
+#ifdef FLASHRT_PI05_MEGA_SM120
+#include "kernels/pi05/pi05_mega_decoder_sm120.cuh"
+#endif
 #ifdef FLASHRT_PI05_DECODER_FUSED_BF16
 #include "kernels/pi05/pi05_decoder_fused_bf16.cuh"
 #include "kernels/pi05/pi05_iso_batch.cuh"
@@ -11054,6 +11057,32 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("cos"), py::arg("sin"), py::arg("q_out"), py::arg("k_out"), py::arg("v_out"), py::arg("out_bf16"),
        py::arg("S"), py::arg("n_q"), py::arg("n_k"), py::arg("hd"), py::arg("stream") = 0);
 #endif  // FLASHRT_NVFP4_SKINNY_SM120
+
+#ifdef FLASHRT_PI05_MEGA_SM120
+    // The whole Pi0.5 NVFP4 decoder as one persistent kernel (sm_120a): see
+    // kernels/pi05/pi05_mega_decoder_sm120.cu. Handles are opaque integers to Python.
+    m.def("pi05_mega_args_size", []() { return sizeof(flash_rt::pi05_mega::HostArgs); });
+    m.def("pi05_mega_create", [](uintptr_t args) {
+        std::string message;
+        flash_rt::pi05_mega::Handle* h =
+            flash_rt::pi05_mega::create(*reinterpret_cast<const flash_rt::pi05_mega::HostArgs*>(args), &message);
+        return py::make_tuple(reinterpret_cast<uintptr_t>(h), message);
+    }, py::arg("args"));
+    m.def("pi05_mega_launch", [](uintptr_t h, uintptr_t stream) {
+        return static_cast<int>(flash_rt::pi05_mega::launch(reinterpret_cast<flash_rt::pi05_mega::Handle*>(h),
+                                                            to_stream(stream)));
+    }, py::arg("handle"), py::arg("stream") = 0);
+    m.def("pi05_mega_check", [](uintptr_t h) {
+        return flash_rt::pi05_mega::check(reinterpret_cast<flash_rt::pi05_mega::Handle*>(h));
+    }, py::arg("handle"));
+    m.def("pi05_mega_error_ptr", [](uintptr_t h) {
+        return reinterpret_cast<uintptr_t>(
+            flash_rt::pi05_mega::error_word(reinterpret_cast<flash_rt::pi05_mega::Handle*>(h)));
+    }, py::arg("handle"));
+    m.def("pi05_mega_destroy", [](uintptr_t h) {
+        flash_rt::pi05_mega::destroy(reinterpret_cast<flash_rt::pi05_mega::Handle*>(h));
+    }, py::arg("handle"));
+#endif  // FLASHRT_PI05_MEGA_SM120
 
 #ifdef FLASHRT_PI05_DECODER_FP4_SM120
     // Pi0.5 action-decoder consumers for the skinny NVFP4 family (sm_120a): they
