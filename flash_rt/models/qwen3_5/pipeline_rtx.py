@@ -12,7 +12,8 @@ Attention keys / values of new rows land in the cache at slots ``kv_len ..`` eit
 length are invisible and overwritten by the next append. Rows of 16 or fewer use the rows GEMM (weight-only
 quantized, mma) and the split-KV rows attention, so a call can be captured in a CUDA graph and replayed while
 the device counters move. Longer rows (prefill chunks) run cuBLASLt on the same weights (activations quantized per
-tensor to the weight's format) and FA2.
+tensor to the weight's format) and FA2; committed DeltaNet runs of ``GDN_CHUNK_MIN`` rows or more take the chunked
+tensor-core recurrence (``frt_hy_gdn_chunked``), shorter ones the row recurrence.
 
 State (all on the device): BF16 KV [attention layers][slots][kv_heads][head_dim]; DeltaNet conv state
 [layers][3][channels] BF16 and recurrent state [layers][v_heads][Dv][Dk] FP32; counters ``kv_len`` (cache slots

@@ -14,7 +14,8 @@ Semantics follow vLLM's ``DFlash2Qwen3ForCausalLM`` / ``DFlash2Speculator`` (gre
   greedily from the anchor.
 
 Everything has fixed shapes and reads positions from device counters, so ``context(R)`` and ``draft()`` can be
-captured in CUDA graphs. This first implementation uses PyTorch operations over BF16 weights.
+captured in CUDA graphs. ``context`` and ``draft`` run on libflashrt_hybrid_sm120 kernels (FP8 or NVFP4 large
+weights); ``_context_reference`` / ``draft_reference`` keep the PyTorch form they are checked against.
 """
 from __future__ import annotations
 
