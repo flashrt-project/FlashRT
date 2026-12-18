@@ -90,8 +90,9 @@ def test_rows_gemm(fmt, R, kind):
     K, N = pw.K, pw.N
     x = (torch.randn(R, K, device="cuda", generator=gen) * 2).to(torch.bfloat16)
     ref = x.double() @ W.t()
-    for tpb in (0, 1, 2, 4):
-        hy.TPB = tpb
+    # tiles per block x K split across blocks (kb > 1: partial sums through the workspace)
+    for tpb, kb in ((0, 0), (1, 1), (2, 1), (4, 1), (4, 2), (2, 3), (1, 2)):
+        hy.TPB, hy.KB = tpb, kb
         for epi in (hy.EPI_BF16, hy.EPI_F32, hy.EPI_ADD):
             base = (torch.randn(R, N, device="cuda", generator=gen)).to(torch.bfloat16)
             y = base.clone() if epi == hy.EPI_ADD else torch.zeros(R, N, device="cuda",
@@ -100,8 +101,30 @@ def test_rows_gemm(fmt, R, kind):
             want = ref + (base.double() if epi == hy.EPI_ADD else 0)
             err = ((y.double() - want).abs().max() / want.abs().max()).item()
             tol = 1e-5 if epi == hy.EPI_F32 else 1e-2   # BF16 output (ADD: two roundings)
-            assert err < tol, (fmt, R, kind, tpb, epi, err)
-    hy.TPB = 0
+            assert err < tol, (fmt, R, kind, tpb, kb, epi, err)
+    hy.TPB, hy.KB = 0, 0
+    assert not hy.rows_workspace()[1].any()   # counters left zero
+
+
+@pytest.mark.parametrize("R", [1, 8, 9, 16])
+def test_rows_gemm_long_k(R):
+    """Long K (>= 64 chunks): by shape 4 tiles per block and K in two blocks; repeatable bits; == no split."""
+    gen = torch.Generator(device="cuda").manual_seed(77 + R)
+    N, K = 4096, 8192 * 2
+    w, sf = synthetic(hy.NVFP4, N, K, gen)
+    pw = hy.PackedWeight(hy.NVFP4, hy._flat(w), hy.to_blocked(sf), N, K, [(N, 0.37)])
+    x = (torch.randn(R, K, device="cuda", generator=gen)).to(torch.bfloat16)
+    outs = []
+    for kb in (0, 0, 1):
+        hy.KB = kb
+        y = torch.zeros(R, N, device="cuda", dtype=torch.float32)
+        hy.RowsGemm(pw)(x.data_ptr(), K, y.data_ptr(), N, R, hy.EPI_F32)
+        outs.append(y)
+    hy.KB = 0
+    assert torch.equal(outs[0], outs[1])
+    rel = ((outs[0] - outs[2]).abs().max() / outs[2].abs().max()).item()
+    assert rel < 1e-5, rel
+    assert not hy.rows_workspace()[1].any()
 
 
 @pytest.mark.parametrize("fmt", [hy.NVFP4, hy.FP8, hy.BF16])

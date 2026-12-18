@@ -85,7 +85,9 @@ class RowsGemmArgs(ctypes.Structure):
                 ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
                 ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int), ("pf", ctypes.c_void_p),
-                ("pf_bytes", ctypes.c_longlong), ("pf2", ctypes.c_void_p), ("pf2_bytes", ctypes.c_longlong)]
+                ("pf_bytes", ctypes.c_longlong), ("pf2", ctypes.c_void_p), ("pf2_bytes", ctypes.c_longlong),
+                ("kb", ctypes.c_int), ("ws", ctypes.c_void_p), ("ws_floats", ctypes.c_longlong),
+                ("cnt", ctypes.c_void_p)]
 
 
 class LtGemmArgs(ctypes.Structure):
@@ -286,6 +288,21 @@ def attn_target_splits(kv_heads: int) -> int:
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 
 
+KB = int(os.environ.get("FRT_HY_KB", "0"))   # rows GEMM: K split across blocks (1: off; 0: by shape)
+_ROWS_WS = {}
+
+
+def rows_workspace(device=None):
+    """Workspace of the rows GEMM's K split across blocks: FP32 partial sums and per-tile-group counters (zero
+    between calls). One per device: rows GEMMs of a device run in stream order (one at a time)."""
+    dev = torch.device(device or "cuda")
+    key = dev.index if dev.index is not None else torch.cuda.current_device()
+    if key not in _ROWS_WS:
+        _ROWS_WS[key] = (torch.empty(1 << 20, dtype=torch.float32, device=dev),
+                         torch.zeros(1 << 16, dtype=torch.int32, device=dev))
+    return _ROWS_WS[key]
+
+
 class RowsGemm:
     """Rows GEMM call (R <= 16) for one packed weight."""
 
@@ -305,6 +322,9 @@ class RowsGemm:
         a.pdl = pdl if (PDL and GEMM_PDL) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
         a.tpb = TPB
+        a.kb = KB
+        ws, cnt = rows_workspace(w.data.device)
+        a.ws, a.ws_floats, a.cnt = ws.data_ptr(), ws.numel(), cnt.data_ptr()
         nx = self.next
         if nx is not None and PREFETCH_MB > 0:
             nd = min(nx.data.numel() * nx.data.element_size(), int(PREFETCH_MB * (1 << 20)))

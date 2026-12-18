@@ -45,6 +45,10 @@ typedef struct {
   long long pf_bytes;    //   e.g. the next GEMM's weights, so DRAM keeps streaming across the kernels in between
   const void* pf2;
   long long pf2_bytes;
+  int kb;                // K split across blocks (1: none; 0: by shape). kb > 1: partial sums meet in ws, the
+  float* ws;             //   last block of a tile group adds them in block order (deterministic);
+  long long ws_floats;   //   ws: kb * (N / 16) * 256 FP32, cnt: N / 16 ints, zero (left zero)
+  int* cnt;
 } frt_hy_rows_gemm_args;
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);

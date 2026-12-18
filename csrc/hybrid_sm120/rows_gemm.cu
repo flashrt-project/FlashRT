@@ -14,6 +14,8 @@
 //
 // A block holds TPB 16-row tiles; its 8 warps are TPB tiles x (8 / TPB) contiguous chunk ranges (warps of one range
 // read the same activations through L1). Partial sums meet in shared memory in warp order: deterministic.
+// With a K split across blocks (gridDim.y = kb, for long K: each block reads only its part of the activations),
+// the blocks' sums meet in a workspace and the last block of the tile group adds them in block order.
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -45,6 +47,9 @@ struct Params {
   long long pf_bytes;
   const uint8_t* pf2;
   long long pf2_bytes;
+  int kb;
+  float* ws;
+  int* cnt;
 };
 
 // This block's share of an L2 prefetch range (128-byte lines, evict_last), issued after its main loop: the next
@@ -55,8 +60,9 @@ struct Params {
 #endif
 __device__ __forceinline__ void prefetch_share(const uint8_t* base, long long bytes) {
   if (!base || bytes <= 0) return;
-  const int nb = FRT_HY_PF_LAST > 0 ? min((int)gridDim.x, FRT_HY_PF_LAST) : (int)gridDim.x;
-  const int b = (int)blockIdx.x - ((int)gridDim.x - nb);
+  const int nblk = (int)(gridDim.x * gridDim.y), bid = (int)(blockIdx.y * gridDim.x + blockIdx.x);
+  const int nb = FRT_HY_PF_LAST > 0 ? min(nblk, FRT_HY_PF_LAST) : nblk;
+  const int b = bid - (nblk - nb);
   if (b < 0) return;
   const long long per = ((bytes + nb - 1) / nb + 127) & ~127LL;
   const long long lo = (long long)b * per, hi = min(bytes, lo + per);
@@ -136,8 +142,10 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   const int ks = warp / TPB;
   const size_t rowbytes = FMT == FRT_HY_NVFP4 ? (size_t)p.K / 2 : FMT == FRT_HY_FP8 ? (size_t)p.K : (size_t)p.K * 2;
   const int chunks = (int)(rowbytes / 128);
-  const int per = chunks / KSPLIT, extra = chunks % KSPLIT;
-  const int c0 = ks * per + min(ks, extra), nc = per + (ks < extra ? 1 : 0);
+  const int bper = chunks / p.kb, bextra = chunks % p.kb, by = blockIdx.y;
+  const int bc0 = by * bper + min(by, bextra), bnc = bper + (by < bextra ? 1 : 0);   // this block's chunks
+  const int per = bnc / KSPLIT, extra = bnc % KSPLIT;
+  const int c0 = bc0 + ks * per + min(ks, extra), nc = per + (ks < extra ? 1 : 0);
   const int r0 = tile * 16 + g;
   const uint8_t* pa = p.w + (size_t)r0 * rowbytes + (size_t)c0 * 128 + 32 * l;
   const uint8_t* pb = pa + 8 * rowbytes;
@@ -191,11 +199,33 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
 #pragma unroll
     for (int e = 0; e < 4; ++e) red[warp][(n * 4 + e) * 32 + lane] = c[n][e];
   __syncthreads();
-  for (int idx = threadIdx.x; idx < TPB * NT * 128; idx += kThreads) {
+  constexpr int kSlab = TPB * NT * 128;   // a block's sums
+  if (p.kb > 1) {
+    __shared__ int last;
+    float* mine = p.ws + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * kSlab;
+    for (int idx = threadIdx.x; idx < kSlab; idx += kThreads) {
+      const int t = idx / (NT * 128), rest = idx % (NT * 128);
+      float v = 0.f;
+#pragma unroll
+      for (int k = 0; k < KSPLIT; ++k) v += red[k * TPB + t][rest];
+      mine[idx] = v;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&p.cnt[blockIdx.x], 1) == p.kb - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+  }
+  for (int idx = threadIdx.x; idx < kSlab; idx += kThreads) {
     const int t = idx / (NT * 128), rest = idx % (NT * 128);
     float v = 0.f;
+    if (p.kb > 1) {
+      for (int b = 0; b < p.kb; ++b) v += __ldcg(p.ws + ((size_t)b * gridDim.x + blockIdx.x) * kSlab + idx);
+    } else {
 #pragma unroll
-    for (int k = 0; k < KSPLIT; ++k) v += red[k * TPB + t][rest];
+      for (int k = 0; k < KSPLIT; ++k) v += red[k * TPB + t][rest];
+    }
     const int n = rest / 128, e = (rest / 32) & 3, ln = rest & 31;
     const int gg = ln >> 2, ll = ln & 3;
     const int tl = blockIdx.x * TPB + t;
@@ -204,12 +234,13 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
     const int tk = n * 8 + 2 * ll + (e & 1);
     if (tk < p.R) store_out(p.out, tk, row, v);
   }
+  if (p.kb > 1 && threadIdx.x == 0) p.cnt[blockIdx.x] = 0;
 }
 
 template <int FMT, int NT, int TPB>
 cudaError_t launch(const Params& p, cudaStream_t stream, int pdl) {
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3((p.N / 16 + TPB - 1) / TPB);
+  cfg.gridDim = dim3((p.N / 16 + TPB - 1) / TPB, p.kb);
   cfg.blockDim = dim3(kThreads);
   cfg.stream = stream;
   cudaLaunchAttribute attr[1];
@@ -252,15 +283,32 @@ extern "C" int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t str
   p.out.row_scale = static_cast<const float*>(a->row_scale);
   p.pf = static_cast<const uint8_t*>(a->pf); p.pf_bytes = a->pf_bytes;
   p.pf2 = static_cast<const uint8_t*>(a->pf2); p.pf2_bytes = a->pf2_bytes;
-  // default: the most tiles per block that keeps the grid at >= 256 blocks and every warp at >= 5 chunks
+  // default: the most tiles per block that keeps the grid at >= 256 blocks and every warp at >= 5 chunks; long K
+  // (>= 64 chunks, e.g. an MLP down projection): 4 tiles per block and K in two blocks, so that a block reads half
+  // the activations for four tiles (one tile per block over all of K re-reads them from L2 per tile: 1.38 ->
+  // 1.63 TB/s at 5120 x 17408 NVFP4, 2026-12-18)
   int tpb = a->tpb == 1 || a->tpb == 2 || a->tpb == 4 ? a->tpb : 0;
-  if (!tpb) {
-    const int chunks = a->K / ce, tiles = a->N / 16;
-    tpb = 1;
-    for (int t : {4, 2})
-      if (tiles / t >= 256 && chunks / (kWarps / t) >= 5) { tpb = t; break; }
-  }
+  const int chunks = a->K / ce, tiles = a->N / 16;
   const int nt = a->R > 8 ? 2 : 1;
+  auto ws_ok = [&](int k, int t) {
+    const long long need = (long long)k * ((tiles + t - 1) / t) * t * nt * 128;
+    return a->ws && a->cnt && a->ws_floats >= need && (tiles + t - 1) / t <= (1 << 16) && chunks / k >= kWarps / t;
+  };
+  int kb = a->kb > 0 ? a->kb : 1;
+  if (!tpb) {
+    tpb = 1;
+    if (a->kb == 0 && chunks >= 64 && tiles >= 256 && ws_ok(2, 4)) {
+      tpb = 4;
+      kb = 2;
+    } else {
+      for (int t : {4, 2})
+        if (tiles / t >= 256 && chunks / (kWarps / t) >= 5) { tpb = t; break; }
+    }
+  }
+  if (kb > 1 && !ws_ok(kb, tpb)) kb = 1;
+  p.kb = kb;
+  p.ws = a->ws;
+  p.cnt = a->cnt;
   cudaError_t e;
   switch (a->format) {
     case FRT_HY_NVFP4: e = dispatch<FRT_HY_NVFP4>(p, nt, tpb, stream, a->pdl); break;
