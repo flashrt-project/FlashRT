@@ -175,7 +175,10 @@ def pack_segments(fmt: int, parts: list) -> PackedWeight:
     ends, n = [], 0
     for w, _, sc in parts:
         n += w.shape[0]
-        ends.append((n, float(sc)))
+        if ends and ends[-1][1] == float(sc):   # equal scales: one segment (one long-row GEMM call)
+            ends[-1] = (n, float(sc))
+        else:
+            ends.append((n, float(sc)))
     K = ws.shape[1] * (2 if fmt == NVFP4 else 1)
     return PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
 
