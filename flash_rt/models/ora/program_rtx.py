@@ -65,7 +65,7 @@ def ora_options() -> DecoderOptions:
     lin = hy.LinearOptions(
         fp4_rows=9 if on("FRT_ORA_FP4_UNITS") else 0, lt_nvfp4_from=16, nvfp4_act=env("FRT_ORA_NVFP4_ACT", "static"),
         fp8_long=env("FRT_ORA_FP8_LONG", "w8a8"), rowscale_bf16=True, lt_split_k=True, rows_gu=on("FRT_ORA_ROWS_GU"),
-        rows_norm=on("FRT_ORA_ROWS_NORM"), tpb_short=True, kb=1)
+        rows_norm=on("FRT_ORA_ROWS_NORM"), tpb_short=True, kb=1, gemm_pdl_rows=int(env("FRT_ORA_GEMM_PDL_ROWS", "1")))
     return DecoderOptions(
         linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
         prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,

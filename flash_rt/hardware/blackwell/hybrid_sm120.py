@@ -403,8 +403,9 @@ def attn_target_splits(kv_heads: int) -> int:
     return max(1, int(round(_SMS[dev] * ATTN_SPLITS_PER_SM / kv_heads)))
 
 
-# rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
-# still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
+# rows GEMM launched with programmatic dependent launch, every call: off. Early-placed GEMM blocks (while the previous
+# kernel still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18);
+# per Linear by row count: LinearOptions.gemm_pdl_rows.
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 
 
@@ -437,6 +438,9 @@ class LinearOptions:
     # short NVFP4 rows (<= 16 chunks of K, N >= 16384): 1 tile per block at R <= 4, 2 at R <= 8 (else the kernel's rule)
     tpb_short: bool = False
     kb: int | None = None       # rows GEMM K split across blocks (1: off; 0: by shape; None: module KB)
+    # rows GEMMs of at most this many rows launch with programmatic dependent launch: their weight streaming starts
+    # under the previous kernel's tail (decode rows; at 16 rows the early blocks cost more). 0: GEMM_PDL decides
+    gemm_pdl_rows: int = 0
 
 
 KB = int(os.environ.get("FRT_HY_KB", "0"))   # rows GEMM: K split across blocks (1: off; 0: by shape)
@@ -489,7 +493,7 @@ class RowsGemm:
         a.y, a.ldy, a.epilogue = y, ldy, epilogue
         for i, (e, sc) in enumerate(zip(w.seg_end, w.seg_scale)):
             a.seg_end[i], a.seg_scale[i] = e, sc
-        a.pdl = pdl if (PDL and GEMM_PDL) else 0
+        a.pdl = pdl if (PDL and (GEMM_PDL or R <= self.opt.gemm_pdl_rows)) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
         a.tpb = TPB or self._tpb(R)
         return a
