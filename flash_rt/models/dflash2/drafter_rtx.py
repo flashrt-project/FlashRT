@@ -19,6 +19,7 @@ captured in CUDA graphs. This first implementation uses PyTorch operations over 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -29,6 +30,9 @@ from flash_rt import hybrid_sm120 as hy
 BF16, F32, I32, I64 = torch.bfloat16, torch.float32, torch.int32, torch.int64
 RING = 4096
 
+
+# top-k + selector walk in the fast form (frt_hy_df_topk_v2: the same drafts, fewer serial steps)
+FAST_SELECT = int(os.environ.get("FRT_DF_FAST_SELECT", "0"))
 
 class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
@@ -324,7 +328,8 @@ class DFlash2DrafterRtx:
         hn = self.hb[1:]
         self.head_fn(hn, self.logits, B - 1)
         self.sel_proj(hn, self.hid, B - 1)
-        hy.call("frt_hy_df_topk_v", self.logits.data_ptr(), B - 1, self.logits.shape[1], self.top_slices,
+        hy.call("frt_hy_df_topk_v2" if FAST_SELECT else "frt_hy_df_topk_v", self.logits.data_ptr(), B - 1,
+                self.logits.shape[1], self.top_slices,
                 self.top_pv.data_ptr(), self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(),
                 self.succ_cb.data_ptr(), self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1],
                 self.softcap, self.vmap.data_ptr() if self.vmap is not None else None, sh, 1)
