@@ -13,7 +13,8 @@ One cycle (fixed shapes, captured as one CUDA graph):
            and overwritten by the next cycle)
   draft    anchor = bonus at position kv_len -> next drafts
 The host reads [n, tokens] from pinned memory once per cycle (stop / streaming); everything else stays on the
-device. Output is exactly the target's greedy decode: the drafts only decide how many tokens a cycle commits.
+device. Every emitted token is the target's greedy choice; the drafts decide how many tokens a cycle commits (the
+attention splits follow the live key count, so the cycle boundaries can reorder a position's attention sums).
 """
 from __future__ import annotations
 

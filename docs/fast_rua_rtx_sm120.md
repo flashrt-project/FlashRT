@@ -79,8 +79,9 @@ Set `FRT_TEST_HYBRID_CKPT=<checkpoint>` to run the GEMM tests on real checkpoint
   `config.json` `dflash_config.target_layer_ids` names the target layers it reads.
 - **Draft vocabulary (optional).** An ascending int64 tensor (`.pt` or `.npy`) of token ids that the drafter may
   propose. The drafter's LM head then reads only those rows: 64 K ids read 189 MB instead of 715 MB per cycle.
-  The output does not depend on it, because every token is the target's greedy choice; the vocabulary only changes
-  how many drafts are accepted. One way to build it:
+  Every emitted token is still the target's greedy choice: the vocabulary changes how many drafts are accepted,
+  not which tokens can be emitted. On the replay subset the 64 K vocabulary left all 27 replies unchanged (see
+  *Speculative decoding* under Numerics for when acceptance can matter). One way to build it:
   1. Tokenize prompts and replies the agent produces in its deployment.
   2. Fill up to 65 536 ids with the lowest remaining ids (BPE merge order roughly follows frequency).
 
@@ -179,8 +180,11 @@ Environment variables. Defaults are the validated configuration; the rest are tu
   Split reductions run in a fixed order.
 - **Vision tower.** BF16 GEMMs with fused bias and residual epilogues, and torch SDPA attention. Relative error
   against FP32 is 1.86%, against 2.38% for the transformers module in BF16.
-- **Speculative decoding.** The output is exactly the target's greedy decode; the drafter only decides how many
-  tokens a cycle commits.
+- **Speculative decoding.** Every emitted token is the target's greedy choice at that position; the drafter decides
+  how many tokens a cycle commits. The decode attention sizes its key splits from the live key count, so where the
+  cycle boundaries fall can reorder a position's attention sums and flip a near-tie. On the replay set the NVFP4
+  drafter weights and the 64 K draft vocabulary changed none of 27 replies; a different drafter (PEAR's DFlash 2,
+  much lower acceptance on this model) changed 5 of 45.
 - **Determinism.** Replies are bitwise reproducible across processes on the same GPU and build.
 
 ## Accuracy
