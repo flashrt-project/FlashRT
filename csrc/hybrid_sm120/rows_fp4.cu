@@ -23,7 +23,7 @@ namespace frt_hybrid {
 namespace {
 
 constexpr int kW = 8;      // warps per block
-constexpr int kPF = 3;     // weight units in flight per warp
+// weight units in flight per warp: the kernel's kPF (3; with XPF also 4, 6, 8: FRT_HY_FP4_PF)
 
 __device__ __forceinline__ uint4 ldg_nc(const void* p) {
   uint4 v;
@@ -76,7 +76,7 @@ __device__ __forceinline__ float wscale(const Fp4Rows& p, int row) {
 // TPW feature tiles per warp: the activation fragments of a unit are loaded once and serve TPW tiles.
 // XPF: the activation fragments (and their scales) of the units in flight are prefetched with the weights instead of
 // being read just before their mma (same values, same mma order: bitwise the same result).
-template <int NT, int TPW, bool XPF>
+template <int NT, int TPW, bool XPF, int kPF = 3>
 __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant__ Fp4Rows p) {
   __shared__ float red[kW][TPW][NT][4][32];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -387,6 +387,8 @@ extern "C" int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K
 // activation fragments prefetched with the weights (rows_fp4_kernel XPF)
 static int g_fp4_xpf = getenv("FRT_HY_FP4_XPF") ? atoi(getenv("FRT_HY_FP4_XPF")) : 0;
 extern "C" void frt_hy_set_fp4_xpf(int on) { g_fp4_xpf = on; }
+static int g_fp4_pf = getenv("FRT_HY_FP4_PF") ? atoi(getenv("FRT_HY_FP4_PF")) : 3;
+extern "C" void frt_hy_set_fp4_pf(int pf) { g_fp4_pf = pf; }
 
 extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   if (a->R < 1 || a->R > 16 || a->N % 16 || a->K % 64) return 1;
@@ -400,10 +402,13 @@ extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   const int t = (tpw_env && tiles % tpw_env == 0) ? tpw_env : tpw;
   const dim3 grid(tiles / t);
   const bool two = a->R > 8;
+#define FRT_FP4_PF(NT, T, PF) launch_k(rows_fp4_kernel<NT, T, true, PF>, grid, dim3(kW * 32), 0, s, a->pdl, p)
 #define FRT_FP4_GO(NT, T)                                                                                   \
-  return rc_of(g_fp4_xpf ? launch_k(rows_fp4_kernel<NT, T, true>, grid, dim3(kW * 32), 0, s, a->pdl, p)    \
-                         : launch_k(rows_fp4_kernel<NT, T, false>, grid, dim3(kW * 32), 0, s, a->pdl, p));
+  return rc_of(!g_fp4_xpf ? launch_k(rows_fp4_kernel<NT, T, false>, grid, dim3(kW * 32), 0, s, a->pdl, p) \
+               : g_fp4_pf == 8 ? FRT_FP4_PF(NT, T, 8) : g_fp4_pf == 6 ? FRT_FP4_PF(NT, T, 6)                 \
+               : g_fp4_pf == 4 ? FRT_FP4_PF(NT, T, 4) : FRT_FP4_PF(NT, T, 3));
   if (two) { if (t == 4) FRT_FP4_GO(2, 4) if (t == 2) FRT_FP4_GO(2, 2) FRT_FP4_GO(2, 1) }
   if (t == 4) FRT_FP4_GO(1, 4) if (t == 2) FRT_FP4_GO(1, 2) FRT_FP4_GO(1, 1)
 #undef FRT_FP4_GO
+#undef FRT_FP4_PF
 }
