@@ -679,6 +679,9 @@ class CertHead:
                  two_stage: bool = False):
         if pw.fmt != BF16 or len(pw.segments) != 1 or pw.row_scale is not None or pw.K % 512:
             raise ValueError("CertHead: one BF16 segment, K a multiple of 512")
+        # the exact stage repeats rows_gemm_kernel<BF16, NT, 4>: the rows GEMM must pick 4 tiles per block for this head
+        if TPB not in (0, 4) or RowsGemm(pw)._tpb(16) or pw.N // 16 // 4 < 256 or pw.K * 2 // 128 // 2 < 5:
+            raise ValueError("CertHead: the head's rows GEMM does not run 4 tiles per block")
         K = pw.K
         W = pw.data.view(torch.bfloat16).view(pw.N, K)
         nc = n_text + 1
