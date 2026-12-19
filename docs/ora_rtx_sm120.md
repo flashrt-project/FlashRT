@@ -1,16 +1,20 @@
 # Ora on RTX SM120 (native, DFlash 2)
 
 [Ora](https://github.com/amazon-far/Ora) is a 9B vision-language-action policy that reasons in words and drives two
-robot arms at 30 Hz. This path runs the whole policy on FlashRT kernels on one RTX 5090: the vision tower, the
-Qwen3.5-family hybrid decoder (24 gated DeltaNet + 8 gated attention layers, hidden 4096), the action sampler and
-FSQ decoder, and text with the DFlash 2 drafter. Behind the official streaming server it is a drop-in backend
-(the session is the [FlashRT Nexus](https://github.com/LiangSu8899/FlashRT-Nexus) example `examples/ora_robot`).
+robot arms at 30 Hz. This path runs the whole policy on FlashRT kernels on one SM120 card (RTX 5090, RTX PRO 6000
+Blackwell): the vision tower, the Qwen3.5-family hybrid decoder (24 gated DeltaNet + 8 gated attention layers,
+hidden 4096), the action sampler and FSQ decoder, and text with the DFlash 2 drafter. Behind the official streaming
+server it is a drop-in backend (the session is the [FlashRT Nexus](https://github.com/LiangSu8899/FlashRT-Nexus)
+example `examples/ora_robot`).
 
 ## Results
 
-Same RTX 5090 host, the official harness, station, tasks and client, seeds 0-4 x 3 tasks (15 episodes). Official:
-the Ora TensorRT-LLM serving stack with the same checkpoints (mixed NVFP4 / FP8, DFlash 2). Latencies are the
-client's, per request.
+Official: the Ora TensorRT-LLM serving stack with the same checkpoints (mixed NVFP4 / FP8, DFlash 2). Both stacks run
+behind the official harness, station, tasks and client; latencies are the client's, per request.
+
+### RTX 5090
+
+Same host, seeds 0-4 x 3 tasks (15 episodes), real-time simulator clock.
 
 | | Official | FlashRT | Speedup |
 |---|---|---|---|
@@ -30,6 +34,32 @@ client's, per request.
 
 Actions are sampled (temperature 0.05 and up), so single episodes flip between runs; there is no task on which the
 native path does worse.
+
+### RTX PRO 6000 Blackwell Server Edition
+
+One card on Hugging Face Jobs (600 W, ECC on), both stacks on the same machine, seeds 0-9 x 3 tasks (30 episodes
+each; the official seeds 0-4 ran before and 5-9 after the native run). The container has no GPU graphics, so the
+simulator renders on the CPU and the station runs in lockstep: the latencies are the model's, and the success
+rates are not comparable with the real-time runs above.
+
+| | Official | FlashRT | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 88.0 / 92.4 ms | **54.7 / 57.4 ms** | **1.61x / 1.61x** |
+| Request with reasoning text, p50 / p90 | 241.5 / 282.9 ms | **145.2 / 169.2 ms** | **1.66x / 1.67x** |
+| All requests, p99 | 258.4 ms | 155.0 ms | 1.67x |
+| First request of an episode (median) | 312 ms | 192 ms | 1.62x |
+| Model time per episode (median) | 11.4 s | 7.0 s | 1.63x |
+| **Task success** | **22 / 30** | **22 / 30** | |
+
+| Task (10 seeds each) | Official | FlashRT |
+|---|---|---|
+| count one into opaque box | 10 / 10 | 10 / 10 |
+| in-hand transfer to the other side | 8 / 10 | 7 / 10 (seeds 1 and 9 fail in both) |
+| turn mug right side up | 4 / 10 | 5 / 10 |
+
+The server edition reads memory at 1.53 TB/s (the RTX 5090: 1.70) and runs its SMs at about 2.3 GHz under this load,
+so the native turns, which are bound by weight streaming, take longer than on the 5090, while the official stack's
+compute-bound stages gain from the 188 SMs.
 
 Server step (three 450 x 600 cameras, ~2 K tokens of context):
 
@@ -95,7 +125,7 @@ turn = m.act() if m.L.is_action(route) else m.think_spec()
 
 | Hardware | Checkpoints | Status |
 |---|---|---|
-| SM 12.0 (RTX 5090 tested; `sm_120a` build) | `Amazon-FAR/Ora-NVFP4` policy + `Amazon-FAR/Ora-DFlash2-NVFP4` drafter | validated |
+| SM 12.0 (RTX 5090, RTX PRO 6000 Blackwell Server Edition tested; `sm_120a` build) | `Amazon-FAR/Ora-NVFP4` policy + `Amazon-FAR/Ora-DFlash2-NVFP4` drafter | validated |
 
 Not supported: other GPUs; more than one episode per model instance; the FP8 and BF16 policy checkpoints (not
 validated).
