@@ -29,7 +29,9 @@ constexpr int kDk = 128, kDv = 128, kCols = 16, kChunk = 8;
 // Outputs: block per (row, group of 128 channels), 64 threads x 2 channels, fully parallel; reads the state for
 // rows < 3, never writes it. Groups 0 .. kh-1 are q heads, kh .. 2kh-1 k heads: their conv outputs (BF16, as the
 // reference) are l2-normalised in FP32 (q also scaled by 1/sqrt(Dk)) and written as FP32 qk[r][group][128].
-// The remaining groups are v: BF16 to v_out[r][..].
+// The remaining groups are v: BF16 to v_out[r][..]. STATE1 (one committed row, grid y = 1): each thread then advances
+// the conv state of its own two channels (the inputs it read), so no separate state kernel is needed.
+template <bool STATE1 = false>
 __global__ void __launch_bounds__(64) gdn_conv_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
                                                       const __nv_bfloat16* __restrict__ w,  // [C][4]
                                                       const __nv_bfloat16* __restrict__ state,  // [3][C]
@@ -48,14 +50,21 @@ __global__ void __launch_bounds__(64) gdn_conv_kernel(const __nv_bfloat16* __res
   pdl_wait();
   const int n = pn ? *pn : 0;   // inputs before row 0: [state (3), pending (n)]
   float s[4][2];
+  __nv_bfloat162 raw[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int rr = r - 3 + i, pi = n + rr;
     const __nv_bfloat162 v = rr >= 0 ? *reinterpret_cast<const __nv_bfloat162*>(x + (size_t)rr * ldx + c)
                              : pi >= 0 ? *reinterpret_cast<const __nv_bfloat162*>(px + (size_t)pi * ldpx + c)
                                        : *reinterpret_cast<const __nv_bfloat162*>(state + (size_t)(3 + pi) * C + c);
+    raw[i] = v;
     s[i][0] = __low2float(v);
     s[i][1] = __high2float(v);
+  }
+  if constexpr (STATE1) {   // [state 1, state 2, x 0]: as gdn_conv_state_kernel for one committed row
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+      *reinterpret_cast<__nv_bfloat162*>(const_cast<__nv_bfloat16*>(state) + (size_t)j * C + c) = raw[j + 1];
   }
   float o[2];
 #pragma unroll
@@ -481,15 +490,24 @@ int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* q
                     const int* nrows, int C, int kh, int mode, cudaStream_t s, int pdl) {
   if (C % 128) return 1;
   if (mode != FRT_HY_FOLD) {
-    const int rc = rc_of(launch_k(gdn_conv_kernel, dim3(C / 128, R), dim3(64), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
-                                  (const __nv_bfloat16*)w, (const __nv_bfloat16*)state, qk, (__nv_bfloat16*)v_out, ldv,
-                                  C, kh, (const __nv_bfloat16*)nullptr, 0, (const int*)nullptr));
+    const int rc = rc_of(launch_k(gdn_conv_kernel<false>, dim3(C / 128, R), dim3(64), 0, s, pdl,
+                                  (const __nv_bfloat16*)x, ldx, (const __nv_bfloat16*)w,
+                                  (const __nv_bfloat16*)state, qk, (__nv_bfloat16*)v_out, ldv, C, kh,
+                                  (const __nv_bfloat16*)nullptr, 0, (const int*)nullptr));
     if (rc) return rc;
   }
   if (mode != FRT_HY_PEEK)
     return rc_of(launch_k(gdn_conv_state_kernel, dim3((C + 255) / 256), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x,
                           ldx, (__nv_bfloat16*)state, R, mode == FRT_HY_FOLD ? nrows : (const int*)nullptr, C));
   return 0;
+}
+
+int frt_hy_gdn_conv1(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int C, int kh,
+                     cudaStream_t s, int pdl) {
+  if (C % 128) return 1;
+  return rc_of(launch_k(gdn_conv_kernel<true>, dim3(C / 128, 1), dim3(64), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
+                        (const __nv_bfloat16*)w, (const __nv_bfloat16*)state, qk, (__nv_bfloat16*)v_out, ldv, C, kh,
+                        (const __nv_bfloat16*)nullptr, 0, (const int*)nullptr));
 }
 
 int frt_hy_gdn_conv_run(const void* x, int ldx, const void* w, void* state, void* qk, int qk_bf16, void* v_out, int ldv,
@@ -520,7 +538,7 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
 int frt_hy_gdn_conv_lazy(const void* x, int ldx, const void* w, const void* state, float* qk, void* v_out, int ldv,
                          int R, int C, int kh, const void* px, int ldpx, const int* pn, cudaStream_t s, int pdl) {
   if (C % 128 || !px || !pn) return 1;
-  return rc_of(launch_k(gdn_conv_kernel, dim3(C / 128, R), dim3(64), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
+  return rc_of(launch_k(gdn_conv_kernel<false>, dim3(C / 128, R), dim3(64), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
                         (const __nv_bfloat16*)w, (const __nv_bfloat16*)state, qk, (__nv_bfloat16*)v_out, ldv, C, kh,
                         (const __nv_bfloat16*)px, ldpx, pn));
 }

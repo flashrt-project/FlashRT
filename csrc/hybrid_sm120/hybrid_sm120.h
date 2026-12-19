@@ -262,6 +262,10 @@ int frt_hy_argmax(const float* x, int ldx, int R, int V, int* out, float* pv, in
 // first *nrows rows).
 int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int R,
                     const int* nrows, int C, int kh, int mode, cudaStream_t s, int pdl);
+// One committed row (decode): frt_hy_gdn_conv R = 1, COMMIT in one kernel (each thread advances the conv state of
+// the channels it read).
+int frt_hy_gdn_conv1(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int C, int kh,
+                     cudaStream_t s, int pdl);
 // The same conv for long runs (warp per 8 consecutive rows, sliding window; bitwise frt_hy_gdn_conv): COMMIT / PEEK;
 // qk_bf16: q / k written as BF16 (rounded from the same FP32 values) for consumers that load them as BF16.
 int frt_hy_gdn_conv_run(const void* x, int ldx, const void* w, void* state, void* qk, int qk_bf16, void* v_out, int ldv,

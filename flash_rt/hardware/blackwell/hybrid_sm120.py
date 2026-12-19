@@ -81,6 +81,7 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_gdn_recur": [P, P, I, P, I, I, P, P, P, P, I, P, I, I, I, P, I],
         "frt_hy_gdn_conv_lazy": [P, I, P, P, P, P, I, I, I, I, P, I, P, P, I],
         "frt_hy_gdn_recur_lazy": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, P, P, P, I, P, I, P, I],
+        "frt_hy_gdn_conv1": [P, I, P, P, P, P, I, I, I, P, I],
         "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, F, P, I],
         "frt_hy_attn_rows_gated": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, F, P, I, P, I],
         "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, I, F, P, I],

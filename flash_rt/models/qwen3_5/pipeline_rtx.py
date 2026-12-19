@@ -73,6 +73,9 @@ class DecoderOptions:
     # the fused-norm kernels behind linear.rows_norm / rows_gu, gu_norm, norm_quant and fp4_fused_ops reproduce)
     rmsnorm: str = "vec"
     scratch_taps: int = 5        # long-row scratch K covers a drafter fc over this many target layers
+    # one committed DeltaNet row (decode): the conv kernel advances the conv state of the channels it read
+    # (frt_hy_gdn_conv1, same values) instead of a separate state kernel
+    gdn_conv1: bool = False
 
 
 def _p(t: torch.Tensor) -> int:
@@ -364,6 +367,9 @@ class HybridDecoderRtx:
                     elif wy:   # conv by row windows (bitwise the row conv), q / k written in BF16 for the WY form
                         hy.call("frt_hy_gdn_conv_run", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), 1, _p(vb), vb.stride(0), R, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
+                    elif o.gdn_conv1 and mode == hy.COMMIT and R == 1:
+                        hy.call("frt_hy_gdn_conv1", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
+                                _p(qk), _p(vb), vb.stride(0), g.lin_qkv, g.lin_k_heads, sh, 1)
                     else:
                         hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
