@@ -153,6 +153,7 @@ int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, i
 // frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)
 void frt_hy_set_combine_wide(int from);
 void frt_hy_set_attn_dec(int on);
+void frt_hy_set_wy_out2(int on);
 void frt_hy_set_gu_persist(int per_sm);
 // top-k temperature sampling of one score row + the progressive repeat guard (topk_sample.cu)
 int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
