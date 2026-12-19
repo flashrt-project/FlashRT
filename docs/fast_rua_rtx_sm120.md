@@ -19,6 +19,7 @@ there). Each turn then only prefills what changed since the last one.
 | Vision tower (one CUDA graph per image grid) | `flash_rt/models/qwen3_5/vision_rtx.py` |
 | DFlash 2 drafter | `flash_rt/models/dflash2/drafter_rtx.py` |
 | PyTorch reference decoder (precision oracle, teacher-forced logits) | `flash_rt/models/qwen3_5/reference_torch.py` |
+| Vision tower reference (the transformers module in CUDA graphs; debugging only) | `flash_rt/models/qwen3_5/vision_reference.py` |
 | Frontend: chat rendering, images, positions, model primitives | `flash_rt/frontends/torch/fast_rua_rtx.py` |
 
 ## Supported configurations
@@ -145,7 +146,7 @@ reference caller. Without a session, call `reset()` before each unrelated reques
 | `prefill_chunk` | 1024 | rows per long-row prefill step |
 | `draft_vocab` | `None` (full vocabulary) | token ids the drafter proposes from |
 | `drafter_fp4` | `False` | drafter's large weights in NVFP4 instead of FP8. Same acceptance on the replay set; the server examples pass it. |
-| `vision` | `"native"` | `native` (FlashRT kernels, BF16 GEMMs), `fp8` (MXFP8 GEMMs, experimental: fails the accuracy gate) or `hf` (the transformers module in a CUDA graph) |
+| `vision` | `"native"` | `native` (FlashRT kernels, BF16 GEMMs), `fp8` (MXFP8 GEMMs, experimental: fails the accuracy gate) or `hf` (reference / debugging only: the transformers module in a CUDA graph) |
 | `proj_fp4_src` | `None` | experimental: the BF16 checkpoint, used to quantize the attention / DeltaNet projections to NVFP4 (decode cycle -7%, accuracy at the official server's level, below this path's gate) |
 
 Environment variables. Defaults are the validated configuration; the rest are tuning and diagnosis switches.

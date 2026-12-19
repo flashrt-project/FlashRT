@@ -310,65 +310,6 @@ class _Pixels:
         return fut is None or fut.done()
 
 
-class VisionGraphs:
-    """The vision tower per image grid: the grid-dependent tensors (position interpolation, rotary ids, attention
-    lengths) are computed once, patch embedding -> blocks -> merger is captured as a CUDA graph and replayed
-    (same kernels as the eager module, so the same bits)."""
-
-    def __init__(self, model, device, max_grids=4):
-        self.m, self.dev, self.max_grids = model, device, max_grids
-        self.graphs = {}
-        self.pool = None
-
-    @torch.no_grad()
-    def __call__(self, pixel_values: torch.Tensor, grid) -> torch.Tensor:
-        key = tuple(int(x) for x in grid)
-        g = self.graphs.get(key)
-        if g is None:
-            if len(self.graphs) >= self.max_grids:
-                self.graphs.pop(next(iter(self.graphs)))
-            g = self.graphs[key] = self._capture(key, pixel_values.shape[1])
-        buf, out, graph, _keep = g
-        buf.copy_(pixel_values)
-        graph.replay()
-        return out
-
-    def _capture(self, key, channels):
-        from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-        m = self.m
-        grid = torch.tensor([key], device=self.dev)
-        idx, wts = M.get_vision_interpolation_indices_and_weights(
-            grid, num_grid_per_side=m.num_grid_per_side, mode=m.interpolation_mode,
-            align_corners=m.interpolation_align_corners, spatial_merge_size=m.config.spatial_merge_size, kwargs={})
-        position_ids = M.get_vision_position_ids(grid, m.spatial_merge_size, kwargs={})
-        cu, max_len = M.get_vision_attention_seqlens(grid, m.config, kwargs={})
-        cu = cu.cpu()   # the SDPA path splits by cu_seqlens on the host
-        pos = (m.pos_embed(idx) * wts[:, :, None]).sum(1)
-        buf = torch.zeros(key[0] * key[1] * key[2], channels, dtype=BF16, device=self.dev)
-
-        def fwd():
-            h = m.patch_embed(buf)
-            h = h + pos.to(h.dtype)
-            pe = m.rotary_pos_emb(h, position_ids)
-            h = h.reshape(h.shape[0], -1)
-            for blk in m.blocks:
-                h = blk(h, cu_seqlens=cu, max_seqlen=max_len, position_embeddings=pe)
-            return m.merger(h)
-
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            fwd()
-        torch.cuda.current_stream().wait_stream(s)
-        graph = torch.cuda.CUDAGraph()
-        if self.pool is None:
-            self.pool = torch.cuda.graph_pool_handle()
-        with torch.cuda.graph(graph, pool=self.pool):
-            out = fwd()
-        # tensors made outside the capture that the graph reads must outlive it
-        return buf, out, graph, (pos, position_ids, idx, wts)
-
-
 class FastRuaTorchFrontendRtx:
     def __init__(self, ckpt_dir, drafter_dir, max_seq=16384, prefill_chunk=1024, device="cuda", draft_vocab=None,
                  drafter_fp4=False, proj_fp4_src=None, vision=None):
@@ -376,8 +317,8 @@ class FastRuaTorchFrontendRtx:
         those rows. None: the whole vocabulary. drafter_fp4: the drafter's large weights in NVFP4 (else FP8).
         proj_fp4_src: the unquantized checkpoint, to quantize the attention / DeltaNet projections to NVFP4 from
         it (else the checkpoint's FP8); env FRT_FASTRUA_PROJ_FP4_SRC as the default. vision: "native" (FlashRT
-        kernels, BF16 GEMMs), "fp8" (the same with MXFP8 GEMMs) or "hf" (the transformers module in a graph);
-        env FRT_FASTRUA_VISION as the default."""
+        kernels, BF16 GEMMs), "fp8" (the same with MXFP8 GEMMs) or "hf" (reference / debugging: the transformers
+        module in a graph, models/qwen3_5/vision_reference.py); env FRT_FASTRUA_VISION as the default."""
         import os
         proj_fp4_src = proj_fp4_src or os.environ.get("FRT_FASTRUA_PROJ_FP4_SRC") or None
         from transformers import AutoProcessor
@@ -398,7 +339,8 @@ class FastRuaTorchFrontendRtx:
         self.vision = self._load_vision(cfg)
         vision = vision or os.environ.get("FRT_FASTRUA_VISION", "native")
         if vision == "hf":
-            self.vision_graphs = VisionGraphs(self.vision, self.dev)
+            from flash_rt.models.qwen3_5.vision_reference import TransformersVisionGraphs
+            self.vision_graphs = TransformersVisionGraphs(self.vision, self.dev)
         elif vision in ("native", "fp8"):
             from flash_rt.models.qwen3_5.vision_rtx import VisionRtx
             self.vision_graphs = VisionRtx(self.vision, self.dev, fp8=vision == "fp8")
