@@ -121,14 +121,42 @@ turn = m.act() if m.L.is_action(route) else m.think_spec()
 `capsule()` / `restore()` snapshot and restore the episode at a turn boundary. A turn that would not fit in
 `max_seq` (default 16384 rows) raises `token_limit`, as the official runtime does.
 
+### Several episodes on one model
+
+```python
+sessions = [m.new_session(seed=i) for i in range(3)]      # an episode state each; own random stream
+m.capture_action_batches(sessions)                        # optional: graphs of the shared action turns
+m.activate(sessions[0]); m.reset_session(seed=7)          # bind the model to a session; start its episode
+route = m.observe(frames, state, prompt=...)
+m.activate(sessions[1]); ...                              # switch between units
+results = m.act_batch([sessions[0], sessions[1]])         # both action turns in shared weight passes
+m.activate(sessions[0]); m.act_finish()                   # then each session's tail rows
+```
+
+One set of weights, kernels and CUDA graphs serves N episodes (`models/ora/sessions_rtx.py`). The graphs address
+the episode state through fixed buffers; `activate()` parks the active session's state and loads another's
+(recurrent / conv state, the K / V rows in use, sampling state, the last tower output, a text turn's progress;
+0.4 ms at ~2 K rows; the drafter context follows lazily, 0.8 ms). Sessions may be switched between units:
+`observe()` (followed at once by `think_begin()` on a text route), `act()`, `think_round()`, `think_end()`
+(`think_spec()` is the loop of the three).
+
+`act_batch()` runs the action tokens of 2 to 4 sessions with one row each: the projections, MLPs and the action
+head read their weights once for all rows, the state kernels and the sampler run per row on that session's own
+buffers (nothing is copied). Up to 4 rows a decode row has exactly the bits of a 1-row call, so a shared action turn
+equals `act()` bit for bit. Action tokens of one session take 16.5 ms on an RTX PRO 6000; of 2 / 3 / 4 sessions
+together 18.8 / 20.7 / 22.9 ms.
+
+Scheduling several robots on these units (deadlines, reasoning one round at a time, shared action turns) is
+FlashRT Nexus' stage scheduler: `docs/robot_fleet.md` and `examples/ora_robot` there. Three robots on one RTX PRO
+6000 keep their chunks on time (12 late chunks per episode of 119; the Ora SGLang and TensorRT-LLM servers 118-119).
+
 ### Supported configurations
 
 | Hardware | Checkpoints | Status |
 |---|---|---|
 | SM 12.0 (RTX 5090, RTX PRO 6000 Blackwell Server Edition tested; `sm_120a` build) | `Amazon-FAR/Ora-NVFP4` policy + `Amazon-FAR/Ora-DFlash2-NVFP4` drafter | validated |
 
-Not supported: other GPUs; more than one episode per model instance; the FP8 and BF16 policy checkpoints (not
-validated).
+Not supported: other GPUs; the FP8 and BF16 policy checkpoints (not validated).
 
 ## How it works
 
@@ -174,9 +202,13 @@ Environment variables that change Ora's paths (defaults: the measured faster for
 
 ```bash
 pytest tests/test_hybrid_sm120_*.py                # kernels against PyTorch / FP64 references
-FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_rtx_model.py
+FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_rtx_model.py \
+  tests/test_ora_rtx_sessions.py
 ```
 
 The model tests draw their own pictures: speculative text equals serial greedy decoding under the verify numerics;
 the CUDA graphs equal the eager turns; the fused paths equal their PyTorch forms; `reset` repeats an episode; turns
-near `max_seq` stop with `token_limit` and never write past it.
+near `max_seq` stop with `token_limit` and never write past it. The session tests advance three sessions unit by
+unit in random orders, and share their action turns, and compare with each session's solo run bit for bit (tokens,
+actions, every verify round's drafts, the whole state after every unit); they also check that leaving any one item
+out of the session state is detected.
