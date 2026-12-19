@@ -82,6 +82,8 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_rows_fp4"] = [P, I, I, I, P, P, P, P, I]
     sig["frt_hy_quant_rows_fp4_static"] = [P, I, I, I, P, P, P, P, P, I]
+    sig["frt_hy_norm_quant_rows_fp4_static"] = [P, I, I, I, P, F, F, P, I, P, P, P, P, P, I]
+    sig["frt_hy_silu_quant_rows_fp4_static"] = [P, I, P, I, I, P, P, P, P, P, I]
     sig["frt_hy_lt_quant_static"] = [P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_silu_mul_quant_static"] = [P, I, P, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
@@ -535,6 +537,23 @@ class Linear:
             else:
                 self._long(pw, x, yy, R, epi, s)
             col += pw.N
+
+    def fp4_static_ok(self, R: int) -> bool:
+        """This R-row call is one W4A4 rows_fp4 GEMM on a static (calibrated) activation scale."""
+        if len(self.parts) != 1 or not (FP4_ROWS and FP4_ROWS <= R <= self.ROWS_MAX):
+            return False
+        pw = self.parts[0].w
+        return pw.fmt == NVFP4 and pw.units is not None and pw.act_scale is not None and NVFP4_ACT == "static"
+
+    def fp4_operand(self, x_device) -> "_Fp4Scratch":
+        """The quantized-activation scratch this weight's rows_fp4 call reads (fill it, then call_quantized)."""
+        return _fp4_scratch(self.parts[0].w.K, x_device)
+
+    def call_quantized(self, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
+        """rows_fp4 on the operand already in fp4_operand(); requires fp4_static_ok(R)."""
+        s = stream or torch.cuda.current_stream()
+        pw = self.parts[0].w
+        _rows_fp4(pw, _fp4_scratch(pw.K, y.device), y, R, epi, s)
 
     def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
         """The down projection of R > 16 rows straight from the gate|up product gu: the activation

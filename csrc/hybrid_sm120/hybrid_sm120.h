@@ -86,6 +86,13 @@ typedef struct {
   int pdl;
   const void* row_scale;
 } frt_hy_rows_fp4_args;
+// 9..16-row W4A4 operands with the op before them: frt_hy_rmsnorm (also written to xn) + quant_rows_fp4_static, and
+// frt_hy_silu_mul_scaled + quant_rows_fp4_static (the activation is not written), same values
+int frt_hy_norm_quant_rows_fp4_static(const void* x, int ldx, int R, int K, const void* norm_w, float eps, float offset,
+                                      void* xn, int ldn, const float* gs, void* xq, void* xsf, float* xgs,
+                                      cudaStream_t s, int pdl);
+int frt_hy_silu_quant_rows_fp4_static(const void* gu, int ldg, const void* pqs, int R, int I, const float* gs, void* xq,
+                                      void* xsf, float* xgs, cudaStream_t s, int pdl);
 int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s);
 int frt_hy_quant_rows_fp4(const void* x, int ldx, int R, int K, void* xq, void* xsf, float* xgs, cudaStream_t s,
                           int pdl);

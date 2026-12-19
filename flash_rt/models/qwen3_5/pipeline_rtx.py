@@ -49,6 +49,9 @@ GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "1"))
 GDN_CONV_RUN = int(os.environ.get("FRT_HY_GDN_CONV_RUN", "1"))
 # long rows: MLP activation quantized straight to the down projection's static NVFP4 operand (no BF16 activation)
 MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
+# 9..16-row MLP (W4A4 rows_fp4, static activation scale): RMSNorm + operand quantization and SiLU x up x pqs + operand
+# quantization as one kernel each (same values)
+FP4_FUSED_OPS = int(os.environ.get("FRT_HY_FP4_FUSED_OPS", "0"))
 # long rows: RMSNorm straight into the next GEMM's quantized operand (input norm -> FP8 projection; per-row-scaled
 # output projection + residual + post norm -> NVFP4 MLP operand); NORM_QUANT_ADD: 1 / 2 = FMUL + FADD / FMA form of
 # the residual update (2 is bitwise frt_hy_rowscale_out: its multiply-add is contracted)
@@ -392,6 +395,19 @@ class HybridDecoderRtx:
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
                 elif small_gu and GU_NORM and not tail_post and rr <= 4:   # RMSNorm + gate|up + SiLU, one kernel
                     gm["gu"].rows_gu(self.h, rr, L.down_pqs, self.act, s, norm=(L.post_norm, g.eps, 1.0))
+                elif (FP4_FUSED_OPS and not tail_post and gm["gu"].fp4_static_ok(rr) and L.down_pqs is not None
+                      and gm["down"].fp4_static_ok(rr) and not (i < last and tail_in[i + 1])):
+                    pg, pd = gm["gu"].parts[0].w, gm["down"].parts[0].w
+                    qg, qd = gm["gu"].fp4_operand(self.h.device), gm["down"].fp4_operand(self.h.device)
+                    hy.call("frt_hy_norm_quant_rows_fp4_static", _p(self.h), H, rr, H, _p(L.post_norm), g.eps, 1.0,
+                            _p(self.xn), H, _p(pg.act_scale), _p(qg.xq), _p(qg.xsf), _p(qg.xgs), sh, 1)
+                    gm["gu"].call_quantized(gu, rr, hy.EPI_BF16, s)
+                    hy.call("frt_hy_silu_quant_rows_fp4_static", _p(gu), gu.stride(0), _p(L.down_pqs), rr, g.inter,
+                            _p(pd.act_scale), _p(qd.xq), _p(qd.xsf), _p(qd.xgs), sh, 1)
+                    gm["down"].call_quantized(self.h, rr, hy.EPI_ADD, s)
+                    if i in self.taps:
+                        self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
+                    return
                 else:
                     if not tail_post:
                         hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0,

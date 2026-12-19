@@ -317,6 +317,104 @@ __global__ void __launch_bounds__(256) quant_rows_fp4_static_kernel(const __nv_b
   xsf[(size_t)r * nb + b] = sq;
 }
 
+// 16 BF16 values -> one NVFP4 block of quant_rows_fp4_static_kernel (static global gs): same arithmetic
+__device__ __forceinline__ void quant_block_static(const uint32_t (&w)[8], float gs, uint8_t* xq, uint8_t* xsf) {
+  float v[16], bm = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    v[2 * k] = bf16lo(w[k]);
+    v[2 * k + 1] = bf16hi(w[k]);
+    bm = fmaxf(bm, fmaxf(fabsf(v[2 * k]), fabsf(v[2 * k + 1])));
+  }
+  const uint8_t sq = e4m3_of(bm / 6.f / gs);
+  const float sd = e4m3_to_f32(sq) * gs;
+  const float inv = sd > 0.f ? 1.f / sd : 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) v[k] *= inv;
+  *reinterpret_cast<uint2*>(xq) = make_uint2(e2m1x8(v), e2m1x8(v + 8));
+  *xsf = sq;
+}
+
+// frt_hy_rmsnorm (rmsnorm_kernel<20>'s values) + frt_hy_quant_rows_fp4_static of the normed rows, one block per row:
+// the normed row goes to shared memory (and xn), then one thread per 16-element block quantizes it.
+__global__ void __launch_bounds__(256) norm_quant_rows_fp4_static_kernel(
+    const __nv_bfloat16* __restrict__ x, int ldx, int K, const __nv_bfloat16* __restrict__ nw, float eps, float offset,
+    __nv_bfloat16* __restrict__ xn, int ldn, const float* __restrict__ gsp, uint8_t* __restrict__ xq,
+    uint8_t* __restrict__ xsf, float* __restrict__ xgs) {
+  constexpr int kPer = 20;
+  __shared__ float red[8];
+  __shared__ __align__(16) __nv_bfloat16 row[256 * kPer];
+  const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float wv[kPer];
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) {
+    const int c = threadIdx.x + i * 256;
+    wv[i] = c < K ? offset + bf2f(nw[c]) : 0.f;
+  }
+  pdl_wait();
+  float v[kPer], ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) {
+    const int c = threadIdx.x + i * 256;
+    v[i] = c < K ? bf2f(x[(size_t)r * ldx + c]) : 0.f;
+    ss += v[i] * v[i];
+  }
+  ss = warp_sum(ss);
+  __syncthreads();
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float b = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) b += red[i];
+  const float inv = rsqrtf(b / K + eps);
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) {
+    const int c = threadIdx.x + i * 256;
+    if (c < K) {
+      const __nv_bfloat16 o = __float2bfloat16_rn(v[i] * inv * wv[i]);
+      row[c] = o;
+      xn[(size_t)r * ldn + c] = o;
+    }
+  }
+  __syncthreads();
+  const float gs = *gsp;
+  if (threadIdx.x == 0) xgs[r] = gs;
+  for (int bk = threadIdx.x; bk < K / 16; bk += 256) {
+    const uint4 v0 = *reinterpret_cast<const uint4*>(row + bk * 16);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(row + bk * 16 + 8);
+    const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    quant_block_static(w, gs, xq + (size_t)r * (K / 2) + bk * 8, xsf + (size_t)r * (K / 16) + bk);
+  }
+}
+
+// frt_hy_silu_mul_scaled (silu_mul_scale_kernel's values) + frt_hy_quant_rows_fp4_static, one thread per 16-element
+// block of the activation (gu [R][2I] = [gate | up], pqs [I]).
+__global__ void __launch_bounds__(256) silu_quant_rows_fp4_static_kernel(
+    const __nv_bfloat16* __restrict__ gu, int ldg, const __nv_bfloat16* __restrict__ pqs, int R, int I,
+    const float* __restrict__ gsp, uint8_t* __restrict__ xq, uint8_t* __restrict__ xsf, float* __restrict__ xgs) {
+  pdl_wait();
+  const float gs = *gsp;
+  const int nb = I / 16;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= R * nb) return;
+  const int r = i / nb, bk = i - r * nb;
+  if (bk == 0) xgs[r] = gs;
+  uint32_t w[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int c = bk * 16 + 2 * k;
+    const __nv_bfloat162 g = *reinterpret_cast<const __nv_bfloat162*>(gu + (size_t)r * ldg + c);
+    const __nv_bfloat162 u = *reinterpret_cast<const __nv_bfloat162*>(gu + (size_t)r * ldg + I + c);
+    const __nv_bfloat162 sc = *reinterpret_cast<const __nv_bfloat162*>(pqs + c);
+    const float g0 = __low2float(g), g1 = __high2float(g);
+    const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
+    const float m0 = round_bf16(s0 * __low2float(u)), m1 = round_bf16(s1 * __high2float(u));
+    const __nv_bfloat162 a = __floats2bfloat162_rn(m0 * __low2float(sc), m1 * __high2float(sc));
+    w[k] = *reinterpret_cast<const uint32_t*>(&a);
+  }
+  quant_block_static(w, gs, xq + (size_t)r * (I / 2) + bk * 8, xsf + (size_t)r * nb + bk);
+}
+
 // One thread per (tile, unit, lane): the lane's 16 bytes of the unit (A fragment order).
 __global__ void repack_fp4_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int K) {
   const int units = K / 64;
@@ -382,6 +480,24 @@ extern "C" int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K
   const int n = R * (K / 16);
   return rc_of(launch_k(quant_rows_fp4_static_kernel, dim3((n + 255) / 256), dim3(256), 0, s, pdl,
                         (const __nv_bfloat16*)x, ldx, R, K, gs, (uint8_t*)xq, (uint8_t*)xsf, xgs));
+}
+
+extern "C" int frt_hy_norm_quant_rows_fp4_static(const void* x, int ldx, int R, int K, const void* norm_w, float eps,
+                                                 float offset, void* xn, int ldn, const float* gs, void* xq, void* xsf,
+                                                 float* xgs, cudaStream_t s, int pdl) {
+  if (R < 1 || R > 16 || K % 16 || K > 256 * 20 || ldx % 8) return 1;
+  return rc_of(launch_k(norm_quant_rows_fp4_static_kernel, dim3(R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K,
+                        (const __nv_bfloat16*)norm_w, eps, offset, (__nv_bfloat16*)xn, ldn, gs, (uint8_t*)xq,
+                        (uint8_t*)xsf, xgs));
+}
+
+extern "C" int frt_hy_silu_quant_rows_fp4_static(const void* gu, int ldg, const void* pqs, int R, int I, const float* gs,
+                                                 void* xq, void* xsf, float* xgs, cudaStream_t s, int pdl) {
+  if (R < 1 || R > 16 || I % 16 || ldg % 2) return 1;
+  const int n = R * (I / 16);
+  return rc_of(launch_k(silu_quant_rows_fp4_static_kernel, dim3((n + 255) / 256), dim3(256), 0, s, pdl,
+                        (const __nv_bfloat16*)gu, ldg, (const __nv_bfloat16*)pqs, R, I, gs, (uint8_t*)xq, (uint8_t*)xsf,
+                        xgs));
 }
 
 // activation fragments prefetched with the weights (rows_fp4_kernel XPF)
