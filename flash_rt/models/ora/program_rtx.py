@@ -148,7 +148,12 @@ class OraRtx:
         self.fsq = FsqDecoder(self.dir / "action_tokenizer.pt", L.action0, device)
         # sampling state (device): adaptive temperature, repeat guard
         self.k_action = action_top_k
-        self.t_base = action_temperature
+        self.t_base = self.t_base0 = action_temperature
+        # episode sessions (sessions_rtx.py): the session whose state is in the live buffers, the session whose
+        # drafter context is live, and whether dec.taps_buf still holds the last observe()'s rows
+        self.active = self.draft_owner = None
+        self._taps_fresh = False
+        self._think = None
         self.temp = torch.full((), action_temperature, dtype=F32, device=self.dev)
         self.prev = torch.full((L.horizon,), -1, dtype=I64, device=self.dev)
         self.repeat_slot = torch.full((), L.horizon - 1, dtype=I64, device=self.dev)
@@ -204,6 +209,41 @@ class OraRtx:
         self.prev.fill_(-1)
         self.repeat_slot.fill_(self.L.horizon - 1)
         self.triggered.zero_()
+        self._think = None
+        self._taps_fresh = False
+
+    # ------------------------------------------------------------------------------------------ sessions
+    def new_session(self, seed: int | None = None):
+        """A fresh episode state, parked (sessions_rtx.OraSession). seed: its own random stream for action
+        sampling (None: the process-wide generator)."""
+        from flash_rt.models.ora.sessions_rtx import OraSession
+        return OraSession(self, seed)
+
+    def activate(self, session):
+        """Bind the model to session: the active session's state is parked, session's is loaded (device copies in
+        stream order). Call between units only: observe() (+ think_begin()), act(), think_round(), think_end()."""
+        from flash_rt.models.ora import sessions_rtx as ss
+        if session is self.active:
+            return
+        if self.active is not None:
+            ss.park(self, self.active)
+        ss.load(self, session)
+        self.active = session
+        self._taps_fresh = False
+
+    def reset_session(self, seed: int | None = None):
+        """Start a new episode on the active session: reset(), a fresh drafter context and random stream."""
+        from flash_rt.models.ora import sessions_rtx as ss
+        self.reset()
+        self.t_base = self.t_base0
+        self.temp.fill_(self.t_base)
+        ss.renew(self, self.active, seed)
+
+    def _own_drafter(self):
+        """The drafter's context (rings, anchor, drafts) belongs to the active session from here on."""
+        if self.active is not None and self.draft_owner is not self.active:
+            from flash_rt.models.ora import sessions_rtx as ss
+            ss.own_drafter(self, self.active)
 
     def set_action_sampling(self, temperature: float, top_k: int | None):
         """Base action temperature / top-k of later action turns (top-k is part of the captured action graph)."""
@@ -500,6 +540,7 @@ class OraRtx:
             t = L.think
             self.route_tok.fill_(t)
         self.opening = False
+        self._taps_fresh = True
         return t
 
     @torch.no_grad()
@@ -670,55 +711,84 @@ class OraRtx:
         self.drafter.context(self.feats, rows, self.old_len)
 
     @torch.no_grad()
-    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
-        """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
-        tm = timing if timing is not None else {}
-        d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
+    def think_begin(self):
+        """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
+        activated: the turn's rows are still in dec.taps_buf): they go into the drafter context, first drafts."""
+        if not self._taps_fresh:
+            raise RuntimeError("think_begin() must follow this session's observe()")
+        d, D = self.dec, self.drafter
         t0 = time.perf_counter()
+        self._own_drafter()
         self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
         D.anchor.copy_(self.route_tok.view(1))
         D.anchor_pos.copy_(d.kv_len.to(I64))
         D.draft()
-        out = [int(self.route_tok)]
-        cycles, finish = 0, 0
-        n = d.host_len                   # cache rows (through this turn's observation)
-        while finish == 0:
-            self._room(n, B)             # a round writes its B rows at the cache's end (the kept ones stay)
-            if "spec" in self.graphs:
-                self.graphs["spec"].replay()
-            else:
-                self._spec_cycle()
-            torch.cuda.current_stream().synchronize()
-            cycles += 1
-            h = self.spec_host.tolist()
-            kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
-            n += kept
-            new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
-            if finish == 3 and bonus == L.done and kept == a + 1:
-                new = drafts[:a] + [bonus]
-            elif finish == 3:
-                new = drafts[: kept - 1] + [L.done]
-            if finish == 4:
-                new = drafts[:a] + [bonus]
-            out.extend(new)
-            if on_tokens:
-                on_tokens(new)
-            if len(out) >= self.max_text:
-                raise RuntimeError("text turn exceeded max_text_tokens")
+        # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation)
+        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0)
+
+    @torch.no_grad()
+    def think_round(self) -> list:
+        """One verify round; returns the tokens it added (the turn's text is complete once think_done())."""
+        th, L, B = self._think, self.L, self.spec_B
+        self._own_drafter()
+        self._room(th["n"], B)           # a round writes its B rows at the cache's end (the kept ones stay)
+        if "spec" in self.graphs:
+            self.graphs["spec"].replay()
+        else:
+            self._spec_cycle()
+        torch.cuda.current_stream().synchronize()
+        th["cycles"] += 1
+        h = self.spec_host.tolist()
+        kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
+        th["n"] += kept
+        th["finish"] = finish
+        new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
+        if finish == 3 and bonus == L.done and kept == a + 1:
+            new = drafts[:a] + [bonus]
+        elif finish == 3:
+            new = drafts[: kept - 1] + [L.done]
+        if finish == 4:
+            new = drafts[:a] + [bonus]
+        th["out"].extend(new)
+        if len(th["out"]) >= self.max_text:
+            raise RuntimeError("text turn exceeded max_text_tokens")
+        return new
+
+    def think_done(self) -> bool:
+        return self._think["finish"] != 0
+
+    @torch.no_grad()
+    def think_end(self, timing: dict | None = None) -> TurnResult:
+        """The rows the last round left uncommitted, then the turn is preserved."""
+        tm = timing if timing is not None else {}
+        th, d, L = self._think, self.dec, self.L
+        self._own_drafter()
+        out, finish = th["out"], th["finish"]
         tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
         if tail:                                                          # rows not committed by the round
-            self._room(n, len(tail))
+            self._room(th["n"], len(tail))
             n0 = int(d.kv_len.item())
             d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
             self._append_rows(len(tail))
             self._ingest(len(tail), n0)
             out.append(L.newline)
         torch.cuda.current_stream().synchronize()
-        tm["text_ms"] = (time.perf_counter() - t0) * 1e3
-        tm["cycles"] = cycles
+        tm["text_ms"] = (time.perf_counter() - th["t0"]) * 1e3
+        tm["cycles"] = th["cycles"]
         tm["tokens"] = len(out)
         self._finish(preserve=True)
+        self._think = None
         return TurnResult("done" if finish == 3 else "text", out, timing=tm)
+
+    @torch.no_grad()
+    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+        """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
+        self.think_begin()
+        while not self.think_done():
+            new = self.think_round()
+            if on_tokens:
+                on_tokens(new)
+        return self.think_end(timing)
 
     def _finish(self, preserve: bool):
         d = self.dec
