@@ -1,0 +1,182 @@
+# Ora on RTX SM120 (native, DFlash 2)
+
+[Ora](https://github.com/amazon-far/Ora) is a 9B vision-language-action policy that reasons in words and drives two
+robot arms at 30 Hz. This path runs the whole policy on FlashRT kernels on one SM120 card (RTX 5090, RTX PRO 6000
+Blackwell): the vision tower, the Qwen3.5-family hybrid decoder (24 gated DeltaNet + 8 gated attention layers,
+hidden 4096), the action sampler and FSQ decoder, and text with the DFlash 2 drafter. Behind the official streaming
+server it is a drop-in backend (the session is the [FlashRT Nexus](https://github.com/LiangSu8899/FlashRT-Nexus)
+example `examples/ora_robot`).
+
+## Results
+
+Official: the Ora TensorRT-LLM serving stack with the same checkpoints (mixed NVFP4 / FP8, DFlash 2). Both stacks run
+behind the official harness, station, tasks and client; latencies are the client's, per request.
+
+### RTX 5090
+
+Same host, seeds 0-4 x 3 tasks (15 episodes), real-time simulator clock.
+
+| | Official | FlashRT | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 95.1 / 100.6 ms | **51.2 / 54.6 ms** | **1.86x / 1.84x** |
+| Request with reasoning text, p50 / p90 | 250.2 / 281.6 ms | **132.0 / 162.0 ms** | **1.90x / 1.74x** |
+| All requests, p99 / max | 270.1 / 311.7 ms | 144.1 / 182.3 ms | 1.87x / 1.71x |
+| First request of an episode (median) | 304 ms | 171 ms | 1.78x |
+| Model time per episode (median) | 12.2 s | 6.7 s | 1.83x |
+| Action chunks that arrived late (underflows) | 86 | 71 | |
+| **Task success** | **9 / 15** | **11 / 15** | |
+
+| Task (5 seeds each) | Official | FlashRT |
+|---|---|---|
+| count one into opaque box | 5 / 5 | 5 / 5 |
+| in-hand transfer to the other side | 4 / 5 | 4 / 5 (the same seed fails) |
+| turn mug right side up | 0 / 5 | 2 / 5 |
+
+Actions are sampled (temperature 0.05 and up), so single episodes flip between runs; there is no task on which the
+native path does worse.
+
+### RTX PRO 6000 Blackwell Server Edition
+
+One card on Hugging Face Jobs (600 W, ECC on), both stacks on the same machine, seeds 0-9 x 3 tasks (30 episodes
+each; the official seeds 0-4 ran before and 5-9 after the native run). The container has no GPU graphics, so the
+simulator renders on the CPU and the station runs in lockstep: the latencies are the model's, and the success
+rates are not comparable with the real-time runs above.
+
+| | Official | FlashRT | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 88.0 / 92.4 ms | **54.7 / 57.4 ms** | **1.61x / 1.61x** |
+| Request with reasoning text, p50 / p90 | 241.5 / 282.9 ms | **145.2 / 169.2 ms** | **1.66x / 1.67x** |
+| All requests, p99 | 258.4 ms | 155.0 ms | 1.67x |
+| First request of an episode (median) | 312 ms | 192 ms | 1.62x |
+| Model time per episode (median) | 11.4 s | 7.0 s | 1.63x |
+| **Task success** | **22 / 30** | **22 / 30** | |
+
+| Task (10 seeds each) | Official | FlashRT |
+|---|---|---|
+| count one into opaque box | 10 / 10 | 10 / 10 |
+| in-hand transfer to the other side | 8 / 10 | 7 / 10 (seeds 1 and 9 fail in both) |
+| turn mug right side up | 4 / 10 | 5 / 10 |
+
+The server edition reads memory at 1.53 TB/s (the RTX 5090: 1.70) and runs its SMs at about 2.3 GHz under this load,
+so the native turns, which are bound by weight streaming, take longer than on the 5090, while the official stack's
+compute-bound stages gain from the 188 SMs.
+
+Server step (three 450 x 600 cameras, ~2 K tokens of context):
+
+| Stage | Official | FlashRT | Speedup |
+|---|---|---|---|
+| Vision tower (3 x 1064 patches) | 18.6 ms | 9.7 ms | 1.92x |
+| Prefill of the observation (~920 rows) | 51.6 ms | 22.9 ms | 2.25x |
+| Action turn (4 tokens) + tail rows | 16.3 + 5.9 ms | 14.3 ms (tail off the critical path) | 1.55x |
+| **Step** | **92.0 ms** | **47.2 ms** | **1.95x** |
+
+## Correctness
+
+- **Same semantics.** Cameras, resolution, chunk length, sampling (top-25, adaptive temperature, progressive repeat
+  guard), text stops, eviction and the task checks are the official ones; the official server, station and
+  evaluator run unchanged.
+- **Exact where the arithmetic is the same.** The certified text head, the fused sampler and route guard, the
+  decode fusions and the verify-round kernels give the outputs of the paths they replace bit for bit (tokens, FP32
+  scores, recurrent / conv / KV state, generator state). Speculative text equals greedy decoding under the verify
+  numerics.
+- **Precision changes went through gates.** The MXFP8 vision tower moves the action error on 82 validation probes
+  by +0.0012 +- 0.0009 against the BF16 tower, less than a 2^-9 perturbation of the BF16 tower's output does
+  (+0.0023 +- 0.0008). Split / merge orders (attention, cuBLASLt split-K) change FP32 rounding only.
+- **Closed loop.** The task results above.
+
+## Usage
+
+### Build
+
+```bash
+cmake -S . -B build-hybrid -G Ninja -DGPU_ARCH=120 -DFLASHRT_SLIM_BUILD=ON -DFLASHRT_ENABLE_HYBRID_SM120=ON
+cmake --build build-hybrid --target flashrt_hybrid_sm120     # -> flash_rt/libflashrt_hybrid_sm120.so
+# or, for kernel work (changed sources only): csrc/hybrid_sm120/build.sh
+# toolkits without cuBLAS headers: CUBLAS_ROOT=<site-packages>/nvidia/cublas csrc/hybrid_sm120/build.sh
+```
+
+Tested with CUDA 12.8 (driver 570, PyTorch 2.9.1) and CUDA 13.0 (driver 580, PyTorch 2.12).
+
+### Official streaming server
+
+From an Ora checkout, with FlashRT on the path:
+
+```bash
+python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 \
+  --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
+```
+
+### Python
+
+```python
+from flash_rt.models.ora.program_rtx import OraRtx
+
+m = OraRtx("<Ora-NVFP4>", "<Ora-DFlash2-NVFP4>", camera_shapes=[(450, 600)] * 3)
+m.capture_all()                                   # vision, action turn and verify round as CUDA graphs
+m.reset()
+route = m.observe(frames, state, prompt="turn the mug right side up")   # 3 HWC uint8 frames, 20-d state
+turn = m.act() if m.L.is_action(route) else m.think_spec()
+```
+
+`capsule()` / `restore()` snapshot and restore the episode at a turn boundary. A turn that would not fit in
+`max_seq` (default 16384 rows) raises `token_limit`, as the official runtime does.
+
+### Supported configurations
+
+| Hardware | Checkpoints | Status |
+|---|---|---|
+| SM 12.0 (RTX 5090, RTX PRO 6000 Blackwell Server Edition tested; `sm_120a` build) | `Amazon-FAR/Ora-NVFP4` policy + `Amazon-FAR/Ora-DFlash2-NVFP4` drafter | validated |
+
+Not supported: other GPUs; more than one episode per model instance; the FP8 and BF16 policy checkpoints (not
+validated).
+
+## How it works
+
+| Part | Where |
+|---|---|
+| Kernels added for Ora: decode fusions (gate\|up + SiLU, RMSNorm inside the projections), rows FP4 GEMM and its operand fusions, certified LM-head argmax, fused action sampler and route guard, chunked DeltaNet (WY form), prefill attention, vision attention 16 x 72, vision LayerNorm into MXFP8, DFlash 2 select / bookkeeping | `csrc/hybrid_sm120/` (shared with Fast-RUA) |
+| Per-model paths: `LinearOptions`, `DecoderOptions` (Ora's are `ora_options()`) | `flash_rt/hardware/blackwell/hybrid_sm120.py`, `flash_rt/models/qwen3_5/pipeline_rtx.py` |
+| Ora program: token layout, cameras, vision tower, FSQ decoder, the step (observe / act / think) as CUDA graphs | `flash_rt/models/ora/` |
+| DFlash 2 drafter (Ora's export: mask embedding, causal sliding layers, full-context layer, draft vocabulary) | `flash_rt/models/dflash2/drafter_rtx.py` |
+
+Numerics by path:
+
+| Path | Arithmetic |
+|---|---|
+| Decode (1..8 rows: the action turn) | Weight-only: NVFP4 / FP8 codes dequantized exactly to BF16, BF16 activations, FP32 accumulation |
+| Verification (9..16 rows) | MLP W4A4 with the checkpoint's calibrated activation scales (the official verify path) |
+| Prefill (> 16 rows) | MLP W4A4 (calibrated scales), FP8 projections W8A8 (MXFP8 activations) |
+| DeltaNet prefill | Chunked WY form on tensor cores, q / k in BF16 (as the official multi-row path), FP32 state |
+| Vision | MXFP8 W8A8 GEMMs; attention with FP16 P.V per 64-key tile |
+| Text | Greedy over BF16-rounded logits; the certified head returns exactly the BF16 head's argmax while reading an int8 copy plus the few rows its error bound cannot exclude |
+
+Where the remaining time goes (floors from the bytes each stage must read and the tensor-core rate under the
+575 W cap): action turn 14.3 ms vs ~11.8 (4 passes over 5.0 GB of weights), prefill 22.9 vs ~18.5, vision 9.7 vs
+~7.4, DFlash 2 verify round (16 rows + drafter) 6.8 vs ~3.8 ms.
+
+### Options
+
+Environment variables that change Ora's paths (defaults: the measured faster form; 0 restores the previous one):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FRT_VISION_FP8` | 1 | Vision GEMMs MXFP8 W8A8; 0: BF16 |
+| `FRT_ORA_CERT_HEAD` | 1 | Certified text head (+1.03 GB); 2: an int4 stage first (+0.63 GB more); 0: the BF16 head |
+| `FRT_ORA_FP4_UNITS` | 1 | W4A4 rows FP4 GEMM at 9..16 rows (a copy about the size of the NVFP4 weights); 0: cuBLASLt for the 16 verify rows |
+| `FRT_ORA_NVFP4_ACT`, `FRT_ORA_FP8_LONG` | `static`, `w8a8` | NVFP4 activation scales (`dynamic`: per tensor); long-row FP8 activations (`w8a16`: BF16) |
+| `FRT_ORA_ROWS_GU`, `FRT_ORA_GU_NORM`, `FRT_ORA_ROWS_NORM` | 1 | Decode gate\|up + SiLU in one kernel, the RMSNorms inside the GEMM kernels |
+| `FRT_ORA_FP4_FUSED_OPS` | 1 | 9..16-row MLP: norm + operand quantization, SiLU + operand quantization, one kernel each |
+| `FRT_ORA_GDN_WY`, `FRT_ORA_PREFILL_ATTN`, `FRT_VISION_ATTN72` | 1 | Prefill DeltaNet, prefill attention and vision attention on this library's kernels |
+| `FRT_ORA_FUSED_SAMPLER`, `FRT_ORA_FUSED_ACCEPT`, `FRT_ORA_FAST_SELECT` | 1 | Sampler + guard, verify-round bookkeeping and the drafter's top-k walk as kernels |
+| `FRT_ORA_EMBED_CACHE` | 1 | Steady-turn embedding rows on the device (+34 MB); the table stays in pinned host memory |
+
+## Tests
+
+```bash
+pytest tests/test_hybrid_sm120_*.py                # kernels against PyTorch / FP64 references
+FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_rtx_model.py
+```
+
+The model tests draw their own pictures: speculative text equals serial greedy decoding under the verify numerics;
+the CUDA graphs equal the eager turns; the fused paths equal their PyTorch forms; `reset` repeats an episode; turns
+near `max_seq` stop with `token_limit` and never write past it.

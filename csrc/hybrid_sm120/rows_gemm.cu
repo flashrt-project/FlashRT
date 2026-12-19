@@ -16,6 +16,8 @@
 // read the same activations through L1). Partial sums meet in shared memory in warp order: deterministic.
 // With a K split across blocks (gridDim.y = kb, for long K: each block reads only its part of the activations),
 // the blocks' sums meet in a workspace and the last block of the tile group adds them in block order.
+#include <cstdlib>
+
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -130,7 +132,9 @@ __device__ __forceinline__ void decode(const uint4 (&wa)[2], const uint4 (&wb)[2
   }
 }
 
-template <int FMT, int NT, int TPB>
+// XP: the activations of the next chunk are loaded with its weights (one chunk ahead) instead of at the top of the
+// chunk that uses them; same values, same mma order (bitwise the same result)
+template <int FMT, int NT, int TPB, bool XP = false>
 __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_constant__ Params p) {
   using F = Fmt<FMT>;
   constexpr int KSPLIT = kWarps / TPB;
@@ -170,15 +174,40 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   float c[NT][4];
 #pragma unroll
   for (int n = 0; n < NT; ++n) c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.f;
+  uint4 xn[NT][F::xloads];
+  if constexpr (XP) {
+    if (nc > 0) {
+#pragma unroll
+      for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int j = 0; j < F::xloads; ++j) xn[n][j] = __ldg(reinterpret_cast<const uint4*>(xr[n] + 8 * j));
+    }
+  }
   for (int cc = 0; cc < nc; ++cc) {
     uint4 xv[NT][F::xloads];
+    if constexpr (XP) {
 #pragma unroll
-    for (int n = 0; n < NT; ++n)
+      for (int n = 0; n < NT; ++n)
 #pragma unroll
-      for (int j = 0; j < F::xloads; ++j) xv[n][j] = __ldg(reinterpret_cast<const uint4*>(xr[n] + (size_t)cc * F::elems + 8 * j));
+        for (int j = 0; j < F::xloads; ++j) xv[n][j] = xn[n][j];
+    } else {
+#pragma unroll
+      for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int j = 0; j < F::xloads; ++j) xv[n][j] = __ldg(reinterpret_cast<const uint4*>(xr[n] + (size_t)cc * F::elems + 8 * j));
+    }
     uint4 na[2], nb[2];
     uint32_t nsa = 0, nsb = 0;
-    if (cc + 1 < nc) load_w(cc + 1, na, nb, nsa, nsb);
+    if (cc + 1 < nc) {
+      load_w(cc + 1, na, nb, nsa, nsb);
+      if constexpr (XP) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+          for (int j = 0; j < F::xloads; ++j)
+            xn[n][j] = __ldg(reinterpret_cast<const uint4*>(xr[n] + (size_t)(cc + 1) * F::elems + 8 * j));
+      }
+    }
 #pragma unroll
     for (int j = 0; j < F::xloads; ++j) {
       uint32_t a[2][4];
@@ -237,6 +266,10 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   if (p.kb > 1 && threadIdx.x == 0) p.cnt[blockIdx.x] = 0;
 }
 
+// XP form: 1 (default) for one n-tile (R <= 8: decode, -0.09 ms per action turn), 2 for every call (16-row verify
+// GEMMs are slower with it: +0.13 ms per round), 0 off
+static int g_rows_xp = getenv("FRT_HY_ROWS_XP") ? atoi(getenv("FRT_HY_ROWS_XP")) : 1;
+
 template <int FMT, int NT, int TPB>
 cudaError_t launch(const Params& p, cudaStream_t stream, int pdl) {
   cudaLaunchConfig_t cfg = {};
@@ -248,7 +281,8 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int pdl) {
   attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  return cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB>, p);
+  return (g_rows_xp == 2 || (g_rows_xp == 1 && NT == 1)) ? cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB, true>, p)
+                   : cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB>, p);
 }
 
 template <int FMT>
@@ -267,6 +301,8 @@ cudaError_t dispatch(const Params& p, int nt, int tpb, cudaStream_t s, int pdl) 
 }  // namespace frt_hybrid
 
 using namespace frt_hybrid;
+
+extern "C" void frt_hy_set_rows_xp(int on) { g_rows_xp = on; }
 
 extern "C" int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream) {
   if (a->R < 1 || a->R > 16 || a->N % 16) return 1;

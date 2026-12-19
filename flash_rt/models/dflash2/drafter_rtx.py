@@ -34,11 +34,20 @@ RING = 4096
 class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
                  scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024, vocab_ids=None,
-                 fp4: bool = False):
+                 fp4: bool = False, max_seq: int = 16384, target_head: torch.Tensor | None = None,
+                 lin_opt: "hy.LinearOptions | None" = None, fast_select: bool = False, rmsnorm: str = "vec"):
         """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM), or its rows of a
         draft vocabulary: then vocab_ids [V] (ascending token ids) maps logit columns to tokens and V = len.
         Linears are FP8 E4M3 with one scale per output row (rows GEMM); fp4: fc / attention / MLP weights NVFP4
-        instead. scratch: for long contexts."""
+        instead. scratch: for long contexts. lin_opt: the Linears' options (the target's). fast_select: the top-k +
+        selector walk in the fast form (frt_hy_df_topk_v2: the same drafts, fewer serial steps). rmsnorm: "vec" or
+        "strided" (see DecoderOptions.rmsnorm; the target's).
+
+        Ora exports (config key ``ora``): native mixed weights (FP8 per-row q / o / fc, BF16 k / v / convs /
+        selector, NVFP4 MLPs with swizzled block scales), a learned mask embedding for the block's mask rows,
+        sliding layers causal inside the block, full layers over the whole kept context (rings of max_seq); the draft
+        head is the target head's rows at ``draft_vocab.safetensors`` (FP8 per row; pass the target BF16 head as
+        ``target_head``) and head_fn is then unused."""
         d = Path(drafter_dir)
         cfg = json.loads((d / "config.json").read_text())
         dc = cfg["dflash_config"]
@@ -61,6 +70,8 @@ class DFlash2DrafterRtx:
         self.emb_scale = float(dc.get("input_embedding_scale", 1.0))
         if cfg.get("is_causal", False):
             raise ValueError("DFlash 2 drafter: causal drafters not supported")
+        self.ora = "ora" in cfg
+        self.layer_types = list(cfg.get("layer_types") or ["sliding_attention"] * self.L)
         self.dev = torch.device(device)
         self.embed = target_embed
         self.head_fn = head_fn
@@ -70,7 +81,11 @@ class DFlash2DrafterRtx:
         with safe_open(str(d / "model.safetensors"), "pt", device=str(self.dev)) as f:
             t = {k: f.get_tensor(k) for k in f.keys()}
         g = lambda l, n: t[f"layers.{l}.{n}"]
-        lin = lambda w: hy.Linear([w], hy.Linear.ROWS_MAX, scratch, device=self.dev)
+        lin = lambda *w: hy.Linear(list(w), hy.Linear.ROWS_MAX, scratch, device=self.dev, opt=lin_opt)
+        self.fast_select = fast_select
+        self.rms = "frt_hy_rmsnorm" if rmsnorm == "vec" else "frt_hy_rmsnorm_strided"
+        if self.ora:
+            return self._init_ora(t, lin, scratch, max_ctx_rows, max_seq, target_head, d)
         big = hy.pack_nvfp4 if fp4 else hy.pack_fp8_rows   # the weights that dominate the drafter's bytes
         self.fc = lin(big(t["fc.weight"]))
         self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
@@ -97,17 +112,27 @@ class DFlash2DrafterRtx:
                 del t[k]
             torch.cuda.empty_cache()
         del t
+        self.rings = [RING] * self.L
+        self._buffers(max_ctx_rows)
+
+    def _buffers(self, max_ctx_rows):
         z = lambda *s, dt=BF16: torch.zeros(*s, dtype=dt, device=self.dev)
-        self.ring_k = z(self.L, RING, self.nkv, self.hd)
-        self.ring_v = z(self.L, RING, self.nkv, self.hd)
-        self.ring_pos = torch.full((RING,), -(1 << 30), dtype=I64, device=self.dev)
+        if len(set(self.rings)) == 1:   # one tensor [layer][ring][kv_heads][hd] (state captures copy it whole)
+            self.ring_k = z(self.L, self.rings[0], self.nkv, self.hd)
+            self.ring_v = z(self.L, self.rings[0], self.nkv, self.hd)
+        else:                           # per-layer rings (Ora: sliding windows and full layers)
+            self.ring_k = [z(r, self.nkv, self.hd) for r in self.rings]
+            self.ring_v = [z(r, self.nkv, self.hd) for r in self.rings]
+        self.ring_pos = torch.full((self.rings[0],), -(1 << 30), dtype=I64, device=self.dev)
         self.inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.hd, 2, dtype=F32, device=self.dev) / self.hd))
         self.anchor = z(1, dt=I64)       # token
         self.anchor_pos = z(1, dt=I64)   # its position (token index)
         self.pos32 = z(1, dt=I32)
         self.att_chunk = 256
-        # split capacity: fixed 256-key splits, or more of them when sized on the device (key-group kernel)
-        self.att_splits = max(32, (max(self.window, 1) + self.B + self.att_chunk - 1) // self.att_chunk)
+        spans = [self.window] + [r for r, t_ in zip(self.rings, self.layer_types) if t_ == "full_attention"] + [1]
+        self.att_splits = (max(spans) + self.B + self.att_chunk - 1) // self.att_chunk
+        if not self.ora:   # split capacity: fixed 256-key splits, or more of them when sized on the device
+            self.att_splits = max(32, self.att_splits)
         nq = self.nh * self.hd
         self.att_o = z(self.att_splits * self.B * self.nh * self.hd, dt=F32)
         self.att_ml = z(self.att_splits * self.B * self.nh * 2, dt=F32)
@@ -125,14 +150,69 @@ class DFlash2DrafterRtx:
         self.top_slices = 128
         self.top_pv = z((B - 1) * self.top_slices * 16, dt=F32)
         self.top_pi = z((B - 1) * self.top_slices * 16, dt=I32)
+        self.sel_scratch = z(16 * 16 * 16 + 16 * 16 + 16, dt=F32)   # frt_hy_df_topk_v2: step score tables + candidates
         self.ctx_c, self.ctx_cn = z(max_ctx_rows, H), z(max_ctx_rows, H)
         self.ctx_kv = z(max_ctx_rows, 2 * kvs)
         self.use_kernels = True
         self.drafts = z(self.B - 1, dt=I64)
         self.ids_out = None   # optional int32 [B]: anchor, drafts written by draft() (a verifier's row ids)
-        self.logits = z(self.B - 1, self.V, dt=F32)
+        self.logits = z(self.B - 1, self.head.N if self.ora else self.V, dt=F32)
         self.mask_ids = torch.full((self.B - 1,), self.mask_id, dtype=I64, device=self.dev)
         self.brow = torch.arange(self.B, device=self.dev, dtype=I64)
+
+    def _init_ora(self, t, lin, scratch, max_ctx_rows, max_seq, target_head, d):
+        from safetensors import safe_open
+
+        def fp8_rows(name):
+            w = t[name + ".weight"]
+            if w.dtype != torch.float8_e4m3fn:
+                raise ValueError(f"{name}: expected FP8 rows")
+            return hy.PackedWeight(hy.FP8, hy._flat(w.view(torch.uint8)), None, w.shape[0], w.shape[1],
+                                   [(w.shape[0], None)], row_scale=t[name + ".row_scale"].float().contiguous())
+
+        def bf16(w):
+            return hy.PackedWeight(hy.BF16, hy._flat(w.to(BF16)), None, w.shape[0], w.shape[1], [(w.shape[0], 1.0)])
+
+        def nvfp4(name):
+            w = t[name + ".packed_weight"]
+            N, K = w.shape[0], 2 * w.shape[1]
+            pw = hy.PackedWeight(hy.NVFP4, hy._flat(w), t[name + ".block_scale"].contiguous(), N, K,
+                                 [(N, 1.0 / float(t[name + ".weight_quant"]))])
+            pw.act_scale = (1.0 / t[name + ".input_quant"].float()).reshape(1).contiguous()
+            return hy.make_units(pw)
+
+        self.fc = lin(fp8_rows("fc"))
+        self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
+        self.mask_embedding = t["mask_embedding"].to(BF16).reshape(1, -1)
+        self.sel_proj = lin(bf16(t["candidate_selector.hidden_projection.weight"]))
+        self.pred_cb = t["candidate_selector.predecessor_codebook.weight"]
+        self.succ_cb = t["candidate_selector.successor_codebook.weight"]
+        self.layers = []
+        for l in range(self.L):
+            g = lambda n: t[f"layers.{l}.{n}"]
+            kv = bf16(torch.cat([g("self_attn.k_proj.weight"), g("self_attn.v_proj.weight")], 0))
+            self.layers.append(dict(
+                in_norm=g("input_layernorm.weight"), post_norm=g("post_attention_layernorm.weight"),
+                qkv=lin(fp8_rows(f"layers.{l}.self_attn.q_proj"), kv), kv=lin(kv),
+                o=lin(fp8_rows(f"layers.{l}.self_attn.o_proj")), q_norm=g("self_attn.q_norm.weight"),
+                k_norm=g("self_attn.k_norm.weight"),
+                gu=lin(nvfp4(f"layers.{l}.mlp.gate_up_proj")), down=lin(nvfp4(f"layers.{l}.mlp.down_proj")),
+                ac_base=g("attention_conv.base_kernel"), ac_proj=lin(bf16(g("attention_conv.kernel_projection.weight"))),
+                mc_base=g("mlp_conv.base_kernel"), mc_proj=lin(bf16(g("mlp_conv.kernel_projection.weight")))))
+        del t
+        # draft head: the target head's rows at the draft vocabulary, FP8 per row; logit column -> token id
+        with safe_open(str(d / "draft_vocab.safetensors"), "pt", device=str(self.dev)) as f:
+            ids = f.get_tensor("ids").to(torch.int64)
+        if target_head is None:
+            raise ValueError("Ora drafter: pass the target's BF16 head (target_head)")
+        self.head = lin(hy.pack_fp8_rows(target_head.index_select(0, ids)))
+        self.vmap = ids.to(I32).contiguous()
+        self.head_fn = lambda x, y, R: self.head(x, y, R, hy.EPI_F32)
+        p2 = lambda n: 1 << (n - 1).bit_length()
+        self.rings = [p2(self.window + self.B) if lt == "sliding_attention" else p2(max_seq + self.B)
+                      for lt in self.layer_types]
+        torch.cuda.empty_cache()
+        self._buffers(max_ctx_rows)
 
     @property
     def nbytes(self) -> int:
@@ -182,13 +262,13 @@ class DFlash2DrafterRtx:
         H, kvs = self.H, self.nkv * self.hd
         c, cn, kv = self.ctx_c[:R], self.ctx_cn[:R], self.ctx_kv[:R]
         self.fc(feats[:R], c, R)
-        hy.call("frt_hy_rmsnorm", c.data_ptr(), H, self.hidden_norm.data_ptr(), cn.data_ptr(), H, R, H, self.eps, 0.0,
+        hy.call(self.rms, c.data_ptr(), H, self.hidden_norm.data_ptr(), cn.data_ptr(), H, R, H, self.eps, 0.0,
                 sh, 1)
         for l, L in enumerate(self.layers):
             L["kv"](cn, kv, R)
             hy.call("frt_hy_df_qk", kv.data_ptr(), 2 * kvs, 0, kvs, L["q_norm"].data_ptr(), L["k_norm"].data_ptr(),
                     None, self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(), first_pos.data_ptr(),
-                    self.ring_pos.data_ptr() if l == 0 else None, R, self.nh, self.nkv, self.hd, RING,
+                    self.ring_pos.data_ptr() if l == 0 else None, R, self.nh, self.nkv, self.hd, self.rings[l],
                     self.inv_freq.data_ptr(), self.eps, sh, 1)
 
     def _context_reference(self, feats, R, first_pos):
@@ -217,8 +297,12 @@ class DFlash2DrafterRtx:
         ntap = self.ktaps * self.G
         self.ids32[:1].copy_(self.anchor)
         self.ids32[1:].fill_(self.mask_id)
-        hy.call("frt_hy_embed", self.ids32.data_ptr(), self.embed.data_ptr(), self.x.data_ptr(), H, B, H, sh, 1)
-        hy.call("frt_hy_rmsnorm", self.x.data_ptr(), H, self.layers[0]["in_norm"].data_ptr(), self.hb.data_ptr(), H,
+        # Ora: only the anchor row comes from the (host) table; the mask rows are the learned mask embedding
+        hy.call("frt_hy_embed", self.ids32.data_ptr(), self.embed.data_ptr(), self.x.data_ptr(), H, 1 if self.ora else B,
+                H, sh, 1)
+        if self.ora:                                   # mask rows: the learned mask embedding
+            self.x[1:].copy_(self.mask_embedding.expand(B - 1, H))
+        hy.call(self.rms, self.x.data_ptr(), H, self.layers[0]["in_norm"].data_ptr(), self.hb.data_ptr(), H,
                 B, H, self.eps, 0.0, sh, 1)
         self.pos32.copy_(self.anchor_pos)
         ldc = self.coef.shape[1]
@@ -230,11 +314,16 @@ class DFlash2DrafterRtx:
             hy.call("frt_hy_df_qk", self.qkv_b.data_ptr(), self.qkv_b.shape[1], nq, nq + kvs, L["q_norm"].data_ptr(),
                     L["k_norm"].data_ptr(), self.q_out.data_ptr(), self.ring_k[l].data_ptr(),
                     self.ring_v[l].data_ptr(), self.anchor_pos.data_ptr(), None, B, self.nh, self.nkv, self.hd,
-                    RING, self.inv_freq.data_ptr(), self.eps, sh, 1)
-            hy.call("frt_hy_attn_ring", self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
+                    self.rings[l], self.inv_freq.data_ptr(), self.eps, sh, 1)
+            full = self.layer_types[l] == "full_attention"
+            # Ora: sliding layers see their window and the block causally; full layers the whole kept context and
+            # the block bidirectionally. Other exports: every layer windowed, block bidirectional.
+            fn = "frt_hy_attn_ring_causal" if (self.ora and not full) else "frt_hy_attn_ring"
+            win = self.rings[l] - B if full else (self.window - 1 if self.window else 1 << 30)
+            hy.call(fn, self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
                     self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
-                    B, self.nh, self.nkv, self.hd, self.window - 1 if self.window else 1 << 30, RING,
-                    self.att_chunk, self.att_splits, hy.attn_target_splits(self.nkv), self.hd ** -0.5, sh, 1)
+                    B, self.nh, self.nkv, self.hd, win, self.rings[l], self.att_chunk, self.att_splits,
+                    0 if self.ora else hy.attn_target_splits(self.nkv), self.hd ** -0.5, sh, 1)
             L["o"](self.att_out.view(B, nq), self.o, B)
             hy.call("frt_hy_df_conv", self.o.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["ac_base"][1].data_ptr(),
                     None, self.x.data_ptr(), L["post_norm"].data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps,
@@ -252,11 +341,15 @@ class DFlash2DrafterRtx:
         hn = self.hb[1:]
         self.head_fn(hn, self.logits, B - 1)
         self.sel_proj(hn, self.hid, B - 1)
-        hy.call("frt_hy_df_topk", self.logits.data_ptr(), B - 1, self.V, self.top_slices, self.top_pv.data_ptr(),
+        args = (self.logits.data_ptr(), B - 1, self.logits.shape[1], self.top_slices, self.top_pv.data_ptr(),
                 self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(), self.succ_cb.data_ptr(),
                 self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap,
                 self.vmap.data_ptr() if self.vmap is not None else None,
-                self.ids_out.data_ptr() if self.ids_out is not None else None, sh, 1)
+                self.ids_out.data_ptr() if self.ids_out is not None else None)
+        if self.fast_select:
+            hy.call("frt_hy_df_topk_v2", *args, self.sel_scratch.data_ptr(), sh, 1)
+        else:
+            hy.call("frt_hy_df_topk", *args, sh, 1)
         return self.drafts
 
     @torch.no_grad()

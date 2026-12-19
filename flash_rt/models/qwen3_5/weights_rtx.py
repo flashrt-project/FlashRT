@@ -94,6 +94,8 @@ def _part(ck: Checkpoint, name: str, dev):
     if w.dtype == torch.uint8:
         return w, ck.get(name + ".weight_scale", dev).view(torch.uint8), float(ck.get(name + ".weight_scale_2", "cpu")), hy.NVFP4
     if w.dtype == torch.float8_e4m3fn:
+        if ck.has(name + ".row_scale"):        # one FP32 scale per output row (Ora)
+            return w.view(torch.uint8), None, ck.get(name + ".row_scale", dev).float(), hy.FP8
         return w.view(torch.uint8), None, float(ck.get(name + ".weight_scale", "cpu")), hy.FP8
     return w.to(BF16), None, 1.0, hy.BF16
 
@@ -112,13 +114,17 @@ def fused(ck: Checkpoint, names: list, dev) -> list:
     return out
 
 
-def qkvz_ab(ck: Checkpoint, a: str, dev) -> list:
-    """DeltaNet input projections as one FP8 weight: qkv | z (checkpoint FP8, per-tensor scales) | a, b as two-term
-    FP8 (hi rows then lo rows, per-row scales; a = hi + lo to BF16 accuracy). Output columns:
-    [q k v (C) | z (Vd) | a_hi b_hi (2 vh) | a_lo b_lo (2 vh)]."""
-    parts = [_part(ck, a + "in_proj_qkv", dev), _part(ck, a + "in_proj_z", dev)]
+def qkvz_ab(ck: Checkpoint, a: str, dev) -> tuple:
+    """DeltaNet input projections as one FP8 weight. Returns (packed list, number of a / b terms).
+    Checkpoint with every projection FP8 per row (Ora): [q k v (C) | z (Vd) | a (vh) | b (vh)], one term.
+    Else qkv | z (FP8, per-tensor scales) | a, b as two-term FP8 (hi rows then lo rows, per-row scales; a = hi + lo to
+    BF16 accuracy): [q k v (C) | z (Vd) | a_hi b_hi (2 vh) | a_lo b_lo (2 vh)]."""
+    four = [_part(ck, a + n, dev) for n in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")]
+    if all(p[3] == hy.FP8 and isinstance(p[2], torch.Tensor) for p in four):
+        return [hy.pack_segments(hy.FP8, [(w, sf, sc) for w, sf, sc, _ in four])], 1
+    parts = four[:2]
     if any(p[3] != hy.FP8 for p in parts):
-        return fused(ck, [a + "in_proj_qkv", a + "in_proj_z"], dev) + fused(ck, [a + "in_proj_a", a + "in_proj_b"], dev)
+        return fused(ck, [a + "in_proj_qkv", a + "in_proj_z"], dev) + fused(ck, [a + "in_proj_a", a + "in_proj_b"], dev), 1
     ab = torch.cat([ck.get(a + "in_proj_a.weight", dev), ck.get(a + "in_proj_b.weight", dev)], 0).to(BF16)
     hi, lo, s_hi, s_lo = hy.fp8_two_term(ab)
     w = torch.cat([parts[0][0], parts[1][0], hi.view(torch.uint8), lo.view(torch.uint8)], 0)
@@ -128,7 +134,18 @@ def qkvz_ab(ck: Checkpoint, a: str, dev) -> list:
     segs = [(nq, parts[0][2]), (nq + nz, parts[1][2]), (w.shape[0], None)]
     pw = hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)
     pw.dense_rows = (nq + nz, ab.contiguous())   # long rows: a, b from BF16 (hi rows), lo rows zero
-    return [pw]
+    return [pw], 2
+
+
+def _act_scale(ck: Checkpoint, packed: list, names: list, dev):
+    """Attach the calibrated activation global scale (NVFP4 ``input_scale``) to a single packed NVFP4 weight; fused
+    linears must agree on it (as the W4A4 export does)."""
+    if len(packed) != 1 or packed[0].fmt != hy.NVFP4 or not all(ck.has(n + ".input_scale") for n in names):
+        return
+    vals = [float(ck.get(n + ".input_scale", "cpu")) for n in names]
+    if max(vals) - min(vals) > 1e-6 * max(abs(v) for v in vals):
+        raise ValueError(f"{names}: fused NVFP4 linears with different input scales {vals}")
+    packed[0].act_scale = torch.tensor([vals[0]], dtype=torch.float32, device=dev)
 
 
 @dataclass
@@ -138,6 +155,8 @@ class LayerWeights:
     post_norm: torch.Tensor
     gu: list          # [PackedWeight] gate + up
     down: list
+    down_pqs: torch.Tensor | None = None   # AWQ per-channel input scale of down (BF16 [inter]), applied after SwiGLU
+    ab_terms: int = 2                      # DeltaNet a / b columns: 1 (a | b) or 2 (a_hi b_hi | a_lo b_lo)
     # DeltaNet
     qkvz: list = field(default_factory=list)
     ab: list = field(default_factory=list)
@@ -187,6 +206,13 @@ def load_decoder(ckpt_dir, device="cuda", progress=None, fp4_proj_src=None) -> D
                          post_norm=ck.get(lp + "post_attention_layernorm.weight", dev),
                          gu=fused(ck, [lp + "mlp.gate_proj", lp + "mlp.up_proj"], dev),
                          down=fused(ck, [lp + "mlp.down_proj"], dev))
+        for n in ("gate_proj", "up_proj"):
+            if ck.has(lp + f"mlp.{n}.pre_quant_scale"):
+                raise ValueError(f"{lp}mlp.{n}: input pre_quant_scale not supported (expected folded into the norm)")
+        _act_scale(ck, L.gu, [lp + "mlp.gate_proj", lp + "mlp.up_proj"], dev)
+        _act_scale(ck, L.down, [lp + "mlp.down_proj"], dev)
+        if ck.has(lp + "mlp.down_proj.pre_quant_scale"):
+            L.down_pqs = ck.get(lp + "mlp.down_proj.pre_quant_scale", dev).to(BF16).contiguous()
         if L.kind == "linear_attention" and src is not None:
             a = lp + "linear_attn."
             L.qkvz = fp4([a + "in_proj_qkv", a + "in_proj_z"])
@@ -198,10 +224,13 @@ def load_decoder(ckpt_dir, device="cuda", progress=None, fp4_proj_src=None) -> D
             L.out = fp4([a + "out_proj"])
         elif L.kind == "linear_attention":
             a = lp + "linear_attn."
-            L.qkvz = qkvz_ab(ck, a, dev)
+            L.qkvz, L.ab_terms = qkvz_ab(ck, a, dev)
             L.ab = []
             L.conv_w = ck.get(a + "conv1d.weight", dev).reshape(geo.lin_qkv, geo.conv_k).contiguous()
-            L.norm_w = ck.get(a + "norm.weight", dev)
+            nw = ck.get(a + "norm.weight", dev)          # kernels read BF16; Ora stores FP32 (BF16-exact values)
+            if nw.dtype != BF16 and not torch.equal(nw.to(BF16).to(nw.dtype), nw):
+                raise ValueError(f"{a}norm.weight is not exactly representable in BF16")
+            L.norm_w = nw.to(BF16).contiguous()
             L.neg_exp_a = (-ck.get(a + "A_log", dev).float().exp()).contiguous()
             L.dt_bias = ck.get(a + "dt_bias", dev).float().contiguous()
             L.out = fused(ck, [a + "out_proj"], dev)

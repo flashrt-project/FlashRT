@@ -1,0 +1,731 @@
+"""Ora robot policy on RTX SM120: one resident episode, the official streaming semantics, native kernels.
+
+A turn starts with an observation (3 cameras + 20-d state): the turn's 917 rows (opening turn: + prompt) are
+appended to the hybrid decoder after the preserved context. The first generated token is the route: a greedy argmax
+of FP32 scores restricted to [<think>, 4096 action ids, <|robot_task_done|>].
+
+* action route: 5 FSQ tokens (slot 0 = the route token, greedy; slots 1-4 top-25 sampling at the adaptive action
+  temperature, with the progressive repeat guard), appended as 4 single rows + one 3-row tail
+  [token 4, <|im_end|>, \\n]; then the turn is evicted from attention (K/V length and positions return to the
+  preserved prefix). The DeltaNet state is never rolled back: it absorbs every row, as the official runtime does.
+* text route: greedy text (ids < 248077 or task-done, BF16-rounded logits) until <|im_end|>, then \\n; the turn is
+  preserved.
+
+Device counters: decoder ``kv_len`` (K/V rows, = preserved + transient) and ``pos`` (rotary position of the next
+text row). Host mirrors: ``preserved_len`` / ``preserved_end``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+from flash_rt.models.ora.fsq import FsqDecoder
+from flash_rt.models.ora.image_rtx import CameraPrep
+from flash_rt.models.ora.layout import OraLayout
+from flash_rt.models.ora.vision_rtx import VisionTowerRtx
+from flash_rt.models.qwen3_5.pipeline_rtx import DecoderOptions, HybridDecoderRtx
+from flash_rt.models.qwen3_5.weights_rtx import load_decoder
+
+BF16, F32, I32, I64 = torch.bfloat16, torch.float32, torch.int32, torch.int64
+
+
+def _p(t: torch.Tensor) -> int:
+    return t.data_ptr()
+
+
+# steady-turn embedding rows from a device copy (the rest of the host table through UVA)
+EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
+# action slots: select_index + repeat guard in one kernel per slot (frt_hy_topk_sample_guard); the Exp(1) draws of
+# torch.multinomial stay torch's (drawn in the same order before the slots)
+FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
+# verify rounds: the text head's masked greedy argmax certified from an int8 copy (frt_hy_cert_argmax: bitwise the
+# BF16 head's, reading ~half the bytes); 2: an int4 stage first, the int8 copy only for the rows it keeps
+CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
+# verify rounds: the integer bookkeeping (\n after <|im_end|>, acceptance, kept rows, finish, counters) as three
+# small kernels instead of ~25 torch ops
+FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "1"))
+# drafter: top-k + selector walk in the fast form (the same drafts, fewer serial steps)
+FAST_SELECT = int(os.environ.get("FRT_ORA_FAST_SELECT", "1"))
+
+
+def ora_options() -> DecoderOptions:
+    """The decoder / Linear paths Ora runs: the official runtime's numerics (W4A4 with the checkpoint's calibrated
+    activation scales on 9..16-row and long NVFP4 calls, MXFP8 W8A8 on long FP8 calls, the BF16-input WY DeltaNet on
+    long rows) and the fusions measured on Ora's shapes (docs/ora_rtx_sm120.md, Options). FRT_ORA_* override some for
+    experiments."""
+    env = lambda k, d: os.environ.get(k, d)
+    on = lambda k: bool(int(env(k, "1")))
+    lin = hy.LinearOptions(
+        fp4_rows=9 if on("FRT_ORA_FP4_UNITS") else 0, lt_nvfp4_from=16, nvfp4_act=env("FRT_ORA_NVFP4_ACT", "static"),
+        fp8_long=env("FRT_ORA_FP8_LONG", "w8a8"), rowscale_bf16=True, lt_split_k=True, rows_gu=on("FRT_ORA_ROWS_GU"),
+        rows_norm=on("FRT_ORA_ROWS_NORM"), tpb_short=True, kb=1, gemm_pdl_rows=int(env("FRT_ORA_GEMM_PDL_ROWS", "1")))
+    return DecoderOptions(
+        linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
+        prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,
+        fp4_fused_ops=on("FRT_ORA_FP4_FUSED_OPS"), gu_norm=on("FRT_ORA_GU_NORM"), prefetch=False, rmsnorm="strided",
+        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"))
+
+
+@dataclass
+class TurnResult:
+    route: str                      # "action" | "text" | "done"
+    tokens: list                    # action tokens (5) or generated text tokens (incl. the route token)
+    actions: np.ndarray | None = None
+    timing: dict = field(default_factory=dict)
+    repeat_triggered: bool = False
+
+
+def select_index(scores: torch.Tensor, temp: torch.Tensor, top_k: int) -> torch.Tensor:
+    """The official sampler: greedy at T == 0, else top-k of (scores - max) / T, one multinomial draw."""
+    g = scores.argmax(-1)
+    if top_k == 1:
+        return g
+    gs = scores.gather(-1, g.unsqueeze(-1))
+    vals, idx = torch.topk(scores, min(top_k, scores.shape[-1]), dim=-1) if top_k else (scores, None)
+    div = torch.where(temp > 0, temp, torch.ones_like(temp))
+    p = torch.softmax((vals.float() - gs.float()) / div, -1)
+    s = torch.multinomial(p, 1).squeeze(-1)
+    sel = s if idx is None else idx.gather(-1, s.unsqueeze(-1)).squeeze(-1)
+    return torch.where(temp == 0, g, sel)
+
+
+class OraRtx:
+    def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
+                 action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
+                 embed_on_host: bool = True, device="cuda"):
+        t0 = time.perf_counter()
+        self.dir = Path(policy_dir)
+        self.dev = torch.device(device)
+        self.L = L = OraLayout(policy_dir)
+        self.taps = ()
+        if drafter_dir is not None:
+            self.taps = tuple(json.loads((Path(drafter_dir) / "config.json").read_text())["dflash_config"]
+                              ["target_layer_ids"])
+        w = load_decoder(policy_dir, device)
+        if embed_on_host:
+            # the token embedding table (2 GB BF16) lives in page-locked host memory: kernels gather rows through
+            # UVA (a turn embeds ~120 text rows, decode rows 1-16), freeing device memory for weight units
+            w.embed = w.embed.cpu().pin_memory()
+            torch.cuda.empty_cache()
+        self.w = w
+        self.opt = ora_options()
+        self.dec = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device,
+                                    opt=self.opt)
+        self.g = w.geo
+        H = self.g.hidden
+        # cameras -> patches -> vision tower (shared input buffer)
+        if len(camera_shapes) != len(L.CAMERAS):
+            raise ValueError(f"{len(L.CAMERAS)} cameras expected")
+        self.prep = CameraPrep(camera_shapes, L.patch, L.merge, L.tpatch, device)
+        self.mgrids = tuple(self.prep.merged_grids)
+        self.vision = VisionTowerRtx(policy_dir, self.prep.grids, device)
+        self.vision.inp = self.prep.patches
+        # restricted heads: rows [<think>, actions..., done] of lm_head (BF16), padded to 16 rows; FP32 scores
+        from flash_rt.models.qwen3_5.reference_torch import Checkpoint
+        ck = Checkpoint(policy_dir)
+        lm = ck.get("lm_head.weight", "cpu")
+        rid = torch.from_numpy(L.route_ids)
+        nr = (len(rid) + 15) // 16 * 16
+        rw = torch.zeros(nr, H, dtype=BF16)
+        rw[: len(rid)] = lm[rid]
+        self.route_w = rw.to(self.dev)
+        del lm
+        mk = lambda N, off: hy.Linear([hy.PackedWeight(hy.BF16, hy._flat(self.route_w[off:off + N]), None, N, H,
+                                                         [(N, 1.0)])], 16, self.dec.scratch, device=self.dev,
+                                      opt=self.opt.linear)
+        self.route_head = mk(nr, 0)
+        self.action_head = mk(L.n_action, 1)            # rows 1..4096 = the action ids, contiguous
+        self.n_route = len(rid)
+        self.route_scores = torch.zeros(1, nr, dtype=F32, device=self.dev)
+        self.action_scores = torch.zeros(1, L.n_action, dtype=F32, device=self.dev)
+        self.fsq = FsqDecoder(self.dir / "action_tokenizer.pt", L.action0, device)
+        # sampling state (device): adaptive temperature, repeat guard
+        self.k_action = action_top_k
+        self.t_base = action_temperature
+        self.temp = torch.full((), action_temperature, dtype=F32, device=self.dev)
+        self.prev = torch.full((L.horizon,), -1, dtype=I64, device=self.dev)
+        self.repeat_slot = torch.full((), L.horizon - 1, dtype=I64, device=self.dev)
+        self.triggered = torch.zeros((), dtype=torch.bool, device=self.dev)
+        self.tokens = torch.zeros(L.horizon, dtype=I64, device=self.dev)
+        self.route_tok = torch.zeros((), dtype=I64, device=self.dev)
+        self.action_ids = torch.arange(L.action0, L.action0 + L.n_action, dtype=I64, device=self.dev)
+        self.route_ids_dev = torch.from_numpy(L.route_ids).to(self.dev)
+        self.tail_ids = torch.tensor([L.im_end, L.newline], dtype=I32, device=self.dev)
+        self.host_tok = torch.zeros(L.horizon + 2, dtype=I64, pin_memory=True)
+        self.host_chunk = torch.zeros(L.horizon, 20, dtype=F32, pin_memory=True)
+        self.host_trig = torch.zeros((), dtype=torch.bool, pin_memory=True)
+        self.max_text = max_text_tokens
+        # text head mask (ids >= text_vocab except done)
+        self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
+        self.text_mask[L.text_vocab:] = True
+        self.text_mask[L.done] = False
+        self.frames_host = [torch.zeros(h, w, 3, dtype=torch.uint8, pin_memory=True) for h, w in camera_shapes]
+        self.graphs = {}
+        self.embed_map = self.embed_cache = None
+        if embed_on_host:
+            self._embed_hot(L)
+        self.drafter = self.cert = None
+        if drafter_dir is not None:
+            from flash_rt.models.dflash2.drafter_rtx import DFlash2DrafterRtx
+            hp = self.w.head[0]
+            head_bf16 = hp.data.view(BF16).view(hp.N, hp.K)[: self.g.vocab]
+            self.drafter = DFlash2DrafterRtx(drafter_dir, self.w.embed, None, self.g.vocab, device=device,
+                                             scratch=self.dec.scratch, max_ctx_rows=self.dec.Rm, max_seq=max_seq,
+                                             target_head=head_bf16, lin_opt=self.opt.linear,
+                                             fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm)
+            B = self.drafter.B
+            self.spec_B = B
+            self.spec_stat = torch.zeros(4 + B, dtype=I64, device=self.dev)     # kept, accepted, finish, bonus, drafts
+            self.spec_host = torch.zeros(4 + B, dtype=I64, pin_memory=True)
+            self.n_commit = torch.zeros(1, dtype=I32, device=self.dev)
+            self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
+            self.ar = torch.arange(B, device=self.dev, dtype=I64)
+            self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
+            self.cert = (hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2,
+                                     opt=self.opt.linear) if CERT_HEAD else None)
+        self.reset()
+        torch.cuda.synchronize()
+        self.load_s = time.perf_counter() - t0
+
+    # ------------------------------------------------------------------------------------------ episode state
+    def reset(self):
+        self.dec.reset()
+        self.preserved_len = 0
+        self.preserved_end = 0
+        self.opening = True
+        self.temp.fill_(self.t_base)
+        self.prev.fill_(-1)
+        self.repeat_slot.fill_(self.L.horizon - 1)
+        self.triggered.zero_()
+
+    def set_action_sampling(self, temperature: float, top_k: int | None):
+        """Base action temperature / top-k of later action turns (top-k is part of the captured action graph)."""
+        if top_k is not None and top_k != self.k_action:
+            if "action" in self.graphs:
+                raise ValueError("action top-k changes need a new action graph")
+            self.k_action = top_k
+        if temperature != self.t_base:
+            self.t_base = float(temperature)
+            self.temp.clamp_(min=self.t_base)
+
+    def sampling_state(self) -> tuple:
+        """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""
+        return float(self.temp.item()), int(self.repeat_slot.item())
+
+    def finish_done(self):
+        """The route was task-done: the turn stays in the context, the episode is over."""
+        self._finish(preserve=True)
+
+    # ------------------------------------------------------------------------------------------ capsules
+    _CAPSULE_DEVICE = ("conv_state", "rec_state", "kv_len", "pos")
+
+    def capsule(self) -> dict:
+        """The episode state at a turn boundary: recurrent / conv state, counters, sampling state (device copies,
+        stream ordered) and host bookkeeping. K / V rows past the preserved prefix need no copy: restoring the
+        counters makes them invisible."""
+        d = self.dec
+        c = {k: getattr(d, k).clone() for k in self._CAPSULE_DEVICE}
+        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
+            c[k] = getattr(self, k).clone()
+        c["host"] = (d.host_len, self.preserved_len, self.preserved_end, self.opening, getattr(self, "turn_rows", 0),
+                     getattr(self, "decode_start", 0), self.t_base)
+        return c
+
+    def restore(self, c: dict):
+        d = self.dec
+        for k in self._CAPSULE_DEVICE:
+            getattr(d, k).copy_(c[k])
+        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
+            getattr(self, k).copy_(c[k])
+        (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,
+         self.t_base) = c["host"]
+
+    def _set_len(self, n: int):
+        self.dec.kv_len.fill_(n)
+        self.dec.host_len = n
+
+    def _room(self, n: int, rows: int):
+        """Before writing cache rows n .. n + rows - 1 (text rows, a verify block, a turn's tail): they must fit."""
+        if n + rows > self.dec.max_seq:
+            raise RuntimeError("token_limit: context full")
+
+    # ------------------------------------------------------------------------------------------ pieces
+    def _vision(self):
+        self.prep.run()
+        return self.vision.forward()
+
+    def capture_vision(self):
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            self._vision()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                self._vision()
+        torch.cuda.current_stream().wait_stream(s)
+        self.graphs["vision"] = g
+
+    def _final_norm_row(self, src_row: int, rows: int = 1):
+        d, g = self.dec, self.g
+        if src_row:
+            d.h[:rows].copy_(d.h[src_row:src_row + rows])
+        hy.call(self.dec.rms, _p(d.h), g.hidden, _p(self.w.final_norm), _p(d.hn), g.hidden, rows, g.hidden,
+                g.eps, 1.0, torch.cuda.current_stream().cuda_stream, 1)
+
+    def _guard(self, scores: torch.Tensor, slot: int, candidate: torch.Tensor, temp, top_k) -> torch.Tensor:
+        """Progressive repeat guard (official _select_guarded_action_token) on action-index scores [1, 4096]."""
+        prefix = (self.tokens[:slot] == self.prev[:slot]).all() if slot else torch.ones((), dtype=torch.bool,
+                                                                                         device=self.dev)
+        active = (self.repeat_slot == slot) & prefix & (candidate == self.prev[slot])
+        blocked = active & (self.action_ids == self.prev[slot])
+        rep = select_index(scores.masked_fill(blocked, float("-inf")), temp, top_k).reshape(1)
+        self.triggered.logical_or_(active)
+        return torch.where(active, self.action_ids.index_select(0, rep).reshape(()), candidate)
+
+    def _embed_hot(self, L):
+        """Device copy of the embedding rows every steady turn reads (observation template text, state digits,
+        action ids, turn tail, route tokens); the rest of the host table is gathered through UVA. +34 MB."""
+        tpl = L.turn(self.mgrids, None)
+        text = tpl.ids[tpl.ids != L.image_pad]
+        ids = np.unique(np.concatenate([text, L.digit0 + np.arange(10), np.arange(L.action0, L.action0 + L.n_action),
+                                        [L.im_end, L.newline, L.done], np.asarray(L.route_ids)]).astype(np.int64))
+        self.embed_map = torch.full((self.g.vocab,), -1, dtype=I32, device=self.dev)
+        self.embed_map[torch.from_numpy(ids).to(self.dev)] = torch.arange(len(ids), dtype=I32, device=self.dev)
+        self.embed_cache = self.w.embed[torch.from_numpy(ids)].to(self.dev)
+
+    def _embed(self, R: int, skip_id: int = -1):
+        """dec.h[:R] = embeddings of dec.ids[:R] (rows with id skip_id untouched)."""
+        d, s = self.dec, torch.cuda.current_stream().cuda_stream
+        if EMBED_CACHE and self.embed_map is not None:
+            hy.call("frt_hy_embed_cached", _p(d.ids), _p(self.embed_map), _p(self.embed_cache), _p(self.w.embed),
+                    _p(d.h), self.g.hidden, R, self.g.hidden, skip_id, s, 1)
+        elif skip_id >= 0:
+            hy.call("frt_hy_embed_skip", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden,
+                    skip_id, s, 1)
+        else:
+            hy.call("frt_hy_embed", _p(d.ids), _p(self.w.embed), _p(d.h), self.g.hidden, R, self.g.hidden, s, 1)
+
+    def _append_rows(self, R: int):
+        """Append R rows whose token ids are in dec.ids[:R] at positions dec.pos .. (text rows)."""
+        d = self.dec
+        self._embed(R)
+        d.run(d.rows(R, hy.COMMIT))
+        d.kv_len.add_(R)
+        d.pos.add_(R)
+
+    def _action_program(self):
+        """Slots 1..4 and the tail, from self.tokens[0] (the guarded route token); device only."""
+        self._action_slots()
+        self._action_tail()
+
+    def _fused_sampler_ok(self) -> bool:
+        return bool(FUSED_SAMPLER) and 2 <= self.k_action <= 32 and self.k_action < self.L.n_action
+
+    def _action_slots(self):
+        """Slots 1..4 from self.tokens[0] (the guarded route token); the FSQ decoder's input."""
+        d, zero = self.dec, torch.zeros((), dtype=F32, device=self.dev)
+        H = self.L.horizon
+        if self._fused_sampler_ok():
+            return self._action_slots_fused()
+        for s in range(1, self.L.horizon):
+            d.ids[:1].copy_(self.tokens[s - 1:s].to(I32))
+            self._append_rows(1)
+            if self.action_head.norm_ok(1):   # final norm inside the head kernel (d.hn is not written)
+                self.action_head.call_norm(d.h, self.action_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            else:
+                self._final_norm_row(0)
+                self.action_head(d.hn, self.action_scores, 1, hy.EPI_F32)
+            cand = self.action_ids.index_select(0, select_index(self.action_scores, self.temp, self.k_action)
+                                                .reshape(1)).reshape(())
+            self.tokens[s] = self._guard(self.action_scores, s, cand, self.temp, self.k_action)
+        self.fsq.tokens.copy_(self.tokens)
+
+    def _action_slots_fused(self):
+        """_action_slots with each slot's sampling + guard in one kernel. torch.multinomial(p, 1) on the [1, k] top-k
+        probabilities is argmax(p / q) with q = empty_like(p).exponential_(1) (its only generator use): the 2 draws
+        per slot (sample, guard's sample) come from torch in that order, all before the first slot (nothing else
+        draws in between), so the generator stream and every value are those of select_index + _guard."""
+        d, H, k = self.dec, self.L.horizon, self.k_action
+        q = getattr(self, "sample_q", None)
+        if q is None or q.shape[-1] != k:
+            q = self.sample_q = torch.empty(2 * (H - 1), 1, k, dtype=F32, device=self.dev)
+        for i in range(2 * (H - 1)):
+            q[i].exponential_(1)
+        sh = torch.cuda.current_stream().cuda_stream
+        d.ids[:1].copy_(self.tokens[0:1].to(I32))
+        for s in range(1, H):
+            self._append_rows(1)
+            if self.action_head.norm_ok(1):
+                self.action_head.call_norm(d.h, self.action_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            else:
+                self._final_norm_row(0)
+                self.action_head(d.hn, self.action_scores, 1, hy.EPI_F32)
+            hy.call("frt_hy_topk_sample_guard", _p(self.action_scores), self.L.n_action, k, _p(self.temp),
+                    _p(q[2 * (s - 1)]), _p(q[2 * (s - 1) + 1]), _p(self.action_ids), _p(self.tokens), _p(self.prev),
+                    _p(self.repeat_slot), _p(self.triggered), s, _p(d.ids) if s < H - 1 else None, sh, 1)
+        self.fsq.tokens.copy_(self.tokens)
+
+    def _action_tail(self):
+        """The turn's last rows [token 4, <|im_end|>, \\n] (state only: the action is already decided)."""
+        d = self.dec
+        d.ids[:1].copy_(self.tokens[-1:].to(I32))
+        d.ids[1:3].copy_(self.tail_ids)
+        self._append_rows(3)
+
+    def capture_action(self):
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        snap = self._snapshot()
+        with torch.cuda.stream(s):
+            self._action_slots()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                self._action_slots()
+            self._action_tail()
+            gt = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gt, stream=s):
+                self._action_tail()
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap)
+        self.graphs["action"] = g
+        self.graphs["tail"] = gt
+        self.fsq.capture()
+
+    def capture_all(self):
+        """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), and the
+        DFlash 2 verify round. Device state is restored after each capture."""
+        torch.cuda.synchronize()
+        self.capture_vision()
+        self.capture_action()
+        if self.drafter is not None:
+            self.capture_spec()
+        torch.cuda.synchronize()
+
+    def _snapshot(self):
+        d = self.dec
+        return [t.clone() for t in (d.conv_state, d.rec_state, d.kv_len, d.pos, self.temp, self.prev,
+                                    self.repeat_slot, self.triggered, self.tokens)]
+
+    def _restore(self, snap):
+        d = self.dec
+        for dst, src in zip((d.conv_state, d.rec_state, d.kv_len, d.pos, self.temp, self.prev, self.repeat_slot,
+                             self.triggered, self.tokens), snap):
+            dst.copy_(src)
+
+    # ------------------------------------------------------------------------------------------ turn
+    @torch.no_grad()
+    def observe(self, images, state: np.ndarray, prompt: str | None = None, timing: dict | None = None,
+                reuse_vision: bool = False):
+        """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
+        camera. reuse_vision: the frames are byte-equal to the last encoded ones (the tower output is reused).
+        Returns the route token id (host int)."""
+        tm = timing if timing is not None else {}
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+        d, L = self.dec, self.L
+        tpl = L.turn(self.mgrids, prompt if self.opening else None)
+        ids = L.turn_ids(tpl, state)
+        R = len(ids)
+        if R > d.Rm:
+            raise ValueError(f"turn of {R} rows exceeds the prefill buffer ({d.Rm})")
+        self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
+        ev[0].record()
+        if not reuse_vision:
+            for i, im in enumerate(images):
+                if torch.is_tensor(im):
+                    self.prep.frames[i].copy_(im, non_blocking=True)
+                else:
+                    self.frames_host[i].numpy()[...] = im
+                    self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
+            if "vision" in self.graphs:
+                self.graphs["vision"].replay()
+            else:
+                self._vision()
+        ev[1].record()
+        # rows: token embeddings (text rows only: the image rows come from the tower)
+        d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
+        self._embed(R, L.image_pad)
+        tok = self.vision.result
+        o = 0
+        for row, n in tpl.image_rows:
+            d.h[row:row + n].copy_(tok[o:o + n])
+            o += n
+        d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
+        self._set_len(self.preserved_len)
+        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
+        d.kv_len.add_(R)
+        d.host_len += R
+        self.turn_rows = R
+        self.decode_start = self.preserved_end + tpl.span
+        d.pos.fill_(self.decode_start)
+        ev[2].record()
+        # route: FP32 restricted scores, greedy; opening turn forced to <think> unless task-done
+        if FUSED_SAMPLER and self.route_head.norm_ok(1):
+            # final norm inside the head kernel; argmax + slot-0 guard in one kernel. The guard's draw runs at
+            # temperature 0 (its value is the argmax), but torch.multinomial still draws Exp(1) over the n_action
+            # probabilities: the same draw keeps the generator where select_index leaves it.
+            self.route_head.call_norm(d.h, self.route_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            if getattr(self, "route_q", None) is None:
+                self.route_q = torch.empty(1, L.n_action, dtype=F32, device=self.dev)
+            self.route_q.exponential_(1)
+            hy.call("frt_hy_route_guard", _p(self.route_scores), self.n_route, _p(self.route_ids_dev), L.n_action,
+                    _p(self.action_ids), int(L.action0), _p(self.prev), _p(self.repeat_slot), _p(self.triggered),
+                    _p(self.route_tok), _p(self.tokens), torch.cuda.current_stream().cuda_stream, 1)
+        else:
+            self._final_norm_row(0)                        # last_row_out: the turn's last row is row 0
+            self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
+            sc = self.route_scores[:, : self.n_route]
+            r = sc.argmax(-1).reshape(1)
+            tok_route = self.route_ids_dev.index_select(0, r).reshape(())
+            self.triggered.zero_()
+            guarded = self._guard(sc[:, 1:1 + L.n_action], 0, tok_route, torch.zeros((), dtype=F32, device=self.dev),
+                                  0)
+            is_action = (tok_route >= L.action0) & (tok_route < L.action0 + L.n_action)
+            self.route_tok.copy_(torch.where(is_action, guarded, tok_route))
+            self.tokens[0] = self.route_tok
+        ev[3].record()
+        self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
+        torch.cuda.current_stream().synchronize()
+        tm["vision_ms"] = ev[0].elapsed_time(ev[1])
+        tm["prefill_ms"] = ev[1].elapsed_time(ev[2])
+        tm["route_ms"] = ev[2].elapsed_time(ev[3])
+        t = int(self.host_tok[0])
+        if self.opening and t != L.done:
+            t = L.think
+            self.route_tok.fill_(t)
+        self.opening = False
+        return t
+
+    @torch.no_grad()
+    def act(self, timing: dict | None = None) -> TurnResult:
+        """After an action route: the remaining slots, FSQ decode, eviction."""
+        tm = timing if timing is not None else {}
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+        ev[0].record()
+        if "action" in self.graphs:
+            self.graphs["action"].replay()
+        else:
+            self._action_slots()
+        ev[1].record()
+        chunk = self.fsq.decode()
+        self.host_tok[: self.L.horizon].copy_(self.tokens, non_blocking=True)
+        host_chunk = self.host_chunk
+        host_chunk.copy_(chunk, non_blocking=True)
+        trig = self.host_trig
+        trig.copy_(self.triggered, non_blocking=True)
+        ev[2].record()
+        # the turn's tail rows run while the action is published (stream order keeps the next turn after them)
+        if "tail" in self.graphs:
+            self.graphs["tail"].replay()
+        else:
+            self._action_tail()
+        ev[2].synchronize()
+        tm["action_ms"] = ev[0].elapsed_time(ev[1])
+        tm["fsq_ms"] = ev[1].elapsed_time(ev[2])
+        toks = self.host_tok[: self.L.horizon].tolist()
+        actions = self.L.action_unnormalize(host_chunk.numpy())
+        repeated = bool(trig)
+        # adaptive temperature and guard slot for the next action turn; previous tokens
+        self.temp.copy_(torch.where(self.triggered, (self.temp + 0.1).clamp(max=1.0),
+                                    (self.temp - 0.1).clamp(min=self.t_base)))
+        self.repeat_slot.copy_(torch.where(self.triggered, (self.repeat_slot - 1).clamp(min=0),
+                                           (self.repeat_slot + 1).clamp(max=self.L.horizon - 1)))
+        self.prev.copy_(self.tokens)
+        self._finish(preserve=False)
+        return TurnResult("action", toks, actions, tm, repeated)
+
+    @torch.no_grad()
+    def think(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+        """After a text route (<think>): greedy text until <|im_end|> (then \\n); the turn is preserved."""
+        tm = timing if timing is not None else {}
+        d, L = self.dec, self.L
+        t0 = time.perf_counter()
+        out = [int(self.route_tok)]
+        cur = out[0]
+        n = d.host_len                   # cache rows (through this turn's observation)
+        while True:
+            self._room(n, 1)
+            d.ids[:1].fill_(cur)
+            self._append_rows(1)
+            n += 1
+            self._final_norm_row(0)
+            d.head(d.hn, d.logits, 1, hy.EPI_F32)
+            lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+            nxt = int(lg.argmax())
+            out.append(nxt)
+            if on_tokens:
+                on_tokens([nxt])
+            if nxt == L.done:            # emitted, not appended; the episode ends
+                self._finish(preserve=True)
+                tm["text_ms"] = (time.perf_counter() - t0) * 1e3
+                return TurnResult("done", out, timing=tm)
+            if nxt == L.im_end:
+                self._room(n, 2)
+                d.ids[:2].copy_(self.tail_ids)
+                self._append_rows(2)
+                break
+            if len(out) >= self.max_text:
+                raise RuntimeError("text turn exceeded max_text_tokens")
+            cur = nxt
+        torch.cuda.current_stream().synchronize()
+        tm["text_ms"] = (time.perf_counter() - t0) * 1e3
+        self._finish(preserve=True)
+        return TurnResult("text", out, timing=tm)
+
+    # ------------------------------------------------------------------------------------------ DFlash 2 text
+    def _masked_argmax(self, R: int) -> torch.Tensor:
+        """Greedy text token of the first R rows of dec.logits: BF16-rounded scores, ids >= the text vocabulary masked
+        (except task-done); ties to the lower id."""
+        lg = self.dec.logits[:R, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+        return lg.argmax(-1)
+
+    def _spec_cycle(self):
+        """One verify round (device only): anchor + 15 drafts in PEEK mode, exact greedy acceptance, Ora stops."""
+        d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
+        im_end, nl, done = L.im_end, L.newline, L.done
+        drafts = D.drafts
+        sh = torch.cuda.current_stream().cuda_stream
+        if FUSED_ACCEPT:
+            hy.call("frt_hy_df_round_prep", _p(drafts), _p(D.anchor), _p(d.ids), B - 1, im_end, nl, sh, 1)
+        else:
+            prev_end = torch.cat([torch.zeros(1, dtype=torch.bool, device=self.dev), drafts[:-1] == im_end])
+            drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))  # \n forced after <|im_end|>
+            d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
+        self._embed(B)
+        d.run(d.rows(B, hy.PEEK))
+        if self.cert is not None:                                         # [B]: target token after row i
+            d.run(d.head_norm(B))
+            am = self.cert(d.hn, B)
+        else:
+            d.run(d.head_rows(B, argmax=False))
+            am = self._masked_argmax(B)
+        if FUSED_ACCEPT:
+            hy.call("frt_hy_df_round_accept", _p(am), _p(drafts), B, im_end, done, _p(self.n_commit),
+                    _p(self.spec_stat), _p(D.anchor), _p(d.kv_len), _p(self.old_len), sh, 1)
+            d.run(d.fold(self.n_commit))
+            D.context(self.feats, B, self.old_len)
+            hy.call("frt_hy_df_round_advance", _p(d.kv_len), _p(d.pos), _p(self.n_commit), _p(D.anchor_pos), sh, 1)
+            self.spec_host.copy_(self.spec_stat, non_blocking=True)
+            D.draft()
+            return
+        acc = torch.cumprod((drafts == am[: B - 1]).to(I64), 0)          # accepted drafts prefix
+        a = acc.sum()
+        idx = torch.arange(B - 1, device=self.dev, dtype=I64)
+        big = torch.full_like(idx, 1 << 20)
+        first_end = torch.where((drafts == im_end) & (acc > 0), idx, big).min()
+        first_done = torch.where((drafts == done) & (acc > 0), idx, big).min()
+        bonus = am.gather(0, a.view(1)).reshape(())
+        # kept rows (anchor = row 0, draft i = row i + 1)
+        kept = a + 1
+        end_first = first_end < first_done
+        kept = torch.where(end_first & (first_end < B - 2), first_end + 3,               # through the forced \n
+                           torch.where(end_first & (first_end == B - 2), torch.full_like(kept, B), kept))
+        kept = torch.where(~end_first & (first_done < big[0]), first_done + 1, kept)      # done: not kept
+        finish = torch.where(end_first & (first_end < B - 2), 1,                         # complete in the block
+                 torch.where(end_first, 2,                                                 # \n to append
+                 torch.where(first_done < big[0], 3,                                       # task done
+                 torch.where(bonus == im_end, 4, torch.where(bonus == done, 3, 0)))))      # bonus stop
+        self.n_commit.copy_(kept.to(I32).view(1))
+        d.run(d.fold(self.n_commit))
+        self.old_len.copy_(d.kv_len.to(I64))
+        D.context(self.feats, B, self.old_len)
+        d.kv_len.add_(self.n_commit)
+        d.pos.add_(self.n_commit)
+        D.anchor.copy_(bonus.view(1))
+        D.anchor_pos.copy_(d.kv_len.to(I64))
+        self.spec_stat[0] = kept
+        self.spec_stat[1] = a
+        self.spec_stat[2] = finish
+        self.spec_stat[3] = bonus
+        self.spec_stat[4:4 + B - 1].copy_(drafts)
+        self.spec_host.copy_(self.spec_stat, non_blocking=True)
+        D.draft()
+
+    def capture_spec(self):
+        """Capture the verify round (state restored afterwards)."""
+        D = self.drafter
+        snap = self._snapshot() + [t.clone() for t in (D.anchor, D.anchor_pos, D.drafts)]
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            self._spec_cycle()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                self._spec_cycle()
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap[:9])
+        for dst, src in zip((D.anchor, D.anchor_pos, D.drafts), snap[9:]):
+            dst.copy_(src)
+        self.graphs["spec"] = g
+
+    def _ingest(self, rows: int, first_pos: int):
+        """Drafter context of the last appended rows (their target features are in taps_buf[:rows])."""
+        self.old_len.fill_(first_pos)
+        self.drafter.context(self.feats, rows, self.old_len)
+
+    @torch.no_grad()
+    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+        """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
+        tm = timing if timing is not None else {}
+        d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
+        t0 = time.perf_counter()
+        self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
+        D.anchor.copy_(self.route_tok.view(1))
+        D.anchor_pos.copy_(d.kv_len.to(I64))
+        D.draft()
+        out = [int(self.route_tok)]
+        cycles, finish = 0, 0
+        n = d.host_len                   # cache rows (through this turn's observation)
+        while finish == 0:
+            self._room(n, B)             # a round writes its B rows at the cache's end (the kept ones stay)
+            if "spec" in self.graphs:
+                self.graphs["spec"].replay()
+            else:
+                self._spec_cycle()
+            torch.cuda.current_stream().synchronize()
+            cycles += 1
+            h = self.spec_host.tolist()
+            kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
+            n += kept
+            new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
+            if finish == 3 and bonus == L.done and kept == a + 1:
+                new = drafts[:a] + [bonus]
+            elif finish == 3:
+                new = drafts[: kept - 1] + [L.done]
+            if finish == 4:
+                new = drafts[:a] + [bonus]
+            out.extend(new)
+            if on_tokens:
+                on_tokens(new)
+            if len(out) >= self.max_text:
+                raise RuntimeError("text turn exceeded max_text_tokens")
+        tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
+        if tail:                                                          # rows not committed by the round
+            self._room(n, len(tail))
+            n0 = int(d.kv_len.item())
+            d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
+            self._append_rows(len(tail))
+            self._ingest(len(tail), n0)
+            out.append(L.newline)
+        torch.cuda.current_stream().synchronize()
+        tm["text_ms"] = (time.perf_counter() - t0) * 1e3
+        tm["cycles"] = cycles
+        tm["tokens"] = len(out)
+        self._finish(preserve=True)
+        return TurnResult("done" if finish == 3 else "text", out, timing=tm)
+
+    def _finish(self, preserve: bool):
+        d = self.dec
+        if preserve:
+            n = int(d.kv_len.item())
+            self.preserved_end = int(d.pos.item())
+            self.preserved_len = n
+            d.host_len = n
+        else:
+            self._set_len(self.preserved_len)

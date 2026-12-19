@@ -12,6 +12,8 @@
 // df_select:    candidate selector, greedy walk from the anchor: scores[s][c] = logit[s][c] +
 //               sum_r pred[prev][r] hid[s][r] succ[c][r]; prev = argmax; drafts[s] = cand[s][argmax].
 // FP32 inside, BF16 between operations.
+#include <cstdlib>
+
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -223,8 +225,8 @@ struct DfSelect {
 };
 
 __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ DfSelect p) {
-  __shared__ float cv[8][kTopK];
-  __shared__ int ci[8][kTopK];
+  __shared__ float cv[16][kTopK];
+  __shared__ int ci[16][kTopK];
   __shared__ float sc[kTopK];
   __shared__ int prev_s;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -295,6 +297,268 @@ __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ 
   }
 }
 
+// ---------------------------------------------------------------------------------------------- top-k, fast form
+// Same outputs as df_topk1_kernel + df_select_kernel (bitwise: the same selections, comparisons and sums), fewer
+// serial steps. Pass 1: a warp per (row, slice); a lane keeps all its <= M elements sorted (value desc, then index
+// asc, as the per-thread insertion of df_topk1: strict > in index order; non-finite-greater values are skipped),
+// then 16 warp argmax rounds (exhausted lanes offer (-inf, -1), df_topk1's padding). Exact when the slice has at
+// most 32 M elements; df_topk1 is exact while no thread holds more than one element (slices of <= 256): the same.
+template <int M>
+__global__ void __launch_bounds__(256) df_topk1w_kernel(const float* __restrict__ logits, int V, int slices,
+                                                        float* __restrict__ pv, int* __restrict__ pi) {
+  pdl_wait();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int sl = blockIdx.x * 8 + warp, r = blockIdx.y;
+  if (sl >= slices) return;
+  const int per = (V + slices - 1) / slices;
+  const int lo = sl * per, hi = min(V, lo + per);
+  float v[M];
+  int ix[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) { v[m] = -INFINITY; ix[m] = -1; }
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    const int i = lo + lane + 32 * m;
+    float x = i < hi ? logits[(size_t)r * V + i] : -INFINITY;
+    if (!(x > -INFINITY)) continue;   // as df_topk1: never recorded
+    int xi = i;
+#pragma unroll
+    for (int k = 0; k < M; ++k)
+      if (x > v[k] || (x == v[k] && xi < ix[k])) {
+        const float tv = v[k]; const int ti = ix[k]; v[k] = x; ix[k] = xi; x = tv; xi = ti;
+      }
+  }
+  for (int k = 0; k < kTopK; ++k) {
+    float bv = v[0];
+    int bi = ix[0], bl = lane;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      const int ol = __shfl_xor_sync(0xffffffffu, bl, o);
+      if (ov > bv || (ov == bv && oi < bi) || (ov == bv && oi == bi && ol < bl)) { bv = ov; bi = oi; bl = ol; }
+    }
+    if (lane == bl) {  // pop the head
+#pragma unroll
+      for (int m = 0; m + 1 < M; ++m) { v[m] = v[m + 1]; ix[m] = ix[m + 1]; }
+      v[M - 1] = -INFINITY; ix[M - 1] = -1;
+    }
+    if (lane == 0) {
+      pv[((size_t)r * slices + sl) * kTopK + k] = bv;
+      pi[((size_t)r * slices + sl) * kTopK + k] = bi;
+    }
+  }
+}
+
+// Pass 2, one block per step s: df_select_kernel's merge (verbatim) of rows s - 1 and s, then the scores of
+// step s for every possible previous token (step 0: the anchor; else step s - 1's 16 candidates) with the same
+// per-score dot product and sum, from shared-memory copies of the codebook rows; scratch: tab [16][16][16],
+// ci [16][16]. Pass 3 (one thread): df_select_kernel's walk over the table.
+// df_select_kernel's merge of one row on a shared copy of its slice lists transposed to [rank k][slice]
+// (conflict-free), the 4 list heads of a lane kept in registers (only the popped list's next entry is read): the same
+// selections.
+__device__ __forceinline__ void df_merge_row_t(const DfSelect& p, int row, const float* vt, const int* it, float* cv,
+                                               int* ci, bool write_top) {
+  const int lane = threadIdx.x & 31;
+  const int S = p.slices;
+  int head[4] = {0, 0, 0, 0};
+  float hv[4];
+  int hi[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int sl = lane + 32 * q;
+    const bool ok = sl < S;
+    hv[q] = ok ? vt[sl] : -INFINITY;
+    hi[q] = ok ? it[sl] : 0x7fffffff;
+    if (!ok) head[q] = kTopK;
+  }
+  for (int k = 0; k < kTopK; ++k) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff, bl = -1;
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      if (head[q] < kTopK && (hv[q] > bv || (hv[q] == bv && hi[q] < bi))) { bv = hv[q]; bi = hi[q]; bl = q; }
+    float wbv = bv;
+    int wbi = bi, wlane = lane;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, wbi, o);
+      const int ol = __shfl_xor_sync(0xffffffffu, wlane, o);
+      if (ov > wbv || (ov == wbv && oi < wbi)) { wbv = ov; wbi = oi; wlane = ol; }
+    }
+    if (lane == wlane && bl >= 0) {
+#pragma unroll
+      for (int q = 0; q < 4; ++q)
+        if (q == bl) {
+          const int h = ++head[q];
+          const int sl = lane + 32 * q;
+          if (h < kTopK) { hv[q] = vt[h * S + sl]; hi[q] = it[h * S + sl]; }
+        }
+    }
+    if (lane == 0) {
+      float val = wbv;
+      if (p.softcap > 0.f) val = tanhf(val / p.softcap) * p.softcap;
+      cv[k] = val;
+      ci[k] = p.vmap ? p.vmap[wbi] : wbi;
+      if (write_top && p.top_vals) p.top_vals[row * kTopK + k] = val;
+    }
+  }
+}
+
+constexpr int kRankMax = 256;
+
+// scratch: tab float [16][16][16], ci int [16][16], counter int (zero; left zero)
+__global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ DfSelect p, float* __restrict__ gtab,
+                                                       int* __restrict__ gci, int* __restrict__ counter) {
+  __shared__ float cv[2][kTopK];
+  __shared__ int ci[2][kTopK];
+  __shared__ __align__(16) uint8_t pool[2 * 128 * kTopK * 8];   // slice lists of rows s - 1, s; then codebook rows
+  __shared__ int s_last;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int s = blockIdx.x;
+  float* lv = reinterpret_cast<float*>(pool);                    // [2][slices * 16]
+  int* li = reinterpret_cast<int*>(pool + 2 * 128 * kTopK * 4);  // [2][slices * 16]
+  pdl_wait();
+  const int n = p.slices * kTopK;
+  for (int t = threadIdx.x; t < 2 * n; t += blockDim.x) {   // transposed: [k][slice]
+    const int h = t / n, e = t % n;
+    const int row = s - 1 + h;
+    if (row < 0) continue;
+    const int sl = e / kTopK, k = e % kTopK;
+    lv[h * n + k * p.slices + sl] = p.pv[(size_t)row * n + e];
+    li[h * n + k * p.slices + sl] = p.pi[(size_t)row * n + e];
+  }
+  __syncthreads();
+  if (warp == 0) df_merge_row_t(p, s, lv + n, li + n, cv[1], ci[1], true);
+  if (warp == 1 && s > 0) df_merge_row_t(p, s - 1, lv, li, cv[0], ci[0], false);
+  __syncthreads();
+  __nv_bfloat16* spr = reinterpret_cast<__nv_bfloat16*>(pool);   // [16][rank]
+  __nv_bfloat16* ssu = spr + kTopK * kRankMax;                    // [16][rank]
+  __nv_bfloat16* shs = ssu + kTopK * kRankMax;                    // [rank]
+  const int np = s == 0 ? 1 : kTopK;
+  const long long anchor = *p.anchor;
+  const int r8 = p.rank / 8;
+  for (int t = threadIdx.x; t < kTopK * r8; t += blockDim.x) {
+    const int c = t / r8, k = (t % r8) * 8;
+    *reinterpret_cast<uint4*>(ssu + c * kRankMax + k) =
+        *reinterpret_cast<const uint4*>(p.succ_cb + (size_t)ci[1][c] * p.rank + k);
+    if (c < np)
+      *reinterpret_cast<uint4*>(spr + c * kRankMax + k) =
+          *reinterpret_cast<const uint4*>(p.pred_cb + (size_t)(s == 0 ? anchor : (long long)ci[0][c]) * p.rank + k);
+    if (c == 0) *reinterpret_cast<uint4*>(shs + k) = *reinterpret_cast<const uint4*>(p.hid + (size_t)s * p.rank + k);
+  }
+  __syncthreads();
+  for (int t = warp; t < np * kTopK; t += 16) {
+    const int q = t / kTopK, c = t % kTopK;
+    float acc = 0.f;
+    for (int k = lane; k < p.rank; k += 32)
+      acc += bf2f(spr[q * kRankMax + k]) * bf2f(shs[k]) * bf2f(ssu[c * kRankMax + k]);
+    acc = warp_sum(acc);
+    if (lane == 0) gtab[(s * kTopK + q) * kTopK + c] = cv[1][c] + acc;
+  }
+  if (threadIdx.x < kTopK) gci[s * kTopK + threadIdx.x] = ci[1][threadIdx.x];
+  // the last block walks: df_select_kernel's walk over the tables
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) s_last = atomicAdd(counter, 1) == (int)gridDim.x - 1;
+  __syncthreads();
+  if (!s_last) return;
+  __threadfence();
+  float* tt = reinterpret_cast<float*>(pool);                     // [rows][16][16]
+  int* tc = reinterpret_cast<int*>(pool + 16 * kTopK * kTopK * 4); // [rows][16]
+  for (int t = threadIdx.x; t < p.rows * kTopK * kTopK; t += blockDim.x) tt[t] = __ldcg(gtab + t);
+  for (int t = threadIdx.x; t < p.rows * kTopK; t += blockDim.x) tc[t] = __ldcg(gci + t);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (p.ids32) p.ids32[0] = (int)anchor;
+    int q = 0;
+    for (int st = 0; st < p.rows; ++st) {
+      const float* row = tt + (st * kTopK + q) * kTopK;
+      float r[kTopK];
+#pragma unroll
+      for (int c = 0; c < kTopK; ++c) r[c] = row[c];
+      int best = 0;
+      float bv = r[0];
+#pragma unroll
+      for (int c = 1; c < kTopK; ++c)
+        if (r[c] > bv) { best = c; bv = r[c]; }
+      p.drafts[st] = tc[st * kTopK + best];
+      if (p.ids32) p.ids32[1 + st] = tc[st * kTopK + best];
+      q = best;
+    }
+    *counter = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- round bookkeeping
+// The integer steps of a verify round (Ora stops), in place of the round program's torch ops. prep: a draft after an
+// <|im_end|> draft becomes \n (decided on the drafts as drafted), ids = [anchor, drafts] (int32).
+__global__ void df_round_prep_kernel(long long* drafts, const long long* anchor, int* ids, int n, long long im_end,
+                                     long long nl) {
+  pdl_wait();
+  const int i = threadIdx.x;
+  long long d = i < n ? drafts[i] : 0;
+  const long long pd = (i > 0 && i < n) ? drafts[i - 1] : -1;
+  __syncwarp();
+  if (i < n) {
+    if (pd == im_end) d = nl;
+    drafts[i] = d;
+    ids[1 + i] = (int)d;
+  }
+  if (i == 0) ids[0] = (int)*anchor;
+}
+
+// accept: a = accepted drafts (leading matches with the target tokens am), the first accepted <|im_end|> / done,
+// kept rows, finish code and bonus token as the round program computes them; n_commit, stat [kept, a, finish, bonus,
+// drafts], the next anchor, old_len = kv_len.
+__global__ void df_round_accept_kernel(const long long* am, const long long* drafts, int B, long long im_end,
+                                       long long done, int* n_commit, long long* stat, long long* anchor,
+                                       const int* kv_len, long long* old_len) {
+  __shared__ long long sd[32], sa[32];
+  pdl_wait();
+  const int n = B - 1, i = threadIdx.x;
+  if (i < n) sd[i] = drafts[i];
+  if (i < B) sa[i] = am[i];
+  __syncthreads();
+  if (i < n) stat[4 + i] = sd[i];
+  if (i != 0) return;
+  int a = 0;
+  while (a < n && sd[a] == sa[a]) ++a;
+  const long long big = 1 << 20;
+  long long first_end = big, first_done = big;
+  for (int k = a - 1; k >= 0; --k) {
+    if (sd[k] == im_end) first_end = k;
+    if (sd[k] == done) first_done = k;
+  }
+  const long long bonus = sa[a];
+  long long kept = a + 1;
+  const bool end_first = first_end < first_done;
+  if (end_first && first_end < B - 2) kept = first_end + 3;
+  else if (end_first && first_end == B - 2) kept = B;
+  if (!end_first && first_done < big) kept = first_done + 1;
+  const long long finish = (end_first && first_end < B - 2) ? 1
+                         : end_first                         ? 2
+                         : first_done < big                  ? 3
+                         : bonus == im_end                   ? 4
+                         : bonus == done                     ? 3
+                                                             : 0;
+  *n_commit = (int)kept;
+  stat[0] = kept; stat[1] = a; stat[2] = finish; stat[3] = bonus;
+  *anchor = bonus;
+  *old_len = *kv_len;
+}
+
+// advance: kv_len += n_commit, pos += n_commit, anchor_pos = kv_len
+__global__ void df_round_advance_kernel(int* kv_len, int* pos, const int* n_commit, long long* anchor_pos) {
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  const int k = *kv_len + *n_commit;
+  *kv_len = k;
+  *pos += *n_commit;
+  *anchor_pos = k;
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
@@ -326,12 +590,52 @@ int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_n
 int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
                    float* top_vals, int rank, float softcap, const int* vmap, int* ids32, cudaStream_t s, int pdl) {
-  if (rows > 8 || slices > 128) return 1;
+  if (rows > 16 || slices > 128) return 1;
   int rc = rc_of(launch_k(df_topk1_kernel, dim3(slices, rows), dim3(256), 0, s, pdl, logits, V, slices, pv, pi));
   if (rc) return rc;
   DfSelect p{pv, pi, slices, rows, (const __nv_bfloat16*)hid, (const __nv_bfloat16*)pred_cb,
              (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap, ids32};
   return rc_of(launch_k(df_select_kernel, dim3(1), dim3(512), 0, s, pdl, p));
+}
+
+int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
+                      const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
+                      float* top_vals, int rank, float softcap, const int* vmap, int* ids32, void* scratch,
+                      cudaStream_t s, int pdl) {
+  const int per = slices > 0 ? (V + slices - 1) / slices : 0;
+  if (rows > 16 || slices > 128 || per > 256 || rank > kRankMax || rank % 8 || !scratch)
+    return frt_hy_df_topk(logits, rows, V, slices, pv, pi, hid, pred_cb, succ_cb, anchor, drafts, top_vals, rank,
+                          softcap, vmap, ids32, s, pdl);
+  const dim3 g1((slices + 7) / 8, rows);
+  const int M = (per + 31) / 32;
+  cudaError_t e;
+  if (M <= 4) e = launch_k(df_topk1w_kernel<4>, g1, dim3(256), 0, s, pdl, logits, V, slices, pv, pi);
+  else e = launch_k(df_topk1w_kernel<8>, g1, dim3(256), 0, s, pdl, logits, V, slices, pv, pi);
+  if (e != cudaSuccess) return rc_of(e);
+  DfSelect p{pv, pi, slices, rows, (const __nv_bfloat16*)hid, (const __nv_bfloat16*)pred_cb,
+             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap, ids32};
+  float* gtab = static_cast<float*>(scratch);
+  int* gci = reinterpret_cast<int*>(gtab + 16 * kTopK * kTopK);
+  return rc_of(launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci, gci + 16 * kTopK));
+}
+
+int frt_hy_df_round_prep(long long* drafts, const long long* anchor, int* ids, int n, long long im_end, long long nl,
+                         cudaStream_t s, int pdl) {
+  if (n < 1 || n > 31) return 1;
+  return rc_of(launch_k(df_round_prep_kernel, dim3(1), dim3(32), 0, s, pdl, drafts, anchor, ids, n, im_end, nl));
+}
+
+int frt_hy_df_round_accept(const long long* am, const long long* drafts, int B, long long im_end, long long done,
+                           int* n_commit, long long* stat, long long* anchor, const int* kv_len, long long* old_len,
+                           cudaStream_t s, int pdl) {
+  if (B < 2 || B > 32) return 1;
+  return rc_of(launch_k(df_round_accept_kernel, dim3(1), dim3(32), 0, s, pdl, am, drafts, B, im_end, done, n_commit,
+                        stat, anchor, kv_len, old_len));
+}
+
+int frt_hy_df_round_advance(int* kv_len, int* pos, const int* n_commit, long long* anchor_pos, cudaStream_t s,
+                            int pdl) {
+  return rc_of(launch_k(df_round_advance_kernel, dim3(1), dim3(32), 0, s, pdl, kv_len, pos, n_commit, anchor_pos));
 }
 
 }  // extern "C"

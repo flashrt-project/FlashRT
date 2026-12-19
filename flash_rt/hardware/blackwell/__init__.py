@@ -7,7 +7,8 @@ kernels). Modules are imported on use, not by ``import flash_rt``:
                       rows GEMM, gated DeltaNet, rows / ring attention,
                       DFlash 2 drafter and vision tower kernels), weight
                       packing and ``Linear``. Used by the Qwen3.5-family
-                      pipeline in ``flash_rt.models.qwen3_5``.
+                      pipeline in ``flash_rt.models.qwen3_5`` and by Ora
+                      (``flash_rt.models.ora``).
 
 The Pi0.5 consumer-GPU path (5090 / 4090) now lives in
 ``flash_rt.hardware.rtx`` — that module targets SM89+ discrete GPUs with

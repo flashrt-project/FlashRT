@@ -43,6 +43,35 @@ __global__ void __launch_bounds__(256) embed_kernel(const int* __restrict__ ids,
   for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
 }
 
+// rows whose id is skip_id (e.g. image placeholders, overwritten by the vision tower) are left untouched
+__global__ void __launch_bounds__(256) embed_skip_kernel(const int* __restrict__ ids,
+                                                         const __nv_bfloat16* __restrict__ table,
+                                                         __nv_bfloat16* __restrict__ out, int ldo, int H, int skip_id) {
+  pdl_wait();
+  const int r = blockIdx.x;
+  const long id = ids[r];
+  if (id == skip_id) return;
+  const uint4* src = reinterpret_cast<const uint4*>(table + id * H);
+  uint4* dst = reinterpret_cast<uint4*>(out + (size_t)r * ldo);
+  for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
+}
+
+// rows of ids with a device copy (slot = map[id] >= 0) read it; the rest come from the (host) table
+__global__ void __launch_bounds__(256) embed_cached_kernel(const int* __restrict__ ids, const int* __restrict__ map,
+                                                           const __nv_bfloat16* __restrict__ cache,
+                                                           const __nv_bfloat16* __restrict__ table,
+                                                           __nv_bfloat16* __restrict__ out, int ldo, int H,
+                                                           int skip_id) {
+  pdl_wait();
+  const int r = blockIdx.x;
+  const int id = ids[r];
+  if (id == skip_id) return;
+  const int slot = map[id];
+  const uint4* src = reinterpret_cast<const uint4*>(slot >= 0 ? cache + (size_t)slot * H : table + (size_t)id * H);
+  uint4* dst = reinterpret_cast<uint4*>(out + (size_t)r * ldo);
+  for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = src[i];
+}
+
 // ------------------------------------------------------------------------------------------------ RMSNorm
 // out = bf16(x * rsqrt(mean(x^2) + eps) * (offset + w))   (offset 1: Qwen3.5 norms, 0: plain weight)
 template <int PER>
@@ -129,6 +158,25 @@ __global__ void __launch_bounds__(256) silu_mul_kernel(const __nv_bfloat16* __re
     const float g0 = __low2float(g), g1 = __high2float(g);
     const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
     *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * ldo + c) = __floats2bfloat162_rn(s0 * __low2float(u), s1 * __high2float(u));
+  }
+}
+
+// out = bf16(bf16(bf16(silu(g)) * u) * scale[c]): SwiGLU followed by the next linear's per-channel input scale
+// (AWQ pre_quant_scale), in the order of the BF16 reference (each product rounded)
+__global__ void __launch_bounds__(256) silu_mul_scale_kernel(const __nv_bfloat16* __restrict__ gu, int ldg,
+                                                             const __nv_bfloat16* __restrict__ scale,
+                                                             __nv_bfloat16* __restrict__ out, int ldo, int I) {
+  pdl_wait();
+  const int r = blockIdx.y;
+  for (int c = (blockIdx.x * 256 + threadIdx.x) * 2; c < I; c += gridDim.x * 256 * 2) {
+    const __nv_bfloat162 g = *reinterpret_cast<const __nv_bfloat162*>(gu + (size_t)r * ldg + c);
+    const __nv_bfloat162 u = *reinterpret_cast<const __nv_bfloat162*>(gu + (size_t)r * ldg + I + c);
+    const __nv_bfloat162 sc = *reinterpret_cast<const __nv_bfloat162*>(scale + c);
+    const float g0 = __low2float(g), g1 = __high2float(g);
+    const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
+    const float m0 = round_bf16(s0 * __low2float(u)), m1 = round_bf16(s1 * __high2float(u));
+    *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * ldo + c) =
+        __floats2bfloat162_rn(m0 * __low2float(sc), m1 * __high2float(sc));
   }
 }
 
@@ -314,15 +362,35 @@ int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, i
                         (__nv_bfloat16*)out, ldo, H));
 }
 
+int frt_hy_embed_skip(const int* ids, const void* table, void* out, int ldo, int R, int H, int skip_id, cudaStream_t s,
+                      int pdl) {
+  if (H % 8 || ldo % 8) return 1;
+  return rc_of(launch_k(embed_skip_kernel, dim3(R), dim3(256), 0, s, pdl, ids, (const __nv_bfloat16*)table,
+                        (__nv_bfloat16*)out, ldo, H, skip_id));
+}
+
+int frt_hy_embed_cached(const int* ids, const int* map, const void* cache, const void* table, void* out, int ldo, int R,
+                        int H, int skip_id, cudaStream_t s, int pdl) {
+  if (H % 8 || ldo % 8 || !map || !cache) return 1;
+  return rc_of(launch_k(embed_cached_kernel, dim3(R), dim3(256), 0, s, pdl, ids, map, (const __nv_bfloat16*)cache,
+                        (const __nv_bfloat16*)table, (__nv_bfloat16*)out, ldo, H, skip_id));
+}
+
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
                    cudaStream_t s, int pdl) {
+  if (H % 8 == 0 && H / 8 <= 1024 && ldx % 8 == 0 && ldo % 8 == 0) {
+    const int threads = ((H / 8 + 31) / 32) * 32;
+    return rc_of(launch_k(rmsnorm_vec_kernel, dim3(R), dim3(threads), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
+                          (const __nv_bfloat16*)w, (__nv_bfloat16*)out, ldo, H, eps, offset));
+  }
+  return frt_hy_rmsnorm_strided(x, ldx, w, out, ldo, R, H, eps, offset, s, pdl);
+}
+
+int frt_hy_rmsnorm_strided(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps,
+                           float offset, cudaStream_t s, int pdl) {
   const auto* xx = (const __nv_bfloat16*)x;
   const auto* ww = (const __nv_bfloat16*)w;
   auto* oo = (__nv_bfloat16*)out;
-  if (H % 8 == 0 && H / 8 <= 1024 && ldx % 8 == 0 && ldo % 8 == 0) {
-    const int threads = ((H / 8 + 31) / 32) * 32;
-    return rc_of(launch_k(rmsnorm_vec_kernel, dim3(R), dim3(threads), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
-  }
   if (H <= 256 * 4) return rc_of(launch_k(rmsnorm_kernel<4>, dim3(R), dim3(256), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
   if (H <= 256 * 20) return rc_of(launch_k(rmsnorm_kernel<20>, dim3(R), dim3(256), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
   if (H <= 256 * 32) return rc_of(launch_k(rmsnorm_kernel<32>, dim3(R), dim3(256), 0, s, pdl, xx, ldx, ww, oo, ldo, H, eps, offset));
@@ -333,6 +401,13 @@ int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, c
   const int bx = (I / 2 + 255) / 256;
   return rc_of(launch_k(silu_mul_kernel, dim3(bx, R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
                         (__nv_bfloat16*)out, ldo, I));
+}
+
+int frt_hy_silu_mul_scaled(const void* gu, int ldg, const void* scale, void* out, int ldo, int R, int I, cudaStream_t s,
+                           int pdl) {
+  const int bx = (I / 2 + 255) / 256;
+  return rc_of(launch_k(silu_mul_scale_kernel, dim3(bx, R), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
+                        (const __nv_bfloat16*)scale, (__nv_bfloat16*)out, ldo, I));
 }
 
 int frt_hy_attn_gate(const void* o, const void* qg, int ldq, void* out, int R, int heads, int D, cudaStream_t s, int pdl) {

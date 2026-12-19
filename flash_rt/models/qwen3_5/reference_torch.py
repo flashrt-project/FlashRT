@@ -107,6 +107,8 @@ class Checkpoint:
             return (dequant_nvfp4(w, self.get(name + ".weight_scale", device), one).to(BF16),
                     float(self.get(name + ".weight_scale_2", "cpu")))
         if w.dtype == torch.float8_e4m3fn:
+            if self.has(name + ".row_scale"):          # one FP32 scale per output row (Ora)
+                return w.to(BF16), self.get(name + ".row_scale", device).float()
             return w.to(BF16), float(self.get(name + ".weight_scale", "cpu"))
         return w.to(BF16), 1.0
 
@@ -130,7 +132,11 @@ class Checkpoint:
 
     def apply(self, x: torch.Tensor, name: str, device) -> torch.Tensor:
         """x [S, in] BF16 -> BF16 [S, out]: FP32-accumulated product scaled by the per-tensor scale, rounded once."""
+        if self.has(name + ".pre_quant_scale"):     # AWQ: the input is scaled per channel (BF16) first
+            x = x * self.get(name + ".pre_quant_scale", device).to(x.dtype)
         w, s = self.linear(name, device)
+        if isinstance(s, torch.Tensor):              # per-row scales: FP32 product, scaled, rounded once
+            return ((x.float() @ w.float().t()) * s).to(BF16)
         return torch.addmm(torch.zeros((), dtype=BF16, device=x.device), x, w.t(), beta=0.0, alpha=s)
 
 
