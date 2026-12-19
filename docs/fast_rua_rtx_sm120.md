@@ -125,6 +125,11 @@ toks = fe.decode(first, max_tokens=512)       # greedy speculative decode (CUDA 
 reply = fe.respond(prep, 0, toks, tools)      # {"content", "calls", "finish", ...}
 ```
 
+An `image_url` is a data URL or a local file (a path or a `file://` URL); other URLs are refused. Images are
+identified by content: a data URL by its text, a file by the bytes read when the request is prepared. The grid, the
+pixels and the prefix keys all follow that identity, so a file rewritten in place between requests (a camera frame
+saved to the same path) is a new image, and a session's prefix match stops before it.
+
 The frontend exposes primitives over its resident sequence:
 - `state_regions` / `committed` / `rewind` / `reset`: the state a capsule freezes;
 - `prefill(prep, start, cuts, at_cut, cut_sink)`: prefill from `start`, with capture points.

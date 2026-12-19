@@ -104,9 +104,9 @@ class FastRuaRenderer:
         self.image_token = image_token
         self.merge = merge
         self.device = device
-        self._img_cache = {}                      # data URL digest -> (grid_thw, hash, url)
-        self._pix_cache = {}                      # data URL digest -> pixel_values on the device (most recent few)
-        self._pending = {}                        # data URL digest -> future of CPU-processed pixel_values
+        self._img_cache = {}                      # content digest -> (grid_thw, hash, data URL or file bytes)
+        self._pix_cache = {}                      # content digest -> pixel_values on the device (most recent few)
+        self._pending = {}                        # content digest -> future of CPU-processed pixel_values
         self._pool = None
         self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
         self.user_tok = self.tok.encode("user", add_special_tokens=False)[0]
@@ -180,25 +180,30 @@ class FastRuaRenderer:
 
     def _image(self, url: str):
         """(pixels, grid_thw [3], hash) of an image: pixels() gives pixel_values [P, C] on the device (preprocessed
-        there, bitwise equal to the CPU processor); grid and hash are cached by content."""
-        key = hashlib.blake2b(url.encode() if isinstance(url, str) else url, digest_size=16).digest()
+        there, bitwise equal to the CPU processor). One identity, the digest of the image's content, keys the grid,
+        the pixels and the prefix keys (the hash): a data URL is its own content; a file is read once here and
+        its bytes, not its path, are what the digest, the decode and any later recompute see (a file rewritten
+        in place, e.g. a camera frame, is a new image)."""
+        src = _image_source(url)
+        key = hashlib.blake2b(src.encode() if isinstance(src, str) else src, digest_size=16,
+                              person=b"url" if isinstance(src, str) else b"bytes").digest()
         hit = self._img_cache.get(key)
         if hit is None:
-            grid = self._start(key, url)
-            hit = (grid, int.from_bytes(key[:7], "little"), url)
+            grid = self._start(key, src)
+            hit = (grid, int.from_bytes(key[:7], "little"), src)
             if len(self._img_cache) > 64:
                 self._img_cache.pop(next(iter(self._img_cache)))
             self._img_cache[key] = hit
         grid, hsh, src = hit
         return _Pixels(self, key, src), grid, hsh
 
-    def _start(self, key, url):
+    def _start(self, key, src):
         """Grid of a new image, and its pixels under way: without resizing they are computed on the device now
         (bitwise equal to the CPU processor), else the CPU processor runs on a worker thread (its resampling
         differs from the device one) while the caller carries on."""
         from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
         ip = self.proc.image_processor
-        img = _load_image(url)
+        img = _load_image(src)
         h, w = smart_resize(img.height, img.width, factor=ip.patch_size * ip.merge_size,
                             min_pixels=ip.size["shortest_edge"], max_pixels=ip.size["longest_edge"])
         grid = torch.tensor([1, h // ip.patch_size, w // ip.patch_size])
@@ -216,15 +221,15 @@ class FastRuaRenderer:
         while len(self._pix_cache) > 8:
             self._pix_cache.pop(next(iter(self._pix_cache)))
 
-    def _pixels(self, key, url):
+    def _pixels(self, key, src):
         """pixel_values on the device (waits for a pending CPU worker; recomputes an evicted image)."""
         fut = self._pending.pop(key, None)
         if fut is not None:
             self._keep(key, fut.result().to(self.device))
         pix = self._pix_cache.get(key)
         if pix is None:
-            self._start(key, url)
-            return self._pixels(key, url)
+            self._start(key, src)
+            return self._pixels(key, src)
         return pix
 
     def prepare(self, messages: list, tools: list | None) -> Prepared:
@@ -294,11 +299,11 @@ def _load_ids(src):
 class _Pixels:
     """Pixel values of one image on demand (callable); ready() tells whether the call would not wait."""
 
-    def __init__(self, renderer, key, url):
-        self.r, self.key, self.url = renderer, key, url
+    def __init__(self, renderer, key, src):
+        self.r, self.key, self.src = renderer, key, src
 
     def __call__(self):
-        return self.r._pixels(self.key, self.url)
+        return self.r._pixels(self.key, self.src)
 
     def ready(self) -> bool:
         fut = self.r._pending.get(self.key)
@@ -630,11 +635,25 @@ class FastRuaTorchFrontendRtx:
         self._graph_ready = True
 
 
-def _load_image(url: str):
+def _image_source(url):
+    """What identifies an image: a data URL as given (its text is the content), else the bytes of the file it names
+    (a local path or file:// URL), read now."""
+    if isinstance(url, (bytes, bytearray)):
+        return bytes(url)
+    if url.startswith("data:"):
+        return url
+    if url.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+        url = unquote(urlparse(url).path)
+    elif "://" in url:
+        raise ValueError(f"image_url: a data URL or a local file (got {url[:40]!r})")
+    return Path(url).read_bytes()
+
+
+def _load_image(src):
+    """Decoded RGB image of an image source (_image_source)."""
     import base64
     import io
     from PIL import Image
-    if url.startswith("data:"):
-        data = base64.b64decode(url.split(",", 1)[1])
-        return Image.open(io.BytesIO(data)).convert("RGB")
-    return Image.open(url).convert("RGB")
+    data = base64.b64decode(src.split(",", 1)[1]) if isinstance(src, str) else src
+    return Image.open(io.BytesIO(data)).convert("RGB")
