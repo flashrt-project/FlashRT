@@ -147,6 +147,12 @@ class Pi05Loops:
         if prefix_len > 0:
             raise NotImplementedError(f"{type(self).__name__} does not take an RTC prefix")
 
+    def _decoder_one_kernel(self, rtc_prefix_len: int, stream: int) -> bool:
+        """Launch the denoising loop below as one kernel, if the pass has one
+        for this call (:class:`Pi05Pipeline` with ``decoder_kernel="mega"``).
+        Returns whether it did."""
+        return False
+
     def transformer_decoder(self, stream: int = 0,
                             rtc_prefix_len: int = 0) -> None:
         """The denoising steps (``num_steps``) over the action expert's layers.
@@ -157,6 +163,8 @@ class Pi05Loops:
         (:meth:`_decoder_step_out`), the RTC prefix re-imposed around them. A
         hardware binding overrides those three with its lowerings, and so
         does a pass over buffers of its own; neither runs a loop of its own."""
+        if self._decoder_one_kernel(rtc_prefix_len, stream):
+            return
         enc_seq = self.encoder_seq_len
         ds = self.chunk_size
         self._decoder_begin(rtc_prefix_len, stream)
@@ -239,6 +247,12 @@ class Pi05Pipeline(Pi05Loops):
 
     # Epsilon of the BF16 path's SigLIP layer norms.
     _siglip_ln_eps = 1e-5
+
+    # decoder_kernel="mega": the NVFP4 decoder as one persistent kernel, for
+    # the runs it implements (flash_rt/models/pi05/mega_decoder.py). Captured
+    # graphs use its device memory, so it lives as long as the pipeline.
+    _mega_requested = False
+    _mega = None
 
     def __init__(self, gemm, fvk, attn_backend, weights, *,
                  num_views: int, max_prompt_len: int,
@@ -404,12 +418,15 @@ class Pi05Pipeline(Pi05Loops):
         self._allocate_fp8_scratch()
         # Skinny FP8 decoder GEMM family (sm_120a): K-split partials with
         # fused consumers and programmatic dependent launch. Selected by
-        # ``decoder_kernel`` ("auto" | "skinny" | "cublaslt"); only the
+        # ``decoder_kernel`` ("auto" | "skinny" | "mega" | "cublaslt"); only the
         # calibrated FP8 decoder path uses it, everything else is unchanged.
         self._skinny = self._init_skinny_decoder(decoder_kernel)
         # NVFP4 decoder: the skinny family's GEMMs on block-scaled 4-bit
         # weights and activations; the consumers emit NVFP4 directly.
         self._dec_fp4 = self._init_decoder_nvfp4(decoder_precision)
+        self._mega_requested = (decoder_kernel or "").lower() == "mega"
+        if self._mega_requested and not self._dec_fp4:
+            raise ValueError("decoder_kernel='mega' runs the NVFP4 decoder: it needs decoder_precision='nvfp4'")
         # NVFP4 prefix FFNs: SigLIP and Gemma FFNs on block-scaled 4-bit
         # operands with the quantization fused into their producers; the
         # attention projections keep the calibrated FP8 path.
@@ -938,16 +955,16 @@ class Pi05Pipeline(Pi05Loops):
 
     def _init_skinny_decoder(self, mode: str) -> bool:
         mode = (mode or "auto").lower()
-        if mode not in ("auto", "skinny", "cublaslt"):
-            raise ValueError(f"decoder_kernel must be auto|skinny|cublaslt, got {mode!r}")
+        if mode not in ("auto", "skinny", "mega", "cublaslt"):
+            raise ValueError(f"decoder_kernel must be auto|skinny|mega|cublaslt, got {mode!r}")
         if mode == "cublaslt" or not (self.use_fp8 and self.use_fp8_decoder):
             return False
         probe = getattr(self.fvk, "pi05_dec_skinny_available", None)
         available = bool(probe is not None and probe())
         if not available:
-            if mode == "skinny":
+            if mode in ("skinny", "mega"):
                 raise RuntimeError(
-                    "decoder_kernel='skinny' needs the sm_120a kernel build "
+                    f"decoder_kernel={mode!r} needs the sm_120a kernel build "
                     "(GPU_ARCH=120, FLASHRT_ENABLE_PI05_SKINNY=ON) on a Blackwell GPU")
             return False
         # Weight rows: the family reads [N, K]; the "kn" layout carries a
@@ -2299,6 +2316,41 @@ class Pi05Pipeline(Pi05Loops):
         is not ``diffusion_noise`` itself prepares it here. The base pipeline
         denoises ``diffusion_noise`` in place."""
 
+    def _decoder_one_kernel(self, rtc_prefix_len: int, stream: int) -> bool:
+        if not self._mega_requested:
+            return False
+        from flash_rt.models.pi05 import mega_decoder
+        if not mega_decoder.eligible(self, rtc_prefix_len):
+            return False
+        if self._mega is None:
+            # Created by the first calibrated run: record_infer_graph's warmup.
+            capturing = ctypes.c_int(0)
+            _check_cuda(self._cudart.cudaStreamIsCapturing(
+                ctypes.c_void_p(int(stream)), ctypes.byref(capturing)), "mega stream capture query")
+            if capturing.value:
+                raise RuntimeError("the mega decoder must be created before graph capture")
+            try:
+                self._mega = mega_decoder.MegaDecoder(self)
+            except mega_decoder.MegaDecoderUnavailable as e:
+                logger.warning("decoder_kernel='mega' falls back to the skinny kernels: %s", e)
+                self._mega_unavailable = str(e)
+                self._mega_requested = False
+                return False
+            logger.info("Pi0.5 mega decoder: enc_seq=%d %s", self.encoder_seq_len, self._mega.info)
+        self._mega.launch(stream)
+        return True
+
+    def check_decoder_run(self, out: np.ndarray) -> None:
+        """Raise if the mega decoder run that returned ``out`` timed out, and
+        reset the kernel. It reports a failed run by returning NaN, so finite
+        values need no device read. The stream must be synchronized."""
+        if np.isfinite(out).all():
+            return
+        timeouts = self._mega.check()
+        if timeouts:
+            raise RuntimeError(f"the mega decoder timed out in {timeouts} waits: result discarded, kernel reset")
+        raise RuntimeError("the mega decoder returned non-finite actions")
+
     def _decoder_action_in_nvfp4(self, step: int, rows: int, stream: int,
                                  suffix: str = "") -> None:
         B = self.bufs
@@ -2947,6 +2999,8 @@ class Pi05Pipeline(Pi05Loops):
         for _ in range(3):
             self.run_pipeline(stream=stream_int)
         self._cudart.cudaStreamSynchronize(stream_handle)
+        if self._mega_requested and self._mega is None:
+            logger.warning("decoder_kernel='mega' does not cover this pipeline: its graphs use the skinny kernels")
 
         # Capture full pipeline
         self._graph.begin_capture(stream_handle)

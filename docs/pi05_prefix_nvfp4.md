@@ -35,6 +35,11 @@ or with `FLASHRT_PI05_PREFIX_PRECISION` / `FLASHRT_PI05_DECODER_PRECISION`.
 The tier needs the FP8 frontend (`use_fp8=True`): its calibration supplies the
 static global scales below. `reload_weights` re-quantizes in place.
 
+The default NVFP4 decoder uses the skinny kernels. For a single sample with
+1–16 action rows, the Torch RTX frontend can also run the denoising loop as
+[one persistent kernel](pi05_mega_decoder.md) with `decoder_kernel="mega"`.
+This option requires a cooperative grid that fits on the GPU.
+
 ## What runs where
 
 | stage | precision | kernels per layer |

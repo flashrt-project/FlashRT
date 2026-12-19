@@ -264,6 +264,9 @@ frontends keep their FP8 paths there.
 
 Pi0.5's decoder-specific consumers (`pi05_dec_fp4_*`) build only with
 `-DFLASHRT_ENABLE_PI05_NVFP4=ON`.
+The [Pi0.5 NVFP4 megakernel](pi05_mega_decoder.md) (`pi05_mega_*`) also
+requires `GPU_ARCH=120` and `-DFLASHRT_ENABLE_PI05_SKINNY=ON`. Select it
+explicitly on the Torch RTX frontend.
 
 ## 13. Flint (`flash_rt_flint`, `-DFLASHRT_ENABLE_FLINT=ON`, `GPU_ARCH=120`)
 

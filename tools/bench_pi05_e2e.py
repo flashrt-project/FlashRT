@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--profile", choices=("default", "skinny", "nvfp4", "nvfp4-full"), default="default",
                         help="nvfp4: NVFP4 prefix tier; nvfp4-full: NVFP4 prefix + decoder (use_fp4=True)")
+    parser.add_argument("--decoder-kernel", choices=("skinny", "mega"),
+                        help="Select the nvfp4-full decoder. Fail if the requested megakernel falls back.")
     parser.add_argument("--prompt", default="pick up the black bowl and place it on the plate")
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iterations", type=int, default=200)
@@ -26,6 +28,8 @@ def main():
     args = parser.parse_args()
     if args.iterations < 1 or args.warmup < 0:
         parser.error("iterations must be positive and warmup non-negative")
+    if args.decoder_kernel is not None and args.profile != "nvfp4-full":
+        parser.error("--decoder-kernel requires --profile nvfp4-full")
 
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     from flash_rt import flash_rt_kernels
@@ -39,7 +43,7 @@ def main():
         parser.error("observation fixture is empty")
     options = {"num_views": 2}
     if args.profile != "default":
-        options["decoder_kernel"] = "skinny"
+        options["decoder_kernel"] = args.decoder_kernel or "skinny"
     if args.profile in ("nvfp4", "nvfp4-full"):
         options["prefix_precision"] = "nvfp4"
     if args.profile == "nvfp4-full":
@@ -102,6 +106,22 @@ def main():
         "finite": True,
         "boundary": "CPU observation -> per-frame state normalization/tokenization/embedding (unless explicitly disabled) -> image normalization/H2D -> vision -> prefix -> all denoise steps -> action unnormalization/D2H; one-time capture/calibration excluded",
     }
+    if args.decoder_kernel is not None:
+        report["decoder_kernel"] = args.decoder_kernel
+    if args.decoder_kernel == "mega":
+        # Check every warmed length after timing. A requested decoder can
+        # fall back on a GPU that cannot keep the cooperative grid resident.
+        captures = {}
+        for pipe in model._live_pipelines():
+            mega = getattr(pipe, "_mega", None)
+            if mega is None or pipe._graph is None:
+                raise RuntimeError(f"No captured mega decoder for encoder length {pipe.encoder_seq_len}")
+            if mega.check():
+                raise RuntimeError("Mega decoder timed out during benchmark")
+            captures[pipe.encoder_seq_len] = mega.info
+        if not captures:
+            raise RuntimeError("No captured mega decoder")
+        report["captured_decoders"] = captures
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez(output.with_suffix(".npz"), actions=actions, e2e_ms=samples)
