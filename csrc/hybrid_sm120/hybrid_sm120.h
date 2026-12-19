@@ -158,6 +158,7 @@ void frt_hy_set_gu_persist(int per_sm);
 void frt_hy_set_fp4_xpf(int on);
 void frt_hy_set_fp4_pf(int pf);
 void frt_hy_set_attn_ns(int ns);
+void frt_hy_set_rows_xp(int on);
 // top-k temperature sampling of one score row + the progressive repeat guard (topk_sample.cu)
 int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
                              const int64_t* ids, int64_t* tokens, const int64_t* prev, const int64_t* repeat_slot,
