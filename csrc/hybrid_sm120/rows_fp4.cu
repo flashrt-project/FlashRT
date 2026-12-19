@@ -73,8 +73,10 @@ __device__ __forceinline__ float wscale(const Fp4Rows& p, int row) {
   return s;
 }
 
-// TPW feature tiles per warp: the activation fragments of a unit are loaded once and serve TPW tiles
-template <int NT, int TPW>
+// TPW feature tiles per warp: the activation fragments of a unit are loaded once and serve TPW tiles.
+// XPF: the activation fragments (and their scales) of the units in flight are prefetched with the weights instead of
+// being read just before their mma (same values, same mma order: bitwise the same result).
+template <int NT, int TPW, bool XPF>
 __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant__ Fp4Rows p) {
   __shared__ float red[kW][TPW][NT][4][32];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -111,6 +113,19 @@ __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant
   for (int i = 0; i < TPW; ++i)
 #pragma unroll
     for (int j = 0; j < NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+  uint32_t xs[kPF], xb[kPF][NT][2];
+  if constexpr (XPF) {
+#pragma unroll
+    for (int f = 0; f < kPF; ++f)
+      if (u0 + f < u1) {
+        xs[f] = *reinterpret_cast<const uint32_t*>(sr + (u0 + f) * 4);
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+          xb[f][j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + (u0 + f) * 32);
+          xb[f][j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + (u0 + f) * 32 + 16);
+        }
+      }
+  }
   for (int u = u0; u < u1; u += kPF) {
 #pragma unroll
     for (int f = 0; f < kPF; ++f) {
@@ -120,21 +135,39 @@ __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant
         uint32_t sa[TPW];
 #pragma unroll
         for (int i = 0; i < TPW; ++i) { a[i] = wq[f][i]; sa[i] = wsf[f][i]; }
+        uint32_t sb, bx[NT][2];
+        if constexpr (XPF) {
+          sb = xs[f];
+#pragma unroll
+          for (int j = 0; j < NT; ++j) { bx[j][0] = xb[f][j][0]; bx[j][1] = xb[f][j][1]; }
+        }
         if (uu + kPF < u1) {
 #pragma unroll
           for (int i = 0; i < TPW; ++i) {
             wq[f][i] = ldg_nc(wt[i] + (size_t)(uu + kPF) * 512);
             wsf[f][i] = *reinterpret_cast<const uint32_t*>(ws[i] + (size_t)(uu + kPF) * 64);
           }
-        }
-        const uint32_t sb = *reinterpret_cast<const uint32_t*>(sr + uu * 4);
+          if constexpr (XPF) {
+            xs[f] = *reinterpret_cast<const uint32_t*>(sr + (uu + kPF) * 4);
 #pragma unroll
-        for (int j = 0; j < NT; ++j) {
-          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32);
-          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32 + 16);
-#pragma unroll
-          for (int i = 0; i < TPW; ++i) mma_fp4(acc[i][j], a[i], b0, b1, sa[i], sb, j);
+            for (int j = 0; j < NT; ++j) {
+              xb[f][j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + (uu + kPF) * 32);
+              xb[f][j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + (uu + kPF) * 32 + 16);
+            }
+          }
         }
+        if constexpr (!XPF) {
+          sb = *reinterpret_cast<const uint32_t*>(sr + uu * 4);
+#pragma unroll
+          for (int j = 0; j < NT; ++j) {
+            bx[j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32);
+            bx[j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32 + 16);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+          for (int i = 0; i < TPW; ++i) mma_fp4(acc[i][j], a[i], bx[j][0], bx[j][1], sa[i], sb, j);
       }
     }
   }
@@ -351,6 +384,10 @@ extern "C" int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K
                         (const __nv_bfloat16*)x, ldx, R, K, gs, (uint8_t*)xq, (uint8_t*)xsf, xgs));
 }
 
+// activation fragments prefetched with the weights (rows_fp4_kernel XPF)
+static int g_fp4_xpf = getenv("FRT_HY_FP4_XPF") ? atoi(getenv("FRT_HY_FP4_XPF")) : 0;
+extern "C" void frt_hy_set_fp4_xpf(int on) { g_fp4_xpf = on; }
+
 extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   if (a->R < 1 || a->R > 16 || a->N % 16 || a->K % 64) return 1;
   Fp4Rows p{(const uint8_t*)a->units, (const uint8_t*)a->units_sf, (const uint8_t*)a->xq, (const uint8_t*)a->xsf,
@@ -363,7 +400,9 @@ extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   const int t = (tpw_env && tiles % tpw_env == 0) ? tpw_env : tpw;
   const dim3 grid(tiles / t);
   const bool two = a->R > 8;
-#define FRT_FP4_GO(NT, T) return rc_of(launch_k(rows_fp4_kernel<NT, T>, grid, dim3(kW * 32), 0, s, a->pdl, p));
+#define FRT_FP4_GO(NT, T)                                                                                   \
+  return rc_of(g_fp4_xpf ? launch_k(rows_fp4_kernel<NT, T, true>, grid, dim3(kW * 32), 0, s, a->pdl, p)    \
+                         : launch_k(rows_fp4_kernel<NT, T, false>, grid, dim3(kW * 32), 0, s, a->pdl, p));
   if (two) { if (t == 4) FRT_FP4_GO(2, 4) if (t == 2) FRT_FP4_GO(2, 2) FRT_FP4_GO(2, 1) }
   if (t == 4) FRT_FP4_GO(1, 4) if (t == 2) FRT_FP4_GO(1, 2) FRT_FP4_GO(1, 1)
 #undef FRT_FP4_GO
