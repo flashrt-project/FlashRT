@@ -251,6 +251,11 @@ class OraRtx:
         self.dec.kv_len.fill_(n)
         self.dec.host_len = n
 
+    def _room(self, n: int, rows: int):
+        """Before writing cache rows n .. n + rows - 1 (text rows, a verify block, a turn's tail): they must fit."""
+        if n + rows > self.dec.max_seq:
+            raise RuntimeError("token_limit: context full")
+
     # ------------------------------------------------------------------------------------------ pieces
     def _vision(self):
         self.prep.run()
@@ -429,8 +434,7 @@ class OraRtx:
         R = len(ids)
         if R > d.Rm:
             raise ValueError(f"turn of {R} rows exceeds the prefill buffer ({d.Rm})")
-        if self.preserved_len + R + 2 * L.horizon > d.max_seq:
-            raise RuntimeError("token_limit: context full")
+        self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
         ev[0].record()
         if not reuse_vision:
             for i, im in enumerate(images):
@@ -544,10 +548,12 @@ class OraRtx:
         t0 = time.perf_counter()
         out = [int(self.route_tok)]
         cur = out[0]
-        hn_logits = torch.zeros(1, self.g.vocab, dtype=F32, device=self.dev)
+        n = d.host_len                   # cache rows (through this turn's observation)
         while True:
+            self._room(n, 1)
             d.ids[:1].fill_(cur)
             self._append_rows(1)
+            n += 1
             self._final_norm_row(0)
             d.head(d.hn, d.logits, 1, hy.EPI_F32)
             lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
@@ -560,6 +566,7 @@ class OraRtx:
                 tm["text_ms"] = (time.perf_counter() - t0) * 1e3
                 return TurnResult("done", out, timing=tm)
             if nxt == L.im_end:
+                self._room(n, 2)
                 d.ids[:2].copy_(self.tail_ids)
                 self._append_rows(2)
                 break
@@ -666,7 +673,7 @@ class OraRtx:
     def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
         """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
         tm = timing if timing is not None else {}
-        d, L, D = self.dec, self.L, self.drafter
+        d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
         t0 = time.perf_counter()
         self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
         D.anchor.copy_(self.route_tok.view(1))
@@ -674,7 +681,9 @@ class OraRtx:
         D.draft()
         out = [int(self.route_tok)]
         cycles, finish = 0, 0
+        n = d.host_len                   # cache rows (through this turn's observation)
         while finish == 0:
+            self._room(n, B)             # a round writes its B rows at the cache's end (the kept ones stay)
             if "spec" in self.graphs:
                 self.graphs["spec"].replay()
             else:
@@ -683,6 +692,7 @@ class OraRtx:
             cycles += 1
             h = self.spec_host.tolist()
             kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
+            n += kept
             new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
             if finish == 3 and bonus == L.done and kept == a + 1:
                 new = drafts[:a] + [bonus]
@@ -697,6 +707,7 @@ class OraRtx:
                 raise RuntimeError("text turn exceeded max_text_tokens")
         tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
         if tail:                                                          # rows not committed by the round
+            self._room(n, len(tail))
             n0 = int(d.kv_len.item())
             d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
             self._append_rows(len(tail))

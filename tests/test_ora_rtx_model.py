@@ -7,7 +7,9 @@ FRT_TEST_ORA_DRAFTER (its DFlash 2 drafter). The pictures are drawn by the test.
 - the action turn as a CUDA graph equals the eager turn (tokens, actions, generator state);
 - the fused samplers (route guard, slot sampling) and the verify round's kernels (certified head, bookkeeping) give the
   outputs of their PyTorch forms;
-- reset: the same episode after reset gives the same turns.
+- reset: the same episode after reset gives the same turns;
+- near the end of the KV cache, observation turns, text tokens, verify rounds and a turn's tail rows stop with
+  token_limit before they would write past max_seq.
 """
 import os
 
@@ -154,3 +156,62 @@ def test_reset(model):
         runs.append((text, int(r), nxt))
     assert runs[0] == runs[1]
 
+
+def _near_end(m, free):
+    """An opening turn, then the cache length moved to max_seq - free (rows past the real ones read as zeros)."""
+    _opening(m, 3)
+    m._set_len(m.dec.max_seq - free)
+    m.dec.pos.fill_(m.dec.max_seq - free)
+
+
+def _turn_near_end(m, free, fn):
+    """(stopped by token_limit, cache length after) of a text turn started `free` rows before the end."""
+    _near_end(m, free)
+    saved, m.max_text = m.max_text, 1 << 30
+    try:
+        fn()
+        ended = False
+    except RuntimeError as e:
+        assert "token_limit" in str(e)
+        ended = True
+    finally:
+        m.max_text = saved
+    return ended, int(m.dec.kv_len)
+
+
+def test_text_rows_stop_at_capacity(model):
+    m = model
+    try:
+        for free in (0, 1, 2, 3):
+            ended, n = _turn_near_end(m, free, m.think)
+            assert n <= m.dec.max_seq
+            if free == 0:                      # no row fits: nothing written
+                assert ended and n == m.dec.max_seq
+    finally:
+        m.reset()
+
+
+def test_verify_rounds_stop_at_capacity(model):
+    m = model
+    B = m.spec_B
+    try:
+        for free in (B - 1, B, B + 1, 2 * B + 5):
+            ended, n = _turn_near_end(m, free, m.think_spec)
+            assert n <= m.dec.max_seq
+            if free < B:                       # not one round fits: nothing written
+                assert ended and n == m.dec.max_seq - free
+            elif ended:                        # stopped where the next round or the tail would not fit
+                assert n + B > m.dec.max_seq or n + 2 > m.dec.max_seq
+    finally:
+        m.reset()
+
+
+def test_observation_stops_at_capacity(model):
+    m = model
+    try:
+        _opening(m, 4)
+        m.preserved_len = m.dec.max_seq - 8
+        with pytest.raises(RuntimeError, match="token_limit"):
+            m.observe(_frames(4), _state(1))
+    finally:
+        m.reset()
