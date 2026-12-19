@@ -388,6 +388,57 @@ __device__ __forceinline__ void df_merge_row(const DfSelect& p, int row, const f
   }
 }
 
+// df_merge_row on a shared copy transposed to [rank k][slice] (conflict-free), the 4 list heads of a lane kept in
+// registers (only the popped list's next entry is read): the same selections.
+__device__ __forceinline__ void df_merge_row_t(const DfSelect& p, int row, const float* vt, const int* it, float* cv,
+                                               int* ci, bool write_top) {
+  const int lane = threadIdx.x & 31;
+  const int S = p.slices;
+  int head[4] = {0, 0, 0, 0};
+  float hv[4];
+  int hi[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int sl = lane + 32 * q;
+    const bool ok = sl < S;
+    hv[q] = ok ? vt[sl] : -INFINITY;
+    hi[q] = ok ? it[sl] : 0x7fffffff;
+    if (!ok) head[q] = kTopK;
+  }
+  for (int k = 0; k < kTopK; ++k) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff, bl = -1;
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      if (head[q] < kTopK && (hv[q] > bv || (hv[q] == bv && hi[q] < bi))) { bv = hv[q]; bi = hi[q]; bl = q; }
+    float wbv = bv;
+    int wbi = bi, wlane = lane;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, wbi, o);
+      const int ol = __shfl_xor_sync(0xffffffffu, wlane, o);
+      if (ov > wbv || (ov == wbv && oi < wbi)) { wbv = ov; wbi = oi; wlane = ol; }
+    }
+    if (lane == wlane && bl >= 0) {
+#pragma unroll
+      for (int q = 0; q < 4; ++q)
+        if (q == bl) {
+          const int h = ++head[q];
+          const int sl = lane + 32 * q;
+          if (h < kTopK) { hv[q] = vt[h * S + sl]; hi[q] = it[h * S + sl]; }
+        }
+    }
+    if (lane == 0) {
+      float val = wbv;
+      if (p.softcap > 0.f) val = tanhf(val / p.softcap) * p.softcap;
+      cv[k] = val;
+      ci[k] = p.vmap ? p.vmap[wbi] : wbi;
+      if (write_top && p.top_vals) p.top_vals[row * kTopK + k] = val;
+    }
+  }
+}
+
 constexpr int kRankMax = 256;
 
 // scratch: tab float [16][16][16], ci int [16][16], counter int (zero; left zero)
@@ -403,20 +454,21 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
   int* li = reinterpret_cast<int*>(pool + 2 * 128 * kTopK * 4);  // [2][slices * 16]
   pdl_wait();
   const int n = p.slices * kTopK;
-  for (int t = threadIdx.x; t < 2 * n; t += blockDim.x) {
+  for (int t = threadIdx.x; t < 2 * n; t += blockDim.x) {   // transposed: [k][slice]
     const int h = t / n, e = t % n;
     const int row = s - 1 + h;
     if (row < 0) continue;
-    lv[h * n + e] = p.pv[(size_t)row * n + e];
-    li[h * n + e] = p.pi[(size_t)row * n + e];
+    const int sl = e / kTopK, k = e % kTopK;
+    lv[h * n + k * p.slices + sl] = p.pv[(size_t)row * n + e];
+    li[h * n + k * p.slices + sl] = p.pi[(size_t)row * n + e];
   }
   __syncthreads();
   if (dbg & 1) {   // timing experiments only (wrong results): no merge
     if (threadIdx.x < kTopK) { cv[1][threadIdx.x] = lv[n + threadIdx.x]; ci[1][threadIdx.x] = li[n + threadIdx.x];
                                cv[0][threadIdx.x] = lv[threadIdx.x]; ci[0][threadIdx.x] = li[threadIdx.x]; }
   } else {
-    if (warp == 0) df_merge_row(p, s, lv + n, li + n, cv[1], ci[1], true);
-    if (warp == 1 && s > 0) df_merge_row(p, s - 1, lv, li, cv[0], ci[0], false);
+    if (warp == 0) df_merge_row_t(p, s, lv + n, li + n, cv[1], ci[1], true);
+    if (warp == 1 && s > 0) df_merge_row_t(p, s - 1, lv, li, cv[0], ci[0], false);
   }
   __syncthreads();
   __nv_bfloat16* spr = reinterpret_cast<__nv_bfloat16*>(pool);   // [16][rank]
@@ -460,9 +512,14 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
     int q = 0;
     for (int st = 0; st < p.rows; ++st) {
       const float* row = tt + (st * kTopK + q) * kTopK;
+      float r[kTopK];
+#pragma unroll
+      for (int c = 0; c < kTopK; ++c) r[c] = row[c];
       int best = 0;
+      float bv = r[0];
+#pragma unroll
       for (int c = 1; c < kTopK; ++c)
-        if (row[c] > row[best]) best = c;
+        if (r[c] > bv) { best = c; bv = r[c]; }
       p.drafts[st] = tc[st * kTopK + best];
       q = best;
     }
