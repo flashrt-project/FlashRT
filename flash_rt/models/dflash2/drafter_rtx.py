@@ -1,0 +1,326 @@
+"""DFlash 2 drafter (block diffusion drafts + candidate selector) for a resident target sequence, RTX SM120.
+
+Semantics follow vLLM's ``DFlash2Qwen3ForCausalLM`` / ``DFlash2Speculator`` (greedy):
+
+* context: for every committed target position, the target's hidden states after the configured layers
+  (``target_layer_ids``) are concatenated, projected by ``fc`` and normalised (``hidden_norm``); each layer's
+  K / V of that row (k_norm, RoPE at the token index) is kept in a ring of ``RING`` slots;
+* a draft block is [anchor, mask x (B-1)] at positions p .. p+B-1, embedded with the target's embedding table;
+  each of the drafter's layers runs norm -> dynamic grouped convolution (2 taps over the block) -> attention
+  (the block's queries see the block and the context keys at positions < p within the sliding window) ->
+  convolution -> residual, then the same around the SwiGLU MLP;
+* the mask rows' final states go through the target's LM head: the top-k logits per row are the candidates; the
+  selector scores edges (predecessor codebook x projected hidden x successor codebook + unary logit) and walks
+  greedily from the anchor.
+
+Everything has fixed shapes and reads positions from device counters, so ``context(R)`` and ``draft()`` can be
+captured in CUDA graphs. ``context`` and ``draft`` run on libflashrt_hybrid_sm120 kernels (FP8 or NVFP4 large
+weights); ``_context_reference`` / ``draft_reference`` keep the PyTorch form they are checked against.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+
+BF16, F32, I32, I64 = torch.bfloat16, torch.float32, torch.int32, torch.int64
+RING = 4096
+
+
+class DFlash2DrafterRtx:
+    def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
+                 scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024, vocab_ids=None,
+                 fp4: bool = False):
+        """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM), or its rows of a
+        draft vocabulary: then vocab_ids [V] (ascending token ids) maps logit columns to tokens and V = len.
+        Linears are FP8 E4M3 with one scale per output row (rows GEMM); fp4: fc / attention / MLP weights NVFP4
+        instead. scratch: for long contexts."""
+        d = Path(drafter_dir)
+        cfg = json.loads((d / "config.json").read_text())
+        dc = cfg["dflash_config"]
+        self.cfg = cfg
+        self.H = cfg["hidden_size"]
+        self.L = cfg["num_hidden_layers"]
+        self.nh, self.nkv, self.hd = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
+        self.inter = cfg["intermediate_size"]
+        self.eps = float(cfg["rms_norm_eps"])
+        self.theta = float(cfg["rope_parameters"]["rope_theta"])
+        self.window = int(cfg.get("sliding_window") or 0)
+        self.B = int(dc["block_size"])
+        self.mask_id = int(dc["mask_token_id"])
+        self.taps = list(dc["target_layer_ids"])
+        self.topk = int(dc["selector_top_k"])
+        self.ktaps = int(dc["conv_kernel_size"])
+        self.gs = int(dc["conv_group_size"])
+        self.G = self.H // self.gs
+        self.softcap = float(dc.get("final_logit_softcapping") or 0.0)
+        self.emb_scale = float(dc.get("input_embedding_scale", 1.0))
+        if cfg.get("is_causal", False):
+            raise ValueError("DFlash 2 drafter: causal drafters not supported")
+        self.dev = torch.device(device)
+        self.embed = target_embed
+        self.head_fn = head_fn
+        self.V = target_vocab if vocab_ids is None else int(vocab_ids.numel())
+        self.vmap = None if vocab_ids is None else vocab_ids.to(device=device, dtype=torch.int32).contiguous()
+        from safetensors import safe_open
+        with safe_open(str(d / "model.safetensors"), "pt", device=str(self.dev)) as f:
+            t = {k: f.get_tensor(k) for k in f.keys()}
+        g = lambda l, n: t[f"layers.{l}.{n}"]
+        lin = lambda w: hy.Linear([w], hy.Linear.ROWS_MAX, scratch, device=self.dev)
+        big = hy.pack_nvfp4 if fp4 else hy.pack_fp8_rows   # the weights that dominate the drafter's bytes
+        self.fc = lin(big(t["fc.weight"]))
+        self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
+        self.sel_proj = lin(hy.pack_fp8_rows(t["candidate_selector.hidden_projection.weight"]))
+        self.pred_cb = t["candidate_selector.predecessor_codebook"]
+        self.succ_cb = t["candidate_selector.successor_codebook"]
+        self.layers = []
+        nq = self.nh * self.hd
+        for l in range(self.L):
+            qkv = big(torch.cat([g(l, "self_attn.q_proj.weight"), g(l, "self_attn.k_proj.weight"),
+                                 g(l, "self_attn.v_proj.weight")], 0))
+            self.layers.append(dict(
+                in_norm=g(l, "input_layernorm.weight"), post_norm=g(l, "post_attention_layernorm.weight"),
+                qkv=lin(qkv), kv=lin(hy.rows_view(qkv, nq)),
+                o=lin(big(g(l, "self_attn.o_proj.weight"))), q_norm=g(l, "self_attn.q_norm.weight"),
+                k_norm=g(l, "self_attn.k_norm.weight"),
+                gu=lin(big(torch.cat([g(l, "mlp.gate_proj.weight"), g(l, "mlp.up_proj.weight")], 0))),
+                down=lin(big(g(l, "mlp.down_proj.weight"))),
+                ac_base=g(l, "attention_conv.base_kernel"),
+                ac_proj=lin(hy.pack_fp8_rows(g(l, "attention_conv.kernel_projection.weight"))),
+                mc_base=g(l, "mlp_conv.base_kernel"),
+                mc_proj=lin(hy.pack_fp8_rows(g(l, "mlp_conv.kernel_projection.weight")))))
+            for k in [k for k in t if k.startswith(f"layers.{l}.")]:
+                del t[k]
+            torch.cuda.empty_cache()
+        del t
+        z = lambda *s, dt=BF16: torch.zeros(*s, dtype=dt, device=self.dev)
+        self.ring_k = z(self.L, RING, self.nkv, self.hd)
+        self.ring_v = z(self.L, RING, self.nkv, self.hd)
+        self.ring_pos = torch.full((RING,), -(1 << 30), dtype=I64, device=self.dev)
+        self.inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.hd, 2, dtype=F32, device=self.dev) / self.hd))
+        self.anchor = z(1, dt=I64)       # token
+        self.anchor_pos = z(1, dt=I64)   # its position (token index)
+        self.pos32 = z(1, dt=I32)
+        self.att_chunk = 256
+        # split capacity: fixed 256-key splits, or more of them when sized on the device (key-group kernel)
+        self.att_splits = max(32, (max(self.window, 1) + self.B + self.att_chunk - 1) // self.att_chunk)
+        nq = self.nh * self.hd
+        self.att_o = z(self.att_splits * self.B * self.nh * self.hd, dt=F32)
+        self.att_ml = z(self.att_splits * self.B * self.nh * 2, dt=F32)
+        self.att_out = z(self.B, self.nh, self.hd)
+        # kernel-path buffers (block of B rows; context of up to max_ctx_rows rows)
+        B, H, kvs = self.B, self.H, self.nkv * self.hd
+        self.ids32 = z(B, dt=I32)
+        self.x, self.hb, self.u = z(B, H), z(B, H), z(B, H)
+        self.coef = z(B, 2 * self.ktaps * self.G)
+        self.qkv_b = z(B, nq + 2 * kvs)
+        self.q_out = z(B, self.nh, self.hd)
+        self.o, self.m = z(B, H), z(B, H)
+        self.gu_b, self.act = z(B, 2 * self.inter), z(B, self.inter)
+        self.hid = z(B - 1, self.sel_proj.N)
+        self.top_slices = 128
+        self.top_pv = z((B - 1) * self.top_slices * 16, dt=F32)
+        self.top_pi = z((B - 1) * self.top_slices * 16, dt=I32)
+        self.ctx_c, self.ctx_cn = z(max_ctx_rows, H), z(max_ctx_rows, H)
+        self.ctx_kv = z(max_ctx_rows, 2 * kvs)
+        self.use_kernels = True
+        self.drafts = z(self.B - 1, dt=I64)
+        self.ids_out = None   # optional int32 [B]: anchor, drafts written by draft() (a verifier's row ids)
+        self.logits = z(self.B - 1, self.V, dt=F32)
+        self.mask_ids = torch.full((self.B - 1,), self.mask_id, dtype=I64, device=self.dev)
+        self.brow = torch.arange(self.B, device=self.dev, dtype=I64)
+
+    @property
+    def nbytes(self) -> int:
+        n = self.fc.nbytes + self.sel_proj.nbytes + 2 * (self.pred_cb.numel() + self.succ_cb.numel())
+        for L in self.layers:
+            n += sum(v.nbytes for k, v in L.items() if isinstance(v, hy.Linear) and k != "kv")
+        return n
+
+    def _lin(self, lin, x, R, out_cols=None):
+        y = torch.empty(R, lin.N, dtype=BF16, device=self.dev) if out_cols is None else out_cols
+        lin(x, y, R)
+        return y
+
+    # ------------------------------------------------------------------------------------------- pieces
+    def _rms(self, x, w):
+        x32 = x.float()
+        y = (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)).to(BF16)
+        return y * w
+
+    def _rope(self, x, pos):
+        """x [R, heads, hd] at positions pos [R] (rotate halves, cos / sin rounded to BF16)."""
+        fr = pos.to(F32)[:, None] * self.inv_freq[None, :]
+        c = torch.cat([fr, fr], -1).cos().to(BF16)[:, None, :]
+        s = torch.cat([fr, fr], -1).sin().to(BF16)[:, None, :]
+        h = self.hd // 2
+        rot = torch.cat([-x[..., h:], x[..., :h]], -1)
+        return (x * c + rot * s)
+
+    def _conv(self, x, coef, base):
+        """Grouped dynamic convolution over the block: x [B, H], coef [B, taps, G], base [taps, H]."""
+        B, H = x.shape
+        blocks = x.float().view(B, self.G, self.gs)
+        co = base.float().view(1, self.ktaps, self.G, self.gs) + coef.float().unsqueeze(-1)
+        out = co[:, 0] * blocks
+        for tap in range(1, self.ktaps):
+            shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
+            out = out + co[:, tap] * shifted
+        return out.view(B, H).to(BF16)
+
+    # ------------------------------------------------------------------------------------------- context
+    def context(self, feats: torch.Tensor, R: int, first_pos: torch.Tensor):
+        """Context K / V of R committed rows at positions first_pos + r. feats [>= R, taps * H]: the target's
+        hidden states after the target layers, a row's features contiguous."""
+        if not self.use_kernels:
+            return self._context_reference(feats, R, first_pos)
+        sh = torch.cuda.current_stream().cuda_stream
+        H, kvs = self.H, self.nkv * self.hd
+        c, cn, kv = self.ctx_c[:R], self.ctx_cn[:R], self.ctx_kv[:R]
+        self.fc(feats[:R], c, R)
+        hy.call("frt_hy_rmsnorm", c.data_ptr(), H, self.hidden_norm.data_ptr(), cn.data_ptr(), H, R, H, self.eps, 0.0,
+                sh, 1)
+        for l, L in enumerate(self.layers):
+            L["kv"](cn, kv, R)
+            hy.call("frt_hy_df_qk", kv.data_ptr(), 2 * kvs, 0, kvs, L["q_norm"].data_ptr(), L["k_norm"].data_ptr(),
+                    None, self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(), first_pos.data_ptr(),
+                    self.ring_pos.data_ptr() if l == 0 else None, R, self.nh, self.nkv, self.hd, RING,
+                    self.inv_freq.data_ptr(), self.eps, sh, 1)
+
+    def _context_reference(self, feats, R, first_pos):
+        f = feats[:R]
+        c = self._rms(self._lin(self.fc, f, R), self.hidden_norm)
+        pos = first_pos + torch.arange(R, device=self.dev, dtype=I64)
+        slot = pos % RING
+        kvs = self.nkv * self.hd
+        for l, L in enumerate(self.layers):
+            kv = self._lin(L["kv"], c, R)
+            k = self._rms(kv[:, :kvs].view(R, self.nkv, self.hd), L["k_norm"])
+            k = self._rope(k, pos)
+            v = kv[:, kvs:].view(R, self.nkv, self.hd)
+            self.ring_k[l].index_copy_(0, slot, k)
+            self.ring_v[l].index_copy_(0, slot, v)
+        self.ring_pos.index_copy_(0, slot, pos)
+
+    # ------------------------------------------------------------------------------------------- draft
+    @torch.no_grad()
+    def draft(self):
+        """Drafts for the block anchored at (self.anchor, self.anchor_pos) -> self.drafts [B-1]."""
+        if not self.use_kernels:
+            return self.draft_reference()
+        sh = torch.cuda.current_stream().cuda_stream
+        B, H, nq, kvs = self.B, self.H, self.nh * self.hd, self.nkv * self.hd
+        ntap = self.ktaps * self.G
+        self.ids32[:1].copy_(self.anchor)
+        self.ids32[1:].fill_(self.mask_id)
+        hy.call("frt_hy_embed", self.ids32.data_ptr(), self.embed.data_ptr(), self.x.data_ptr(), H, B, H, sh, 1)
+        hy.call("frt_hy_rmsnorm", self.x.data_ptr(), H, self.layers[0]["in_norm"].data_ptr(), self.hb.data_ptr(), H,
+                B, H, self.eps, 0.0, sh, 1)
+        self.pos32.copy_(self.anchor_pos)
+        ldc = self.coef.shape[1]
+        for l, L in enumerate(self.layers):
+            L["ac_proj"](self.hb, self.coef, B)
+            hy.call("frt_hy_df_conv", self.hb.data_ptr(), H, self.coef.data_ptr(), ldc, 0, L["ac_base"][0].data_ptr(),
+                    self.u.data_ptr(), None, None, None, B, H, self.G, self.eps, sh, 1)
+            L["qkv"](self.u, self.qkv_b, B)
+            hy.call("frt_hy_df_qk", self.qkv_b.data_ptr(), self.qkv_b.shape[1], nq, nq + kvs, L["q_norm"].data_ptr(),
+                    L["k_norm"].data_ptr(), self.q_out.data_ptr(), self.ring_k[l].data_ptr(),
+                    self.ring_v[l].data_ptr(), self.anchor_pos.data_ptr(), None, B, self.nh, self.nkv, self.hd,
+                    RING, self.inv_freq.data_ptr(), self.eps, sh, 1)
+            hy.call("frt_hy_attn_ring", self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
+                    self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
+                    B, self.nh, self.nkv, self.hd, self.window - 1 if self.window else 1 << 30, RING,
+                    self.att_chunk, self.att_splits, hy.attn_target_splits(self.nkv), self.hd ** -0.5, sh, 1)
+            L["o"](self.att_out.view(B, nq), self.o, B)
+            hy.call("frt_hy_df_conv", self.o.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["ac_base"][1].data_ptr(),
+                    None, self.x.data_ptr(), L["post_norm"].data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps,
+                    sh, 1)
+            L["mc_proj"](self.hb, self.coef, B)
+            hy.call("frt_hy_df_conv", self.hb.data_ptr(), H, self.coef.data_ptr(), ldc, 0, L["mc_base"][0].data_ptr(),
+                    self.u.data_ptr(), None, None, None, B, H, self.G, self.eps, sh, 1)
+            L["gu"](self.u, self.gu_b, B)
+            hy.call("frt_hy_silu_mul", self.gu_b.data_ptr(), 2 * self.inter, self.act.data_ptr(), self.inter, B,
+                    self.inter, sh, 1)
+            L["down"](self.act, self.m, B)
+            nxt = self.layers[l + 1]["in_norm"] if l + 1 < self.L else self.norm
+            hy.call("frt_hy_df_conv", self.m.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["mc_base"][1].data_ptr(),
+                    None, self.x.data_ptr(), nxt.data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps, sh, 1)
+        hn = self.hb[1:]
+        self.head_fn(hn, self.logits, B - 1)
+        self.sel_proj(hn, self.hid, B - 1)
+        hy.call("frt_hy_df_topk", self.logits.data_ptr(), B - 1, self.V, self.top_slices, self.top_pv.data_ptr(),
+                self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(), self.succ_cb.data_ptr(),
+                self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap,
+                self.vmap.data_ptr() if self.vmap is not None else None,
+                self.ids_out.data_ptr() if self.ids_out is not None else None, sh, 1)
+        return self.drafts
+
+    @torch.no_grad()
+    def draft_reference(self):
+        """PyTorch form of draft() (validation)."""
+        B, H = self.B, self.H
+        ids = torch.cat([self.anchor, self.mask_ids])
+        x = self.embed[ids]
+        if self.emb_scale != 1.0:
+            x = (x.float() * self.emb_scale).to(BF16)
+        p = self.anchor_pos
+        qpos = p + self.brow
+        self.pos32.copy_(p)
+        bslot = qpos % RING
+        nq = self.nh * self.hd
+        kvs = self.nkv * self.hd
+        for l, L in enumerate(self.layers):
+            res = x
+            h = self._rms(x, L["in_norm"])
+            coef = self._lin(L["ac_proj"], h, B).view(B, 2, self.ktaps, self.G)
+            h = self._conv(h, coef[:, 0], L["ac_base"][0])
+            qkv = self._lin(L["qkv"], h, B)
+            q = self._rope(self._rms(qkv[:, :nq].view(B, self.nh, self.hd), L["q_norm"]), qpos)
+            k = self._rope(self._rms(qkv[:, nq:nq + kvs].view(B, self.nkv, self.hd), L["k_norm"]), qpos)
+            v = qkv[:, nq + kvs:].view(B, self.nkv, self.hd)
+            # the block's keys / values go into the ring at their positions (committed rows overwrite them later)
+            self.ring_k[l].index_copy_(0, bslot, k)
+            self.ring_v[l].index_copy_(0, bslot, v)
+            hy.call("frt_hy_attn_ring", q.contiguous().data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
+                    self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
+                    B, self.nh, self.nkv, self.hd, self.window - 1 if self.window else 1 << 30, RING,
+                    self.att_chunk, self.att_splits, hy.attn_target_splits(self.nkv), self.hd ** -0.5,
+                    torch.cuda.current_stream().cuda_stream, 1)
+            a = self.att_out.view(B, nq)
+            a = self._lin(L["o"], a.contiguous(), B)
+            a = self._conv(a, coef[:, 1], L["ac_base"][1])
+            x = res + a
+            res = x
+            h = self._rms(x, L["post_norm"])
+            coef = self._lin(L["mc_proj"], h, B).view(B, 2, self.ktaps, self.G)
+            h = self._conv(h, coef[:, 0], L["mc_base"][0])
+            gu = self._lin(L["gu"], h, B)
+            m = self._lin(L["down"], (F.silu(gu[:, : self.inter]) * gu[:, self.inter:]).contiguous(), B)
+            m = self._conv(m, coef[:, 1], L["mc_base"][1])
+            x = res + m
+        hn = self._rms(x, self.norm)[1:].contiguous()          # mask rows
+        self.head_fn(hn, self.logits, B - 1)
+        lg = self.logits
+        if self.softcap > 0:
+            lg = torch.tanh(lg / self.softcap) * self.softcap
+        vals, cand = torch.topk(lg, self.topk, dim=-1)           # [B-1, k]
+        if self.vmap is not None:
+            cand = self.vmap[cand].long()
+        hid = self._lin(self.sel_proj, hn, B - 1)                # [B-1, rank]
+        succ = self.succ_cb[cand]                               # [B-1, k, rank]
+        pred_ids = torch.cat([self.anchor.expand(1, self.topk), cand[:-1]], 0)
+        pred = self.pred_cb[pred_ids]                           # [B-1, k(prev), rank]
+        scores = vals[:, None, :] + torch.einsum("lpr,lcr->lpc", (pred * hid[:, None, :]).float(), succ.float())
+        prev = torch.zeros(1, dtype=I64, device=self.dev)
+        out = []
+        for s in range(B - 1):
+            row = scores[s].index_select(0, prev)[0]            # [k]
+            idx = torch.argmax(row).view(1)
+            out.append(cand[s].index_select(0, idx))
+            prev = idx
+        self.drafts.copy_(torch.cat(out))
+        return self.drafts

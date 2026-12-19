@@ -2069,6 +2069,42 @@ else()
   message(STATUS "Inkling-2-Mini kernels: DISABLED (set FLASHRT_ENABLE_INKLING2=ON on sm_120)")
 endif()
 
+# ── Hybrid (gated DeltaNet + attention) decoder library, SM120 ──
+# libflashrt_hybrid_sm120.so: a C ABI (csrc/hybrid_sm120/hybrid_sm120.h) that flash_rt/hybrid_sm120.py binds
+# through ctypes; the Fast-RUA frontend runs on it (docs/fast_rua_rtx_sm120.md). sm_120a only: block-scaled
+# NVFP4 / MXFP8 mma.sync, tiles sized for the RTX shared-memory budget. Without fast-math.
+option(FLASHRT_ENABLE_HYBRID_SM120 "Build the SM120 hybrid decoder library (libflashrt_hybrid_sm120)" OFF)
+if(FLASHRT_ENABLE_HYBRID_SM120 AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR "FLASHRT_ENABLE_HYBRID_SM120 requires GPU_ARCH=120")
+endif()
+if(FLASHRT_ENABLE_HYBRID_SM120)
+  add_library(flashrt_hybrid_sm120 SHARED
+    csrc/hybrid_sm120/attn_rows.cu
+    csrc/hybrid_sm120/dflash2.cu
+    csrc/hybrid_sm120/gdn.cu
+    csrc/hybrid_sm120/gdn_chunk.cu
+    csrc/hybrid_sm120/lt_gemm.cu
+    csrc/hybrid_sm120/rows_gemm.cu
+    csrc/hybrid_sm120/rows_ops.cu
+    csrc/hybrid_sm120/spec.cu
+    csrc/hybrid_sm120/vision.cu)
+  set_target_properties(flashrt_hybrid_sm120 PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flashrt_hybrid_sm120 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
+  target_compile_options(flashrt_hybrid_sm120 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3 -lineinfo
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flashrt_hybrid_sm120 PRIVATE CUDA::cudart CUDA::cublasLt)
+  install(TARGETS flashrt_hybrid_sm120 LIBRARY DESTINATION flash_rt)
+  message(STATUS "Hybrid SM120 decoder library: ENABLED (libflashrt_hybrid_sm120)")
+else()
+  message(STATUS "Hybrid SM120 decoder library: DISABLED (set FLASHRT_ENABLE_HYBRID_SM120=ON on sm_120)")
+endif()
+
 if(FLASHRT_BUILD_QWEN3_VL)
   # SM120 (RTX 5090): NVFP4/FP8 ViT helpers. SM89 (Ada): native FP8 block-128
   # GEMM/GEMV + fused act/norm-quant + QK norm-rope kernels for the official
