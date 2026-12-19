@@ -32,7 +32,7 @@ RING = 4096
 
 
 # top-k + selector walk in the fast form (frt_hy_df_topk_v2: the same drafts, fewer serial steps)
-FAST_SELECT = int(os.environ.get("FRT_DF_FAST_SELECT", "0"))
+FAST_SELECT = int(os.environ.get("FRT_DF_FAST_SELECT", "1"))
 
 class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
