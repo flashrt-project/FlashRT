@@ -1,7 +1,9 @@
 """Ora on RTX SM120 at model level, on the real checkpoint: FRT_TEST_ORA_POLICY (the Ora NVFP4 policy directory) and
 FRT_TEST_ORA_DRAFTER (its DFlash 2 drafter). The pictures are drawn by the test.
 
-- speculative text (DFlash 2 verify rounds) equals greedy decoding of the target, eager and as the served graph;
+- speculative text (DFlash 2 verify rounds) equals serial greedy decoding under the verify rows' numerics (every
+  draft rejected: one token per round), eager and as the served graph. (The 16 verify rows run the W4A4 GEMMs of
+  the official verify path; 1-row decoding runs W4A16, so at near ties its greedy text can differ.)
 - the action turn as a CUDA graph equals the eager turn (tokens, actions, generator state);
 - the fused samplers (route guard, slot sampling) and the verify round's kernels (certified head, bookkeeping) give the
   outputs of their PyTorch forms;
@@ -58,16 +60,29 @@ def _action_turn(m, seed=0):
     return False
 
 
-def test_speculative_equals_greedy(model):
+def test_speculative_equals_serial_greedy(model):
     m = model
+    D = m.drafter
     _opening(m)
     cap = m.capsule()
-    greedy = m.think().tokens
+    draft = D.draft
+
+    def rejected():          # drafts the head can never emit (masked ids): one token per verify round
+        out = draft()
+        D.drafts.fill_(m.L.action0)
+        return out
+    D.draft = rejected
+    try:
+        serial = m.think_spec()
+    finally:
+        D.draft = draft
     m.restore(cap)
-    assert m.think_spec().tokens == greedy
+    spec = m.think_spec()
+    assert spec.tokens == serial.tokens
+    assert spec.timing["cycles"] < serial.timing["cycles"]
     m.capture_spec()
     m.restore(cap)
-    assert m.think_spec().tokens == greedy
+    assert m.think_spec().tokens == serial.tokens
     m.graphs.pop("spec", None)
 
 
