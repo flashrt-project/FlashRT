@@ -65,12 +65,19 @@ The unit tests compare these kernels with PyTorch or FP64 references:
 - load-time fail-fast checks.
 
 The drafter kernels (`df_*`, ring attention) and the small decoder kernels (norms, gates, argmax) are checked at
-model level instead:
-- the drafter against `draft_reference` / `_context_reference`;
-- the decoder layer by layer against `reference_torch.py`;
-- the whole model by the teacher-forcing gate below.
+model level instead, in `tests/test_fast_rua_rtx_model.py` on the real checkpoint (pictures drawn by the test):
+- the decoder layer by layer against `reference_torch.py`, on the rows path and the long-row path;
+- the vision tower against the transformers module in FP32: closer to it than that module in BF16;
+- the drafter kernels against `draft_reference`;
+- speculative decoding against serial greedy decoding of the target, and graph replay against eager cycles;
+- the session primitives: `reset`, a capsule restored after another branch of the conversation ran from it, and the
+  capture taken inside one prefill segment (the state at its row; same reply after a restore).
 
-Set `FRT_TEST_HYBRID_CKPT=<checkpoint>` to run the GEMM tests on real checkpoint tensors.
+The whole model is checked by the teacher-forcing gate below. `tests/test_fast_rua_rtx_renderer.py` (no GPU) checks
+image identity: a file rewritten in place, the same bytes again, a recompute after eviction.
+
+Set `FRT_TEST_HYBRID_CKPT=<checkpoint>` to run the GEMM tests on real checkpoint tensors, and also
+`FRT_TEST_DFLASH2_DRAFTER=<drafter>` for the model-level tests (under a minute on an RTX 5090).
 
 ## Checkpoints
 
