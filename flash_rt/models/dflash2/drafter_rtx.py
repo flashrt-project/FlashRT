@@ -139,7 +139,7 @@ class DFlash2DrafterRtx:
         self.top_slices = 128
         self.top_pv = z((B - 1) * self.top_slices * 16, dt=F32)
         self.top_pi = z((B - 1) * self.top_slices * 16, dt=I32)
-        self.sel_scratch = z(16 * 16 * 16 + 16 * 16, dt=F32)   # frt_hy_df_topk_v2: step score tables + candidates
+        self.sel_scratch = z(16 * 16 * 16 + 16 * 16 + 16, dt=F32)   # frt_hy_df_topk_v2: step score tables + candidates
         self.ctx_c, self.ctx_cn = z(max_ctx_rows, H), z(max_ctx_rows, H)
         self.ctx_kv = z(max_ctx_rows, 2 * kvs)
         self.use_kernels = True

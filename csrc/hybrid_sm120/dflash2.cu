@@ -349,10 +349,10 @@ __global__ void __launch_bounds__(256) df_topk1w_kernel(const float* __restrict_
 // step s for every possible previous token (step 0: the anchor; else step s - 1's 16 candidates) with the same
 // per-score dot product and sum, from shared-memory copies of the codebook rows; scratch: tab [16][16][16],
 // ci [16][16]. Pass 3 (one thread): df_select_kernel's walk over the table.
-__device__ __forceinline__ void df_merge_row(const DfSelect& p, int row, float* cv, int* ci, bool write_top) {
+// v / ix: the row's slice lists (global or a shared-memory copy)
+__device__ __forceinline__ void df_merge_row(const DfSelect& p, int row, const float* v, const int* ix, float* cv,
+                                             int* ci, bool write_top) {
   const int lane = threadIdx.x & 31;
-  const float* v = p.pv + (size_t)row * p.slices * kTopK;
-  const int* ix = p.pi + (size_t)row * p.slices * kTopK;
   int head[4] = {0, 0, 0, 0};
   for (int k = 0; k < kTopK; ++k) {
     float bv = -INFINITY;
@@ -388,50 +388,78 @@ __device__ __forceinline__ void df_merge_row(const DfSelect& p, int row, float* 
 
 constexpr int kRankMax = 256;
 
+// scratch: tab float [16][16][16], ci int [16][16], counter int (zero; left zero)
 __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ DfSelect p, float* __restrict__ gtab,
-                                                       int* __restrict__ gci) {
+                                                       int* __restrict__ gci, int* __restrict__ counter) {
   __shared__ float cv[2][kTopK];
   __shared__ int ci[2][kTopK];
-  __shared__ __align__(16) __nv_bfloat16 spr[kTopK][kRankMax];
-  __shared__ __align__(16) __nv_bfloat16 ssu[kTopK][kRankMax];
-  __shared__ __align__(16) __nv_bfloat16 shs[kRankMax];
+  __shared__ __align__(16) uint8_t pool[2 * 128 * kTopK * 8];   // slice lists of rows s - 1, s; then codebook rows
+  __shared__ int s_last;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int s = blockIdx.x;
+  float* lv = reinterpret_cast<float*>(pool);                    // [2][slices * 16]
+  int* li = reinterpret_cast<int*>(pool + 2 * 128 * kTopK * 4);  // [2][slices * 16]
   pdl_wait();
-  if (warp == 0) df_merge_row(p, s, cv[1], ci[1], true);
-  if (warp == 1 && s > 0) df_merge_row(p, s - 1, cv[0], ci[0], false);
+  const int n = p.slices * kTopK;
+  for (int t = threadIdx.x; t < 2 * n; t += blockDim.x) {
+    const int h = t / n, e = t % n;
+    const int row = s - 1 + h;
+    if (row < 0) continue;
+    lv[h * n + e] = p.pv[(size_t)row * n + e];
+    li[h * n + e] = p.pi[(size_t)row * n + e];
+  }
   __syncthreads();
+  if (warp == 0) df_merge_row(p, s, lv + n, li + n, cv[1], ci[1], true);
+  if (warp == 1 && s > 0) df_merge_row(p, s - 1, lv, li, cv[0], ci[0], false);
+  __syncthreads();
+  __nv_bfloat16* spr = reinterpret_cast<__nv_bfloat16*>(pool);   // [16][rank]
+  __nv_bfloat16* ssu = spr + kTopK * kRankMax;                    // [16][rank]
+  __nv_bfloat16* shs = ssu + kTopK * kRankMax;                    // [rank]
   const int np = s == 0 ? 1 : kTopK;
   const long long anchor = *p.anchor;
-  for (int t = threadIdx.x; t < kTopK * p.rank; t += blockDim.x) {
-    const int c = t / p.rank, k = t % p.rank;
-    ssu[c][k] = p.succ_cb[(size_t)ci[1][c] * p.rank + k];
-    if (c < np) spr[c][k] = p.pred_cb[(size_t)(s == 0 ? anchor : (long long)ci[0][c]) * p.rank + k];
-    if (c == 0) shs[k] = p.hid[(size_t)s * p.rank + k];
+  const int r8 = p.rank / 8;
+  for (int t = threadIdx.x; t < kTopK * r8; t += blockDim.x) {
+    const int c = t / r8, k = (t % r8) * 8;
+    *reinterpret_cast<uint4*>(ssu + c * kRankMax + k) =
+        *reinterpret_cast<const uint4*>(p.succ_cb + (size_t)ci[1][c] * p.rank + k);
+    if (c < np)
+      *reinterpret_cast<uint4*>(spr + c * kRankMax + k) =
+          *reinterpret_cast<const uint4*>(p.pred_cb + (size_t)(s == 0 ? anchor : (long long)ci[0][c]) * p.rank + k);
+    if (c == 0) *reinterpret_cast<uint4*>(shs + k) = *reinterpret_cast<const uint4*>(p.hid + (size_t)s * p.rank + k);
   }
   __syncthreads();
   for (int t = warp; t < np * kTopK; t += 16) {
     const int q = t / kTopK, c = t % kTopK;
     float acc = 0.f;
-    for (int k = lane; k < p.rank; k += 32) acc += bf2f(spr[q][k]) * bf2f(shs[k]) * bf2f(ssu[c][k]);
+    for (int k = lane; k < p.rank; k += 32)
+      acc += bf2f(spr[q * kRankMax + k]) * bf2f(shs[k]) * bf2f(ssu[c * kRankMax + k]);
     acc = warp_sum(acc);
     if (lane == 0) gtab[(s * kTopK + q) * kTopK + c] = cv[1][c] + acc;
   }
   if (threadIdx.x < kTopK) gci[s * kTopK + threadIdx.x] = ci[1][threadIdx.x];
-}
-
-__global__ void df_walk_kernel(const float* __restrict__ gtab, const int* __restrict__ gci, int rows,
-                               long long* __restrict__ drafts) {
-  pdl_wait();
-  if (threadIdx.x != 0) return;
-  int q = 0;
-  for (int s = 0; s < rows; ++s) {
-    const float* t = gtab + (s * kTopK + q) * kTopK;
-    int best = 0;
-    for (int c = 1; c < kTopK; ++c)
-      if (t[c] > t[best]) best = c;
-    drafts[s] = gci[s * kTopK + best];
-    q = best;
+  // the last block walks: df_select_kernel's walk over the tables
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) s_last = atomicAdd(counter, 1) == (int)gridDim.x - 1;
+  __syncthreads();
+  if (!s_last) return;
+  __threadfence();
+  float* tt = reinterpret_cast<float*>(pool);                     // [rows][16][16]
+  int* tc = reinterpret_cast<int*>(pool + 16 * kTopK * kTopK * 4); // [rows][16]
+  for (int t = threadIdx.x; t < p.rows * kTopK * kTopK; t += blockDim.x) tt[t] = __ldcg(gtab + t);
+  for (int t = threadIdx.x; t < p.rows * kTopK; t += blockDim.x) tc[t] = __ldcg(gci + t);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int q = 0;
+    for (int st = 0; st < p.rows; ++st) {
+      const float* row = tt + (st * kTopK + q) * kTopK;
+      int best = 0;
+      for (int c = 1; c < kTopK; ++c)
+        if (row[c] > row[best]) best = c;
+      p.drafts[st] = tc[st * kTopK + best];
+      q = best;
+    }
+    *counter = 0;
   }
 }
 
@@ -486,7 +514,7 @@ int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* p
                       float* top_vals, int rank, float softcap, const int* vmap, void* scratch, cudaStream_t s,
                       int pdl) {
   const int per = slices > 0 ? (V + slices - 1) / slices : 0;
-  if (rows > 16 || slices > 128 || per > 256 || rank > kRankMax || !scratch)
+  if (rows > 16 || slices > 128 || per > 256 || rank > kRankMax || rank % 8 || !scratch)
     return frt_hy_df_topk_v(logits, rows, V, slices, pv, pi, hid, pred_cb, succ_cb, anchor, drafts, top_vals, rank,
                             softcap, vmap, s, pdl);
   const dim3 g1((slices + 7) / 8, rows);
@@ -499,10 +527,7 @@ int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* p
              (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap};
   float* gtab = static_cast<float*>(scratch);
   int* gci = reinterpret_cast<int*>(gtab + 16 * kTopK * kTopK);
-  e = launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci);
-  if (e != cudaSuccess) return rc_of(e);
-  return rc_of(launch_k(df_walk_kernel, dim3(1), dim3(32), 0, s, pdl, (const float*)gtab, (const int*)gci, rows,
-                        drafts));
+  return rc_of(launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci, gci + 16 * kTopK));
 }
 
 }  // extern "C"
