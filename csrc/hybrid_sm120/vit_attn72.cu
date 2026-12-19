@@ -3,14 +3,16 @@
 // Vision-tower attention, 16 heads of 72, non-causal per image, stream-K over the SMs.
 //
 // qkv [images * L][ld]: Q | K | V sections of 16 x 72 each; out [images * L][ldo]. A block (kWarps warps) works on
-// kWarps * 16 query rows of one (image, head): a warp holds Q[16][80] (72 + zero pad) in registers. Per 64-key tile: S = Q K^T on
-// BF16 tensor cores with FP32 accumulation (K over 80 padded dims), online softmax in FP32 (base 2), and P.V with FP16
-// P and V (V converted exactly from BF16 in the normal range) into an FP16 accumulator that is added to the FP32
-// output (the arithmetic of the FP16-P.V mode of FlashRT's 16 x 72 ViT kernel); K single-buffered (cp.async, K(t + 1)
-// lands during PV(t)), V(t) read into registers during QK(t) and stored as FP16 before PV(t): two barriers per tile.
+// kWarps * 16 query rows of one (image, head): a warp holds Q[16][80] (72 + zero pad) in registers. Per 64-key tile:
+// S = Q K^T on BF16 tensor cores with FP32 accumulation (K over 80 padded dims), online softmax in FP32 (base 2), and
+// P.V with FP16 P and V (V converted exactly from BF16 in the normal range) into an FP16 accumulator that is added to
+// the FP32 output (the arithmetic of the FP16-P.V mode of FlashRT's 16 x 72 ViT kernel); K single-buffered (cp.async,
+// K(t + 1) lands during PV(t)), V(t) read into registers during QK(t) and stored as FP16 before PV(t): two barriers
+// per tile.
 //
-// The grid has 8 / kWarps blocks per SM (default 4 warps x 16 rows, two blocks: independent barriers); the work units (one 64-key tile of one 128-row (image, head) item, items in order,
-// an item's units consecutive) are split into equal runs. An item inside a run is finished in place; an item cut by
+// The grid has 8 / kWarps blocks per SM (default 4 warps x 16 rows, two blocks: independent barriers); the work units
+// (one 64-key tile of one 128-row (image, head) item, items in order, an item's units consecutive) are split into
+// equal runs. An item inside a run is finished in place; an item cut by
 // run boundaries leaves partials (unnormalised O, running max, sum; slot 0 = the run's first item, slot 1 = its
 // last) and the run that completes it merges them in run order (deterministic) and resets its counter.
 #include <algorithm>
@@ -22,7 +24,7 @@
 namespace frt_hybrid {
 namespace {
 
-constexpr int kH = 16, kHd = 72, kHdP = 80, kLd = 88, kKT = 64;
+constexpr int kH = 16, kHd = 72, kLd = 88, kKT = 64;
 #ifndef VIT72_WARPS
 #define VIT72_WARPS 4
 #endif

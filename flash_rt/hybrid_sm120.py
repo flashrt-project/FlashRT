@@ -41,10 +41,6 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
         "frt_hy_layernorm": [P, I, P, I, P, P, P, I, I, I, F, P, I],
         "frt_hy_rope2d_qk": [P, I, I, I, P, P, P, I],
-        "frt_hy_gdn_recur_chunked": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
-        "frt_hy_gdn_recur_long": [P, P, I, P, I, I, P, P, P, P, I, I, I, I, P, I],
-        "frt_hy_gdn_recur_mma": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
-        "frt_hy_gdn_recur_wy": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
         "frt_hy_gdn_recur_wy16": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
         "frt_hy_gdn_conv_run": [P, I, P, P, P, I, P, I, I, I, I, I, P, I],
         "frt_hy_attn_gate": [P, P, I, P, I, I, I, P, I],
@@ -67,13 +63,11 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_df_round_advance"] = [P, P, P, P, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_mx8"] = [P, I, I, I, P, P, P, I]
-    sig["frt_hy_vit_attn_hd72"] = [P, I, P, I, I, I, F, I, P, I]
     sig["frt_hy_attn_prefill"] = [P, I, P, P, P, I, P, P, P, I, I, I, I, I, I, F, P, I]
     sig["frt_hy_vit_attn72"] = [P, I, P, I, I, I, F, P, P, P, I, P, I]
     sig["frt_hy_rows_gu"] = [P, P, P, I, I, I, I, F, F, P, P, I, P, I]
     sig["frt_hy_rows_gu_norm"] = [P, P, P, I, I, I, I, F, F, P, P, I, P, F, F, P, I]
     sig["frt_hy_topk_sample_guard"] = [P, I, I, P, P, P, P, P, P, P, P, I, P, P, I]
-    sig["frt_hy_gdn_recur_wy16_gn"] = [P, P, I, P, I, I, P, P, P, I, I, I, P, P, I, P, P, F, P, I]
     sig["frt_hy_route_guard"] = [P, I, P, I, P, ctypes.c_int64, P, P, P, P, P, P, I]
     sig["frt_hy_cert_argmax"] = [P, P, I, I, P, P, I]
     _LIB.frt_hy_cert_state_ints.restype = ctypes.c_int
@@ -88,10 +82,6 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_silu_mul_quant_static"] = [P, I, P, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_rowscale_out"] = [P, I, I, P, P, I, I, P, I]
     sig["frt_hy_rowscale_bf16"] = [P, I, I, I, P, P, I]
-    _LIB.frt_hy_rows_gemm_tn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    _LIB.frt_hy_rows_gemm_tn.restype = ctypes.c_int
-    _LIB.frt_hy_rows_gemm_ef.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    _LIB.frt_hy_rows_gemm_ef.restype = ctypes.c_int
     _LIB.frt_hy_rows_gemm_norm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float,
                                            ctypes.c_void_p]
     _LIB.frt_hy_rows_gemm_norm.restype = ctypes.c_int
@@ -101,8 +91,6 @@ def load(path: str) -> ctypes.CDLL:
     _LIB.frt_hy_repack_fp4.restype = ctypes.c_int
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
-    _LIB.frt_hy_gdn_chunk_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
-    _LIB.frt_hy_gdn_chunk_ws_bytes.restype = ctypes.c_size_t
     _LIB.frt_hy_gdn_wy_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
     _LIB.frt_hy_gdn_wy_ws_bytes.restype = ctypes.c_size_t
     for name, args in sig.items():
@@ -135,11 +123,6 @@ class RowsGemmArgs(ctypes.Structure):
                 ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
                 ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int)]
-
-
-class TailNormArgs(ctypes.Structure):
-    _fields_ = [("w", ctypes.c_void_p), ("out", ctypes.c_void_p), ("ldo", ctypes.c_int), ("H", ctypes.c_int),
-                ("eps", ctypes.c_float), ("offset", ctypes.c_float), ("counter", ctypes.c_void_p)]
 
 
 class RowsFp4Args(ctypes.Structure):
@@ -309,17 +292,12 @@ TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per blo
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
-# rows GEMM weights read as L2 evict-first (they stream once per pass; the recurrent / KV state they would evict is
-# reused every pass)
-ROWS_EF = int(os.environ.get("FRT_HY_ROWS_EF", "0"))
-ROWS_TN = int(os.environ.get("FRT_HY_ROWS_TN", "0"))   # experiments: rows GEMMs through the rows_gemm_tn copy
 # decode-size gate|up straight into the MLP activation (rows_gu.cu, bitwise the rows GEMM + SiLU at R <= 4)
 ROWS_GU = int(os.environ.get("FRT_HY_ROWS_GU", "1"))
 # decode projections behind an RMSNorm take the residual stream and normalize it themselves (rows_gemm_n.cu)
 ROWS_NORM = int(os.environ.get("FRT_HY_ROWS_NORM", "1"))
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
 # (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
-LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
 # long rows, per-row-scaled weights, BF16 epilogue: BF16 GEMM output scaled in place (one more BF16 rounding than the
 # FP32 product + frt_hy_rowscale_out; ~0.6 ms less per 959-row prefill). R class.
 ROWSCALE_BF16 = int(os.environ.get("FRT_HY_ROWSCALE_BF16", "1"))
@@ -363,8 +341,7 @@ class RowsGemm:
         a.tpb = TPB or self._tpb(R)
         return a
 
-    def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1, tail=None):
-        """tail: TailNormArgs -> after this EPI_ADD GEMM, RMSNorm of the R rows of y into tail.out (frt_hy_rows_gemm_tn)."""
+    def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1):
         a = RowsGemmArgs()
         w = self.w
         a.format, a.w = w.fmt, w.data.data_ptr()
@@ -376,14 +353,7 @@ class RowsGemm:
         a.pdl = pdl if (PDL and GEMM_PDL) else 0
         a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
         a.tpb = TPB or self._tpb(R)
-        if ROWS_EF:
-            rc = lib().frt_hy_rows_gemm_ef(ctypes.byref(a), ctypes.byref(tail) if tail is not None else None,
-                                          stream_handle(stream))
-        elif tail is not None or ROWS_TN:
-            rc = lib().frt_hy_rows_gemm_tn(ctypes.byref(a), ctypes.byref(tail) if tail is not None else None,
-                                          stream_handle(stream))
-        else:
-            rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
+        rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
 
@@ -495,20 +465,6 @@ class Linear:
             yy = y[:, col:col + gm.w.N]
             gm.call_norm(h.data_ptr(), h.stride(0), yy.data_ptr(), yy.stride(0), R, norm, epi, stream=s)
             col += gm.w.N
-
-    def tail_ok(self, R: int) -> bool:
-        """This weight's R-row call can carry an RMSNorm tail (one part on the rows GEMM, residual-add epilogue)."""
-        if len(self.parts) != 1 or R > self.ROWS_MAX:
-            return False
-        pw = self.parts[0].w
-        if FP4_ROWS and FP4_ROWS <= R and pw.fmt == NVFP4 and pw.units is not None:
-            return False
-        return not (pw.fmt == NVFP4 and R >= LT_NVFP4_FROM)
-
-    def call_tail(self, x: torch.Tensor, y: torch.Tensor, R: int, tail, stream=None):
-        """EPI_ADD into y, then RMSNorm of y's R rows per tail (TailNormArgs); requires tail_ok(R)."""
-        s = stream or torch.cuda.current_stream()
-        self.parts[0](x.data_ptr(), x.stride(0), y.data_ptr(), y.stride(0), R, EPI_ADD, stream=s, tail=tail)
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
         s = stream or torch.cuda.current_stream()
@@ -637,12 +593,7 @@ class Linear:
             a.x, a.ldx, a.x_sf = xp, ldx, xsf
             a.alpha = alpha_of(i, 1.0 if sc is None else sc)
             a.M, a.N, a.K = R, n, pw.K
-            if sc is None and LT_ROWSCALE and epi != EPI_F32 and not acc_only:   # per-row scales in the epilogue
-                a.alpha_vec = pw.row_scale.data_ptr() + 4 * start
-                a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
-                a.out_f32, a.accumulate = 0, int(epi == EPI_ADD)
-                _lt(a, s)
-            elif sc is None and ROWSCALE_BF16 and epi == EPI_BF16 and not acc_only:   # BF16 product, scaled in place
+            if sc is None and ROWSCALE_BF16 and epi == EPI_BF16 and not acc_only:   # BF16 product, scaled in place
                 a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
                 a.out_f32, a.accumulate = 0, 0
                 _lt(a, s)

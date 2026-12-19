@@ -226,15 +226,14 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
 // the K / V tiles are issued first (K0, V0, K1; V1 reuses K0's slot once tile 0 is done: 25 KB instead of 34, so 3
 // blocks per SM instead of 2), the Q fragments come straight from global memory (the values ldmatrix gives from
 // the staged rows; no staging round trip before the K / V loads).
-// NSLOT 2: K / V slots only (17 KB, 5 blocks per SM): K1 follows the scores of tile 0, V1 its P.V products.
-template <int kD, int NSLOT>
+template <int kD>
 __global__ void __launch_bounds__(32) attn_rows_dec_kernel(const __grid_constant__ AttnRows p) {
   constexpr int kLd = kD + 8;
   extern __shared__ __align__(16) uint8_t smem_raw[];
   __nv_bfloat16* slot[3];
   slot[0] = reinterpret_cast<__nv_bfloat16*>(smem_raw);
   slot[1] = slot[0] + kKeys * kLd;
-  slot[2] = NSLOT == 3 ? slot[1] + kKeys * kLd : slot[1];
+  slot[2] = slot[1] + kKeys * kLd;
   const int g = blockIdx.x, split = blockIdx.y;
   const int lane = threadIdx.x;
   const int group = p.heads / p.kv_heads;
@@ -256,7 +255,7 @@ __global__ void __launch_bounds__(32) attn_rows_dec_kernel(const __grid_constant
   load(slot[0], p.k, k0);
   load(slot[2], p.v, k0);
   cp_async_commit();
-  if (NSLOT == 3 && two) load(slot[1], p.k, k0 + kKeys);
+  if (two) load(slot[1], p.k, k0 + kKeys);
   cp_async_commit();
   const int gid = lane >> 2, t = lane & 3;
   // A fragments of query rows gid, gid + 8 (qi = r * group + j -> q[r][g * group + j]; rows >= nq are zero)
@@ -350,25 +349,6 @@ __global__ void __launch_bounds__(32) attn_rows_dec_kernel(const __grid_constant
   cp_async_wait<1>();   // K0, V0
   __syncwarp();
   scores(slot[0], k0);
-  if (NSLOT == 2) {
-    if (two) {
-      __syncwarp();
-      load(slot[0], p.k, k0 + kKeys);
-      cp_async_commit();
-    }
-    pv(slot[1]);
-    if (two) {
-      __syncwarp();
-      load(slot[1], p.v, k0 + kKeys);
-      cp_async_commit();
-      cp_async_wait<1>();    // K1
-      __syncwarp();
-      scores(slot[0], k0 + kKeys);
-      cp_async_wait<0>();    // V1
-      __syncwarp();
-      pv(slot[1]);
-    }
-  } else {
   pv(slot[2]);
   if (two) {
     __syncwarp();          // K0 consumed: V1 takes its slot
@@ -380,7 +360,6 @@ __global__ void __launch_bounds__(32) attn_rows_dec_kernel(const __grid_constant
     cp_async_wait<0>();    // V1
     __syncwarp();
     pv(slot[0]);
-  }
   }
   l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
   l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
@@ -529,10 +508,8 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
     return launch_k(kern, grid, dim3(MT * 32), smem, s, pdl, p);
   };
   if (MODE == 0 && mt == 1 && p.chunk == 2 * kKeys && g_attn_dec) {
-    const int ns = g_attn_dec == 2 ? 2 : 3;
-    const size_t smem = (size_t)ns * kKeys * (kD + 8) * sizeof(__nv_bfloat16);
-    e = ns == 2 ? launch_k(attn_rows_dec_kernel<kD, 2>, grid, dim3(32), smem, s, pdl, p)
-                : launch_k(attn_rows_dec_kernel<kD, 3>, grid, dim3(32), smem, s, pdl, p);
+    const size_t smem = (size_t)3 * kKeys * (kD + 8) * sizeof(__nv_bfloat16);
+    e = launch_k(attn_rows_dec_kernel<kD>, grid, dim3(32), smem, s, pdl, p);
     mt = 0;
   }
   switch (mt) {

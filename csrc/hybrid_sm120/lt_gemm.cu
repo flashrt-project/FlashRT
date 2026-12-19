@@ -359,20 +359,16 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   LT_OK(cublasLtMatmulPreferenceCreate(&pref));
   LT_OK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &L.ws_bytes,
                                              sizeof L.ws_bytes));
-  // FRT_HY_LT_ALGO=k (experiments): the k-th heuristic result when there are that many (default: the first)
   cublasLtMatmulHeuristicResult_t res[8];
   int n = 0;
   const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 8, res, &n);
   cublasLtMatmulPreferenceDestroy(pref);
   if (st != CUBLAS_STATUS_SUCCESS || n < 1) return nullptr;
-  const char* env = getenv("FRT_HY_LT_ALGO");
-  int pick = env ? atoi(env) : 0;
-  // narrow outputs (N <= FRT_HY_LT_SPLIT_N, default 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
+  int pick = 0;
+  // narrow outputs (N <= 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
   // the first split-K candidate (FP32 partial sums, deterministic reduction) is 7-13% faster there (959 rows:
   // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0; vision fc2 1152 x 4352 at 3192 rows 70.0 -> 58.9)
-  const char* sn = getenv("FRT_HY_LT_SPLIT_N");
-  const int split_n = sn ? atoi(sn) : 4096;
-  if (!env && a.N <= split_n && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
+  if (a.N <= 4096 && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
     for (int i = 0; i < n; ++i) {
       int sk = 1;
       size_t w;
@@ -381,22 +377,6 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     }
   }
   p.algo = res[pick < n ? pick : 0].algo;
-  if (getenv("FRT_HY_LT_VERBOSE")) {
-    fprintf(stderr, "lt plan fmt %d M %d N %d K %d: %d algos, using %d\n", a.format, a.M, a.N, a.K, n, pick < n ? pick : 0);
-    for (int i = 0; i < n; ++i) {
-      int tile = -1, splitk = -1, red = -1, swz = -1, stages = -1, cluster = -1, custom = -1;
-      size_t w;
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof tile, &w);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof splitk, &w);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof red, &w);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swz, sizeof swz, &w);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages, sizeof stages, &w);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cluster, sizeof cluster, &w);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom, sizeof custom, &w);
-      fprintf(stderr, "  [%d] tile %d splitk %d red %d swizzle %d stages %d cluster %d custom %d ws %zu\n", i, tile, splitk,
-              red, swz, stages, cluster, custom, res[i].workspaceSize);
-    }
-  }
   return &(L.plans[key] = p);
 }
 

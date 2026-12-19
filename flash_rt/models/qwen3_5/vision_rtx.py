@@ -22,46 +22,15 @@ import torch
 import torch.nn.functional as F
 
 BF16, F32 = torch.bfloat16, torch.float32
-# experiment: block GEMMs through MXFP8 quantize-dequantize of weights and activations (E4M3, power-of-two scale per
-# 32 inputs along K), BF16 matmul -- the numerics of a W8A8 MXFP8 GEMM up to the FP32 summation order
-FAKE_MX8 = int(os.environ.get("FRT_VISION_FAKE_MX8", "0"))
-
-
-def mx8(t: torch.Tensor) -> torch.Tensor:
-    K = t.shape[-1]
-    Kp = (K + 31) // 32 * 32   # zero padding to whole blocks (fc2: K 4304)
-    x = F.pad(t.float().reshape(-1, K), (0, Kp - K)).reshape(-1, Kp // 32, 32)
-    am = x.abs().amax(-1, keepdim=True)
-    e = torch.ceil(torch.log2(am / 448.0))
-    e = torch.where(torch.exp2(e - 1) * 448.0 >= am, e - 1, e)
-    e = torch.where(torch.exp2(e) * 448.0 < am, e + 1, e)
-    e = torch.where(am > 0, e, torch.zeros_like(e)).clamp(-127, 127)
-    sc = torch.exp2(e)
-    q = (x / sc).to(torch.float8_e4m3fn).float() * sc
-    return q.reshape(-1, Kp)[:, :K].reshape(t.shape).to(t.dtype)
-
-
 # block GEMMs as MXFP8 W8A8 on cuBLASLt (E4M3 weights and activations, UE8M0 scale per 32 inputs; bias / GELU-bias /
 # residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower, on by default after the
 # gates: 82 real probes (action error vs recorded future actions within the self-control band of a 2^-9 perturbation)
 # and closed loop (seeds 2-4: 7/9 both, episode for episode; seeds 0-1: 4/6 vs 5/6).
 FP8 = int(os.environ.get("FRT_VISION_FP8", "1"))
 _KP = 128   # cuBLASLt block-scaled K granularity: the MLP width is padded to it with zero weights / bias
-# attention through FlashRT's 16 x 72 ViT kernel (QK over 80 padded dims, P.V over 72) instead of SDPA (FA2 pads to 96):
-# 1 BF16 P.V (145 us vs SDPA 132 at 3 x 1064 rows: 128-row query tiles), 2 FP16 P.V with FP16 accumulation inside a
-# 64-key tile (105 us; same error vs an FP32 reference as SDPA's), 3 the same arithmetic in frt_hy_vit_attn72 (stream-K
-# over the SMs: the 16 x 72 kernel's 432 blocks of 128 rows make 1.27 waves; 88 us)
-ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "3"))
-# FP8 blocks: LayerNorm straight into the MXFP8 operand of qkv / fc1 (bitwise the unfused LayerNorm + quantization)
-LN_MX8 = int(os.environ.get("FRT_VISION_LN_MX8", "1"))
-# 2D RoPE of q / k: block per row, 32-bit indices (the element kernel spends its time on 64-bit index divisions)
-ROPE_ROWS = int(os.environ.get("FRT_VISION_ROPE_ROWS", "1"))
-
-
-def _lin(x, w, b):
-    if FAKE_MX8:
-        return F.linear(mx8(x), mx8(w), b)
-    return F.linear(x, w, b)
+# attention of 16 heads of 72: frt_hy_vit_attn72 (stream-K over the SMs; QK over 80 padded dims, P.V per 64-key tile
+# in FP16 with FP16 accumulation, merged in FP32: the error vs an FP32 reference is SDPA's); 0: SDPA (FA2 pads to 96)
+ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "1"))
 
 
 class VisionTowerRtx:
@@ -254,7 +223,7 @@ class VisionTowerRtx:
         f8 = self.fp8 if FP8 else None
         for bi, blk in enumerate(self.blocks):
             b8 = f8["blocks"][bi] if f8 else None
-            ln8 = b8 is not None and LN_MX8
+            ln8 = b8 is not None   # LayerNorm straight into the MXFP8 operand of qkv / fc1 (same values)
             if ln8:
                 self._ln8(x, blk["n1w"], blk["n1b"])
             else:
@@ -264,22 +233,16 @@ class VisionTowerRtx:
                 qkv = f8["qkv"]
                 self._gemm8(y, b8["qkv"], b8["qkv_b"], qkv, pre=ln8)
             else:
-                qkv = _lin(y, blk["qkv_w"], blk["qkv_b"])
-            hy.call("frt_hy_rope2d_qk_rows" if ROPE_ROWS else "frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd,
+                qkv = F.linear(y, blk["qkv_w"], blk["qkv_b"])
+            hy.call("frt_hy_rope2d_qk_rows" if hd % 4 == 0 else "frt_hy_rope2d_qk", qkv.data_ptr(), N, Hh, hd,
                     self.cos.data_ptr(), self.sin.data_ptr(), sh, 0)
-            if ATTN72 == 3 and Hh == 16 and hd == 72 and qkv.is_contiguous():
+            if ATTN72 and Hh == 16 and hd == 72 and qkv.is_contiguous():
                 o = self.attn_out
                 sk = self._sk_scratch()
                 for o0, n_img, P in self.groups:
                     hy.call("frt_hy_vit_attn72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
                             o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5,
                             sk[0].data_ptr(), sk[1].data_ptr(), sk[2].data_ptr(), 0, sh, 0)
-            elif ATTN72 and Hh == 16 and hd == 72 and qkv.is_contiguous():
-                o = self.attn_out
-                for o0, n_img, P in self.groups:
-                    hy.call("frt_hy_vit_attn_hd72", qkv.data_ptr() + o0 * qkv.stride(0) * 2, qkv.stride(0),
-                            o.data_ptr() + o0 * o.stride(0) * 2, o.stride(0), n_img, P, hd ** -0.5,
-                            int(ATTN72 == 2), sh, 0)
             else:
                 qkv = qkv.view(N, 3, Hh, hd)
                 outs = []
@@ -292,7 +255,7 @@ class VisionTowerRtx:
                 a = f8["a"]
                 self._gemm8(o, b8["proj"], b8["proj_b"], a)
             else:
-                a = _lin(o, blk["proj_w"], blk["proj_b"])
+                a = F.linear(o, blk["proj_w"], blk["proj_b"])
             if ln8:
                 self._ln8(x, blk["n2w"], blk["n2b"], res=a)
             else:
@@ -303,8 +266,8 @@ class VisionTowerRtx:
                 self._gemm8(y, b8["fc1"], b8["fc1_b"], m, gelu=1, pre=ln8)
                 self._gemm8(m, b8["fc2"], b8["fc2_b"], x, accumulate=1)
             else:
-                m = F.gelu(_lin(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
-                x.add_(_lin(m, blk["fc2_w"], blk["fc2_b"]))
+                m = F.gelu(F.linear(y, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
+                x.add_(F.linear(m, blk["fc2_w"], blk["fc2_b"]))
         hy.call("frt_hy_layernorm", x.data_ptr(), H, None, 0, self.m_nw.data_ptr(), self.m_nb.data_ptr(), y.data_ptr(),
                 H, N, H, 1e-6, sh, 0)
         z = F.gelu(F.linear(y.view(-1, H * self.merge ** 2), self.m_fc1_w, self.m_fc1_b))

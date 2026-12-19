@@ -37,38 +37,24 @@ ATTN_CHUNK = int(os.environ.get("FRT_HY_ATTN_CHUNK", "256"))
 # decode-size calls (<= ATTN_SMALL_ROWS rows; one warp per block): shorter splits, so more blocks stream the cache
 ATTN_CHUNK_SMALL = int(os.environ.get("FRT_HY_ATTN_CHUNK_SMALL", "32"))
 ATTN_SMALL_ROWS = 4
-# long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel (WY form) instead of row by row
-GDN_CHUNKED = int(os.environ.get("FRT_HY_GDN_CHUNKED", "0"))
-# long COMMIT runs row by row with tuned scheduling (frt_hy_gdn_recur_long variant; 0 = the decode kernel)
-GDN_LONG = int(os.environ.get("FRT_HY_GDN_LONG", "164"))
-# long COMMIT runs chunk-parallel on the BF16 tensor cores (q / k rounded to BF16 as the serving runtime's multi-row path)
-GDN_MMA = int(os.environ.get("FRT_HY_GDN_MMA", "1"))
-# long COMMIT runs as prep (parallel) / state scan (sequential) / output (parallel) kernels (gdn_wy.cu)
+# long COMMIT runs (prefill) of the DeltaNet recurrence: chunk-parallel WY form on the BF16 tensor cores, as prep
+# (parallel) / state scan (sequential) / output (parallel) kernels (gdn_wy.cu; q / k in BF16 as the serving runtime's
+# multi-row path); 0 = row by row (frt_hy_gdn_recur). The conv of long runs goes by sliding row windows (bitwise the
+# row conv).
 GDN_WY = int(os.environ.get("FRT_HY_GDN_WY", "1"))
-# long COMMIT runs: conv by sliding row windows (bitwise the row conv); with GDN_WY q / k go out in BF16
-GDN_CONV_RUN = int(os.environ.get("FRT_HY_GDN_CONV_RUN", "1"))
 # long rows: MLP activation quantized straight to the down projection's static NVFP4 operand (no BF16 activation)
 MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
 # 9..16-row MLP (W4A4 rows_fp4, static activation scale): RMSNorm + operand quantization and SiLU x up x pqs + operand
 # quantization as one kernel each (same values)
 FP4_FUSED_OPS = int(os.environ.get("FRT_HY_FP4_FUSED_OPS", "1"))
 # long rows: RMSNorm straight into the next GEMM's quantized operand (input norm -> FP8 projection; per-row-scaled
-# output projection + residual + post norm -> NVFP4 MLP operand); NORM_QUANT_ADD: 1 / 2 = FMUL + FADD / FMA form of
-# the residual update (2 is bitwise frt_hy_rowscale_out: its multiply-add is contracted)
+# output projection + residual + post norm -> NVFP4 MLP operand; the residual update in the FMA form, bitwise
+# frt_hy_rowscale_out)
 NORM_QUANT = int(os.environ.get("FRT_HY_NORM_QUANT", "1"))
-NORM_QUANT_ADD = int(os.environ.get("FRT_HY_NORM_QUANT_ADD", "2"))
 # long rows: causal attention by frt_hy_attn_prefill (GQA-packed blocks, heavy tiles first, key chunks merged in
-# order; stream-K when a cached prefix exists) instead of FA2; PF_SPLITS > 0 forces the kernel's split argument
+# order; stream-K when a cached prefix exists) instead of FA2
 PREFILL_ATTN = int(os.environ.get("FRT_HY_PREFILL_ATTN", "1"))
-PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
-PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an early-released dependent
-# decode-size programs (<= TAIL_ROWS rows): the residual-add GEMMs (out / o, down) normalise their output rows for the
-# next GEMM in their last block (frt_hy_rows_gemm_tn: the post norm, the next layer's input norm) -- no norm launches
 GU_NORM = int(os.environ.get("FRT_HY_GU_NORM", "1"))   # post-attention RMSNorm inside the decode gate|up kernel
-# long runs: gated RMSNorm in the WY output kernel (bitwise; prefill 24.21 vs 24.16 ms in process: off)
-GDN_WY_GN = int(os.environ.get("FRT_HY_GDN_WY_GN", "0"))
-TAIL_NORM = int(os.environ.get("FRT_HY_TAIL_NORM", "0"))   # off: bitwise, but the serial tail + fences cost more (+0.11 ms / action turn)
-TAIL_ROWS = 4
 
 
 def _p(t: torch.Tensor) -> int:
@@ -143,7 +129,6 @@ class HybridDecoderRtx:
         self.v_v = z(nG, V, g.lin_v)
         self.v_ab = z(nG, V, 2 * g.lin_v_heads)
         self.n_fold = z(1, dt=I32)
-        self.gdn_ws = z(max(1, hy.lib().frt_hy_gdn_chunk_ws_bytes(Rm, g.lin_v_heads) // 4), dt=F32)
         self.gdn_wy_ws = z(max(16, hy.lib().frt_hy_gdn_wy_ws_bytes(Rm, g.lin_v_heads)), dt=torch.uint8)
         # attention rows scratch
         self.max_splits = (max_seq + ATTN_CHUNK - 1) // ATTN_CHUNK
@@ -195,7 +180,7 @@ class HybridDecoderRtx:
         fmt, gscale, seg = op
         d, g = lin.scratch, self.g
         hy.call("frt_hy_norm_quant", fmt, _p(acc) if acc is not None else None, _p(rs) if rs is not None else None,
-                NORM_QUANT_ADD if acc is not None else 0, _p(self.h), g.hidden, _p(w_norm), g.eps, 1.0, R, g.hidden,
+                2 if acc is not None else 0, _p(self.h), g.hidden, _p(w_norm), g.eps, 1.0, R, g.hidden,
                 _p(gscale) if gscale is not None else None, _p(d.xq), _p(d.xsf), _p(d.xscale),
                 (ctypes.c_float * 4)(*seg), _p(d.alpha), sh, 1)
 
@@ -214,22 +199,11 @@ class HybridDecoderRtx:
             self.pf_o = torch.empty(items * g.head_dim, dtype=F32, device=self.dev)
             self.pf_ml = torch.empty(items * 2, dtype=F32, device=self.dev)
             self.pf_ctr = torch.zeros(((Rm + 15) // 16) * g.kv_heads, dtype=I32, device=self.dev)
-        sp = PF_SPLITS            # 0: the kernel's automatic choice (stream-K once a cached prefix exists)
+        # splits 0: the kernel's automatic choice (stream-K once a cached prefix exists); whole-SM blocks: launched
+        # without PDL
         hy.call("frt_hy_attn_prefill", _p(self.q), g.heads * g.head_dim, _p(self.k_cache[j]), _p(self.v_cache[j]),
                 _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
-                g.kv_heads, g.head_dim, sp, self.scale, sh, PF_PDL)
-
-    def _tail(self, w_norm, out, key):
-        """TailNormArgs: RMSNorm (offset 1) of the rows into out; one counter per call site."""
-        if not hasattr(self, "tail_ctr"):
-            self.tail_ctr = torch.zeros(4 * len(self.w.layers) + 8, dtype=I32, device=self.dev)
-            self.tail_args = {}
-        t = self.tail_args.get(key)
-        if t is None:
-            g = self.g
-            t = self.tail_args[key] = hy.TailNormArgs(w_norm.data_ptr(), out.data_ptr(), out.stride(0), g.hidden,
-                                                      g.eps, 1.0, self.tail_ctr.data_ptr() + 4 * len(self.tail_args))
-        return t
+                g.kv_heads, g.head_dim, 0, self.scale, sh, 0)
 
     def _attn_split(self, R):
         """(keys per split, splits) of the rows attention for R rows."""
@@ -258,16 +232,10 @@ class HybridDecoderRtx:
         qkvz_n = self.qkvz_n
         attn_n = g.attn_q + 2 * g.attn_kv
         abo = g.lin_qkv + g.lin_v            # a / b columns inside the fused projection output
-        small = TAIL_NORM and R <= TAIL_ROWS
-        # tail_in[i]: layer i's input norm is done by layer i - 1's down projection
-        tail_in = [False] + [bool(small and self.gemms[i - 1]["down"].tail_ok(R) and w.layers[i - 1].down_pqs is not None
-                                  and not (last_row_out and i - 1 == last)) for i in range(1, len(w.layers))]
         for i, L in enumerate(w.layers):
             gm = self.gemms[i]
-            lin_o = gm["out"] if L.kind == "linear_attention" else gm["o"]
-            tail_post = bool(small and lin_o.tail_ok(R) and not (last_row_out and i == last))
 
-            def layer(i=i, L=L, gm=gm, tail_post=tail_post):
+            def layer(i=i, L=L, gm=gm):
                 s = s_of()
                 sh = s.cuda_stream
                 gdn = L.kind == "linear_attention"
@@ -278,13 +246,10 @@ class HybridDecoderRtx:
                 op_gu = gm["gu"].operand() if long else None
                 fuse_mid = (op_gu is not None and op_gu[0] == hy.NVFP4 and self._acc_ok(lin_out)
                             and not (last_row_out and i == last))
-                in_norm = (not pre_in and not (i > 0 and tail_in[i]) and lin_in.norm_ok(R)
-                           and (not gdn or self.ab_fused))     # RMSNorm inside the qkvz / qkv kernel
+                in_norm = not pre_in and lin_in.norm_ok(R) and (not gdn or self.ab_fused)   # RMSNorm in the qkvz / qkv kernel
                 if pre_in:
                     self._norm_quant(op_in, lin_in, L.in_norm, R, sh)
-                elif in_norm:
-                    pass
-                elif not (i > 0 and tail_in[i]):
+                elif not in_norm:
                     hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.in_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
                 acc_rs = None
                 if gdn:
@@ -305,48 +270,25 @@ class HybridDecoderRtx:
                         self._gemm(gm["ab"], self.xn, ab, R, hy.EPI_BF16, s)
                         ab_lo = 0
                     long = mode == hy.COMMIT and R > VERIFY_ROWS
-                    if GDN_CONV_RUN and long:
+                    if long:
                         hy.call("frt_hy_gdn_conv_run", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), int(bool(GDN_WY)), _p(vb), vb.stride(0), R, g.lin_qkv, g.lin_k_heads, mode,
                                 sh, 1)
                     else:
                         hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    gn_done = False
-                    if GDN_WY and long and GDN_CONV_RUN and GDN_WY_GN:
-                        hy.call("frt_hy_gdn_recur_wy16_gn", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
-                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), R, g.lin_k_heads,
-                                g.lin_v_heads, _p(self.gdn_wy_ws), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
-                                _p(L.norm_w), _p(self.gated), g.eps, sh, 1)
-                        gn_done = True
-                    elif GDN_WY and long:
-                        hy.call("frt_hy_gdn_recur_wy16" if GDN_CONV_RUN else "frt_hy_gdn_recur_wy", _p(qk), _p(vb),
-                                vb.stride(0), _p(ab), ab.stride(0), ab_lo, _p(L.neg_exp_a), _p(L.dt_bias),
-                                _p(self.rec_state[j]), _p(self.mix), R, g.lin_k_heads, g.lin_v_heads,
-                                _p(self.gdn_wy_ws), sh, 1)
-                    elif GDN_MMA and mode == hy.COMMIT and R > VERIFY_ROWS:
-                        hy.call("frt_hy_gdn_recur_mma", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                    if GDN_WY and long:
+                        hy.call("frt_hy_gdn_recur_wy16", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
-                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_ws), sh, 1)
-                    elif GDN_LONG and mode == hy.COMMIT and R > VERIFY_ROWS:
-                        hy.call("frt_hy_gdn_recur_long", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
-                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
-                                g.lin_k_heads, g.lin_v_heads, GDN_LONG, sh, 1)
-                    elif GDN_CHUNKED and mode == hy.COMMIT and R > VERIFY_ROWS:
-                        hy.call("frt_hy_gdn_recur_chunked", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
-                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
-                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_ws), sh, 1)
+                                g.lin_k_heads, g.lin_v_heads, _p(self.gdn_wy_ws), sh, 1)
                     else:
                         hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
                                 g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
-                    if not gn_done:
-                        hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
-                                _p(L.norm_w), _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
+                    hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
+                            _p(L.norm_w), _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
                     if fuse_mid:
                         acc_rs = lin_out.long_acc(self.gated[:, : g.lin_v], R, s)
-                    elif tail_post:
-                        lin_out.call_tail(self.gated[:, : g.lin_v], self.h, R, self._tail(L.post_norm, self.xn, ("post", i)), s)
                     else:
                         self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
                 else:
@@ -379,9 +321,6 @@ class HybridDecoderRtx:
                             g.head_dim, sh, 1)
                     if fuse_mid:
                         acc_rs = lin_out.long_acc(self.gated[:, : g.heads * g.head_dim], R, s)
-                    elif tail_post:
-                        lin_out.call_tail(self.gated[:, : g.heads * g.head_dim], self.h, R,
-                                          self._tail(L.post_norm, self.xn, ("post", i)), s)
                     else:
                         self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
                 rr = R
@@ -393,10 +332,10 @@ class HybridDecoderRtx:
                 if fuse_mid:
                     self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
-                elif small_gu and GU_NORM and not tail_post and rr <= 4:   # RMSNorm + gate|up + SiLU, one kernel
+                elif small_gu and GU_NORM and rr <= 4:   # RMSNorm + gate|up + SiLU, one kernel
                     gm["gu"].rows_gu(self.h, rr, L.down_pqs, self.act, s, norm=(L.post_norm, g.eps, 1.0))
-                elif (FP4_FUSED_OPS and not tail_post and gm["gu"].fp4_static_ok(rr) and L.down_pqs is not None
-                      and gm["down"].fp4_static_ok(rr) and not (i < last and tail_in[i + 1])):
+                elif (FP4_FUSED_OPS and gm["gu"].fp4_static_ok(rr) and L.down_pqs is not None
+                      and gm["down"].fp4_static_ok(rr)):
                     pg, pd = gm["gu"].parts[0].w, gm["down"].parts[0].w
                     qg, qd = gm["gu"].fp4_operand(self.h.device), gm["down"].fp4_operand(self.h.device)
                     hy.call("frt_hy_norm_quant_rows_fp4_static", _p(self.h), H, rr, H, _p(L.post_norm), g.eps, 1.0,
@@ -409,14 +348,11 @@ class HybridDecoderRtx:
                         self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
                     return
                 else:
-                    if not tail_post:
-                        hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0,
-                                sh, 1)
+                    hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh, 1)
                     if small_gu:   # gate|up straight into the activation (rows_gu.cu)
                         gm["gu"].rows_gu(self.xn, rr, L.down_pqs, self.act, s)
                     else:
                         self._gemm(gm["gu"], self.xn, gu, rr, hy.EPI_BF16, s)
-                down_tail = i < last and tail_in[i + 1]
                 if not small_gu and (MLP_FUSED_QUANT and L.down_pqs is not None
                                      and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
                     pass
@@ -427,11 +363,7 @@ class HybridDecoderRtx:
                                     g.inter, rr, g.inter, sh, 1)
                         else:
                             hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
-                    if down_tail:
-                        gm["down"].call_tail(self.act, self.h, rr,
-                                             self._tail(w.layers[i + 1].in_norm, self.xn, ("in", i + 1)), s)
-                    else:
-                        self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
+                    self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 if i in self.taps:
                     self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
             calls.append(layer)

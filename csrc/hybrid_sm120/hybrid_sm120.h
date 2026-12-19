@@ -46,16 +46,6 @@ typedef struct {
 } frt_hy_rows_gemm_args;
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);
-// frt_hy_rows_gemm (EPI_ADD, N == H) followed by RMSNorm of the R updated rows into tn->out (the values of
-// frt_hy_rmsnorm), done by the block that finishes last; tn->counter: int zeroed once (left zero).
-typedef struct {
-  const void* w;
-  void* out;
-  int ldo, H;
-  float eps, offset;
-  int* counter;
-} frt_hy_tail_norm;
-int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
 // R <= 4 rows: frt_hy_rmsnorm of x (the residual stream; norm_w, eps, offset as there) + frt_hy_rows_gemm, one kernel
 // (each block normalizes the rows for itself; same values)
 int frt_hy_rows_gemm_norm(const frt_hy_rows_gemm_args* a, const void* norm_w, float eps, float offset,
@@ -65,8 +55,6 @@ int frt_hy_rows_gemm_norm(const frt_hy_rows_gemm_args* a, const void* norm_w, fl
 // the rows GEMM's BF16 outputs (segment scales scale_gate / scale_up). R <= 16, K / 256 <= 16.
 int frt_hy_rows_gu(const void* w, const void* units_sf, const void* x, int ldx, int R, int I, int K, float scale_gate,
                    float scale_up, const void* pqs, void* act, int lda, cudaStream_t s, int pdl);
-// frt_hy_rows_gemm(_tn) with the weight stream marked L2 evict-first (tn may be null)
-int frt_hy_rows_gemm_ef(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
 
 // Rows FP4 GEMM (rows_fp4.cu): W4A4 for R <= 16 on the FP4 tensor cores. Weights as units (frt_hy_repack_fp4 of a
 // checkpoint NVFP4 weight [N, K/2] with linear E4M3 scales [N, K/16]); activations per row from
@@ -147,23 +135,22 @@ int frt_hy_layernorm_mx8(void* x, int ldx, const void* res, int ldr, const void*
 int frt_hy_rope2d_qk_rows(void* qkv, int N, int heads, int D, const float* cos_t, const float* sin_t, cudaStream_t s,
                           int pdl);
 // Causal attention of the last R of T cached keys (prefill), head_dim 256, heads == 4 * kv_heads: q [R][ldq] (head h at
-// h * 256), k / v [T][kv_heads][256], out [R][ldo]. splits > 1: each (16-row, KV-head) tile's key range in that many
-// chunks (scratch o_part [splits][R * heads][256], ml_part [splits][R * heads][2] FP32, counters [ceil(R / 16)][kv_heads]
-// int zero-initialized once: the kernel leaves them zero), merged in chunk order.
+// h * 256), k / v [T][kv_heads][256], out [R][ldo] (attn_prefill.cu). splits 0: automatic (stream-K over the SMs once a
+// cached prefix of >= R / 2 keys exists, else one block per tile and key chunk); > 0: stream-K with that many blocks.
+// Scratch: o_part >= 2 * SMs * 64 * 256 and ml_part >= 2 * SMs * 64 * 2 FP32, counters >= ceil(R / 16) * kv_heads ints
+// zero-initialized once (the kernels leave them zero). Partials are merged in a fixed order (deterministic).
 int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, void* out, int ldo, float* o_part,
                         float* ml_part, int* counters, int R, int T, int heads, int kv_heads, int D, int splits,
                         float scale, cudaStream_t s, int pdl);
-// The same attention, stream-K over the SMs (blocks 0: one per SM; FP16 P.V per 64-key tile as f16pv): scratch o_part
+// Vision-tower attention, 16 heads of 72, non-causal per image (vit_attn72.cu): qkv [images * L][ld] (Q | K | V, 1152
+// each), out [images * L][ldo]; stream-K over the SMs (blocks 0: two per SM), FP16 P.V per 64-key tile. Scratch: o_part
 // >= 2 * SMs * 128 * 72 and ml_part >= 2 * SMs * 128 * 2 FP32, counters >= images * 16 * ceil(L / 128) ints zeroed once.
 int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, int L, float scale, float* o_part,
                       float* ml_part, int* counters, int blocks, cudaStream_t s, int pdl);
 // frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)
 void frt_hy_set_combine_wide(int from);
 void frt_hy_set_attn_dec(int on);
-void frt_hy_set_wy_out2(int on);
 void frt_hy_set_gu_persist(int per_sm);
-void frt_hy_set_fp4_xpf(int on);
-void frt_hy_set_fp4_pf(int pf);
 void frt_hy_set_attn_ns(int ns);
 void frt_hy_set_rows_xp(int on);
 // top-k temperature sampling of one score row + the progressive repeat guard (topk_sample.cu)
@@ -201,10 +188,6 @@ typedef struct {
 } frt_hy_cert_head;
 int frt_hy_cert_state_ints(void);
 int frt_hy_cert_argmax(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);
-// Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
-// out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
-int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,
-                         cudaStream_t s, int pdl);
 // MXFP8 operand (E4M3, UE8M0 per 32, tiled scales, rows padded to 128) of BF16 rows [M, K]: frt_hy_lt_quant's FP8
 // values, a warp per row.
 int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl);
@@ -258,37 +241,13 @@ int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, in
                      const float* dt_bias, float* state, void* out, int R, const int* nrows, int kh, int vh, int mode,
                      cudaStream_t s, int pdl);
 
-// The recurrence of frt_hy_gdn_recur for long COMMIT runs, bit-identical, with tuned row scheduling
-// (variant = staging rows * 10 + unroll: 81, 82, 161, 162, 164).
-int frt_hy_gdn_recur_long(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
-                          const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
-                          int variant, cudaStream_t s, int pdl);
 // Chunked DeltaNet in three kernels (gdn_wy.cu: parallel prep w / u, sequential state scan, parallel output), BF16
 // tensor cores; ws: frt_hy_gdn_wy_ws_bytes(R, vh) bytes.
+// q / k in BF16 [R][2 kh][128] (frt_hy_gdn_conv_run with qk_bf16).
 size_t frt_hy_gdn_wy_ws_bytes(int R, int vh);
-int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
-                        const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
-                        void* ws, cudaStream_t s, int pdl);
-// The same with q / k given in BF16 [R][2 kh][128] (frt_hy_gdn_conv_run qk_bf16): identical results.
 int frt_hy_gdn_recur_wy16(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
                           const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                           void* ws, cudaStream_t s, int pdl);
-// frt_hy_gdn_recur_wy16 with frt_hy_gated_norm in its output kernel: gated [R][vh][128] (the plain output unwritten)
-int frt_hy_gdn_recur_wy16_gn(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
-                             const float* neg_exp_a, const float* dt_bias, float* state, int R, int kh, int vh,
-                             void* ws, const void* z, int ldz, const void* norm_w, void* gated, float eps,
-                             cudaStream_t s, int pdl);
-// Chunked DeltaNet recurrence on the BF16 tensor cores (gdn_mma.cu): long COMMIT runs, q / k rounded to BF16, FP32
-// state; ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
-int frt_hy_gdn_recur_mma(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
-                         const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
-                         float* ws, cudaStream_t s, int pdl);
-// Chunked (C = 64, WY form) DeltaNet recurrence over R rows in COMMIT mode: the same arithmetic as frt_hy_gdn_recur up
-// to FP32 summation order, chunk-parallel. ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
-size_t frt_hy_gdn_chunk_ws_bytes(int R, int vh);
-int frt_hy_gdn_recur_chunked(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
-                             const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh,
-                             int vh, float* ws, cudaStream_t s, int pdl);
 
 // Causal attention of R <= 16 new rows (already written to the cache at *kv_len ..) over the cache; split-KV
 // with `chunk` keys per split (max_splits * chunk >= slots). o_part: FP32 [max_splits][R*heads][D],

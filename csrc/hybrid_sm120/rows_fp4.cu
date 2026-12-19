@@ -12,7 +12,6 @@
 // weight units (prefetch depth 3), read the activation fragments from L1, and the partial accumulators are summed
 // in warp order through shared memory (deterministic). Epilogue: FP32 accumulator x weight scale (segment or row)
 // x row scale; BF16, FP32 or BF16 residual add.
-#include <cstdlib>
 #include <cstring>
 
 #include "hybrid_sm120/common.cuh"
@@ -23,7 +22,7 @@ namespace frt_hybrid {
 namespace {
 
 constexpr int kW = 8;      // warps per block
-// weight units in flight per warp: the kernel's kPF (3; with XPF also 4, 6, 8: FRT_HY_FP4_PF)
+constexpr int kPF = 3;     // weight units (and their activation fragments) in flight per warp
 
 __device__ __forceinline__ uint4 ldg_nc(const void* p) {
   uint4 v;
@@ -73,10 +72,9 @@ __device__ __forceinline__ float wscale(const Fp4Rows& p, int row) {
   return s;
 }
 
-// TPW feature tiles per warp: the activation fragments of a unit are loaded once and serve TPW tiles.
-// XPF: the activation fragments (and their scales) of the units in flight are prefetched with the weights instead of
-// being read just before their mma (same values, same mma order: bitwise the same result).
-template <int NT, int TPW, bool XPF, int kPF = 3>
+// TPW feature tiles per warp: the activation fragments of a unit are loaded once and serve TPW tiles. The activation
+// fragments (and their scales) of the units in flight are prefetched with the weights.
+template <int NT, int TPW>
 __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant__ Fp4Rows p) {
   __shared__ float red[kW][TPW][NT][4][32];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -114,18 +112,16 @@ __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant
 #pragma unroll
     for (int j = 0; j < NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
   uint32_t xs[kPF], xb[kPF][NT][2];
-  if constexpr (XPF) {
 #pragma unroll
-    for (int f = 0; f < kPF; ++f)
-      if (u0 + f < u1) {
-        xs[f] = *reinterpret_cast<const uint32_t*>(sr + (u0 + f) * 4);
+  for (int f = 0; f < kPF; ++f)
+    if (u0 + f < u1) {
+      xs[f] = *reinterpret_cast<const uint32_t*>(sr + (u0 + f) * 4);
 #pragma unroll
-        for (int j = 0; j < NT; ++j) {
-          xb[f][j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + (u0 + f) * 32);
-          xb[f][j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + (u0 + f) * 32 + 16);
-        }
+      for (int j = 0; j < NT; ++j) {
+        xb[f][j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + (u0 + f) * 32);
+        xb[f][j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + (u0 + f) * 32 + 16);
       }
-  }
+    }
   for (int u = u0; u < u1; u += kPF) {
 #pragma unroll
     for (int f = 0; f < kPF; ++f) {
@@ -135,33 +131,21 @@ __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant
         uint32_t sa[TPW];
 #pragma unroll
         for (int i = 0; i < TPW; ++i) { a[i] = wq[f][i]; sa[i] = wsf[f][i]; }
-        uint32_t sb, bx[NT][2];
-        if constexpr (XPF) {
-          sb = xs[f];
+        const uint32_t sb = xs[f];
+        uint32_t bx[NT][2];
 #pragma unroll
-          for (int j = 0; j < NT; ++j) { bx[j][0] = xb[f][j][0]; bx[j][1] = xb[f][j][1]; }
-        }
+        for (int j = 0; j < NT; ++j) { bx[j][0] = xb[f][j][0]; bx[j][1] = xb[f][j][1]; }
         if (uu + kPF < u1) {
 #pragma unroll
           for (int i = 0; i < TPW; ++i) {
             wq[f][i] = ldg_nc(wt[i] + (size_t)(uu + kPF) * 512);
             wsf[f][i] = *reinterpret_cast<const uint32_t*>(ws[i] + (size_t)(uu + kPF) * 64);
           }
-          if constexpr (XPF) {
-            xs[f] = *reinterpret_cast<const uint32_t*>(sr + (uu + kPF) * 4);
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-              xb[f][j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + (uu + kPF) * 32);
-              xb[f][j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + (uu + kPF) * 32 + 16);
-            }
-          }
-        }
-        if constexpr (!XPF) {
-          sb = *reinterpret_cast<const uint32_t*>(sr + uu * 4);
+          xs[f] = *reinterpret_cast<const uint32_t*>(sr + (uu + kPF) * 4);
 #pragma unroll
           for (int j = 0; j < NT; ++j) {
-            bx[j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32);
-            bx[j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + uu * 32 + 16);
+            xb[f][j][0] = *reinterpret_cast<const uint32_t*>(xr[j] + (uu + kPF) * 32);
+            xb[f][j][1] = *reinterpret_cast<const uint32_t*>(xr[j] + (uu + kPF) * 32 + 16);
           }
         }
 #pragma unroll
@@ -500,12 +484,6 @@ extern "C" int frt_hy_silu_quant_rows_fp4_static(const void* gu, int ldg, const 
                         xgs));
 }
 
-// activation fragments prefetched with the weights (rows_fp4_kernel XPF)
-static int g_fp4_xpf = getenv("FRT_HY_FP4_XPF") ? atoi(getenv("FRT_HY_FP4_XPF")) : 1;
-extern "C" void frt_hy_set_fp4_xpf(int on) { g_fp4_xpf = on; }
-static int g_fp4_pf = getenv("FRT_HY_FP4_PF") ? atoi(getenv("FRT_HY_FP4_PF")) : 3;
-extern "C" void frt_hy_set_fp4_pf(int pf) { g_fp4_pf = pf; }
-
 extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   if (a->R < 1 || a->R > 16 || a->N % 16 || a->K % 64) return 1;
   Fp4Rows p{(const uint8_t*)a->units, (const uint8_t*)a->units_sf, (const uint8_t*)a->xq, (const uint8_t*)a->xsf,
@@ -513,18 +491,11 @@ extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
   for (int i = 0; i < 4; ++i) { p.seg_end[i] = a->seg_end[i]; p.seg_scale[i] = a->seg_scale[i]; }
   const int tiles = a->N / 16;
   // tiles per warp: 4 when two n-tiles of activations are shared (R > 8: 2x faster than 1 on Ora's MLP shapes), else 1
-  const int tpw = (a->R > 8 && tiles % 4 == 0) ? 4 : 1;
-  const int tpw_env = getenv("FRT_HY_FP4_TPW") ? atoi(getenv("FRT_HY_FP4_TPW")) : 0;
-  const int t = (tpw_env && tiles % tpw_env == 0) ? tpw_env : tpw;
+  const int t = (a->R > 8 && tiles % 4 == 0) ? 4 : 1;
   const dim3 grid(tiles / t);
   const bool two = a->R > 8;
-#define FRT_FP4_PF(NT, T, PF) launch_k(rows_fp4_kernel<NT, T, true, PF>, grid, dim3(kW * 32), 0, s, a->pdl, p)
-#define FRT_FP4_GO(NT, T)                                                                                   \
-  return rc_of(!g_fp4_xpf ? launch_k(rows_fp4_kernel<NT, T, false>, grid, dim3(kW * 32), 0, s, a->pdl, p) \
-               : g_fp4_pf == 8 ? FRT_FP4_PF(NT, T, 8) : g_fp4_pf == 6 ? FRT_FP4_PF(NT, T, 6)                 \
-               : g_fp4_pf == 4 ? FRT_FP4_PF(NT, T, 4) : FRT_FP4_PF(NT, T, 3));
-  if (two) { if (t == 4) FRT_FP4_GO(2, 4) if (t == 2) FRT_FP4_GO(2, 2) FRT_FP4_GO(2, 1) }
-  if (t == 4) FRT_FP4_GO(1, 4) if (t == 2) FRT_FP4_GO(1, 2) FRT_FP4_GO(1, 1)
+#define FRT_FP4_GO(NT, T) return rc_of(launch_k(rows_fp4_kernel<NT, T>, grid, dim3(kW * 32), 0, s, a->pdl, p));
+  if (two) { if (t == 4) FRT_FP4_GO(2, 4) FRT_FP4_GO(2, 1) }
+  if (t == 4) FRT_FP4_GO(1, 4) FRT_FP4_GO(1, 1)
 #undef FRT_FP4_GO
-#undef FRT_FP4_PF
 }

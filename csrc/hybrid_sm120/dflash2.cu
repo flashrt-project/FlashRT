@@ -351,45 +351,9 @@ __global__ void __launch_bounds__(256) df_topk1w_kernel(const float* __restrict_
 // step s for every possible previous token (step 0: the anchor; else step s - 1's 16 candidates) with the same
 // per-score dot product and sum, from shared-memory copies of the codebook rows; scratch: tab [16][16][16],
 // ci [16][16]. Pass 3 (one thread): df_select_kernel's walk over the table.
-// v / ix: the row's slice lists (global or a shared-memory copy)
-__device__ __forceinline__ void df_merge_row(const DfSelect& p, int row, const float* v, const int* ix, float* cv,
-                                             int* ci, bool write_top) {
-  const int lane = threadIdx.x & 31;
-  int head[4] = {0, 0, 0, 0};
-  for (int k = 0; k < kTopK; ++k) {
-    float bv = -INFINITY;
-    int bi = 0x7fffffff, bl = -1;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int sl = lane + 32 * q;
-      if (sl < p.slices && head[q] < kTopK) {
-        const float c = v[sl * kTopK + head[q]];
-        const int cidx = ix[sl * kTopK + head[q]];
-        if (c > bv || (c == bv && cidx < bi)) { bv = c; bi = cidx; bl = q; }
-      }
-    }
-    float wbv = bv;
-    int wbi = bi, wlane = lane;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, wbi, o);
-      const int ol = __shfl_xor_sync(0xffffffffu, wlane, o);
-      if (ov > wbv || (ov == wbv && oi < wbi)) { wbv = ov; wbi = oi; wlane = ol; }
-    }
-    if (lane == wlane && bl >= 0) head[bl]++;
-    if (lane == 0) {
-      float val = wbv;
-      if (p.softcap > 0.f) val = tanhf(val / p.softcap) * p.softcap;
-      cv[k] = val;
-      ci[k] = p.vmap ? p.vmap[wbi] : wbi;
-      if (write_top && p.top_vals) p.top_vals[row * kTopK + k] = val;
-    }
-  }
-}
-
-// df_merge_row on a shared copy transposed to [rank k][slice] (conflict-free), the 4 list heads of a lane kept in
-// registers (only the popped list's next entry is read): the same selections.
+// df_select_kernel's merge of one row on a shared copy of its slice lists transposed to [rank k][slice]
+// (conflict-free), the 4 list heads of a lane kept in registers (only the popped list's next entry is read): the same
+// selections.
 __device__ __forceinline__ void df_merge_row_t(const DfSelect& p, int row, const float* vt, const int* it, float* cv,
                                                int* ci, bool write_top) {
   const int lane = threadIdx.x & 31;
