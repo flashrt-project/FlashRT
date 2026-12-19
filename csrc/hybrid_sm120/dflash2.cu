@@ -527,6 +527,74 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
   }
 }
 
+// ---------------------------------------------------------------------------------------------- round bookkeeping
+// The integer steps of a verify round (Ora stops), in place of the round program's torch ops. prep: a draft after an
+// <|im_end|> draft becomes \n (decided on the drafts as drafted), ids = [anchor, drafts] (int32).
+__global__ void df_round_prep_kernel(long long* drafts, const long long* anchor, int* ids, int n, long long im_end,
+                                     long long nl) {
+  pdl_wait();
+  const int i = threadIdx.x;
+  long long d = i < n ? drafts[i] : 0;
+  const long long pd = (i > 0 && i < n) ? drafts[i - 1] : -1;
+  __syncwarp();
+  if (i < n) {
+    if (pd == im_end) d = nl;
+    drafts[i] = d;
+    ids[1 + i] = (int)d;
+  }
+  if (i == 0) ids[0] = (int)*anchor;
+}
+
+// accept: a = accepted drafts (leading matches with the target tokens am), the first accepted <|im_end|> / done,
+// kept rows, finish code and bonus token as the round program computes them; n_commit, stat [kept, a, finish, bonus,
+// drafts], the next anchor, old_len = kv_len.
+__global__ void df_round_accept_kernel(const long long* am, const long long* drafts, int B, long long im_end,
+                                       long long done, int* n_commit, long long* stat, long long* anchor,
+                                       const int* kv_len, long long* old_len) {
+  __shared__ long long sd[32], sa[32];
+  pdl_wait();
+  const int n = B - 1, i = threadIdx.x;
+  if (i < n) sd[i] = drafts[i];
+  if (i < B) sa[i] = am[i];
+  __syncthreads();
+  if (i < n) stat[4 + i] = sd[i];
+  if (i != 0) return;
+  int a = 0;
+  while (a < n && sd[a] == sa[a]) ++a;
+  const long long big = 1 << 20;
+  long long first_end = big, first_done = big;
+  for (int k = a - 1; k >= 0; --k) {
+    if (sd[k] == im_end) first_end = k;
+    if (sd[k] == done) first_done = k;
+  }
+  const long long bonus = sa[a];
+  long long kept = a + 1;
+  const bool end_first = first_end < first_done;
+  if (end_first && first_end < B - 2) kept = first_end + 3;
+  else if (end_first && first_end == B - 2) kept = B;
+  if (!end_first && first_done < big) kept = first_done + 1;
+  const long long finish = (end_first && first_end < B - 2) ? 1
+                         : end_first                         ? 2
+                         : first_done < big                  ? 3
+                         : bonus == im_end                   ? 4
+                         : bonus == done                     ? 3
+                                                             : 0;
+  *n_commit = (int)kept;
+  stat[0] = kept; stat[1] = a; stat[2] = finish; stat[3] = bonus;
+  *anchor = bonus;
+  *old_len = *kv_len;
+}
+
+// advance: kv_len += n_commit, pos += n_commit, anchor_pos = kv_len
+__global__ void df_round_advance_kernel(int* kv_len, int* pos, const int* n_commit, long long* anchor_pos) {
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  const int k = *kv_len + *n_commit;
+  *kv_len = k;
+  *pos += *n_commit;
+  *anchor_pos = k;
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
@@ -593,6 +661,25 @@ int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* p
   int* gci = reinterpret_cast<int*>(gtab + 16 * kTopK * kTopK);
   static const int dbg = getenv("FRT_DF_DBG") ? atoi(getenv("FRT_DF_DBG")) : 0;   // timing experiments only
   return rc_of(launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci, gci + 16 * kTopK, dbg));
+}
+
+int frt_hy_df_round_prep(long long* drafts, const long long* anchor, int* ids, int n, long long im_end, long long nl,
+                         cudaStream_t s, int pdl) {
+  if (n < 1 || n > 31) return 1;
+  return rc_of(launch_k(df_round_prep_kernel, dim3(1), dim3(32), 0, s, pdl, drafts, anchor, ids, n, im_end, nl));
+}
+
+int frt_hy_df_round_accept(const long long* am, const long long* drafts, int B, long long im_end, long long done,
+                           int* n_commit, long long* stat, long long* anchor, const int* kv_len, long long* old_len,
+                           cudaStream_t s, int pdl) {
+  if (B < 2 || B > 32) return 1;
+  return rc_of(launch_k(df_round_accept_kernel, dim3(1), dim3(32), 0, s, pdl, am, drafts, B, im_end, done, n_commit,
+                        stat, anchor, kv_len, old_len));
+}
+
+int frt_hy_df_round_advance(int* kv_len, int* pos, const int* n_commit, long long* anchor_pos, cudaStream_t s,
+                            int pdl) {
+  return rc_of(launch_k(df_round_advance_kernel, dim3(1), dim3(32), 0, s, pdl, kv_len, pos, n_commit, anchor_pos));
 }
 
 }  // extern "C"

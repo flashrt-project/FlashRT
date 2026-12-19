@@ -313,6 +313,14 @@ int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, 
 int frt_hy_df_topk_v(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                      const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
                      float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s, int pdl);
+// DFlash 2 verify round bookkeeping (Ora stops): the round program's integer steps as kernels
+int frt_hy_df_round_prep(long long* drafts, const long long* anchor, int* ids, int n, long long im_end, long long nl,
+                         cudaStream_t s, int pdl);
+int frt_hy_df_round_accept(const long long* am, const long long* drafts, int B, long long im_end, long long done,
+                           int* n_commit, long long* stat, long long* anchor, const int* kv_len, long long* old_len,
+                           cudaStream_t s, int pdl);
+int frt_hy_df_round_advance(int* kv_len, int* pos, const int* n_commit, long long* anchor_pos, cudaStream_t s,
+                            int pdl);
 // frt_hy_df_topk_v, same drafts in fewer serial steps (warp-per-slice top-k, per-step score tables, walk)
 int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                       const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,

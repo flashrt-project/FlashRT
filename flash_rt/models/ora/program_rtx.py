@@ -48,6 +48,9 @@ FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
 # verify rounds: the text head's masked greedy argmax certified from an int8 copy (frt_hy_cert_argmax: bitwise the
 # BF16 head's, reading ~half the bytes)
 CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
+# verify rounds: the integer bookkeeping (\n after <|im_end|>, acceptance, kept rows, finish, counters) as three
+# small kernels instead of ~25 torch ops
+FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "0"))
 
 
 @dataclass
@@ -555,9 +558,13 @@ class OraRtx:
         d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
         im_end, nl, done = L.im_end, L.newline, L.done
         drafts = D.drafts
-        prev_end = torch.cat([torch.zeros(1, dtype=torch.bool, device=self.dev), drafts[:-1] == im_end])
-        drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))      # \n forced after <|im_end|>
-        d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
+        sh = torch.cuda.current_stream().cuda_stream
+        if FUSED_ACCEPT:
+            hy.call("frt_hy_df_round_prep", _p(drafts), _p(D.anchor), _p(d.ids), B - 1, im_end, nl, sh, 1)
+        else:
+            prev_end = torch.cat([torch.zeros(1, dtype=torch.bool, device=self.dev), drafts[:-1] == im_end])
+            drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))  # \n forced after <|im_end|>
+            d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
         self._embed(B)
         d.run(d.rows(B, hy.PEEK))
         if self.cert is not None:                                         # [B]: target token after row i
@@ -566,6 +573,15 @@ class OraRtx:
         else:
             d.run(d.head_rows(B, argmax=False))
             am = self._masked_argmax(B)
+        if FUSED_ACCEPT:
+            hy.call("frt_hy_df_round_accept", _p(am), _p(drafts), B, im_end, done, _p(self.n_commit),
+                    _p(self.spec_stat), _p(D.anchor), _p(d.kv_len), _p(self.old_len), sh, 1)
+            d.run(d.fold(self.n_commit))
+            D.context(self.feats, B, self.old_len)
+            hy.call("frt_hy_df_round_advance", _p(d.kv_len), _p(d.pos), _p(self.n_commit), _p(D.anchor_pos), sh, 1)
+            self.spec_host.copy_(self.spec_stat, non_blocking=True)
+            D.draft()
+            return
         acc = torch.cumprod((drafts == am[: B - 1]).to(I64), 0)          # accepted drafts prefix
         a = acc.sum()
         idx = torch.arange(B - 1, device=self.dev, dtype=I64)
