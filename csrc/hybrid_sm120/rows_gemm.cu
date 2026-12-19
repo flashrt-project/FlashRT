@@ -210,7 +210,9 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   }
 }
 
-static int g_rows_xp = getenv("FRT_HY_ROWS_XP") ? atoi(getenv("FRT_HY_ROWS_XP")) : 0;
+// XP form: 1 (default) for one n-tile (R <= 8: decode, -0.09 ms per action turn), 2 for every call (16-row verify
+// GEMMs are slower with it: +0.13 ms per round), 0 off
+static int g_rows_xp = getenv("FRT_HY_ROWS_XP") ? atoi(getenv("FRT_HY_ROWS_XP")) : 1;
 
 template <int FMT, int NT, int TPB>
 cudaError_t launch(const Params& p, cudaStream_t stream, int pdl) {
@@ -223,7 +225,7 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int pdl) {
   attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  return g_rows_xp ? cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB, true>, p)
+  return (g_rows_xp == 2 || (g_rows_xp == 1 && NT == 1)) ? cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB, true>, p)
                    : cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB>, p);
 }
 
