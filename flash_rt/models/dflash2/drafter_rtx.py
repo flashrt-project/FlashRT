@@ -280,7 +280,9 @@ class DFlash2DrafterRtx:
         ntap = self.ktaps * self.G
         self.ids32[:1].copy_(self.anchor)
         self.ids32[1:].fill_(self.mask_id)
-        hy.call("frt_hy_embed", self.ids32.data_ptr(), self.embed.data_ptr(), self.x.data_ptr(), H, B, H, sh, 1)
+        # Ora: only the anchor row comes from the (host) table; the mask rows are the learned mask embedding
+        hy.call("frt_hy_embed", self.ids32.data_ptr(), self.embed.data_ptr(), self.x.data_ptr(), H, 1 if self.ora else B,
+                H, sh, 1)
         if self.ora:                                   # mask rows: the learned mask embedding
             self.x[1:].copy_(self.mask_embedding.expand(B - 1, H))
         hy.call("frt_hy_rmsnorm", self.x.data_ptr(), H, self.layers[0]["in_norm"].data_ptr(), self.hb.data_ptr(), H,
