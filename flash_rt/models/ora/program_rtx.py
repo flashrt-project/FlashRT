@@ -46,7 +46,7 @@ EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
 # torch.multinomial stay torch's (drawn in the same order before the slots)
 FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
 # verify rounds: the text head's masked greedy argmax certified from an int8 copy (frt_hy_cert_argmax: bitwise the
-# BF16 head's, reading ~half the bytes)
+# BF16 head's, reading ~half the bytes); 2: an int4 stage first, the int8 copy only for the rows it keeps
 CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
 # verify rounds: the integer bookkeeping (\n after <|im_end|>, acceptance, kept rows, finish, counters) as three
 # small kernels instead of ~25 torch ops
@@ -164,7 +164,7 @@ class OraRtx:
             self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
             self.ar = torch.arange(B, device=self.dev, dtype=I64)
             self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
-            self.cert = hy.CertHead(hp, L.text_vocab, L.done, device=device) if CERT_HEAD else None
+            self.cert = hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2) if CERT_HEAD else None
         self.reset()
         torch.cuda.synchronize()
         self.load_s = time.perf_counter() - t0

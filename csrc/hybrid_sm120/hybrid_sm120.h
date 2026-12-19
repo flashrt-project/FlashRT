@@ -187,8 +187,17 @@ typedef struct {
   void* nrm;         // scratch float [48]
   void* ub;          // scratch fp16 [16][ncp]
   void* list;        // scratch int [ncp]
-  void* state;       // int [frt_hy_cert_state_ints()]: zero except the first 16 = 0x007FFFFF; left so by each call
+  void* state;       // int [frt_hy_cert_state_ints()]: zero except the first 32 = 0x007FFFFF; left so by each call
   int exact_blocks;
+  // optional int4 first stage (q4 null: one int8 stage): nibbles q + 8 [ncp][K/2] (a lane's 32 bytes of a 256-element
+  // chunk: words of 8 elements, bits e0 0, e2 4, e4 8, e6 12, e1 16, e3 20, e5 24, e7 28), FP16 block scales of 16
+  // elements with 8 significant bits [ncp][K/16], cst4 [ncp][4] (1, |w - w4| + 2^-10 |w|, |w4|, 0); the int8 stage
+  // then bounds only the rows the int4 stage keeps
+  const void* q4;
+  const void* s4;
+  const void* cst4;
+  void* ub2;         // scratch fp16 [16][ncp]
+  void* list2;       // scratch int [ncp]
 } frt_hy_cert_head;
 int frt_hy_cert_state_ints(void);
 int frt_hy_cert_argmax(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);

@@ -717,7 +717,8 @@ class CertHeadArgs(ctypes.Structure):
                 ("K", ctypes.c_int), ("nc", ctypes.c_int), ("ncp", ctypes.c_int), ("n_text", ctypes.c_int),
                 ("extra_id", ctypes.c_int), ("x16", ctypes.c_void_p), ("nrm", ctypes.c_void_p),
                 ("ub", ctypes.c_void_p), ("list", ctypes.c_void_p), ("state", ctypes.c_void_p),
-                ("exact_blocks", ctypes.c_int)]
+                ("exact_blocks", ctypes.c_int), ("q4", ctypes.c_void_p), ("s4", ctypes.c_void_p),
+                ("cst4", ctypes.c_void_p), ("ub2", ctypes.c_void_p), ("list2", ctypes.c_void_p)]
 
 
 class CertHead:
@@ -727,9 +728,10 @@ class CertHead:
     The copy (1 byte per weight) and the per-row bound constants are made here once, in FP64, rounded up."""
     G_REF = 2.0 ** -10   # the reference rows GEMM's FP32 accumulation bound (see cert_head.cu)
 
-    def __init__(self, pw: PackedWeight, n_text: int, extra_id: int, device="cuda", exact_blocks: int = 0):
-        if pw.fmt != BF16 or len(pw.segments) != 1 or pw.row_scale is not None or pw.K % 256:
-            raise ValueError("CertHead: one BF16 segment, K a multiple of 256")
+    def __init__(self, pw: PackedWeight, n_text: int, extra_id: int, device="cuda", exact_blocks: int = 0,
+                 two_stage: bool = False):
+        if pw.fmt != BF16 or len(pw.segments) != 1 or pw.row_scale is not None or pw.K % 512:
+            raise ValueError("CertHead: one BF16 segment, K a multiple of 512")
         K = pw.K
         W = pw.data.view(torch.bfloat16).view(pw.N, K)
         nc = n_text + 1
@@ -749,8 +751,35 @@ class CertHead:
                 cst[c0:c1, 1] = (w - wq).norm(dim=1) + self.G_REF * w.norm(dim=1)
                 cst[c0:c1, 2] = wq.norm(dim=1)
                 self.q[c0:c1] = q.to(torch.int8)
-            c32 = cst.float()
-            c32 = torch.where(c32.double() < cst, torch.nextafter(c32, torch.full_like(c32, float("inf"))), c32)
+            up = lambda c: torch.where(c.float().double() < c, torch.nextafter(c.float(), torch.full_like(c.float(), float("inf"))), c.float())
+            c32 = up(cst)
+            self.q4 = self.s4 = self.cst4 = None
+            if two_stage:
+                self.q4 = torch.zeros(ncp, K // 2, dtype=torch.uint8, device=device)
+                self.s4 = torch.zeros(ncp, K // 16, dtype=torch.float16, device=device)
+                cst4 = torch.zeros(ncp, 4, dtype=torch.float64, device=device)
+                shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int64, device=device)
+                for c0 in range(0, nc, 8192):
+                    c1 = min(nc, c0 + 8192)
+                    w = W[ids[c0:c1]].float()
+                    n = c1 - c0
+                    wb = w.view(n, K // 16, 16)
+                    sc = (wb.abs().amax(2) / 7).half()                          # FP16, then up to 8 significant bits
+                    bits = sc.view(torch.int16).to(torch.int32)
+                    bits = torch.where((bits & 7) != 0, (bits | 7) + 1, bits)  # round the magnitude up (positive)
+                    sc = bits.to(torch.int16).view(torch.float16)
+                    scf = sc.float()
+                    q = torch.where(scf[..., None] > 0, torch.round(wb / scf[..., None].clamp(min=1e-30)),
+                                    torch.zeros_like(wb)).clamp(-8, 7)
+                    w4 = (q.half() * sc[..., None]).double().view(n, K)        # the FP16 products the kernel forms
+                    cst4[c0:c1, 0] = 1.0
+                    cst4[c0:c1, 1] = (w.double() - w4).norm(dim=1) + self.G_REF * w.double().norm(dim=1)
+                    cst4[c0:c1, 2] = w4.norm(dim=1)
+                    self.s4[c0:c1] = sc
+                    nib = (q.to(torch.int64) + 8).view(n, K // 256, 4, 8, 8)    # [chunk][lane][word][element]
+                    word = (nib << shifts).sum(-1).to(torch.int32)               # [n][chunk][lane][word]
+                    self.q4[c0:c1] = word.contiguous().view(torch.uint8).view(n, K // 2)
+                self.cst4 = up(cst4).contiguous()
         self.cst = c32.contiguous()
         self.w = pw
         self.x16 = torch.zeros(16, K, dtype=torch.float16, device=device)
@@ -758,18 +787,27 @@ class CertHead:
         self.ub = torch.zeros(16, ncp, dtype=torch.float16, device=device)
         self.list = torch.zeros(ncp, dtype=torch.int32, device=device)
         self.state = torch.zeros(lib().frt_hy_cert_state_ints(), dtype=torch.int32, device=device)
-        self.state[:16] = 0x007FFFFF
+        self.state[:32] = 0x007FFFFF
+        self.ub2 = torch.zeros(16, ncp, dtype=torch.float16, device=device) if two_stage else None
+        self.list2 = torch.zeros(ncp, dtype=torch.int32, device=device) if two_stage else None
         self.am = torch.zeros(16, dtype=torch.int64, device=device)
         if not exact_blocks:
             exact_blocks = 2 * torch.cuda.get_device_properties(device).multi_processor_count
         self.args = CertHeadArgs(self.q.data_ptr(), self.cst.data_ptr(), pw.data.data_ptr(), float(pw.seg_scale[0]),
                                  K, nc, ncp, n_text, extra_id, self.x16.data_ptr(), self.nrm.data_ptr(),
-                                 self.ub.data_ptr(), self.list.data_ptr(), self.state.data_ptr(), exact_blocks)
+                                 self.ub.data_ptr(), self.list.data_ptr(), self.state.data_ptr(), exact_blocks,
+                                 *(t.data_ptr() if t is not None else None
+                                   for t in (self.q4, self.s4, self.cst4, self.ub2, self.list2)))
 
     @property
     def last_count(self) -> int:
         """Candidates of the last call (device read)."""
-        return int(self.state[19])
+        return int(self.state[35])
+
+    @property
+    def last_count_a(self) -> int:
+        """Two-stage: rows the int4 stage kept in the last call (device read)."""
+        return int(self.state[37])
 
     def __call__(self, x: torch.Tensor, R: int, am: torch.Tensor | None = None, stream=None) -> torch.Tensor:
         out = self.am if am is None else am
