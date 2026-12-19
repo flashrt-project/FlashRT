@@ -36,9 +36,9 @@ Server step (three 450 x 600 cameras, ~2 K tokens of context):
 | Stage | Official | FlashRT | Speedup |
 |---|---|---|---|
 | Vision tower (3 x 1064 patches) | 18.6 ms | 9.7 ms | 1.92x |
-| Prefill of the observation (~920 rows) | 51.6 ms | 23.1 ms | 2.23x |
-| Action turn (4 tokens) + tail rows | 16.3 + 5.9 ms | 14.4 ms (tail off the critical path) | 1.54x |
-| **Step** | **92.0 ms** | **47.4 ms** | **1.94x** |
+| Prefill of the observation (~920 rows) | 51.6 ms | 22.9 ms | 2.25x |
+| Action turn (4 tokens) + tail rows | 16.3 + 5.9 ms | 14.3 ms (tail off the critical path) | 1.55x |
+| **Step** | **92.0 ms** | **47.2 ms** | **1.95x** |
 
 ## Correctness
 
@@ -121,7 +121,7 @@ Numerics by path:
 | Text | Greedy over BF16-rounded logits; the certified head returns exactly the BF16 head's argmax while reading an int8 copy plus the few rows its error bound cannot exclude |
 
 Where the remaining time goes (floors from the bytes each stage must read and the tensor-core rate under the
-575 W cap): action turn 14.4 ms vs ~11.8 (4 passes over 5.0 GB of weights), prefill 23.1 vs ~18.5, vision 9.7 vs
+575 W cap): action turn 14.3 ms vs ~11.8 (4 passes over 5.0 GB of weights), prefill 22.9 vs ~18.5, vision 9.7 vs
 ~7.4, DFlash 2 verify round (16 rows + drafter) 6.8 vs ~3.8 ms.
 
 ### Options
