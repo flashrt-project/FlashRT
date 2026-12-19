@@ -144,7 +144,8 @@ int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, vo
                         float scale, cudaStream_t s, int pdl);
 // Vision-tower attention, 16 heads of 72, non-causal per image (vit_attn72.cu): qkv [images * L][ld] (Q | K | V, 1152
 // each), out [images * L][ldo]; stream-K over the SMs (blocks 0: two per SM), FP16 P.V per 64-key tile. Scratch: o_part
-// >= 2 * SMs * 128 * 72 and ml_part >= 2 * SMs * 128 * 2 FP32, counters >= images * 16 * ceil(L / 128) ints zeroed once.
+// >= 2 * 2 * SMs * 64 * 72 and ml_part >= 2 * 2 * SMs * 64 * 2 FP32 (two slots per block), counters >= images * 16 *
+// ceil(L / 64) ints zeroed once (the kernel leaves them zero).
 int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, int L, float scale, float* o_part,
                       float* ml_part, int* counters, int blocks, cudaStream_t s, int pdl);
 // frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)

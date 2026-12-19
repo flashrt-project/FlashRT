@@ -50,18 +50,23 @@ def test_attn_prefill(R, P):
     assert (out.float() - ref).abs().max().item() < 3e-2
 
 
-@pytest.mark.parametrize("images,L", [(1, 1064), (3, 300)])
+@pytest.mark.parametrize("images,L", [(1, 1064), (3, 300), (3, 1064)])
 def test_vit_attn72(images, L):
     g = torch.Generator(device="cuda").manual_seed(images * L)
     H, D = 16, 72
     qkv = (torch.randn(images * L, 3 * H * D, device="cuda", generator=g) * 1.5).to(BF16)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
-    o_part = torch.empty(2 * sms * 128 * D, dtype=F32, device="cuda")
-    ml = torch.empty(2 * sms * 128 * 2, dtype=F32, device="cuda")
-    ctr = torch.zeros(images * H * ((L + 127) // 128), dtype=I32, device="cuda")
-    out = torch.empty(images * L, H * D, dtype=BF16, device="cuda")
-    hy.call("frt_hy_vit_attn72", qkv.data_ptr(), qkv.stride(0), out.data_ptr(), out.stride(0), images, L, D ** -0.5,
-            o_part.data_ptr(), ml.data_ptr(), ctr.data_ptr(), 0, _s(), 0)
+    o_part = torch.full((2 * 2 * sms * 64 * D,), float("nan"), dtype=F32, device="cuda")   # stale scratch: unread
+    ml = torch.full((2 * 2 * sms * 64 * 2,), float("nan"), dtype=F32, device="cuda")
+    ctr = torch.zeros(images * H * ((L + 63) // 64), dtype=I32, device="cuda")
+    outs = []
+    for _ in range(2):            # the counters are left zero; the result does not depend on the scratch's past
+        out = torch.empty(images * L, H * D, dtype=BF16, device="cuda")
+        hy.call("frt_hy_vit_attn72", qkv.data_ptr(), qkv.stride(0), out.data_ptr(), out.stride(0), images, L,
+                D ** -0.5, o_part.data_ptr(), ml.data_ptr(), ctr.data_ptr(), 0, _s(), 0)
+        assert int(ctr.abs().sum()) == 0
+        outs.append(out)
+    assert torch.equal(outs[0], outs[1])
     x = qkv.float().view(images, L, 3, H, D)
     q, k, v = (x[:, :, i].transpose(1, 2) for i in range(3))
     ref = torch.softmax(q @ k.transpose(-1, -2) * D ** -0.5, -1) @ v
