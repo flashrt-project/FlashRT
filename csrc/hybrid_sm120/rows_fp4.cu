@@ -385,7 +385,7 @@ extern "C" int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K
 }
 
 // activation fragments prefetched with the weights (rows_fp4_kernel XPF)
-static int g_fp4_xpf = getenv("FRT_HY_FP4_XPF") ? atoi(getenv("FRT_HY_FP4_XPF")) : 0;
+static int g_fp4_xpf = getenv("FRT_HY_FP4_XPF") ? atoi(getenv("FRT_HY_FP4_XPF")) : 1;
 extern "C" void frt_hy_set_fp4_xpf(int on) { g_fp4_xpf = on; }
 static int g_fp4_pf = getenv("FRT_HY_FP4_PF") ? atoi(getenv("FRT_HY_FP4_PF")) : 3;
 extern "C" void frt_hy_set_fp4_pf(int pf) { g_fp4_pf = pf; }
