@@ -23,6 +23,7 @@ def test_headers_and_bindings_share_pi05_gates():
         ("pi05/pi05_sde_step.cuh", "pi05_sde_residual_add", "ENABLE_PI05_SDE"),
         ("pi05/pi05_geglu_nvfp4_quant.cuh", "pi05_geglu_merged_to_nvfp4_swizzled", "ENABLE_PI05_NVFP4"),
         ("pi05/pi05_decoder_skinny_fp8_sm120.cuh", "pi05_dec_skinny_available", "FLASHRT_PI05_DECODER_SKINNY_SM120"),
+        ("pi05/pi05_mega_decoder_sm120.cuh", "pi05_mega_create", "FLASHRT_PI05_MEGA_SM120"),
     ):
         for needle in (f'#include "kernels/{header}"', f'm.def("{symbol}"'):
             guards = guards_at(text, needle)
