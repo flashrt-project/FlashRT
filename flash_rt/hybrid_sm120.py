@@ -296,8 +296,6 @@ GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
 ROWS_GU = int(os.environ.get("FRT_HY_ROWS_GU", "1"))
 # decode projections behind an RMSNorm take the residual stream and normalize it themselves (rows_gemm_n.cu)
 ROWS_NORM = int(os.environ.get("FRT_HY_ROWS_NORM", "1"))
-# long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
-# (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
 # long rows, per-row-scaled weights, BF16 epilogue: BF16 GEMM output scaled in place (one more BF16 rounding than the
 # FP32 product + frt_hy_rowscale_out; ~0.6 ms less per 959-row prefill). R class.
 ROWSCALE_BF16 = int(os.environ.get("FRT_HY_ROWSCALE_BF16", "1"))
