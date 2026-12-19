@@ -51,7 +51,7 @@ GDN_CONV_RUN = int(os.environ.get("FRT_HY_GDN_CONV_RUN", "1"))
 MLP_FUSED_QUANT = int(os.environ.get("FRT_HY_MLP_FUSED_QUANT", "1"))
 # 9..16-row MLP (W4A4 rows_fp4, static activation scale): RMSNorm + operand quantization and SiLU x up x pqs + operand
 # quantization as one kernel each (same values)
-FP4_FUSED_OPS = int(os.environ.get("FRT_HY_FP4_FUSED_OPS", "0"))
+FP4_FUSED_OPS = int(os.environ.get("FRT_HY_FP4_FUSED_OPS", "1"))
 # long rows: RMSNorm straight into the next GEMM's quantized operand (input norm -> FP8 projection; per-row-scaled
 # output projection + residual + post norm -> NVFP4 MLP operand); NORM_QUANT_ADD: 1 / 2 = FMUL + FADD / FMA form of
 # the residual update (2 is bitwise frt_hy_rowscale_out: its multiply-add is contracted)
