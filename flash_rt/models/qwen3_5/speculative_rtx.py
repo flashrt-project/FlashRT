@@ -59,49 +59,34 @@ class SpecDecoderRtx:
         self.parity = 0          # verification set of the next cycle
         self.pending = False     # the last cycle's committed rows still wait for a fold
         self.feats = target.taps_buf.view(target.taps_buf.shape[0], -1)   # [rows][taps * H]
+        drafter.ids_out = target.ids   # the drafter's selection writes the next verification's row ids
 
     # ------------------------------------------------------------------------------------------- pieces
     def _cycle(self, parity: int = 0):
         t, d, B = self.t, self.d, self.B
-        t.ids[:B].copy_(torch.cat([d.anchor, d.drafts]).to(I32))
+        # t.ids[:B] = [anchor, drafts]: written by the drafter's selection (d.ids_out)
         hy.call("frt_hy_embed", t.ids.data_ptr(), t.w.embed.data_ptr(), t.h.data_ptr(), t.g.hidden, B, t.g.hidden,
                 torch.cuda.current_stream().cuda_stream, 1)
         # lazy: n_commit still holds the previous cycle's count (0 after start()): its rows (other set) fold first
         pending = self.n_commit if self.lazy else (self.zero if self.side_fold else None)
         t.run(t.rows(B, hy.PEEK, parity=parity, pending=pending))
         t.run(t.head_rows(B))
-        am = t.argmax_out[:B].to(I64)
-        eq = (d.drafts == am[: B - 1])
-        # EOS among accepted drafts: stop after it (it is committed, nothing past it)
-        is_stop = torch.isin(d.drafts, self.stop)
-        keep = torch.cumprod((eq & ~torch.cat([torch.zeros(1, dtype=torch.bool, device=eq.device),
-                                                is_stop[:-1]])).to(I64), 0)
-        n = keep.sum()                                  # accepted drafts (0 .. B-1)
-        bonus = am.gather(0, n.view(1))
-        # committed rows this cycle = anchor + n accepted drafts; emitted tokens = drafts[:n] + bonus
-        emitted = torch.where(self.ar < n, torch.cat([d.drafts, d.drafts[-1:]]), bonus.expand(self.B))
-        idx = (self.count + self.ar).clamp(max=self.out.numel() - 1)
-        self.out.index_copy_(0, idx, emitted)
-        stop_hit = torch.isin(emitted, self.stop) & (self.ar <= n)
-        self.done.copy_(stop_hit.any().view(1) | self.done)
-        self.count.add_(n + 1)
-        self.n_commit.copy_((n + 1).to(I32).view(1))
+        sh = torch.cuda.current_stream().cuda_stream
+        # accept: n leading drafts equal to the argmax (a stop token among them ends the run after it), bonus =
+        # argmax[n]; out / count / done / n_commit, old_len = kv_len, kv_len and pos += n + 1, anchor = bonus at
+        # anchor_pos = kv_len, stat = [n + 1, done, emitted] (spec.cu: one launch)
+        hy.call("frt_hy_spec_accept", t.argmax_out.data_ptr(), d.drafts.data_ptr(), self.stop.data_ptr(),
+                self.stop.numel(), self.out.data_ptr(), self.out.numel(), self.count.data_ptr(), self.done.data_ptr(),
+                self.n_commit.data_ptr(), self.old_len.data_ptr(), t.kv_len.data_ptr(), t.pos.data_ptr(),
+                d.anchor.data_ptr(), d.anchor_pos.data_ptr(), self.stat.data_ptr(), B, sh, 1)
         if self.side_fold:
             self.side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self.side):
                 t.run(t.fold_layers(self.n_commit, parity, self.fold_hpb))
         elif not self.lazy:
             t.run(t.fold(self.n_commit, parity))
-        self.old_len.copy_(t.kv_len.to(I64))
         d.context(self.feats, B, self.old_len)
-        t.kv_len.add_(self.n_commit)
-        t.pos.add_(self.n_commit)
-        d.anchor.copy_(bonus)
-        d.anchor_pos.copy_(t.kv_len.to(I64))
         d.draft()
-        self.stat[0:1].copy_(n + 1)
-        self.stat[1:2].copy_(self.done.to(I64))
-        self.stat[2:].copy_(emitted)
         # stored into the pinned buffer by a kernel: a copy-engine transfer would queue behind any large
         # asynchronous device-to-host copy (a session capsule) and stall the cycle
         hy.call("frt_hy_put_host", self.stat.data_ptr(), self.host.data_ptr(), self.stat.numel(),

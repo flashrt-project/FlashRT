@@ -168,8 +168,15 @@ int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_n
 // vmap (optional): logit column -> token id when the logits cover a draft vocabulary (ascending token ids).
 int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                   float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s,
+                   float* top_vals, int rank, float softcap, const int* vmap, int* ids32, cudaStream_t s,
                    int pdl);
+
+// Acceptance of one greedy speculative cycle in one launch (see spec.cu): accepted count, emitted tokens, the
+// output / counters / positions the drafter and host read next, stat = [n + 1, done, emitted].
+int frt_hy_spec_accept(const int* argmax, const long long* drafts, const long long* stop, int nstop, long long* out,
+                       long long out_len, long long* count, void* done, int* n_commit, long long* old_len,
+                       int* kv_len, int* pos, long long* anchor, long long* anchor_pos, long long* stat, int B,
+                       cudaStream_t s, int pdl);
 
 #ifdef __cplusplus
 }

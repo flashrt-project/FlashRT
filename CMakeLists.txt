@@ -2086,6 +2086,7 @@ if(FLASHRT_ENABLE_HYBRID_SM120)
     csrc/hybrid_sm120/lt_gemm.cu
     csrc/hybrid_sm120/rows_gemm.cu
     csrc/hybrid_sm120/rows_ops.cu
+    csrc/hybrid_sm120/spec.cu
     csrc/hybrid_sm120/vision.cu)
   set_target_properties(flashrt_hybrid_sm120 PROPERTIES
     CUDA_STANDARD 17

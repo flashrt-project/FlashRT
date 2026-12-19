@@ -300,3 +300,67 @@ def test_gdn_chunked(R, ab_lo):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def _accept_reference(am32, drafts, stop, out, count, done, kv_len, pos, B):
+    """The PyTorch form of the speculative cycle's acceptance (as the cycle computed it before spec_accept)."""
+    I64_ = torch.int64
+    ar = torch.arange(B, device="cuda", dtype=I64_)
+    am = am32.to(I64_)
+    eq = drafts == am[: B - 1]
+    is_stop = torch.isin(drafts, stop)
+    keep = torch.cumprod((eq & ~torch.cat([torch.zeros(1, dtype=torch.bool, device="cuda"), is_stop[:-1]])).to(I64_), 0)
+    n = keep.sum()
+    bonus = am.gather(0, n.view(1))
+    emitted = torch.where(ar < n, torch.cat([drafts, drafts[-1:]]), bonus.expand(B))
+    idx = (count + ar).clamp(max=out.numel() - 1)
+    out.index_copy_(0, idx, emitted)
+    stop_hit = torch.isin(emitted, stop) & (ar <= n)
+    done.copy_(stop_hit.any().view(1) | done)
+    count.add_(n + 1)
+    n_commit = (n + 1).to(I32).view(1)
+    old_len = kv_len.to(I64_)
+    kv_len.add_(n_commit)
+    pos.add_(n_commit)
+    stat = torch.cat([(n + 1).view(1), done.to(I64_), emitted])
+    return n_commit, old_len, bonus, kv_len.to(I64_), stat
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_spec_accept(seed):
+    """spec_accept (one launch) == the PyTorch acceptance: counts, output, flags, positions and stat."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    B = 8
+    stop = torch.tensor(sorted({7, 11} if seed % 3 else {5}), dtype=torch.int64, device="cuda")
+    m = int(torch.randint(0, B, (1,), generator=g))                  # leading matches
+    am = torch.randint(0, 16, (B,), generator=g).to(torch.int32)
+    drafts = am[: B - 1].clone().to(torch.int64)
+    if m < B - 1:
+        drafts[m] = (drafts[m] + 1) % 16
+    if seed % 5 == 0 and m > 2:                                       # a stop token among the matched drafts
+        drafts[m // 2] = int(stop[0]); am[m // 2] = int(stop[0])
+    am, drafts = am.cuda(), drafts.cuda()
+    out_len = 20 if seed % 4 else 10                                  # small buffers clamp the index
+    count0 = int(torch.randint(0, 8, (1,), generator=g))
+    out_r = torch.full((out_len,), -1, dtype=torch.int64, device="cuda"); out_k = out_r.clone()
+    count_r = torch.tensor([count0], dtype=torch.int64, device="cuda"); count_k = count_r.clone()
+    done_r = torch.tensor([seed % 7 == 0], device="cuda"); done_k = done_r.clone()
+    kv_r = torch.tensor([1000 + seed], dtype=torch.int32, device="cuda"); kv_k = kv_r.clone()
+    pos_r = torch.tensor([2000 + seed], dtype=torch.int32, device="cuda"); pos_k = pos_r.clone()
+    nc_r, old_r, bonus_r, apos_r, stat_r = _accept_reference(am, drafts, stop, out_r, count_r, done_r, kv_r, pos_r, B)
+    nc_k = torch.zeros(1, dtype=torch.int32, device="cuda"); old_k = torch.zeros(1, dtype=torch.int64, device="cuda")
+    anchor_k = torch.zeros(1, dtype=torch.int64, device="cuda"); apos_k = torch.zeros(1, dtype=torch.int64, device="cuda")
+    stat_k = torch.zeros(2 + B, dtype=torch.int64, device="cuda")
+    hy.call("frt_hy_spec_accept", am.data_ptr(), drafts.data_ptr(), stop.data_ptr(), stop.numel(), out_k.data_ptr(),
+            out_len, count_k.data_ptr(), done_k.data_ptr(), nc_k.data_ptr(), old_k.data_ptr(), kv_k.data_ptr(),
+            pos_k.data_ptr(), anchor_k.data_ptr(), apos_k.data_ptr(), stat_k.data_ptr(), B,
+            torch.cuda.current_stream().cuda_stream, 1)
+    torch.cuda.synchronize()
+    # a clamped index (count + B past the buffer: never in the cycle, whose buffer holds max_new + 2B) gets several
+    # writes; index_copy_ leaves which one undefined, so only the slots before it are compared there
+    clamped = count0 + B > out_len
+    assert torch.equal(out_k[:-1], out_r[:-1]) if clamped else torch.equal(out_k, out_r)
+    assert torch.equal(count_k, count_r) and torch.equal(done_k, done_r)
+    assert torch.equal(nc_k, nc_r) and torch.equal(old_k, old_r.view(1)) and torch.equal(anchor_k, bonus_r)
+    assert torch.equal(kv_k, kv_r) and torch.equal(pos_k, pos_r) and torch.equal(apos_k, apos_r.view(1))
+    assert torch.equal(stat_k, stat_r)

@@ -129,6 +129,7 @@ class DFlash2DrafterRtx:
         self.ctx_kv = z(max_ctx_rows, 2 * kvs)
         self.use_kernels = True
         self.drafts = z(self.B - 1, dt=I64)
+        self.ids_out = None   # optional int32 [B]: anchor, drafts written by draft() (a verifier's row ids)
         self.logits = z(self.B - 1, self.V, dt=F32)
         self.mask_ids = torch.full((self.B - 1,), self.mask_id, dtype=I64, device=self.dev)
         self.brow = torch.arange(self.B, device=self.dev, dtype=I64)
@@ -254,7 +255,8 @@ class DFlash2DrafterRtx:
         hy.call("frt_hy_df_topk", self.logits.data_ptr(), B - 1, self.V, self.top_slices, self.top_pv.data_ptr(),
                 self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(), self.succ_cb.data_ptr(),
                 self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap,
-                self.vmap.data_ptr() if self.vmap is not None else None, sh, 1)
+                self.vmap.data_ptr() if self.vmap is not None else None,
+                self.ids_out.data_ptr() if self.ids_out is not None else None, sh, 1)
         return self.drafts
 
     @torch.no_grad()
