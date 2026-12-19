@@ -139,6 +139,7 @@ class DFlash2DrafterRtx:
         self.top_slices = 128
         self.top_pv = z((B - 1) * self.top_slices * 16, dt=F32)
         self.top_pi = z((B - 1) * self.top_slices * 16, dt=I32)
+        self.sel_scratch = z(16 * 16 * 16 + 16 * 16, dt=F32)   # frt_hy_df_topk_v2: step score tables + candidates
         self.ctx_c, self.ctx_cn = z(max_ctx_rows, H), z(max_ctx_rows, H)
         self.ctx_kv = z(max_ctx_rows, 2 * kvs)
         self.use_kernels = True
@@ -328,11 +329,14 @@ class DFlash2DrafterRtx:
         hn = self.hb[1:]
         self.head_fn(hn, self.logits, B - 1)
         self.sel_proj(hn, self.hid, B - 1)
-        hy.call("frt_hy_df_topk_v2" if FAST_SELECT else "frt_hy_df_topk_v", self.logits.data_ptr(), B - 1,
-                self.logits.shape[1], self.top_slices,
-                self.top_pv.data_ptr(), self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(),
-                self.succ_cb.data_ptr(), self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1],
-                self.softcap, self.vmap.data_ptr() if self.vmap is not None else None, sh, 1)
+        args = (self.logits.data_ptr(), B - 1, self.logits.shape[1], self.top_slices, self.top_pv.data_ptr(),
+                self.top_pi.data_ptr(), self.hid.data_ptr(), self.pred_cb.data_ptr(), self.succ_cb.data_ptr(),
+                self.anchor.data_ptr(), self.drafts.data_ptr(), None, self.hid.shape[1], self.softcap,
+                self.vmap.data_ptr() if self.vmap is not None else None)
+        if FAST_SELECT:
+            hy.call("frt_hy_df_topk_v2", *args, self.sel_scratch.data_ptr(), sh, 1)
+        else:
+            hy.call("frt_hy_df_topk_v", *args, sh, 1)
         return self.drafts
 
     @torch.no_grad()

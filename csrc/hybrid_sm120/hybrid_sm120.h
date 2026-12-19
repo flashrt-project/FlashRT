@@ -313,10 +313,11 @@ int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, 
 int frt_hy_df_topk_v(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                      const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
                      float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s, int pdl);
-// frt_hy_df_topk_v, same drafts in fewer serial steps (warp-per-slice top-k, parallel step scores)
+// frt_hy_df_topk_v, same drafts in fewer serial steps (warp-per-slice top-k, per-step score tables, walk)
 int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                       const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                      float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s, int pdl);
+                      float* top_vals, int rank, float softcap, const int* vmap, void* scratch, cudaStream_t s,
+                      int pdl);  // scratch: float [16 * 16 * 16] + int [16 * 16]
 
 #ifdef __cplusplus
 }
