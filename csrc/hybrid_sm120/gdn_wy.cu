@@ -39,6 +39,12 @@ struct WyArgs {
   uint8_t* ws;               // workspace, see ws layout
   int R, kh, vh, nchunks;
   const __nv_bfloat16* qk16;  // non-null: q / k given in BF16 [R][2 kh][128] (qk unused)
+  // output kernel with the gated RMSNorm (frt_hy_gated_norm) in its epilogue: gated[r][h][d] from the BF16 output
+  const __nv_bfloat16* z;    // [R][ldz] gate (head h at h * 128)
+  int ldz;
+  const __nv_bfloat16* gn_w; // [128]
+  __nv_bfloat16* gated;      // [R][vh][128]
+  float eps;
 };
 
 // workspace per (v-head h, chunk c): w bf16 [C][D] | u f32 [C][D] | kT bf16 [D][C] | gamma f32 [C] |
@@ -548,6 +554,7 @@ __global__ void __launch_bounds__(256) gdn_wy_scan_kernel(const __grid_constant_
 }
 
 // ------------------------------------------------------------------------------------------------- out
+template <bool GN>
 __global__ void __launch_bounds__(256) gdn_wy_out_kernel(const __grid_constant__ WyArgs p) {
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sq = reinterpret_cast<__nv_bfloat16*>(smem);   // [C][kLdB] q
@@ -626,6 +633,7 @@ __global__ void __launch_bounds__(256) gdn_wy_out_kernel(const __grid_constant__
       mma_bf16_16816(ap[j], a, b0, b1);
     }
   }
+  if constexpr (GN) __syncthreads();   // q consumed: its rows take the output tile
 #pragma unroll
   for (int j = 0; j < 8; ++j)
 #pragma unroll
@@ -633,9 +641,34 @@ __global__ void __launch_bounds__(256) gdn_wy_out_kernel(const __grid_constant__
       const int t = mt * 16 + g + 8 * hf, d = (nb + j) * 8 + 2 * tq;
       if (t >= n) continue;
       const float eg = expf(sg[t]);
-      *reinterpret_cast<uint32_t*>(p.out + ((size_t)(r0 + t) * p.vh + h) * kD + d) =
-          pack_bf16x2(eg * aq[j][2 * hf] + ap[j][2 * hf], eg * aq[j][2 * hf + 1] + ap[j][2 * hf + 1]);
+      const uint32_t ov = pack_bf16x2(eg * aq[j][2 * hf] + ap[j][2 * hf], eg * aq[j][2 * hf + 1] + ap[j][2 * hf + 1]);
+      if constexpr (GN) *reinterpret_cast<uint32_t*>(sq + t * kLdB + d) = ov;
+      else *reinterpret_cast<uint32_t*>(p.out + ((size_t)(r0 + t) * p.vh + h) * kD + d) = ov;
     }
+  if constexpr (GN) {
+    // gated_norm_kernel (rows_ops.cu) on the BF16 rows: a warp per row, lane -> dims 4 lane .. + 3
+    __syncthreads();
+    float wv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) wv[i] = bf2f(p.gn_w[lane * 4 + i]);
+    for (int t = warp; t < n; t += 8) {
+      const __nv_bfloat16* op = sq + t * kLdB + lane * 4;
+      const __nv_bfloat16* zp = p.z + (size_t)(r0 + t) * p.ldz + h * kD + lane * 4;
+      float v[4], ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) { v[i] = bf2f(op[i]); ss += v[i] * v[i]; }
+      ss = warp_sum(ss);
+      const float inv = rsqrtf(ss / kD + p.eps);
+      __nv_bfloat16* dst = p.gated + ((size_t)(r0 + t) * p.vh + h) * kD + lane * 4;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float nrm = round_bf16(v[i] * inv);
+        const float y = round_bf16(wv[i] * nrm);
+        const float zz = bf2f(zp[i]);
+        dst[i] = __float2bfloat16_rn(y * (zz / (1.f + expf(-zz))));
+      }
+    }
+  }
 }
 
 constexpr size_t kPrepSmem = (kC * kLdB + 2 * kD * kLdT + kC * kLdT) * 2 + (2 * kC * (kC + 1) + 3 * kC + 3 * 16 * 17) * 4;
@@ -654,27 +687,39 @@ extern "C" size_t frt_hy_gdn_wy_ws_bytes(int R, int vh) {
   return (size_t)vh * ((R + kC - 1) / kC) * kWsChunk;
 }
 
+struct WyGn {
+  const void* z;
+  int ldz;
+  const void* w;
+  void* gated;
+  float eps;
+};
+
 static int recur_wy(const float* qk, const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
                     const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
-                    void* ws, cudaStream_t s, int pdl) {
+                    void* ws, cudaStream_t s, int pdl, const WyGn* gn = nullptr) {
   if (R < 1 || vh % kh || !ws) return 1;
   static bool attr = false;
   if (!attr) {
     cudaFuncSetAttribute(gdn_wy_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPrepSmem);
     cudaFuncSetAttribute(gdn_wy_prep2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPrep2Smem);
     cudaFuncSetAttribute(gdn_wy_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanSmem);
-    cudaFuncSetAttribute(gdn_wy_out_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kOutSmem);
+    cudaFuncSetAttribute(gdn_wy_out_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kOutSmem);
+    cudaFuncSetAttribute(gdn_wy_out_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kOutSmem);
     attr = true;
   }
   WyArgs p{qk, (const __nv_bfloat16*)v, ldv, (const __nv_bfloat16*)ab, lda, ab_lo, neg_exp_a, dt_bias, state,
-           (__nv_bfloat16*)out, (uint8_t*)ws, R, kh, vh, (R + kC - 1) / kC, (const __nv_bfloat16*)qk16};
+           (__nv_bfloat16*)out, (uint8_t*)ws, R, kh, vh, (R + kC - 1) / kC, (const __nv_bfloat16*)qk16,
+           gn ? (const __nv_bfloat16*)gn->z : nullptr, gn ? gn->ldz : 0, gn ? (const __nv_bfloat16*)gn->w : nullptr,
+           gn ? (__nv_bfloat16*)gn->gated : nullptr, gn ? gn->eps : 0.f};
   static const int prep2 = getenv("FRT_HY_GDN_PREP2") ? atoi(getenv("FRT_HY_GDN_PREP2")) : 0;
   int rc = prep2 ? rc_of(launch_k(gdn_wy_prep2_kernel, dim3(vh, p.nchunks), dim3(256), kPrep2Smem, s, pdl, p))
                  : rc_of(launch_k(gdn_wy_prep_kernel, dim3(vh, p.nchunks), dim3(256), kPrepSmem, s, pdl, p));
   if (rc) return rc;
   rc = rc_of(launch_k(gdn_wy_scan_kernel, dim3(vh, kD / kVb), dim3(256), kScanSmem, s, pdl, p));
   if (rc) return rc;
-  return rc_of(launch_k(gdn_wy_out_kernel, dim3(vh, p.nchunks), dim3(256), kOutSmem, s, pdl, p));
+  if (gn) return rc_of(launch_k(gdn_wy_out_kernel<true>, dim3(vh, p.nchunks), dim3(256), kOutSmem, s, pdl, p));
+  return rc_of(launch_k(gdn_wy_out_kernel<false>, dim3(vh, p.nchunks), dim3(256), kOutSmem, s, pdl, p));
 }
 
 extern "C" int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,
@@ -688,4 +733,15 @@ extern "C" int frt_hy_gdn_recur_wy16(const void* qk16, const void* v, int ldv, c
                                      const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R,
                                      int kh, int vh, void* ws, cudaStream_t s, int pdl) {
   return recur_wy(nullptr, qk16, v, ldv, ab, lda, ab_lo, neg_exp_a, dt_bias, state, out, R, kh, vh, ws, s, pdl);
+}
+
+// frt_hy_gdn_recur_wy16 + frt_hy_gated_norm(out, z, ldz, norm_w, gated, R, vh, eps) in its output kernel (same
+// values; the BF16 output itself is not written)
+extern "C" int frt_hy_gdn_recur_wy16_gn(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                                        const float* neg_exp_a, const float* dt_bias, float* state, int R, int kh,
+                                        int vh, void* ws, const void* z, int ldz, const void* norm_w, void* gated,
+                                        float eps, cudaStream_t s, int pdl) {
+  const WyGn gn{z, ldz, norm_w, gated, eps};
+  return recur_wy(nullptr, qk16, v, ldv, ab, lda, ab_lo, neg_exp_a, dt_bias, state, nullptr, R, kh, vh, ws, s, pdl,
+                  &gn);
 }

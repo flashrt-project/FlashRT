@@ -221,6 +221,185 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
   }
 }
 
+// Decode form of attn_rows_kernel (one warp, <= 16 query rows, 32-key splits, MODE 0), same arithmetic per split:
+// the K / V tiles are issued first (K0, V0, K1; V1 reuses K0's slot once tile 0 is done: 25 KB instead of 34, so 3
+// blocks per SM instead of 2), the Q fragments come straight from global memory (the values ldmatrix gives from
+// the staged rows; no staging round trip before the K / V loads).
+// NSLOT 2: K / V slots only (17 KB, 5 blocks per SM): K1 follows the scores of tile 0, V1 its P.V products.
+template <int kD, int NSLOT>
+__global__ void __launch_bounds__(32) attn_rows_dec_kernel(const __grid_constant__ AttnRows p) {
+  constexpr int kLd = kD + 8;
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  __nv_bfloat16* slot[3];
+  slot[0] = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+  slot[1] = slot[0] + kKeys * kLd;
+  slot[2] = NSLOT == 3 ? slot[1] + kKeys * kLd : slot[1];
+  const int g = blockIdx.x, split = blockIdx.y;
+  const int lane = threadIdx.x;
+  const int group = p.heads / p.kv_heads;
+  const int nq = p.R * group;
+  pdl_wait();
+  const int base = *p.base;
+  const int T = base + p.R;
+  const int k0 = split * p.chunk;
+  if (k0 >= T) return;
+  const int k1 = min(T, k0 + p.chunk);
+  const bool two = k0 + kKeys < k1;
+  auto load = [&](__nv_bfloat16* dst, const __nv_bfloat16* src, int kt) {
+    for (int c = lane; c < kKeys * (kD / 8); c += 32) {
+      const int kk = c / (kD / 8), cc = c % (kD / 8);
+      const int key = min(kt + kk, T - 1);
+      cp_async16(dst + kk * kLd + cc * 8, src + ((size_t)key * p.kv_heads + g) * kD + cc * 8);
+    }
+  };
+  load(slot[0], p.k, k0);
+  load(slot[2], p.v, k0);
+  cp_async_commit();
+  if (NSLOT == 3 && two) load(slot[1], p.k, k0 + kKeys);
+  cp_async_commit();
+  const int gid = lane >> 2, t = lane & 3;
+  // A fragments of query rows gid, gid + 8 (qi = r * group + j -> q[r][g * group + j]; rows >= nq are zero)
+  uint32_t qf[kD / 16][4];
+  {
+    const __nv_bfloat16* q0 = nullptr;
+    const __nv_bfloat16* q1 = nullptr;
+    if (gid < nq) q0 = p.q + ((size_t)(gid / group) * p.heads + g * group + gid % group) * kD;
+    if (gid + 8 < nq) q1 = p.q + ((size_t)((gid + 8) / group) * p.heads + g * group + (gid + 8) % group) * kD;
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      qf[ks][0] = q0 ? *reinterpret_cast<const uint32_t*>(q0 + ks * 16 + 2 * t) : 0u;
+      qf[ks][1] = q1 ? *reinterpret_cast<const uint32_t*>(q1 + ks * 16 + 2 * t) : 0u;
+      qf[ks][2] = q0 ? *reinterpret_cast<const uint32_t*>(q0 + ks * 16 + 8 + 2 * t) : 0u;
+      qf[ks][3] = q1 ? *reinterpret_cast<const uint32_t*>(q1 + ks * 16 + 8 + 2 * t) : 0u;
+    }
+  }
+  const int qr0 = gid, qr1 = gid + 8;
+  const int lim0 = qr0 < nq ? base + qr0 / group : -1;
+  const int lim1 = qr1 < nq ? base + qr1 / group : -1;
+  constexpr int NO = kD / 8;
+  float o[NO][4];
+#pragma unroll
+  for (int i = 0; i < NO; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+  uint32_t pa[4];
+  // scores, mask, online softmax, rescale, P (attn_rows_kernel's loop body up to the P.V products)
+  auto scores = [&](const __nv_bfloat16* sk, int kt) {
+    float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    const __nv_bfloat16* kb = sk + ((lane & 7) + 8 * (lane >> 4)) * kLd + 8 * ((lane >> 3) & 1);
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      uint32_t b[4];
+      const uint32_t* a = qf[ks];
+      ldmatrix_x4(b, kb + ks * 16);
+      mma_bf16_16816(s[0], a, b[0], b[1]);
+      mma_bf16_16816(s[1], a, b[2], b[3]);
+    }
+    float mx0 = m0, mx1 = m1;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int key = kt + n * 8 + 2 * t + e;
+        s[n][e] = (key >= 0 && key <= lim0 && key < k1) ? s[n][e] * p.scale_log2 : -INFINITY;
+        s[n][2 + e] = (key >= 0 && key <= lim1 && key < k1) ? s[n][2 + e] * p.scale_log2 : -INFINITY;
+        mx0 = fmaxf(mx0, s[n][e]);
+        mx1 = fmaxf(mx1, s[n][2 + e]);
+      }
+    }
+    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+    const float c0 = mx0 == -INFINITY ? 1.f : exp2f(m0 - mx0);
+    const float c1 = mx1 == -INFINITY ? 1.f : exp2f(m1 - mx1);
+    m0 = mx0;
+    m1 = mx1;
+    float ps0 = 0.f, ps1 = 0.f;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        s[n][e] = mx0 == -INFINITY ? 0.f : exp2f(s[n][e] - mx0);
+        s[n][2 + e] = mx1 == -INFINITY ? 0.f : exp2f(s[n][2 + e] - mx1);
+        ps0 += s[n][e];
+        ps1 += s[n][2 + e];
+      }
+    }
+    l0 = l0 * c0 + ps0;
+    l1 = l1 * c1 + ps1;
+#pragma unroll
+    for (int i = 0; i < NO; ++i) {
+      o[i][0] *= c0; o[i][1] *= c0; o[i][2] *= c1; o[i][3] *= c1;
+    }
+    pa[0] = pack_bf16x2(s[0][0], s[0][1]);
+    pa[1] = pack_bf16x2(s[0][2], s[0][3]);
+    pa[2] = pack_bf16x2(s[1][0], s[1][1]);
+    pa[3] = pack_bf16x2(s[1][2], s[1][3]);
+  };
+  auto pv = [&](const __nv_bfloat16* sv) {
+    const __nv_bfloat16* vb = sv + ((lane & 7) + 8 * ((lane >> 3) & 1)) * kLd + 8 * (lane >> 4);
+#pragma unroll
+    for (int nd = 0; nd < kD / 16; ++nd) {
+      uint32_t b[4];
+      ldmatrix_x4_trans(b, vb + nd * 16);
+      mma_bf16_16816(o[2 * nd], pa, b[0], b[1]);
+      mma_bf16_16816(o[2 * nd + 1], pa, b[2], b[3]);
+    }
+  };
+  cp_async_wait<1>();   // K0, V0
+  __syncwarp();
+  scores(slot[0], k0);
+  if (NSLOT == 2) {
+    if (two) {
+      __syncwarp();
+      load(slot[0], p.k, k0 + kKeys);
+      cp_async_commit();
+    }
+    pv(slot[1]);
+    if (two) {
+      __syncwarp();
+      load(slot[1], p.v, k0 + kKeys);
+      cp_async_commit();
+      cp_async_wait<1>();    // K1
+      __syncwarp();
+      scores(slot[0], k0 + kKeys);
+      cp_async_wait<0>();    // V1
+      __syncwarp();
+      pv(slot[1]);
+    }
+  } else {
+  pv(slot[2]);
+  if (two) {
+    __syncwarp();          // K0 consumed: V1 takes its slot
+    load(slot[0], p.v, k0 + kKeys);
+    cp_async_commit();
+    cp_async_wait<1>();    // K1
+    __syncwarp();
+    scores(slot[1], k0 + kKeys);
+    cp_async_wait<0>();    // V1
+    __syncwarp();
+    pv(slot[0]);
+  }
+  }
+  l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+  l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+  l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+  l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+  auto flat = [&](int qi) { return (qi / group) * p.heads + g * group + qi % group; };
+  if (qr0 < nq) {
+    float* dst = p.o_part + ((size_t)split * p.R * p.heads + flat(qr0)) * kD;
+#pragma unroll
+    for (int i = 0; i < NO; ++i) *reinterpret_cast<float2*>(dst + i * 8 + 2 * t) = make_float2(o[i][0], o[i][1]);
+    if (t == 0) *reinterpret_cast<float2*>(p.ml_part + ((size_t)split * p.R * p.heads + flat(qr0)) * 2) = make_float2(m0, l0);
+  }
+  if (qr1 < nq) {
+    float* dst = p.o_part + ((size_t)split * p.R * p.heads + flat(qr1)) * kD;
+#pragma unroll
+    for (int i = 0; i < NO; ++i) *reinterpret_cast<float2*>(dst + i * 8 + 2 * t) = make_float2(o[i][2], o[i][3]);
+    if (t == 0) *reinterpret_cast<float2*>(p.ml_part + ((size_t)split * p.R * p.heads + flat(qr1)) * 2) = make_float2(m1, l1);
+  }
+}
+
 // out[r][h][d] = sum_s exp2(m_s - M) O_s / sum_s exp2(m_s - M) l_s over the splits that saw keys
 template <int kD, int MODE>
 __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_constant__ AttnRows p,
@@ -325,13 +504,15 @@ __global__ void __launch_bounds__(256) attn_rows_combine_wide_kernel(const __gri
 
 using namespace frt_hybrid;
 
+static int g_attn_dec = getenv("FRT_HY_ATTN_DEC") ? atoi(getenv("FRT_HY_ATTN_DEC")) : 1;   // attn_rows_dec_kernel
 static int g_combine_wide_from = -1;   // splits at which decode-size calls take the wide merge (FRT_HY_COMBINE_WIDE)
 extern "C" void frt_hy_set_combine_wide(int from) { g_combine_wide_from = from; }   // 0: off (experiments)
+extern "C" void frt_hy_set_attn_dec(int on) { g_attn_dec = on; }
 
 template <int kD, int MODE>
 static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl) {
   const int group = p.heads / p.kv_heads;
-  const int mt = (p.R * group + 15) / 16;
+  int mt = (p.R * group + 15) / 16;
   const dim3 grid(p.kv_heads, p.max_splits);
   static bool attr_done[7] = {false, false, false, false, false, false, false};
   cudaError_t e;
@@ -343,7 +524,15 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
     }
     return launch_k(kern, grid, dim3(MT * 32), smem, s, pdl, p);
   };
+  if (MODE == 0 && mt == 1 && p.chunk == 2 * kKeys && g_attn_dec) {
+    const int ns = g_attn_dec == 2 ? 2 : 3;
+    const size_t smem = (size_t)ns * kKeys * (kD + 8) * sizeof(__nv_bfloat16);
+    e = ns == 2 ? launch_k(attn_rows_dec_kernel<kD, 2>, grid, dim3(32), smem, s, pdl, p)
+                : launch_k(attn_rows_dec_kernel<kD, 3>, grid, dim3(32), smem, s, pdl, p);
+    mt = 0;
+  }
   switch (mt) {
+    case 0: break;
     case 1: e = go(attn_rows_kernel<1, kD, MODE>, 1); break;
     case 2: e = go(attn_rows_kernel<2, kD, MODE>, 2); break;
     case 3: e = go(attn_rows_kernel<3, kD, MODE>, 3); break;

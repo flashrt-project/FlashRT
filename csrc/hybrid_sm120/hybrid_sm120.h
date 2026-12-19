@@ -152,6 +152,7 @@ int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, i
                       float* ml_part, int* counters, int blocks, cudaStream_t s, int pdl);
 // frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)
 void frt_hy_set_combine_wide(int from);
+void frt_hy_set_attn_dec(int on);
 void frt_hy_set_gu_persist(int per_sm);
 // top-k temperature sampling of one score row + the progressive repeat guard (topk_sample.cu)
 int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
@@ -229,6 +230,11 @@ int frt_hy_gdn_recur_wy(const float* qk, const void* v, int ldv, const void* ab,
 int frt_hy_gdn_recur_wy16(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
                           const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                           void* ws, cudaStream_t s, int pdl);
+// frt_hy_gdn_recur_wy16 with frt_hy_gated_norm in its output kernel: gated [R][vh][128] (the plain output unwritten)
+int frt_hy_gdn_recur_wy16_gn(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                             const float* neg_exp_a, const float* dt_bias, float* state, int R, int kh, int vh,
+                             void* ws, const void* z, int ldz, const void* norm_w, void* gated, float eps,
+                             cudaStream_t s, int pdl);
 // Chunked DeltaNet recurrence on the BF16 tensor cores (gdn_mma.cu): long COMMIT runs, q / k rounded to BF16, FP32
 // state; ws: frt_hy_gdn_chunk_ws_bytes(R, vh) bytes.
 int frt_hy_gdn_recur_mma(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo,

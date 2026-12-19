@@ -62,6 +62,8 @@ PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an e
 # decode-size programs (<= TAIL_ROWS rows): the residual-add GEMMs (out / o, down) normalise their output rows for the
 # next GEMM in their last block (frt_hy_rows_gemm_tn: the post norm, the next layer's input norm) -- no norm launches
 GU_NORM = int(os.environ.get("FRT_HY_GU_NORM", "1"))   # post-attention RMSNorm inside the decode gate|up kernel
+# long runs: gated RMSNorm in the WY output kernel (bitwise; prefill 24.21 vs 24.16 ms in process: off)
+GDN_WY_GN = int(os.environ.get("FRT_HY_GDN_WY_GN", "0"))
 TAIL_NORM = int(os.environ.get("FRT_HY_TAIL_NORM", "0"))   # off: bitwise, but the serial tail + fences cost more (+0.11 ms / action turn)
 TAIL_ROWS = 4
 
@@ -307,7 +309,14 @@ class HybridDecoderRtx:
                     else:
                         hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    if GDN_WY and long:
+                    gn_done = False
+                    if GDN_WY and long and GDN_CONV_RUN and GDN_WY_GN:
+                        hy.call("frt_hy_gdn_recur_wy16_gn", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
+                                _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), R, g.lin_k_heads,
+                                g.lin_v_heads, _p(self.gdn_wy_ws), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
+                                _p(L.norm_w), _p(self.gated), g.eps, sh, 1)
+                        gn_done = True
+                    elif GDN_WY and long:
                         hy.call("frt_hy_gdn_recur_wy16" if GDN_CONV_RUN else "frt_hy_gdn_recur_wy", _p(qk), _p(vb),
                                 vb.stride(0), _p(ab), ab.stride(0), ab_lo, _p(L.neg_exp_a), _p(L.dt_bias),
                                 _p(self.rec_state[j]), _p(self.mix), R, g.lin_k_heads, g.lin_v_heads,
@@ -328,8 +337,9 @@ class HybridDecoderRtx:
                         hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
                                 g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
-                    hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0), _p(L.norm_w),
-                            _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
+                    if not gn_done:
+                        hy.call("frt_hy_gated_norm", _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
+                                _p(L.norm_w), _p(self.gated), R, g.lin_v_heads, g.eps, sh, 1)
                     if fuse_mid:
                         acc_rs = lin_out.long_acc(self.gated[:, : g.lin_v], R, s)
                     elif tail_post:
