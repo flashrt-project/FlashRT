@@ -276,6 +276,9 @@ class OraRtx:
             c[k] = getattr(self, k).clone()
         c["host"] = (d.host_len, self.preserved_len, self.preserved_end, self.opening, getattr(self, "turn_rows", 0),
                      getattr(self, "decode_start", 0), self.t_base)
+        # a session with its own random stream: the stream too, so undone work leaves no trace
+        own = self.active is not None and self.active.rng is not None
+        c["rng"] = torch.cuda.get_rng_state(self.dev) if own else None
         return c
 
     def restore(self, c: dict):
@@ -286,6 +289,8 @@ class OraRtx:
             getattr(self, k).copy_(c[k])
         (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,
          self.t_base) = c["host"]
+        if c.get("rng") is not None:
+            torch.cuda.set_rng_state(c["rng"], self.dev)
 
     def _set_len(self, n: int):
         self.dec.kv_len.fill_(n)
