@@ -132,7 +132,9 @@ def qkvz_ab(ck: Checkpoint, a: str, dev) -> tuple:
     rs = torch.cat([torch.full((nq,), parts[0][2], device=dev), torch.full((nz,), parts[1][2], device=dev),
                     s_hi, s_lo]).float()
     segs = [(nq, parts[0][2]), (nq + nz, parts[1][2]), (w.shape[0], None)]
-    return [hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)], 2
+    pw = hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], segs, row_scale=rs)
+    pw.dense_rows = (nq + nz, ab.contiguous())   # long rows: a, b from BF16 (hi rows), lo rows zero
+    return [pw], 2
 
 
 def _act_scale(ck: Checkpoint, packed: list, names: list, dev):
@@ -188,11 +190,15 @@ class DecoderWeights:
         return n + sum(p.nbytes for p in self.head)
 
 
-def load_decoder(ckpt_dir, device="cuda", progress=None) -> DecoderWeights:
+def load_decoder(ckpt_dir, device="cuda", progress=None, fp4_proj_src=None) -> DecoderWeights:
+    """fp4_proj_src: an unquantized (BF16) checkpoint of the same model: the DeltaNet and attention projections
+    (FP8 in the mixed checkpoint) are quantized from it to NVFP4 instead (a / b stay BF16)."""
     geo = Geometry.from_dir(ckpt_dir)
     ck = Checkpoint(ckpt_dir)
     dev = torch.device(device)
     p = ck.prefix
+    src = Checkpoint(fp4_proj_src) if fp4_proj_src else None
+    fp4 = lambda names: [hy.pack_nvfp4_segments([src.get(n + ".weight", dev).to(BF16) for n in names])]
     layers = []
     for i in range(geo.layers):
         lp = f"{p}layers.{i}."
@@ -207,7 +213,16 @@ def load_decoder(ckpt_dir, device="cuda", progress=None) -> DecoderWeights:
         _act_scale(ck, L.down, [lp + "mlp.down_proj"], dev)
         if ck.has(lp + "mlp.down_proj.pre_quant_scale"):
             L.down_pqs = ck.get(lp + "mlp.down_proj.pre_quant_scale", dev).to(BF16).contiguous()
-        if L.kind == "linear_attention":
+        if L.kind == "linear_attention" and src is not None:
+            a = lp + "linear_attn."
+            L.qkvz = fp4([a + "in_proj_qkv", a + "in_proj_z"])
+            L.ab = fused(ck, [a + "in_proj_a", a + "in_proj_b"], dev)
+            L.conv_w = ck.get(a + "conv1d.weight", dev).reshape(geo.lin_qkv, geo.conv_k).contiguous()
+            L.norm_w = ck.get(a + "norm.weight", dev)
+            L.neg_exp_a = (-ck.get(a + "A_log", dev).float().exp()).contiguous()
+            L.dt_bias = ck.get(a + "dt_bias", dev).float().contiguous()
+            L.out = fp4([a + "out_proj"])
+        elif L.kind == "linear_attention":
             a = lp + "linear_attn."
             L.qkvz, L.ab_terms = qkvz_ab(ck, a, dev)
             L.ab = []
@@ -221,10 +236,11 @@ def load_decoder(ckpt_dir, device="cuda", progress=None) -> DecoderWeights:
             L.out = fused(ck, [a + "out_proj"], dev)
         else:
             a = lp + "self_attn."
-            L.qkv = fused(ck, [a + "q_proj", a + "k_proj", a + "v_proj"], dev)
+            L.qkv = fp4([a + "q_proj", a + "k_proj", a + "v_proj"]) if src is not None else \
+                fused(ck, [a + "q_proj", a + "k_proj", a + "v_proj"], dev)
             L.q_norm = ck.get(a + "q_norm.weight", dev)
             L.k_norm = ck.get(a + "k_norm.weight", dev)
-            L.o = fused(ck, [a + "o_proj"], dev)
+            L.o = fp4([a + "o_proj"]) if src is not None else fused(ck, [a + "o_proj"], dev)
         layers.append(L)
         if progress:
             progress(i)

@@ -319,8 +319,8 @@ __device__ __forceinline__ void quant_block_static(const uint32_t (&w)[8], float
   *xsf = sq;
 }
 
-// frt_hy_rmsnorm (rmsnorm_kernel<20>'s values) + frt_hy_quant_rows_fp4_static of the normed rows, one block per row:
-// the normed row goes to shared memory (and xn), then one thread per 16-element block quantizes it.
+// frt_hy_rmsnorm_strided (rmsnorm_kernel<20>'s values) + frt_hy_quant_rows_fp4_static of the normed rows, one block
+// per row: the normed row goes to shared memory (and xn), then one thread per 16-element block quantizes it.
 __global__ void __launch_bounds__(256) norm_quant_rows_fp4_static_kernel(
     const __nv_bfloat16* __restrict__ x, int ldx, int K, const __nv_bfloat16* __restrict__ nw, float eps, float offset,
     __nv_bfloat16* __restrict__ xn, int ldn, const float* __restrict__ gsp, uint8_t* __restrict__ xq,

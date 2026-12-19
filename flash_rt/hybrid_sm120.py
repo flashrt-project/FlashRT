@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -20,15 +21,37 @@ PDL = int(os.environ.get("FRT_HY_PDL", "1"))   # 0: launch every kernel without 
 _PDL_LAST = set()
 
 
+def library_path() -> str:
+    """The library this module binds: env FLASHRT_HYBRID_SM120_LIB, else the one beside this file."""
+    return os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so"))
+
+
+def available() -> bool:
+    """True if the library file is there (built with -DFLASHRT_ENABLE_HYBRID_SM120=ON)."""
+    return Path(library_path()).is_file()
+
+
+def require_device(device=None):
+    """Raise unless `device` is an SM 12.0 GPU: the library is built for sm_120a only."""
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (12, 0):
+        raise RuntimeError(f"libflashrt_hybrid_sm120 runs on SM 12.0 GPUs (RTX 50 series, RTX PRO Blackwell); "
+                           f"this device is SM {cap[0]}.{cap[1]}")
+
+
 def lib() -> ctypes.CDLL:
     if _LIB is None:
-        load(os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so")))
+        load(library_path())
     return _LIB
 
 
 def load(path: str) -> ctypes.CDLL:
     """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing)."""
     global _LIB
+    if not Path(path).is_file():
+        raise FileNotFoundError(
+            f"{path} not found. Build it with -DGPU_ARCH=120 -DFLASHRT_ENABLE_HYBRID_SM120=ON (CMake target "
+            f"flashrt_hybrid_sm120) or csrc/hybrid_sm120/build.sh, or name it in FLASHRT_HYBRID_SM120_LIB.")
     _LIB = ctypes.CDLL(path)
     _LIB.frt_hy_rows_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
@@ -36,10 +59,15 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_embed": [P, P, P, I, I, I, P, I],
         "frt_hy_embed_skip": [P, P, P, I, I, I, I, P, I],
         "frt_hy_embed_cached": [P, P, P, P, P, I, I, I, I, P, I],
+        "frt_hy_put_host": [P, P, I, P, I],
+        "frt_hy_layernorm": [P, I, I, I, P, P, F, P, I, P, P, I, P, I],
+        "frt_hy_act_quant": [P, I, I, I, I, I, P, P, P, I],
+        "frt_hy_rotary_2d": [P, I, I, I, I, P, P, P, I],
         "frt_hy_rmsnorm": [P, I, P, P, I, I, I, F, F, P, I],
+        "frt_hy_rmsnorm_strided": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
-        "frt_hy_layernorm": [P, I, P, I, P, P, P, I, I, I, F, P, I],
+        "frt_hy_layernorm_res": [P, I, P, I, P, P, P, I, I, I, F, P, I],
         "frt_hy_rope2d_qk": [P, I, I, I, P, P, P, I],
         "frt_hy_gdn_recur_wy16": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
         "frt_hy_gdn_conv_run": [P, I, P, P, P, I, P, I, I, I, I, I, P, I],
@@ -49,18 +77,21 @@ def load(path: str) -> ctypes.CDLL:
         "frt_hy_argmax": [P, I, I, I, P, P, P, P, I, P, I],
         "frt_hy_gdn_conv": [P, I, P, P, P, P, I, I, P, I, I, I, P, I],
         "frt_hy_gdn_recur": [P, P, I, P, I, I, P, P, P, P, I, P, I, I, I, P, I],
-        "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, F, P, I],
-        "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
-        "frt_hy_attn_ring_causal": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, F, P, I],
+        "frt_hy_gdn_conv_lazy": [P, I, P, P, P, P, I, I, I, I, P, I, P, P, I],
+        "frt_hy_gdn_recur_lazy": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, P, P, P, I, P, I, P, I],
+        "frt_hy_attn_rows": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, F, P, I],
+        "frt_hy_attn_rows_gated": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, F, P, I, P, I],
+        "frt_hy_attn_ring": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, I, F, P, I],
+        "frt_hy_attn_ring_causal": [P, P, P, P, P, P, P, I, I, I, I, I, I, I, I, I, F, P, I],
     }
     sig["frt_hy_df_conv"] = [P, I, P, I, I, P, P, P, P, P, I, I, I, F, P, I]
     sig["frt_hy_df_qk"] = [P, I, I, I, P, P, P, P, P, P, P, I, I, I, I, I, P, F, P, I]
-    sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, I]
-    sig["frt_hy_df_topk_v"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, I]
-    sig["frt_hy_df_topk_v2"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, P, I]
+    sig["frt_hy_df_topk"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, P, I]
+    sig["frt_hy_df_topk_v2"] = [P, I, I, I, P, P, P, P, P, P, P, P, I, F, P, P, P, P, I]
     sig["frt_hy_df_round_prep"] = [P, P, P, I, ctypes.c_int64, ctypes.c_int64, P, I]
     sig["frt_hy_df_round_accept"] = [P, P, I, ctypes.c_int64, ctypes.c_int64, P, P, P, P, P, P, I]
     sig["frt_hy_df_round_advance"] = [P, P, P, P, P, I]
+    sig["frt_hy_spec_accept"] = [P, P, P, I, P, ctypes.c_longlong, P, P, P, P, P, P, P, P, P, I, P, I]
     sig["frt_hy_lt_quant"] = [I, P, I, I, I, P, P, P, P, P, P, P, I]
     sig["frt_hy_quant_mx8"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_attn_prefill"] = [P, I, P, P, P, I, P, P, P, I, I, I, I, I, I, F, P, I]
@@ -89,6 +120,13 @@ def load(path: str) -> ctypes.CDLL:
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
     _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     _LIB.frt_hy_repack_fp4.restype = ctypes.c_int
+    LL = ctypes.c_longlong
+    sig["frt_hy_gdn_fold_layers"] = [P, LL, I, P, LL, I, P, LL, I, I, P, P, P, P, LL, I, P, I, P, I, I, I, I, P, I]
+    _LIB.frt_hy_gdn_chunked.argtypes = [P, P, I, P, I, I, P, P, P, P, I, I, I, P, ctypes.c_longlong, P, I]
+    _LIB.frt_hy_gdn_chunked.restype = ctypes.c_int
+    _PDL_LAST.add("frt_hy_gdn_chunked")
+    _LIB.frt_hy_gdn_chunked_scratch.argtypes = [I, I, I]
+    _LIB.frt_hy_gdn_chunked_scratch.restype = ctypes.c_longlong
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
     _LIB.frt_hy_gdn_wy_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -122,7 +160,10 @@ class RowsGemmArgs(ctypes.Structure):
                 ("ldx", ctypes.c_int), ("N", ctypes.c_int), ("K", ctypes.c_int), ("R", ctypes.c_int),
                 ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
-                ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int)]
+                ("row_scale", ctypes.c_void_p), ("tpb", ctypes.c_int), ("pf", ctypes.c_void_p),
+                ("pf_bytes", ctypes.c_longlong), ("pf2", ctypes.c_void_p), ("pf2_bytes", ctypes.c_longlong),
+                ("kb", ctypes.c_int), ("ws", ctypes.c_void_p), ("ws_floats", ctypes.c_longlong),
+                ("cnt", ctypes.c_void_p)]
 
 
 class RowsFp4Args(ctypes.Structure):
@@ -137,15 +178,9 @@ class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
-                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("alpha_vec", ctypes.c_void_p),
-                ("bias", ctypes.c_void_p), ("gelu", ctypes.c_int)]
-
-
-def from_blocked(t: torch.Tensor, R: int, C: int) -> torch.Tensor:
-    """Inverse of to_blocked: the 128 x 4 tiled block scales -> [R, C]."""
-    Rp, Cp = (R + 127) // 128 * 128, (C + 3) // 4 * 4
-    x = t.view(-1, 32, 4, 4).transpose(1, 2).reshape(Rp // 128, Cp // 4, 128, 4).permute(0, 2, 1, 3)
-    return x.reshape(Rp, Cp)[:R, :C].contiguous()
+                ("out_f32", ctypes.c_int), ("accumulate", ctypes.c_int), ("bias", ctypes.c_void_p),
+                ("ws", ctypes.c_void_p), ("ws_bytes", ctypes.c_longlong), ("alpha_vec", ctypes.c_void_p),
+                ("gelu", ctypes.c_int), ("split_k", ctypes.c_int)]
 
 
 def to_blocked(sf: torch.Tensor) -> torch.Tensor:
@@ -182,6 +217,10 @@ class PackedWeight:
         self.units = self.units_sf = None   # NVFP4: rows-FP4 copy (A-fragment units), see make_units
         self.rowbytes = ROW_BYTES[fmt](K)
         self.kb_tiles = (K // 16 + 3) // 4
+        # optional (first_row, BF16 [n, K]): on the long-row path output rows first_row .. first_row + n of a
+        # per-row segment come from a BF16 product instead, the segment's other rows are zero (two-term encodings
+        # whose BF16 source is exact and small)
+        self.dense_rows = None
 
     @property
     def seg_end(self) -> list:
@@ -196,6 +235,27 @@ class PackedWeight:
     @property
     def nbytes(self) -> int:
         return self.data.numel() * self.data.element_size() + (self.sf.numel() if self.sf is not None else 0)
+
+
+def from_blocked(t: torch.Tensor, R: int, C: int) -> torch.Tensor:
+    """Inverse of to_blocked: tiled block scales -> [R, C] uint8."""
+    Rp, Cp = (R + 127) // 128 * 128, (C + 3) // 4 * 4
+    x = t.view(-1, 32, 4, 4).transpose(1, 2).reshape(Rp // 128, Cp // 4, 128, 4).permute(0, 2, 1, 3)
+    return x.reshape(Rp, Cp)[:R, :C].contiguous()
+
+
+def gather_rows(pw: PackedWeight, rows: torch.Tensor) -> PackedWeight:
+    """A single-segment weight restricted to output rows `rows` (in that order), as a new packed weight."""
+    if len(pw.segments) != 1 or pw.row_scale is not None:
+        raise ValueError("gather_rows: single-segment weights with a scalar scale")
+    rows = rows.to(pw.data.device, torch.long)
+    data = pw.data.view(pw.N, pw.rowbytes)[rows]
+    sf = to_blocked(from_blocked(pw.sf, pw.N, pw.K // 16)[rows]) if pw.fmt == NVFP4 else None
+    if pw.fmt == BF16:
+        data = data.view(torch.bfloat16)
+    n = rows.numel()
+    return PackedWeight(pw.fmt, data.reshape(-1).view(torch.uint8) if pw.fmt != BF16 else data.reshape(-1), sf, n,
+                        pw.K, [(n, pw.segments[0][1])])
 
 
 def _flat(w: torch.Tensor) -> torch.Tensor:
@@ -226,20 +286,17 @@ def pack_segments(fmt: int, parts: list) -> PackedWeight:
     ends, n = [], 0
     for r, (_, _, sc) in zip(rows, parts):
         n += r
-        ends.append((n, float(sc)))
-    pw = PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
-    if fmt == NVFP4:
-        make_units(pw, torch.cat([p[1] for p in parts], 0).view(torch.uint8))
-    return pw
-
-
-# NVFP4 weights also get an A-fragment copy for the rows FP4 GEMM (W4A4 on the tensor cores at <= 16 rows)
-FP4_UNITS = int(os.environ.get("FRT_HY_FP4_UNITS", "1"))
+        if ends and ends[-1][1] == float(sc):   # equal scales: one segment (one long-row GEMM call)
+            ends[-1] = (n, float(sc))
+        else:
+            ends.append((n, float(sc)))
+    return PackedWeight(fmt, _flat(ws), sf, ws.shape[0], K, ends)
 
 
 def make_units(pw: PackedWeight, w_linear_sf: torch.Tensor | None = None):
-    """Rows-FP4 units of an NVFP4 weight (checkpoint layout data + linear scales; tiled scales are untiled)."""
-    if pw.fmt != NVFP4 or not FP4_UNITS:
+    """The A-fragment copy of an NVFP4 weight for the rows FP4 GEMM (W4A4 on the tensor cores at <= 16 rows; about
+    the size of the weight): checkpoint layout data + linear block scales (tiled scales are untiled)."""
+    if pw.fmt != NVFP4 or pw.units is not None:
         return pw
     sf = w_linear_sf if w_linear_sf is not None else from_blocked(pw.sf, pw.N, pw.K // 16)
     pw.units = torch.empty(pw.N * pw.K // 2, dtype=torch.uint8, device=pw.data.device)
@@ -261,11 +318,58 @@ def pack_fp8_rows(w: torch.Tensor) -> PackedWeight:
 
 
 def rows_view(pw: PackedWeight, first_row: int) -> PackedWeight:
-    """Rows first_row .. N-1 of a per-row-scaled weight, without copying."""
-    if first_row % 16 or pw.fmt == NVFP4 or pw.row_scale is None:
-        raise ValueError("rows view: FP8 / BF16 per-row-scaled weight, 16-row aligned")
-    return PackedWeight(pw.fmt, pw.data[first_row * pw.rowbytes:], None, pw.N - first_row, pw.K,
-                        [(pw.N - first_row, None)], row_scale=pw.row_scale[first_row:])
+    """Rows first_row .. N-1 of a per-row-scaled or single-scalar-segment weight, without copying (NVFP4: 128-row
+    aligned, so the block scales are whole tiles)."""
+    n = pw.N - first_row
+    data = pw.data[first_row * pw.rowbytes:]
+    if pw.row_scale is not None and pw.fmt != NVFP4 and first_row % 16 == 0:
+        return PackedWeight(pw.fmt, data, None, n, pw.K, [(n, None)], row_scale=pw.row_scale[first_row:])
+    if pw.row_scale is None and len(pw.segments) == 1 and first_row % (128 if pw.fmt == NVFP4 else 16) == 0:
+        sf = pw.sf[(first_row // 128) * pw.kb_tiles * 512:] if pw.fmt == NVFP4 else None
+        return PackedWeight(pw.fmt, data, sf, n, pw.K, [(n, pw.segments[0][1])])
+    raise ValueError("rows view: per-row-scaled FP8 / BF16 (16-row aligned) or one scalar segment "
+                     "(NVFP4: 128-row aligned)")
+
+
+_E2M1_MID = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)   # midpoints between E2M1 magnitudes 0 .5 1 1.5 2 3 4 6
+
+
+def pack_nvfp4_segments(ws: list) -> PackedWeight:
+    """BF16 weights [n_i, K] -> one NVFP4 weight, one global scale per part (segments; parts of 128-row multiples
+    so the tiled block scales concatenate)."""
+    packed = [pack_nvfp4(w) for w in ws]
+    K = packed[0].K
+    if any(p.K != K for p in packed) or any(p.N % 128 for p in packed[:-1]):
+        raise ValueError("pack_nvfp4_segments: same K, 128-row parts")
+    data = torch.cat([p.data for p in packed])
+    sf = to_blocked(torch.cat([from_blocked(p.sf, p.N, K // 16) for p in packed]))
+    segs, n = [], 0
+    for p in packed:
+        n += p.N
+        segs.append((n, p.segments[0][1]))
+    return PackedWeight(NVFP4, data, sf, n, K, segs)
+
+
+def pack_nvfp4(w: torch.Tensor) -> PackedWeight:
+    """BF16 [N, K] -> NVFP4: global scale amax / (448 * 6), E4M3 scales per 16 elements, E2M1 codes rounded to
+    nearest (ties to the even code, as cvt.rn.e2m1)."""
+    N, K = w.shape
+    gs = max(w.abs().max().float().item() / (448.0 * 6.0), 1e-30)
+    packed = torch.empty(N, K // 2, dtype=torch.uint8, device=w.device)
+    sf = torch.empty(N, K // 16, dtype=torch.float8_e4m3fn, device=w.device)
+    for r0 in range(0, N, 4096):   # row chunks: bounded FP32 temporaries
+        blk = w[r0:r0 + 4096].float().view(-1, K // 16, 16)
+        s_ = (blk.abs().amax(-1) / 6.0 / gs).to(torch.float8_e4m3fn)
+        d = s_.float() * gs
+        a = (blk / torch.where(d > 0, d, torch.ones_like(d))[..., None]).abs()
+        code = torch.zeros_like(a, dtype=torch.uint8)
+        for i, m in enumerate(_E2M1_MID):   # even codes take the tie (inclusive bound), odd codes not
+            code += (a > m) if i % 2 == 0 else (a >= m)
+        code |= ((blk < 0) & (code > 0)).to(torch.uint8) << 3
+        code = code.view(-1, K)
+        packed[r0:r0 + 4096] = code[:, 0::2] | (code[:, 1::2] << 4)
+        sf[r0:r0 + 4096] = s_
+    return PackedWeight(NVFP4, _flat(packed), to_blocked(sf.view(torch.uint8)), N, K, [(N, gs)])
 
 
 def fp8_two_term(w: torch.Tensor):
@@ -279,40 +383,89 @@ def fp8_two_term(w: torch.Tensor):
     return hi, lo, s_hi, s_lo
 
 
-# long-row NVFP4 activations: "static" uses a weight's calibrated act_scale when it has one (W4A4 as exported),
-# "dynamic" always takes amax / (448 * 6) of the tensor
-NVFP4_ACT = os.environ.get("FRT_HY_NVFP4_ACT", "static")
-# long-row FP8 weights: "w8a8" quantizes activations (MXFP8, FP8 tensor cores); "w8a16" keeps BF16 activations and
-# multiplies the exact BF16 image of the FP8 codes (BF16 tensor cores, a BF16 copy of the weight; the W8A16
-# arithmetic of runtimes that dequantize FP8 rows)
-FP8_LONG = os.environ.get("FRT_HY_FP8_LONG", "w8a8")
-# NVFP4 weights with at least this many rows run W4A4 through cuBLASLt (FP4 tensor cores) instead of the rows GEMM
-LT_NVFP4_FROM = int(os.environ.get("FRT_HY_LT_NVFP4_FROM", "16"))
 TPB = int(os.environ.get("FRT_HY_TPB", "0"))   # rows GEMM: 16-row tiles per block (1, 2, 4; 0 = by shape)
+PREFETCH_MB = float(os.environ.get("FRT_HY_PREFETCH_MB", "8"))   # rows GEMM: L2 prefetch of the next weight (0: off)
+# rows attention: about this many splits per kv head across the SMs (key-group kernel; 0: fixed 256-key splits)
+ATTN_SPLITS_PER_SM = float(os.environ.get("FRT_HY_ATTN_SPLITS_PER_SM", "0.5"))
+
+
+_SMS = {}
+
+
+def attn_target_splits(kv_heads: int) -> int:
+    if ATTN_SPLITS_PER_SM <= 0:
+        return 0
+    dev = torch.cuda.current_device()
+    if dev not in _SMS:
+        _SMS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count
+    return max(1, int(round(_SMS[dev] * ATTN_SPLITS_PER_SM / kv_heads)))
+
+
 # rows GEMM launched with programmatic dependent launch: off. Early-placed GEMM blocks (while the previous kernel
 # still holds SMs) cost more than the overlapped prologue gains (cycle 15.6 -> 16.5-18.5 ms, 2026-12-18).
 GEMM_PDL = int(os.environ.get("FRT_HY_GEMM_PDL", "0"))
-# decode-size gate|up straight into the MLP activation (rows_gu.cu, bitwise the rows GEMM + SiLU at R <= 4)
-ROWS_GU = int(os.environ.get("FRT_HY_ROWS_GU", "1"))
-# decode projections behind an RMSNorm take the residual stream and normalize it themselves (rows_gemm_n.cu)
-ROWS_NORM = int(os.environ.get("FRT_HY_ROWS_NORM", "1"))
-# long rows, per-row-scaled weights, BF16 epilogue: BF16 GEMM output scaled in place (one more BF16 rounding than the
-# FP32 product + frt_hy_rowscale_out; ~0.6 ms less per 959-row prefill). R class.
-ROWSCALE_BF16 = int(os.environ.get("FRT_HY_ROWSCALE_BF16", "1"))
+
+
+@dataclass
+class LinearOptions:
+    """Per-model choices of a Linear's paths. The defaults are the base paths: the weight-only rows GEMM up to 16
+    rows, cuBLASLt beyond with per-tensor dynamic activation scales (NVFP4) or MXFP8 activations (FP8). A frontend
+    whose reference numerics differ, or that measured a fusion on its shapes, opts in (Ora: models/ora/program_rtx.py).
+    """
+    # NVFP4 at fp4_rows..16 rows: W4A4 on the rows FP4 GEMM (the weight gets its A-fragment copy, see make_units);
+    # 0: off
+    fp4_rows: int = 0
+    # NVFP4 at this many rows or more: cuBLASLt W4A4 (17: beyond the rows path only)
+    lt_nvfp4_from: int = 17
+    # NVFP4 activations of the W4A4 paths: "static" takes the weight's calibrated act_scale when it has one (W4A4 as
+    # exported), "dynamic" amax / (448 * 6) of the tensor
+    nvfp4_act: str = "dynamic"
+    # long-row FP8 weights: "w8a8" quantizes activations (MXFP8, FP8 tensor cores); "w8a16" keeps BF16 activations
+    # and multiplies the exact BF16 image of the FP8 codes (a BF16 copy of the weight)
+    fp8_long: str = "w8a8"
+    # long rows, per-row-scaled weights, BF16 epilogue: BF16 product scaled in place (one more BF16 rounding than the
+    # FP32 product + frt_hy_rowscale_out)
+    rowscale_bf16: bool = False
+    # cuBLASLt: narrow outputs over many rows take the first split-K algorithm (frt_hy_lt_gemm_args.split_k)
+    lt_split_k: bool = False
+    rows_gu: bool = False       # decode gate|up + SiLU in one kernel (rows_gu.cu; bitwise the rows GEMM + SiLU)
+    # one decode row: its input RMSNorm inside the projection kernel (rows_gemm_n.cu: bitwise the rows GEMM with K in
+    # one block)
+    rows_norm: bool = False
+    # short NVFP4 rows (<= 16 chunks of K, N >= 16384): 1 tile per block at R <= 4, 2 at R <= 8 (else the kernel's rule)
+    tpb_short: bool = False
+    kb: int | None = None       # rows GEMM K split across blocks (1: off; 0: by shape; None: module KB)
+
+
+KB = int(os.environ.get("FRT_HY_KB", "0"))   # rows GEMM: K split across blocks (1: off; 0: by shape)
+_ROWS_WS = {}
+
+
+def rows_workspace(device=None):
+    """Workspace of the rows GEMM's K split across blocks: FP32 partial sums and per-tile-group counters (zero
+    between calls). One per device: rows GEMMs of a device run in stream order (one at a time)."""
+    dev = torch.device(device or "cuda")
+    key = dev.index if dev.index is not None else torch.cuda.current_device()
+    if key not in _ROWS_WS:
+        _ROWS_WS[key] = (torch.empty(1 << 20, dtype=torch.float32, device=dev),
+                         torch.zeros(1 << 16, dtype=torch.int32, device=dev))
+    return _ROWS_WS[key]
 
 
 class RowsGemm:
     """Rows GEMM call (R <= 16) for one packed weight."""
 
-    def __init__(self, w: PackedWeight):
+    def __init__(self, w: PackedWeight, opt: LinearOptions | None = None):
         self.w = w
+        self.opt = opt or LinearOptions()
+        self.next = None   # PackedWeight read next (prefetched into L2 after this GEMM's main loop)
 
     def _tpb(self, R: int) -> int:
-        """Tiles per block where the kernel's shape rule is off (measured on the real weights, one call per layer):
-        short NVFP4 rows (<= 16 chunks, e.g. [24576, 4096]) stream best with 1 tile per block at R <= 4
+        """Tiles per block where the kernel's shape rule is off (opt.tpb_short; measured on Ora's weights, one call
+        per layer): short NVFP4 rows (<= 16 chunks, e.g. [24576, 4096]) stream best with 1 tile per block at R <= 4
         (38.8 vs 43.8 us at R = 1), 2 tiles at R 5..8 (45.1 vs 48.0 us at R = 8). 0: the kernel's rule."""
         w = self.w
-        if w.fmt == NVFP4 and w.K // 256 <= 16 and w.N // 16 >= 1024:
+        if self.opt.tpb_short and w.fmt == NVFP4 and w.K // 256 <= 16 and w.N // 16 >= 1024:
             return 1 if R <= 4 else 2
         return 0
 
@@ -340,25 +493,20 @@ class RowsGemm:
         return a
 
     def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1):
-        a = RowsGemmArgs()
+        a = self._args(x, ldx, y, ldy, R, epilogue, pdl)
         w = self.w
-        a.format, a.w = w.fmt, w.data.data_ptr()
-        a.sf = w.sf.data_ptr() if w.sf is not None else None
-        a.x, a.ldx, a.N, a.K, a.R = x, ldx, w.N, w.K, R
-        a.y, a.ldy, a.epilogue = y, ldy, epilogue
-        for i, (e, sc) in enumerate(zip(w.seg_end, w.seg_scale)):
-            a.seg_end[i], a.seg_scale[i] = e, sc
-        a.pdl = pdl if (PDL and GEMM_PDL) else 0
-        a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
-        a.tpb = TPB or self._tpb(R)
+        a.kb = KB if self.opt.kb is None else self.opt.kb
+        ws, cnt = rows_workspace(w.data.device)
+        a.ws, a.ws_floats, a.cnt = ws.data_ptr(), ws.numel(), cnt.data_ptr()
+        nx = self.next
+        if nx is not None and PREFETCH_MB > 0:
+            nd = min(nx.data.numel() * nx.data.element_size(), int(PREFETCH_MB * (1 << 20)))
+            a.pf, a.pf_bytes = nx.data.data_ptr(), nd
+            if nx.sf is not None:   # the scales of the rows covered
+                a.pf2, a.pf2_bytes = nx.sf.data_ptr(), min(nx.sf.numel(), nd // 8 + 4096)
         rc = lib().frt_hy_rows_gemm(ctypes.byref(a), stream_handle(stream))
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm failed ({rc})")
-
-
-# NVFP4 with FP4_ROWS..16 rows (verification) runs W4A4 on the rows FP4 GEMM when the weight has units; fewer rows keep
-# the weight-only A16 rows GEMM (as fast there, and closer to BF16)
-FP4_ROWS = int(os.environ.get("FRT_HY_FP4_ROWS", "9"))
 
 
 class _Fp4Scratch:
@@ -408,8 +556,13 @@ class Linear:
 
     ROWS_MAX = 16
 
-    def __init__(self, packed: list, max_rows: int = 16, scratch: PrefillScratch | None = None, device="cuda"):
-        self.parts = [RowsGemm(p) for p in packed]
+    def __init__(self, packed: list, max_rows: int = 16, scratch: PrefillScratch | None = None, device="cuda",
+                 opt: LinearOptions | None = None):
+        self.opt = opt = opt or LinearOptions()
+        if opt.fp4_rows:
+            for p in packed:
+                make_units(p)
+        self.parts = [RowsGemm(p, opt) for p in packed]
         self.N = sum(p.N for p in packed)
         self.K = packed[0].K
         self.scratch = scratch
@@ -418,15 +571,23 @@ class Linear:
     def nbytes(self) -> int:
         return sum(g.w.nbytes for g in self.parts)
 
+    def then(self, nxt: "Linear | None"):
+        """Declare the Linear that runs next on the rows path: the start of its first weight is prefetched into L2
+        at the end of this one (parts inside a Linear chain the same way)."""
+        for a, b in zip(self.parts, self.parts[1:]):
+            a.next = b.w
+        self.parts[-1].next = nxt.parts[0].w if nxt is not None else None
+
     def rows_gu_ok(self, R: int) -> bool:
-        """rows_gu applies: one NVFP4 weight of two scalar segments [gate | up] with its units copy, R <= 8."""
-        if len(self.parts) != 1 or R > 8 or not ROWS_GU:
+        """rows_gu applies (opt.rows_gu): one NVFP4 weight [gate | up] of scalar segments (two split at N / 2, or one
+        when the scales are equal) with its units copy, R <= 8."""
+        if len(self.parts) != 1 or R > 8 or not self.opt.rows_gu:
             return False
         pw = self.parts[0].w
         segs = pw.segments
-        return not (pw.fmt != NVFP4 or pw.units_sf is None or pw.row_scale is not None or len(segs) != 2
-                    or segs[0][0] * 2 != pw.N or segs[1][0] != pw.N or segs[0][1] is None or segs[1][1] is None
-                    or pw.K % 256 or pw.K // 256 > 16)
+        split = (len(segs) == 2 and segs[0][0] * 2 == pw.N) or len(segs) == 1
+        return not (pw.fmt != NVFP4 or pw.units_sf is None or pw.row_scale is not None or not split
+                    or any(sc is None for _, sc in segs) or pw.K % 256 or pw.K // 256 > 16)
 
     def rows_gu(self, x: torch.Tensor, R: int, pqs, act: torch.Tensor, stream=None, norm=None):
         """Decode-size gate|up straight into the MLP activation (frt_hy_rows_gu: the rows GEMM's gate / up values and
@@ -435,24 +596,35 @@ class Linear:
         pw = self.parts[0].w
         s = stream or torch.cuda.current_stream()
         I = pw.N // 2
+        sg, su = pw.segments[0][1], pw.segments[-1][1]   # gate / up scales
         if norm is not None:
             nw, eps, offset = norm
             call("frt_hy_rows_gu_norm", pw.data.data_ptr(), pw.units_sf.data_ptr(), x.data_ptr(), x.stride(0), R, I,
-                 pw.K, ctypes.c_float(pw.seg_scale[0]), ctypes.c_float(pw.seg_scale[1]),
+                 pw.K, ctypes.c_float(sg), ctypes.c_float(su),
                  pqs.data_ptr() if pqs is not None else None, act.data_ptr(), act.stride(0), nw.data_ptr(),
                  ctypes.c_float(eps), ctypes.c_float(offset), s.cuda_stream, 1)
             return
         call("frt_hy_rows_gu", pw.data.data_ptr(), pw.units_sf.data_ptr(), x.data_ptr(), x.stride(0), R, I, pw.K,
-             ctypes.c_float(pw.seg_scale[0]), ctypes.c_float(pw.seg_scale[1]),
+             ctypes.c_float(sg), ctypes.c_float(su),
              pqs.data_ptr() if pqs is not None else None, act.data_ptr(), act.stride(0), s.cuda_stream, 1)
 
     def norm_ok(self, R: int) -> bool:
-        """call_norm applies: one row (the kernel takes R <= 4, but from 2 rows the per-row block reductions and the
-        larger shared-memory copy cost more than the norm launch: qkvz at R = 3 36.3 vs 34.7 us), rows GEMM path
-        (A16 weight-only), K <= 5120."""
-        return bool(ROWS_NORM) and R == 1 and all(
-            p.w.K <= 5120 and not (FP4_ROWS and FP4_ROWS <= R and p.w.fmt == NVFP4 and p.w.units is not None)
-            and not (p.w.fmt == NVFP4 and R >= LT_NVFP4_FROM) for p in self.parts)
+        """call_norm applies (opt.rows_norm): one row (the kernel takes R <= 4, but from 2 rows the per-row block
+        reductions and the larger shared-memory copy cost more than the norm launch: qkvz at R = 3 36.3 vs 34.7 us),
+        rows GEMM path (A16 weight-only), K <= 5120."""
+        o = self.opt
+        return o.rows_norm and R == 1 and all(
+            p.w.K <= 5120 and not self._fp4_rows(p.w, R) and not (p.w.fmt == NVFP4 and R >= o.lt_nvfp4_from)
+            for p in self.parts)
+
+    def _fp4_rows(self, pw: PackedWeight, R: int) -> bool:
+        """This R-row call of pw runs W4A4 on the rows FP4 GEMM."""
+        o = self.opt
+        return bool(o.fp4_rows) and o.fp4_rows <= R <= self.ROWS_MAX and pw.fmt == NVFP4 and pw.units is not None
+
+    def _static(self, pw: PackedWeight) -> bool:
+        """pw's NVFP4 activations take its calibrated global scale."""
+        return pw.fmt == NVFP4 and pw.act_scale is not None and self.opt.nvfp4_act == "static"
 
     def call_norm(self, h: torch.Tensor, y: torch.Tensor, R: int, norm, epi: int = EPI_BF16, stream=None):
         """y = this linear of rmsnorm(h) (norm = (weight, eps, offset)), the norm inside each part's kernel;
@@ -471,10 +643,10 @@ class Linear:
         for gm in self.parts:
             pw = gm.w
             yy = y[:, col:col + pw.N]
-            if FP4_ROWS and FP4_ROWS <= R <= self.ROWS_MAX and pw.fmt == NVFP4 and pw.units is not None:
+            if self._fp4_rows(pw, R):
                 if quantized is None:
                     quantized = _fp4_scratch(pw.K, x.device)
-                    if pw.act_scale is not None and NVFP4_ACT == "static":     # W4A4 as exported (calibrated global)
+                    if self._static(pw):     # W4A4 as exported (calibrated global)
                         call("frt_hy_quant_rows_fp4_static", x.data_ptr(), x.stride(0), R, pw.K, pw.act_scale.data_ptr(),
                              quantized.xq.data_ptr(), quantized.xsf.data_ptr(), quantized.xgs.data_ptr(),
                              s.cuda_stream, 1)
@@ -482,7 +654,7 @@ class Linear:
                         call("frt_hy_quant_rows_fp4", x.data_ptr(), x.stride(0), R, pw.K, quantized.xq.data_ptr(),
                              quantized.xsf.data_ptr(), quantized.xgs.data_ptr(), s.cuda_stream, 1)
                 _rows_fp4(pw, quantized, yy, R, epi, s)
-            elif R <= self.ROWS_MAX and not (pw.fmt == NVFP4 and R >= LT_NVFP4_FROM):
+            elif R <= self.ROWS_MAX and not (pw.fmt == NVFP4 and R >= self.opt.lt_nvfp4_from):
                 gm(x.data_ptr(), x.stride(0), yy.data_ptr(), yy.stride(0), R, epi, stream=s)
             else:
                 self._long(pw, x, yy, R, epi, s)
@@ -490,10 +662,10 @@ class Linear:
 
     def fp4_static_ok(self, R: int) -> bool:
         """This R-row call is one W4A4 rows_fp4 GEMM on a static (calibrated) activation scale."""
-        if len(self.parts) != 1 or not (FP4_ROWS and FP4_ROWS <= R <= self.ROWS_MAX):
+        if len(self.parts) != 1:
             return False
         pw = self.parts[0].w
-        return pw.fmt == NVFP4 and pw.units is not None and pw.act_scale is not None and NVFP4_ACT == "static"
+        return self._fp4_rows(pw, R) and self._static(pw)
 
     def fp4_operand(self, x_device) -> "_Fp4Scratch":
         """The quantized-activation scratch this weight's rows_fp4 call reads (fill it, then call_quantized)."""
@@ -510,8 +682,7 @@ class Linear:
         bf16(silu(g) * u * pqs) is quantized to the static NVFP4 operand in one kernel (never stored in BF16), then
         the GEMM. False (nothing done) when this weight does not take that operand."""
         pw = self.parts[0].w if len(self.parts) == 1 else None
-        if (pw is None or pw.fmt != NVFP4 or pw.act_scale is None or NVFP4_ACT != "static" or R <= self.ROWS_MAX
-                or self.scratch is None):
+        if pw is None or not self._static(pw) or R <= self.ROWS_MAX or self.scratch is None:
             return False
         s = stream or torch.cuda.current_stream()
         d = self.scratch
@@ -528,9 +699,9 @@ class Linear:
         if len(self.parts) != 1 or self.scratch is None:
             return None
         pw = self.parts[0].w
-        if pw.fmt == FP8 and FP8_LONG != "w8a16":
+        if pw.fmt == FP8 and self.opt.fp8_long != "w8a16":
             return FP8, None, pw.seg_scale
-        if pw.fmt == NVFP4 and pw.act_scale is not None and NVFP4_ACT == "static":
+        if self._static(pw):
             return NVFP4, pw.act_scale, pw.seg_scale
         return None
 
@@ -543,7 +714,7 @@ class Linear:
         returns (product [R, N] FP32, row scales [N]) for a consumer that applies them."""
         pw = self.parts[0].w
         if len(self.parts) != 1 or pw.row_scale is None or len(pw.segments) != 1 or pw.fmt != FP8 \
-                or FP8_LONG == "w8a16":
+                or self.opt.fp8_long == "w8a16":
             raise ValueError("long_acc: one-segment per-row-scaled FP8 weights only")
         self._long(pw, x, None, R, EPI_ADD, stream or torch.cuda.current_stream(), acc_only=True)
         return self.scratch.acc[: R * pw.N].view(R, pw.N), pw.row_scale
@@ -556,7 +727,7 @@ class Linear:
         if R > d.max_rows or pw.K > d.max_k:
             raise ValueError(f"long-row path: {R} rows x K {pw.K} exceeds the scratch")
         el = y.element_size() if y is not None else 2
-        if pw.fmt == FP8 and FP8_LONG == "w8a16":
+        if pw.fmt == FP8 and self.opt.fp8_long == "w8a16":
             if getattr(pw, "bf16", None) is None:
                 pw.bf16 = pw.data.view(torch.float8_e4m3fn).to(torch.bfloat16)
             pw = _Bf16View(pw)
@@ -567,7 +738,7 @@ class Linear:
             seg = (ctypes.c_float * 4)(*pw.seg_scale)
             if quantized:   # d.xq / d.xsf / d.alpha already hold this input (mlp_down)
                 pass
-            elif pw.fmt == NVFP4 and pw.act_scale is not None and NVFP4_ACT == "static":
+            elif self._static(pw):
                 call("frt_hy_lt_quant_static", x.data_ptr(), x.stride(0), R, pw.K, pw.act_scale.data_ptr(),
                      d.xq.data_ptr(), d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(), s.cuda_stream, 1)
             else:
@@ -591,7 +762,17 @@ class Linear:
             a.x, a.ldx, a.x_sf = xp, ldx, xsf
             a.alpha = alpha_of(i, 1.0 if sc is None else sc)
             a.M, a.N, a.K = R, n, pw.K
-            if sc is None and ROWSCALE_BF16 and epi == EPI_BF16 and not acc_only:   # BF16 product, scaled in place
+            a.split_k = int(self.opt.lt_split_k)
+            if sc is None and pw.dense_rows is not None and start <= pw.dense_rows[0] < end:
+                r0, wd = pw.dense_rows
+                t = torch.mm(x[:R], wd.t())
+                if epi == EPI_ADD:
+                    y[:R, r0:r0 + wd.shape[0]] += t
+                else:
+                    y[:R, r0:r0 + wd.shape[0]].copy_(t)
+                    y[:R, start:r0].zero_()
+                    y[:R, r0 + wd.shape[0]:end].zero_()
+            elif sc is None and self.opt.rowscale_bf16 and epi == EPI_BF16 and not acc_only:   # BF16, scaled in place
                 a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
                 a.out_f32, a.accumulate = 0, 0
                 _lt(a, s)
@@ -622,6 +803,7 @@ class _Bf16View:
         self.fmt, self.data, self.sf, self.N, self.K = BF16, pw.bf16, None, pw.N, pw.K
         self.segments, self.row_scale, self.act_scale = pw.segments, pw.row_scale, None
         self.rowbytes, self.kb_tiles, self.seg_scale = 2 * pw.K, 0, pw.seg_scale
+        self.dense_rows = None
 
 
 def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: int, s):
@@ -674,12 +856,16 @@ class CertHead:
     G_REF = 2.0 ** -10   # the reference rows GEMM's FP32 accumulation bound (see cert_head.cu)
 
     def __init__(self, pw: PackedWeight, n_text: int, extra_id: int, device="cuda", exact_blocks: int = 0,
-                 two_stage: bool = False):
+                 two_stage: bool = False, opt: LinearOptions | None = None):
+        """opt: the options of the head's Linear (the reference rows GEMM)."""
         if pw.fmt != BF16 or len(pw.segments) != 1 or pw.row_scale is not None or pw.K % 512:
             raise ValueError("CertHead: one BF16 segment, K a multiple of 512")
-        # the exact stage repeats rows_gemm_kernel<BF16, NT, 4>: the rows GEMM must pick 4 tiles per block for this head
-        if TPB not in (0, 4) or RowsGemm(pw)._tpb(16) or pw.N // 16 // 4 < 256 or pw.K * 2 // 128 // 2 < 5:
-            raise ValueError("CertHead: the head's rows GEMM does not run 4 tiles per block")
+        # the exact stage repeats rows_gemm_kernel<BF16, NT, 4> with K in one block: the head's rows GEMM must run so
+        o = opt or LinearOptions()
+        kb = KB if o.kb is None else o.kb
+        if (TPB not in (0, 4) or RowsGemm(pw, o)._tpb(16) or kb != 1 or pw.N // 16 // 4 < 256
+                or pw.K * 2 // 128 // 2 < 5):
+            raise ValueError("CertHead: the head's rows GEMM must run 4 tiles per block and K in one block (kb 1)")
         K = pw.K
         W = pw.data.view(torch.bfloat16).view(pw.N, K)
         nc = n_text + 1
@@ -762,4 +948,3 @@ class CertHead:
         call("frt_hy_cert_argmax", ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
              stream_handle(stream), 1)
         return out[:R]
-

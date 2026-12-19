@@ -220,7 +220,8 @@ struct DfSelect {
   float* top_vals;              // optional [rows][16]
   int rank;
   float softcap;
-  const int* vmap;              // optional: logit column -> token id (draft vocabulary, ascending ids)
+  const int* vmap;              // optional [V]: logit column -> token id (a draft vocabulary, ascending ids)
+  int* ids32;                   // optional [rows + 1]: anchor, drafts as int32 (the next verification's rows)
 };
 
 __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ DfSelect p) {
@@ -270,6 +271,7 @@ __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ 
   __syncthreads();
   // walk: step s, candidate c (16 warps): score = logit + sum_r pred[prev_tok][r] * hid[s][r] * succ[cand][r]
   long long prev_tok = *p.anchor;
+  if (p.ids32 && threadIdx.x == 0) p.ids32[0] = (int)prev_tok;
   for (int s = 0; s < p.rows; ++s) {
     if (warp < kTopK) {
       const int cand = ci[s][warp];
@@ -288,6 +290,7 @@ __global__ void __launch_bounds__(512) df_select_kernel(const __grid_constant__ 
         if (sc[c] > sc[best]) best = c;
       prev_s = ci[s][best];
       p.drafts[s] = prev_s;
+      if (p.ids32) p.ids32[1 + s] = prev_s;
     }
     __syncthreads();
     prev_tok = prev_s;
@@ -468,6 +471,7 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
   for (int t = threadIdx.x; t < p.rows * kTopK; t += blockDim.x) tc[t] = __ldcg(gci + t);
   __syncthreads();
   if (threadIdx.x == 0) {
+    if (p.ids32) p.ids32[0] = (int)anchor;
     int q = 0;
     for (int st = 0; st < p.rows; ++st) {
       const float* row = tt + (st * kTopK + q) * kTopK;
@@ -480,6 +484,7 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
       for (int c = 1; c < kTopK; ++c)
         if (r[c] > bv) { best = c; bv = r[c]; }
       p.drafts[st] = tc[st * kTopK + best];
+      if (p.ids32) p.ids32[1 + st] = tc[st * kTopK + best];
       q = best;
     }
     *counter = 0;
@@ -584,30 +589,23 @@ int frt_hy_df_qk(const void* qkv, int ldq, int k_off, int v_off, const void* q_n
 
 int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                   float* top_vals, int rank, float softcap, cudaStream_t s, int pdl) {
-  return frt_hy_df_topk_v(logits, rows, V, slices, pv, pi, hid, pred_cb, succ_cb, anchor, drafts, top_vals, rank,
-                          softcap, nullptr, s, pdl);
-}
-
-int frt_hy_df_topk_v(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
-                     const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                     float* top_vals, int rank, float softcap, const int* vmap, cudaStream_t s, int pdl) {
+                   float* top_vals, int rank, float softcap, const int* vmap, int* ids32, cudaStream_t s, int pdl) {
   if (rows > 16 || slices > 128) return 1;
   int rc = rc_of(launch_k(df_topk1_kernel, dim3(slices, rows), dim3(256), 0, s, pdl, logits, V, slices, pv, pi));
   if (rc) return rc;
   DfSelect p{pv, pi, slices, rows, (const __nv_bfloat16*)hid, (const __nv_bfloat16*)pred_cb,
-             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap};
+             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap, ids32};
   return rc_of(launch_k(df_select_kernel, dim3(1), dim3(512), 0, s, pdl, p));
 }
 
 int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
                       const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
-                      float* top_vals, int rank, float softcap, const int* vmap, void* scratch, cudaStream_t s,
-                      int pdl) {
+                      float* top_vals, int rank, float softcap, const int* vmap, int* ids32, void* scratch,
+                      cudaStream_t s, int pdl) {
   const int per = slices > 0 ? (V + slices - 1) / slices : 0;
   if (rows > 16 || slices > 128 || per > 256 || rank > kRankMax || rank % 8 || !scratch)
-    return frt_hy_df_topk_v(logits, rows, V, slices, pv, pi, hid, pred_cb, succ_cb, anchor, drafts, top_vals, rank,
-                            softcap, vmap, s, pdl);
+    return frt_hy_df_topk(logits, rows, V, slices, pv, pi, hid, pred_cb, succ_cb, anchor, drafts, top_vals, rank,
+                          softcap, vmap, ids32, s, pdl);
   const dim3 g1((slices + 7) / 8, rows);
   const int M = (per + 31) / 32;
   cudaError_t e;
@@ -615,7 +613,7 @@ int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* p
   else e = launch_k(df_topk1w_kernel<8>, g1, dim3(256), 0, s, pdl, logits, V, slices, pv, pi);
   if (e != cudaSuccess) return rc_of(e);
   DfSelect p{pv, pi, slices, rows, (const __nv_bfloat16*)hid, (const __nv_bfloat16*)pred_cb,
-             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap};
+             (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap, ids32};
   float* gtab = static_cast<float*>(scratch);
   int* gci = reinterpret_cast<int*>(gtab + 16 * kTopK * kTopK);
   return rc_of(launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci, gci + 16 * kTopK));

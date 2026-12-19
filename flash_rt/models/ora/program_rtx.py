@@ -29,8 +29,8 @@ from flash_rt import hybrid_sm120 as hy
 from flash_rt.models.ora.fsq import FsqDecoder
 from flash_rt.models.ora.image_rtx import CameraPrep
 from flash_rt.models.ora.layout import OraLayout
-from flash_rt.models.qwen3_5.pipeline_rtx import HybridDecoderRtx
-from flash_rt.models.qwen3_5.vision_rtx import VisionTowerRtx
+from flash_rt.models.ora.vision_rtx import VisionTowerRtx
+from flash_rt.models.qwen3_5.pipeline_rtx import DecoderOptions, HybridDecoderRtx
 from flash_rt.models.qwen3_5.weights_rtx import load_decoder
 
 BF16, F32, I32, I64 = torch.bfloat16, torch.float32, torch.int32, torch.int64
@@ -51,6 +51,26 @@ CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
 # verify rounds: the integer bookkeeping (\n after <|im_end|>, acceptance, kept rows, finish, counters) as three
 # small kernels instead of ~25 torch ops
 FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "1"))
+# drafter: top-k + selector walk in the fast form (the same drafts, fewer serial steps)
+FAST_SELECT = int(os.environ.get("FRT_ORA_FAST_SELECT", "1"))
+
+
+def ora_options() -> DecoderOptions:
+    """The decoder / Linear paths Ora runs: the official runtime's numerics (W4A4 with the checkpoint's calibrated
+    activation scales on 9..16-row and long NVFP4 calls, MXFP8 W8A8 on long FP8 calls, the BF16-input WY DeltaNet on
+    long rows) and the fusions measured on Ora's shapes (docs/ora_rtx_sm120.md, Options). FRT_ORA_* override some for
+    experiments."""
+    env = lambda k, d: os.environ.get(k, d)
+    on = lambda k: bool(int(env(k, "1")))
+    lin = hy.LinearOptions(
+        fp4_rows=9 if on("FRT_ORA_FP4_UNITS") else 0, lt_nvfp4_from=16, nvfp4_act=env("FRT_ORA_NVFP4_ACT", "static"),
+        fp8_long=env("FRT_ORA_FP8_LONG", "w8a8"), rowscale_bf16=True, lt_split_k=True, rows_gu=on("FRT_ORA_ROWS_GU"),
+        rows_norm=on("FRT_ORA_ROWS_NORM"), tpb_short=True, kb=1)
+    return DecoderOptions(
+        linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
+        prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,
+        fp4_fused_ops=on("FRT_ORA_FP4_FUSED_OPS"), gu_norm=on("FRT_ORA_GU_NORM"), prefetch=False, rmsnorm="strided",
+        scratch_taps=8)
 
 
 @dataclass
@@ -95,7 +115,9 @@ class OraRtx:
             w.embed = w.embed.cpu().pin_memory()
             torch.cuda.empty_cache()
         self.w = w
-        self.dec = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device)
+        self.opt = ora_options()
+        self.dec = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device,
+                                    opt=self.opt)
         self.g = w.geo
         H = self.g.hidden
         # cameras -> patches -> vision tower (shared input buffer)
@@ -116,7 +138,8 @@ class OraRtx:
         self.route_w = rw.to(self.dev)
         del lm
         mk = lambda N, off: hy.Linear([hy.PackedWeight(hy.BF16, hy._flat(self.route_w[off:off + N]), None, N, H,
-                                                         [(N, 1.0)])], 16, self.dec.scratch, device=self.dev)
+                                                         [(N, 1.0)])], 16, self.dec.scratch, device=self.dev,
+                                      opt=self.opt.linear)
         self.route_head = mk(nr, 0)
         self.action_head = mk(L.n_action, 1)            # rows 1..4096 = the action ids, contiguous
         self.n_route = len(rid)
@@ -155,7 +178,8 @@ class OraRtx:
             head_bf16 = hp.data.view(BF16).view(hp.N, hp.K)[: self.g.vocab]
             self.drafter = DFlash2DrafterRtx(drafter_dir, self.w.embed, None, self.g.vocab, device=device,
                                              scratch=self.dec.scratch, max_ctx_rows=self.dec.Rm, max_seq=max_seq,
-                                             target_head=head_bf16)
+                                             target_head=head_bf16, lin_opt=self.opt.linear,
+                                             fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm)
             B = self.drafter.B
             self.spec_B = B
             self.spec_stat = torch.zeros(4 + B, dtype=I64, device=self.dev)     # kept, accepted, finish, bonus, drafts
@@ -164,7 +188,8 @@ class OraRtx:
             self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
             self.ar = torch.arange(B, device=self.dev, dtype=I64)
             self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
-            self.cert = hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2) if CERT_HEAD else None
+            self.cert = (hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2,
+                                     opt=self.opt.linear) if CERT_HEAD else None)
         self.reset()
         torch.cuda.synchronize()
         self.load_s = time.perf_counter() - t0
@@ -246,7 +271,7 @@ class OraRtx:
         d, g = self.dec, self.g
         if src_row:
             d.h[:rows].copy_(d.h[src_row:src_row + rows])
-        hy.call("frt_hy_rmsnorm", _p(d.h), g.hidden, _p(self.w.final_norm), _p(d.hn), g.hidden, rows, g.hidden,
+        hy.call(self.dec.rms, _p(d.h), g.hidden, _p(self.w.final_norm), _p(d.hn), g.hidden, rows, g.hidden,
                 g.eps, 1.0, torch.cuda.current_stream().cuda_stream, 1)
 
     def _guard(self, scores: torch.Tensor, slot: int, candidate: torch.Tensor, temp, top_k) -> torch.Tensor:

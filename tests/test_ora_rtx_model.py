@@ -108,18 +108,17 @@ def test_action_graph_equals_eager(model):
 
 
 def test_fused_paths_equal_torch_forms(model):
-    import flash_rt.models.dflash2.drafter_rtx as dr
     import flash_rt.models.ora.program_rtx as pr
     m = model
     cert = m.cert
     flags = ("FUSED_SAMPLER", "FUSED_ACCEPT")
-    saved = {f: getattr(pr, f) for f in flags}, dr.FAST_SELECT
+    saved = {f: getattr(pr, f) for f in flags}, m.drafter.fast_select
     res = []
     try:
         for on in (True, False):
             for f in flags:
                 setattr(pr, f, int(on))
-            dr.FAST_SELECT = int(on)
+            m.drafter.fast_select = on
             m.cert = cert if on else None
             _opening(m, 1)
             text = m.think_spec().tokens
@@ -138,7 +137,7 @@ def test_fused_paths_equal_torch_forms(model):
     finally:
         for f, v in saved[0].items():
             setattr(pr, f, v)
-        dr.FAST_SELECT = saved[1]
+        m.drafter.fast_select = saved[1]
         m.cert = cert
     assert res[0] == res[1]
 
@@ -154,3 +153,4 @@ def test_reset(model):
         nxt = m.act().tokens if m.L.is_action(r) else m.think_spec().tokens
         runs.append((text, int(r), nxt))
     assert runs[0] == runs[1]
+

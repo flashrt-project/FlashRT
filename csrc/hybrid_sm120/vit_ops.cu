@@ -2,7 +2,7 @@
 //
 // Elementwise / row operations of ViT towers (Qwen3-VL family vision blocks) in BF16 with FP32 math.
 //
-// frt_hy_layernorm: y = bf16(LN(x) * w + b) over rows of H (FP32 statistics, two-pass variance as torch).
+// frt_hy_layernorm_res: y = bf16(LN(x) * w + b) over rows of H (FP32 statistics, two-pass variance as torch).
 //   With a residual: s = f32(x) + f32(a) (unrounded), x <- bf16(s), y = bf16(LN(s) * w + b): the fused residual
 //   add + norm of the official runtime (the norm sees the unrounded sum).
 // frt_hy_rope2d_qk: in place on q and k of a packed qkv buffer [N][3][heads][D]: NeoX halves h = D / 2,
@@ -209,8 +209,8 @@ extern "C" int frt_hy_rope2d_qk_rows(void* qkv, int N, int heads, int D, const f
                         sin_t));
 }
 
-extern "C" int frt_hy_layernorm(void* x, int ldx, const void* res, int ldr, const void* w, const void* b, void* y,
-                                int ldy, int R, int H, float eps, cudaStream_t s, int pdl) {
+extern "C" int frt_hy_layernorm_res(void* x, int ldx, const void* res, int ldr, const void* w, const void* b,
+                                    void* y, int ldy, int R, int H, float eps, cudaStream_t s, int pdl) {
   if (H > 256 * 8) return 1;
   if (res)
     return rc_of(launch_k(layernorm_kernel<true>, dim3(R), dim3(256), 0, s, pdl, (__nv_bfloat16*)x, ldx,

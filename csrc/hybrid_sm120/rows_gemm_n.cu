@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Rows GEMM with the RMSNorm in front: y[R, N] = rmsnorm(h[R, K]) . W[N, K]^T for R <= 4 decode rows, the norm of
-// frt_hy_rmsnorm (out = bf16(x * rsqrt(mean(x^2) + eps) * (offset + w))) computed by every block for itself into
-// shared memory, then the arithmetic of rows_gemm.cu at the same tiles-per-block (same chunk ranges per warp, same
-// k order, same warp-order merge, same epilogue): the outputs are those of frt_hy_rmsnorm + frt_hy_rows_gemm.
+// frt_hy_rmsnorm_strided (out = bf16(x * rsqrt(mean(x^2) + eps) * (offset + w))) computed by every block for itself
+// into shared memory, then the arithmetic of rows_gemm.cu at the same tiles-per-block (same chunk ranges per warp,
+// same k order, same warp-order merge, same epilogue; K in one block): the outputs are those of
+// frt_hy_rmsnorm_strided + frt_hy_rows_gemm.
 //
 // The norm kernel between the residual-add GEMM and the projection costs its launch and a dependent handoff; here
 // the projection waits on the residual add directly. The activations come from shared memory (16 bytes of padding

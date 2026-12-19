@@ -67,10 +67,10 @@ __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __re
   __shared__ float red[8];
   pdl_wait_only();
   const int r = blockIdx.x;
-  float s;
+  float s = 1.f;   // MXFP8: no tensor scale (the block scales carry it all)
   if constexpr (STATIC) {
     s = *gscale;
-  } else {
+  } else if constexpr (FMT == FRT_HY_NVFP4) {
     float mx = 0.f;
     for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
     mx = warp_max(mx);
@@ -79,7 +79,7 @@ __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __re
     mx = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) mx = fmaxf(mx, red[i]);
-    s = FMT == FRT_HY_FP8 ? 1.f : (mx > 0.f ? mx / (448.f * 6.f) : 1.f);
+    s = mx > 0.f ? mx / (448.f * 6.f) : 1.f;
   }
   if (r == 0 && threadIdx.x == 0) {
     xscale[0] = s;
@@ -320,8 +320,8 @@ cudaDataType_t dtype_of(int fmt) {
 Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   Lt& L = lt();
   char key[160];
-  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
-           a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0);
+  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
+           a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0, a.split_k ? 1 : 0);
   auto it = L.plans.find(key);
   if (it != L.plans.end()) return &it->second;
   Plan p;
@@ -368,7 +368,7 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   // narrow outputs (N <= 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
   // the first split-K candidate (FP32 partial sums, deterministic reduction) is 7-13% faster there (959 rows:
   // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0; vision fc2 1152 x 4352 at 3192 rows 70.0 -> 58.9)
-  if (a.N <= 4096 && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
+  if (a.split_k && a.N <= 4096 && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
     for (int i = 0; i < n; ++i) {
       int sk = 1;
       size_t w;
@@ -392,18 +392,15 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
   float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
   if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
   if (K % 16 || ldx % 8 || M < 1 || (format != FRT_HY_NVFP4 && format != FRT_HY_FP8)) return 1;
-  if (format == FRT_HY_NVFP4) {  // MXFP8 has no global scale: the row maxima have no reader
-    const int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K,
-                                  rmax));
-    if (rc) return rc;
-  }
   const int Mp = (M + 127) / 128 * 128;
-  if (format == FRT_HY_FP8) {
+  if (format == FRT_HY_FP8) {   // MXFP8: block scales only, no row maxima pass
     if (K % 32) return 1;
     return rc_of(launch_k(lt_quant_kernel<FRT_HY_FP8>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M,
-                          K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha,
+                          K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha,
                           (const float*)nullptr));
   }
+  int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K, rmax));
+  if (rc) return rc;
   const int kb_tiles = (K / 16 + 3) / 4;
   return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
                         M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha,
@@ -452,8 +449,12 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
     if (cudaMalloc(&L.consts, sizeof c) != cudaSuccess) return 21;
     if (cudaMemcpy(L.consts, c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess) return 21;
   }
+  if (a->bias && a->out_f32) return 25;
   Plan* p = plan_for(*a);
   if (!p) return 22;
+  if (a->bias &&
+      cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &a->bias, sizeof a->bias))
+    return 23;
   if (a->format != FRT_HY_BF16) {
     if (!a->w_sf || !a->x_sf) return 24;
     if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a->w_sf, sizeof a->w_sf) ||
@@ -464,8 +465,11 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
     return 23;
   static const float host_beta[2] = {0.f, 1.f};
   const float* beta = a->alpha_vec ? host_beta + (a->accumulate ? 1 : 0) : L.consts + (a->accumulate ? 1 : 0);
+  // a caller-owned workspace no smaller than the one the algorithm was chosen for (the library's)
+  void* ws = a->ws && a->ws_bytes >= (long long)L.ws_bytes ? a->ws : L.ws;
+  if (a->ws && ws != a->ws) return 26;
   const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha_vec ? a->alpha_vec : a->alpha, a->w, p->la, a->x,
-                                           p->lb, beta, a->y, p->lc, a->y, p->lc, &p->algo, L.ws, L.ws_bytes, s);
+                                           p->lb, beta, a->y, p->lc, a->y, p->lc, &p->algo, ws, L.ws_bytes, s);
   return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
 }
 

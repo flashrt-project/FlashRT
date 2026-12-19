@@ -125,7 +125,7 @@ def test_layernorm_mx8(M, res):
     Mp = (M + 127) // 128 * 128
     nsf = Mp * ((H // 32 + 3) // 4 * 4)
     xa, y = x0.clone(), torch.empty(M, H, dtype=BF16, device="cuda")
-    hy.call("frt_hy_layernorm", xa.data_ptr(), H, a.data_ptr() if res else None, H, w.data_ptr(), b.data_ptr(),
+    hy.call("frt_hy_layernorm_res", xa.data_ptr(), H, a.data_ptr() if res else None, H, w.data_ptr(), b.data_ptr(),
             y.data_ptr(), H, M, H, 1e-6, _s(), 0)
     q1, s1 = torch.zeros(Mp * H, dtype=torch.uint8, device="cuda"), torch.zeros(nsf, dtype=torch.uint8, device="cuda")
     hy.call("frt_hy_quant_mx8", y.data_ptr(), H, M, H, q1.data_ptr(), s1.data_ptr(), _s(), 0)
@@ -147,7 +147,7 @@ def test_w4a4_operand_fusions(R):
                    torch.zeros(16 * n // 16, dtype=torch.uint8, device="cuda"), torch.zeros(16, dtype=F32, device="cuda"))
     # RMSNorm + quantization
     xn = torch.empty(R, K, dtype=BF16, device="cuda")
-    hy.call("frt_hy_rmsnorm", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, R, K, 1e-6, 1.0, _s(), 0)
+    hy.call("frt_hy_rmsnorm_strided", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, R, K, 1e-6, 1.0, _s(), 0)
     a = q(K)
     hy.call("frt_hy_quant_rows_fp4_static", xn.data_ptr(), K, R, K, gs.data_ptr(), *(t.data_ptr() for t in a), _s(), 0)
     xn2, b = torch.zeros_like(xn), q(K)

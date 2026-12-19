@@ -286,7 +286,7 @@ static int g_gu_persist = getenv("FRT_HY_GU_PERSIST") ? atoi(getenv("FRT_HY_GU_P
 extern "C" void frt_hy_set_gu_persist(int per_sm) { g_gu_persist = per_sm; }
 
 // gate|up with the RMSNorm in front (persistent form, R <= 4): x = the residual stream rows, norm_w / eps / offset
-// those of frt_hy_rmsnorm; the normalized rows are those of rmsnorm_kernel (each block computes them for itself)
+// those of frt_hy_rmsnorm_strided, whose normalized rows each block computes for itself
 extern "C" int frt_hy_rows_gu_norm(const void* w, const void* units_sf, const void* x, int ldx, int R, int I, int K,
                                    float scale_gate, float scale_up, const void* pqs, void* act, int lda,
                                    const void* norm_w, float eps, float offset, cudaStream_t s, int pdl) {

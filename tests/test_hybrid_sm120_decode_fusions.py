@@ -51,17 +51,17 @@ def test_rows_gu(R, persist):
     gen = torch.Generator(device="cuda").manual_seed(10 + R)
     I, K = 1024, 2048
     pw = _nvfp4_gate_up(I, K, gen)
-    lin = hy.Linear([pw])
-    assert lin.rows_gu_ok(R)
+    lin = hy.Linear([pw], opt=hy.LinearOptions(rows_gu=True))
+    assert lin.rows_gu_ok(R) and not hy.Linear([pw]).rows_gu_ok(R)
     h = (torch.randn(R, K, device="cuda", generator=gen) * 3).to(BF16)
     nw = (torch.randn(K, device="cuda", generator=gen) * 0.2).to(BF16)
     pqs = (torch.rand(I, device="cuda", generator=gen) + 0.5).to(BF16)
     # reference: RMSNorm, rows GEMM (one tile per block), SiLU x up x pqs
     xn = torch.empty(R, K, dtype=BF16, device="cuda")
-    hy.call("frt_hy_rmsnorm", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, R, K, 1e-6, 1.0, _s(), 0)
+    hy.call("frt_hy_rmsnorm_strided", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, R, K, 1e-6, 1.0, _s(), 0)
     gu = torch.empty(R, 2 * I, dtype=BF16, device="cuda")
     hy.TPB = 1
-    hy.RowsGemm(pw)(xn.data_ptr(), K, gu.data_ptr(), 2 * I, R, hy.EPI_BF16)
+    hy.RowsGemm(pw, hy.LinearOptions(kb=1))(xn.data_ptr(), K, gu.data_ptr(), 2 * I, R, hy.EPI_BF16)
     hy.TPB = 0
     ref = torch.empty(R, I, dtype=BF16, device="cuda")
     hy.call("frt_hy_silu_mul_scaled", gu.data_ptr(), 2 * I, pqs.data_ptr(), ref.data_ptr(), I, R, I, _s(), 0)
@@ -81,12 +81,12 @@ def test_rows_gu(R, persist):
 def test_rows_gemm_norm(fmt):
     gen = torch.Generator(device="cuda").manual_seed(20 + fmt)
     N, K = 1536, 4096
-    lin = hy.Linear([_weight(fmt, N, K, gen)])
+    lin = hy.Linear([_weight(fmt, N, K, gen)], opt=hy.LinearOptions(rows_norm=True, kb=1))
     assert lin.norm_ok(1)
     h = (torch.randn(1, K, device="cuda", generator=gen) * 3).to(BF16)
     nw = (torch.randn(K, device="cuda", generator=gen) * 0.2).to(BF16)
     xn = torch.empty(1, K, dtype=BF16, device="cuda")
-    hy.call("frt_hy_rmsnorm", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, 1, K, 1e-6, 1.0, _s(), 0)
+    hy.call("frt_hy_rmsnorm_strided", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, 1, K, 1e-6, 1.0, _s(), 0)
     for epi in (hy.EPI_BF16, hy.EPI_F32):
         dt = F32 if epi == hy.EPI_F32 else BF16
         ref, y = torch.zeros(1, N, dtype=dt, device="cuda"), torch.ones(1, N, dtype=dt, device="cuda")
@@ -97,7 +97,7 @@ def test_rows_gemm_norm(fmt):
 
 @pytest.mark.parametrize("fmt", [hy.NVFP4, hy.FP8, hy.BF16])
 @pytest.mark.parametrize("R", [1, 6, 16])
-def test_rows_gemm_prefetch(fmt, R):
+def test_rows_gemm_xp(fmt, R):
     gen = torch.Generator(device="cuda").manual_seed(30 + fmt * 7 + R)
     N, K = 1024, 4096
     pw = _weight(fmt, N, K, gen)
@@ -116,7 +116,7 @@ def test_rows_gemm_prefetch(fmt, R):
         assert ta == tb and torch.equal(ya, yb)
 
 
-def _attn(R, kv_len, chunk, H=16, KV=4, D=256, slots=4096, seed=0):
+def _attn(R, kv_len, chunk, H=16, KV=4, D=256, slots=4096, seed=0, gated=False):
     g = torch.Generator(device="cuda").manual_seed(seed)
     q = torch.randn(R, H, D, device="cuda", generator=g).to(BF16)
     k = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
@@ -126,12 +126,26 @@ def _attn(R, kv_len, chunk, H=16, KV=4, D=256, slots=4096, seed=0):
     o_part = torch.empty(max_splits * R * H * D, dtype=F32, device="cuda")
     ml = torch.empty(max_splits * R * H * 2, dtype=F32, device="cuda")
 
+    qg = torch.randn(R, H * 2 * D, device="cuda", generator=g).to(BF16)   # [q | gate] per head
+
     def run():
         out = torch.empty(R, H, D, dtype=BF16, device="cuda")
-        hy.call("frt_hy_attn_rows", q.data_ptr(), k.data_ptr(), v.data_ptr(), kl.data_ptr(), out.data_ptr(),
-                o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, D ** -0.5, _s(), 0)
+        if gated:
+            hy.call("frt_hy_attn_rows_gated", q.data_ptr(), k.data_ptr(), v.data_ptr(), kl.data_ptr(), out.data_ptr(),
+                    o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, 0, D ** -0.5, qg.data_ptr(),
+                    qg.stride(0), _s(), 0)
+        else:
+            hy.call("frt_hy_attn_rows", q.data_ptr(), k.data_ptr(), v.data_ptr(), kl.data_ptr(), out.data_ptr(),
+                    o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, 0, D ** -0.5, _s(), 0)
         return out
+    run.gate = lambda o: _gate(o, qg, R, H, D)
     return run
+
+
+def _gate(o, qg, R, H, D):
+    out = torch.empty_like(o)
+    hy.call("frt_hy_attn_gate", o.data_ptr(), qg.data_ptr(), qg.stride(0), out.data_ptr(), R, H, D, _s(), 0)
+    return out
 
 
 @pytest.mark.parametrize("R", [1, 2, 4])
@@ -142,6 +156,15 @@ def test_attn_rows_decode_form(R, kv_len):
     ref = run()
     hy.lib().frt_hy_set_attn_dec(1)
     assert torch.equal(run(), ref)
+
+
+@pytest.mark.parametrize("chunk", [32, 256])
+@pytest.mark.parametrize("R", [1, 4, 16])
+def test_attn_rows_gated(chunk, R):
+    """The output gate in the combine (narrow merge; with 32-key splits the decode form and the wide merge) gives
+    attn_rows then attn_gate."""
+    run, rung = _attn(R, 3000, chunk, seed=R + chunk), _attn(R, 3000, chunk, seed=R + chunk, gated=True)
+    assert torch.equal(rung(), run.gate(run()))
 
 
 @pytest.mark.parametrize("kv_len", [5, 700, 3000])

@@ -25,6 +25,14 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 }
 
 // ------------------------------------------------------------------------------------------------ embedding
+// n 64-bit words to host-mapped (pinned) memory by plain stores: no copy engine, so a small per-cycle readback is
+// never queued behind a large asynchronous copy (a capsule's device-to-host transfer); visible to the host once the
+// stream has synchronized
+__global__ void __launch_bounds__(128) put_host_kernel(const long long* __restrict__ src, long long* dst, int n) {
+  pdl_wait();
+  for (int i = threadIdx.x; i < n; i += 128) dst[i] = src[i];
+}
+
 __global__ void __launch_bounds__(256) embed_kernel(const int* __restrict__ ids, const __nv_bfloat16* __restrict__ table,
                                                     __nv_bfloat16* __restrict__ out, int ldo, int H) {
   pdl_wait();
@@ -92,6 +100,49 @@ __global__ void __launch_bounds__(256) rmsnorm_kernel(const __nv_bfloat16* __res
   for (int i = 0; i < PER; ++i) {
     const int c = threadIdx.x + i * 256;
     if (c < H) out[(size_t)r * ldo + c] = __float2bfloat16_rn(v[i] * inv * wv[i]);
+  }
+}
+
+// Same, thread per 8 consecutive columns (16-byte loads; H % 8 == 0, H / 8 <= 1024).
+__global__ void __launch_bounds__(1024) rmsnorm_vec_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
+                                                           const __nv_bfloat16* __restrict__ w,
+                                                           __nv_bfloat16* __restrict__ out, int ldo, int H, float eps,
+                                                           float offset) {
+  __shared__ float red[32];
+  const int r = blockIdx.x, c0 = threadIdx.x * 8;
+  const bool on = c0 < H;
+  float wv[8];
+  if (on) {
+    const uint4 wb = *reinterpret_cast<const uint4*>(w + c0);
+    const __nv_bfloat16* ws = reinterpret_cast<const __nv_bfloat16*>(&wb);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wv[i] = offset + bf2f(ws[i]);
+  }
+  pdl_wait();
+  float v[8], ss = 0.f;
+  if (on) {
+    const uint4 xb = *reinterpret_cast<const uint4*>(x + (size_t)r * ldx + c0);
+    const __nv_bfloat16* xs = reinterpret_cast<const __nv_bfloat16*>(&xb);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      v[i] = bf2f(xs[i]);
+      ss += v[i] * v[i];
+    }
+  }
+  ss = warp_sum(ss);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+  __syncthreads();
+  float t = 0.f;
+  const int nw = blockDim.x >> 5;
+  for (int i = 0; i < nw; ++i) t += red[i];
+  const float inv = rsqrtf(t / H + eps);
+  if (on) {
+    uint4 o;
+    o.x = pack_bf16x2(v[0] * inv * wv[0], v[1] * inv * wv[1]);
+    o.y = pack_bf16x2(v[2] * inv * wv[2], v[3] * inv * wv[3]);
+    o.z = pack_bf16x2(v[4] * inv * wv[4], v[5] * inv * wv[5]);
+    o.w = pack_bf16x2(v[6] * inv * wv[6], v[7] * inv * wv[7]);
+    *reinterpret_cast<uint4*>(out + (size_t)r * ldo + c0) = o;
   }
 }
 
@@ -300,6 +351,12 @@ using namespace frt_hybrid;
 
 extern "C" {
 
+int frt_hy_put_host(const void* src, void* host_dst, int n_words, cudaStream_t s, int pdl) {
+  if (n_words < 1 || n_words > 4096) return 1;
+  return rc_of(launch_k(put_host_kernel, dim3(1), dim3(128), 0, s, pdl, (const long long*)src, (long long*)host_dst,
+                        n_words));
+}
+
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl) {
   return rc_of(launch_k(embed_kernel, dim3(R), dim3(256), 0, s, pdl, ids, (const __nv_bfloat16*)table,
                         (__nv_bfloat16*)out, ldo, H));
@@ -321,6 +378,16 @@ int frt_hy_embed_cached(const int* ids, const int* map, const void* cache, const
 
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
                    cudaStream_t s, int pdl) {
+  if (H % 8 == 0 && H / 8 <= 1024 && ldx % 8 == 0 && ldo % 8 == 0) {
+    const int threads = ((H / 8 + 31) / 32) * 32;
+    return rc_of(launch_k(rmsnorm_vec_kernel, dim3(R), dim3(threads), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
+                          (const __nv_bfloat16*)w, (__nv_bfloat16*)out, ldo, H, eps, offset));
+  }
+  return frt_hy_rmsnorm_strided(x, ldx, w, out, ldo, R, H, eps, offset, s, pdl);
+}
+
+int frt_hy_rmsnorm_strided(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps,
+                           float offset, cudaStream_t s, int pdl) {
   const auto* xx = (const __nv_bfloat16*)x;
   const auto* ww = (const __nv_bfloat16*)w;
   auto* oo = (__nv_bfloat16*)out;

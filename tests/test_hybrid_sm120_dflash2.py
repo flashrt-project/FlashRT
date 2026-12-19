@@ -1,7 +1,7 @@
 """DFlash 2 kernels added for the verify round:
 
-- frt_hy_df_topk_v2 (warp-per-slice top-k, per-step score tables, walk) gives the drafts and slice lists of
-  frt_hy_df_topk_v, including logits with many exact ties;
+- frt_hy_df_topk_v2 (warp-per-slice top-k, per-step score tables, walk) gives the drafts, int32 row ids and slice
+  lists of frt_hy_df_topk, including logits with many exact ties;
 - frt_hy_df_round_prep / _accept / _advance against the round's PyTorch bookkeeping (\\n forced after <|im_end|>,
   accepted prefix, kept rows, finish code, bonus token, counters), every finish code.
 """
@@ -34,20 +34,22 @@ def test_df_topk_v2(vmap):
 
     def run(v2, logits):
         drafts = torch.zeros(rows, dtype=I64, device="cuda")
+        ids32 = torch.full((rows + 1,), -1, dtype=I32, device="cuda")
         args = (logits.data_ptr(), rows, V, slices, pv.data_ptr(), pi.data_ptr(), hid.data_ptr(), pred.data_ptr(),
                 succ.data_ptr(), anchor.data_ptr(), drafts.data_ptr(), None, rank, 0.0,
-                vm.data_ptr() if vm is not None else None)
+                vm.data_ptr() if vm is not None else None, ids32.data_ptr())
         if v2:
             hy.call("frt_hy_df_topk_v2", *args, scratch.data_ptr(), _s(), 0)
         else:
-            hy.call("frt_hy_df_topk_v", *args, _s(), 0)
-        return drafts, pi.clone()
+            hy.call("frt_hy_df_topk", *args, _s(), 0)
+        return drafts, pi.clone(), ids32
     for t in range(30):
         logits = torch.randn(rows, V, device="cuda", generator=g) * 4
         if t % 2:
             logits = logits.round() / (1 if t % 4 == 1 else 64)          # many exact ties
         a, b = run(False, logits), run(True, logits)
-        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
+        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(a[2], b[2])
+        assert torch.equal(a[2], torch.cat([anchor, a[0]]).to(I32))
     assert int(scratch[-16:].abs().sum()) == 0                             # the walk counter is left zero
 
 
