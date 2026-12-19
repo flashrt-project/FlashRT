@@ -25,7 +25,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 
 BF16, F32, I32, I64 = torch.bfloat16, torch.float32, torch.int32, torch.int64
 RING = 4096

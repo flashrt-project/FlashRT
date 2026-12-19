@@ -11,7 +11,7 @@ fused samplers against their PyTorch form (same generator draws).
 import pytest
 import torch
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
                                 reason="needs an SM 12.0 GPU")

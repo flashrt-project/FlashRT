@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.ora.fsq import FsqDecoder
 from flash_rt.models.ora.image_rtx import CameraPrep
 from flash_rt.models.ora.layout import OraLayout

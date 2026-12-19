@@ -4,7 +4,7 @@ zero row (every allowed id a candidate), R 1..16, the one- and two-stage forms, 
 import pytest
 import torch
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
                                 reason="needs an SM 12.0 GPU")

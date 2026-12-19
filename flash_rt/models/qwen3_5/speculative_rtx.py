@@ -22,7 +22,7 @@ import torch
 
 import os
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.dflash2.drafter_rtx import DFlash2DrafterRtx
 from flash_rt.models.qwen3_5.pipeline_rtx import HybridDecoderRtx
 

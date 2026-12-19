@@ -105,7 +105,7 @@ validated).
 | Part | Where |
 |---|---|
 | Kernels added for Ora: decode fusions (gate\|up + SiLU, RMSNorm inside the projections), rows FP4 GEMM and its operand fusions, certified LM-head argmax, fused action sampler and route guard, chunked DeltaNet (WY form), prefill attention, vision attention 16 x 72, vision LayerNorm into MXFP8, DFlash 2 select / bookkeeping | `csrc/hybrid_sm120/` (shared with Fast-RUA) |
-| Per-model paths: `LinearOptions`, `DecoderOptions` (Ora's are `ora_options()`) | `flash_rt/hybrid_sm120.py`, `flash_rt/models/qwen3_5/pipeline_rtx.py` |
+| Per-model paths: `LinearOptions`, `DecoderOptions` (Ora's are `ora_options()`) | `flash_rt/hardware/blackwell/hybrid_sm120.py`, `flash_rt/models/qwen3_5/pipeline_rtx.py` |
 | Ora program: token layout, cameras, vision tower, FSQ decoder, the step (observe / act / think) as CUDA graphs | `flash_rt/models/ora/` |
 | DFlash 2 drafter (Ora's export: mask embedding, causal sliding layers, full-context layer, draft vocabulary) | `flash_rt/models/dflash2/drafter_rtx.py` |
 

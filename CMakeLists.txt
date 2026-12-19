@@ -2070,9 +2070,10 @@ else()
 endif()
 
 # ── Hybrid (gated DeltaNet + attention) decoder library, SM120 ──
-# libflashrt_hybrid_sm120.so: a C ABI (csrc/hybrid_sm120/hybrid_sm120.h) that flash_rt/hybrid_sm120.py binds
-# through ctypes; the Fast-RUA and Ora frontends run on it (docs/fast_rua_rtx_sm120.md, docs/ora_rtx_sm120.md).
-# sm_120a only: block-scaled NVFP4 / MXFP8 mma.sync, tiles sized for the RTX shared-memory budget. Without fast-math.
+# libflashrt_hybrid_sm120.so: a C ABI (csrc/hybrid_sm120/hybrid_sm120.h) bound through ctypes by
+# flash_rt/hardware/blackwell/hybrid_sm120.py; the Fast-RUA and Ora frontends run on it (docs/fast_rua_rtx_sm120.md,
+# docs/ora_rtx_sm120.md). sm_120a only: block-scaled NVFP4 / MXFP8 mma.sync, tiles sized for the RTX shared-memory
+# budget. Without fast-math.
 option(FLASHRT_ENABLE_HYBRID_SM120 "Build the SM120 hybrid decoder library (libflashrt_hybrid_sm120)" OFF)
 if(FLASHRT_ENABLE_HYBRID_SM120 AND NOT GPU_ARCH STREQUAL "120")
   message(FATAL_ERROR "FLASHRT_ENABLE_HYBRID_SM120 requires GPU_ARCH=120")

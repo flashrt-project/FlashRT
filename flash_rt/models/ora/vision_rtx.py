@@ -22,6 +22,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+
 BF16, F32 = torch.bfloat16, torch.float32
 # block GEMMs as MXFP8 W8A8 on cuBLASLt (E4M3 weights and activations, UE8M0 scale per 32 inputs; bias / GELU-bias /
 # residual in the epilogue; FP32 accumulate). S-class numerics change against the BF16 tower, on by default after the
@@ -94,7 +96,6 @@ class VisionTowerRtx:
     # ------------------------------------------------------------------------------------------ MXFP8 blocks
     def _q8(self, x: torch.Tensor):
         """BF16 [R, K] -> (E4M3 [R, K], tiled UE8M0 scales)."""
-        from flash_rt import hybrid_sm120 as hy
         R, K = x.shape
         q = torch.empty(R, K, dtype=torch.uint8, device=self.dev)
         sf = torch.zeros((R + 127) // 128 * 128 * ((K // 32 + 3) // 4 * 4), dtype=torch.uint8, device=self.dev)
@@ -129,7 +130,6 @@ class VisionTowerRtx:
 
     def _ln8(self, x: torch.Tensor, w, b, res=None):
         """LayerNorm of x (after x += res) into the FP8 operand buffers (for the next _gemm8(..., pre=True))."""
-        from flash_rt import hybrid_sm120 as hy
         f = self.fp8
         hy.call("frt_hy_layernorm_mx8", x.data_ptr(), x.stride(0), res.data_ptr() if res is not None else None,
                 res.stride(0) if res is not None else 0, w.data_ptr(), b.data_ptr(), x.shape[0], x.shape[1], 1e-6,
@@ -149,7 +149,6 @@ class VisionTowerRtx:
     def _gemm8(self, x: torch.Tensor, w8, bias, y: torch.Tensor, gelu=0, accumulate=0, pre=False):
         """y [R, N] (BF16) = (+ y) epi(MXFP8(x) . w8^T + bias); pre: the operand is already in the buffers (x gives
         the shape only)."""
-        from flash_rt import hybrid_sm120 as hy
         f = self.fp8
         R, K = x.shape
         s = torch.cuda.current_stream()
@@ -214,7 +213,6 @@ class VisionTowerRtx:
 
     def forward(self) -> torch.Tensor:
         """self.inp [N, 3 * 2 * 16 * 16] -> self.result [N / 4, out]."""
-        from flash_rt import hybrid_sm120 as hy
         N, Hh, hd, H = self.N, self.heads, self.hd, self.H
         sh = torch.cuda.current_stream().cuda_stream
         x = F.linear(self.inp, self.patch_w, self.patch_b)

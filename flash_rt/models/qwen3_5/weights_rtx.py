@@ -2,7 +2,7 @@
 
 Linears that read the same input are fused along N (one launch, per-segment scales): DeltaNet qkv + z and a + b,
 attention q + k + v, MLP gate + up. Every quantized linear is repacked into rows-GEMM units
-(flash_rt.hybrid_sm120); the checkpoint's per-tensor scales become segment scales of the FP32 accumulator.
+(flash_rt.hardware.blackwell.hybrid_sm120); the checkpoint's per-tensor scales become segment scales of the FP32 accumulator.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.qwen3_5.reference_torch import Checkpoint
 
 BF16, F32 = torch.bfloat16, torch.float32
