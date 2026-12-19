@@ -509,8 +509,8 @@ static int g_attn_dec = getenv("FRT_HY_ATTN_DEC") ? atoi(getenv("FRT_HY_ATTN_DEC
 static int g_combine_wide_from = -1;   // splits at which decode-size calls take the wide merge (FRT_HY_COMBINE_WIDE)
 extern "C" void frt_hy_set_combine_wide(int from) { g_combine_wide_from = from; }   // 0: off (experiments)
 extern "C" void frt_hy_set_attn_dec(int on) { g_attn_dec = on; }
-// K / V stages of the 4-warp rows kernel (verification rows, drafter blocks): 2 (default), 3, 4
-static int g_attn_ns = getenv("FRT_HY_ATTN_NS") ? atoi(getenv("FRT_HY_ATTN_NS")) : 2;
+// K / V stages of the 4-warp rows kernel (verification rows, drafter blocks): 4 (default; 2, 3)
+static int g_attn_ns = getenv("FRT_HY_ATTN_NS") ? atoi(getenv("FRT_HY_ATTN_NS")) : 4;
 extern "C" void frt_hy_set_attn_ns(int ns) { g_attn_ns = ns; }
 
 template <int kD, int MODE>
