@@ -251,7 +251,10 @@ def _try_json_candidate(path: pathlib.Path) -> Optional[dict]:
             "actionable q01/q99 / min/max blocks; trying next candidate.",
             path)
         return None
-    if isinstance(data, dict) and ("actions" in data or "state" in data):
+    if isinstance(data, dict) and any(
+        isinstance(data.get(key), dict) and data[key]
+        for key in ("actions", "state")
+    ):
         logger.info("Loaded norm stats from %s (openpi schema)", path)
         return data
     logger.warning(
