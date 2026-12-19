@@ -6,6 +6,8 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -151,6 +153,10 @@ int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, i
 // frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)
 void frt_hy_set_combine_wide(int from);
 void frt_hy_set_gu_persist(int per_sm);
+// top-k temperature sampling of one score row + the progressive repeat guard (topk_sample.cu)
+int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
+                             const int64_t* ids, int64_t* tokens, const int64_t* prev, const int64_t* repeat_slot,
+                             bool* triggered, int slot, int* next_id, cudaStream_t s, int pdl);
 // Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
 // out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
 int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,

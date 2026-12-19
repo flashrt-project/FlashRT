@@ -42,6 +42,9 @@ def _p(t: torch.Tensor) -> int:
 
 # steady-turn embedding rows from a device copy (the rest of the host table through UVA)
 EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
+# action slots: select_index + repeat guard in one kernel per slot (frt_hy_topk_sample_guard); the Exp(1) draws of
+# torch.multinomial stay torch's (drawn in the same order before the slots)
+FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
 
 
 @dataclass
@@ -285,9 +288,15 @@ class OraRtx:
         self._action_slots()
         self._action_tail()
 
+    def _fused_sampler_ok(self) -> bool:
+        return bool(FUSED_SAMPLER) and 2 <= self.k_action <= 32 and self.k_action < self.L.n_action
+
     def _action_slots(self):
         """Slots 1..4 from self.tokens[0] (the guarded route token); the FSQ decoder's input."""
         d, zero = self.dec, torch.zeros((), dtype=F32, device=self.dev)
+        H = self.L.horizon
+        if self._fused_sampler_ok():
+            return self._action_slots_fused()
         for s in range(1, self.L.horizon):
             d.ids[:1].copy_(self.tokens[s - 1:s].to(I32))
             self._append_rows(1)
@@ -299,6 +308,31 @@ class OraRtx:
             cand = self.action_ids.index_select(0, select_index(self.action_scores, self.temp, self.k_action)
                                                 .reshape(1)).reshape(())
             self.tokens[s] = self._guard(self.action_scores, s, cand, self.temp, self.k_action)
+        self.fsq.tokens.copy_(self.tokens)
+
+    def _action_slots_fused(self):
+        """_action_slots with each slot's sampling + guard in one kernel. torch.multinomial(p, 1) on the [1, k] top-k
+        probabilities is argmax(p / q) with q = empty_like(p).exponential_(1) (its only generator use): the 2 draws
+        per slot (sample, guard's sample) come from torch in that order, all before the first slot (nothing else
+        draws in between), so the generator stream and every value are those of select_index + _guard."""
+        d, H, k = self.dec, self.L.horizon, self.k_action
+        q = getattr(self, "sample_q", None)
+        if q is None or q.shape[-1] != k:
+            q = self.sample_q = torch.empty(2 * (H - 1), 1, k, dtype=F32, device=self.dev)
+        for i in range(2 * (H - 1)):
+            q[i].exponential_(1)
+        sh = torch.cuda.current_stream().cuda_stream
+        d.ids[:1].copy_(self.tokens[0:1].to(I32))
+        for s in range(1, H):
+            self._append_rows(1)
+            if self.action_head.norm_ok(1):
+                self.action_head.call_norm(d.h, self.action_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            else:
+                self._final_norm_row(0)
+                self.action_head(d.hn, self.action_scores, 1, hy.EPI_F32)
+            hy.call("frt_hy_topk_sample_guard", _p(self.action_scores), self.L.n_action, k, _p(self.temp),
+                    _p(q[2 * (s - 1)]), _p(q[2 * (s - 1) + 1]), _p(self.action_ids), _p(self.tokens), _p(self.prev),
+                    _p(self.repeat_slot), _p(self.triggered), s, _p(d.ids) if s < H - 1 else None, sh, 1)
         self.fsq.tokens.copy_(self.tokens)
 
     def _action_tail(self):
