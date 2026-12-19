@@ -163,6 +163,24 @@ int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* tem
 int frt_hy_route_guard(const float* scores, int n_route, const int64_t* route_ids, int n_action, const int64_t* ids,
                        int64_t action0, const int64_t* prev, const int64_t* repeat_slot, bool* triggered,
                        int64_t* route_tok, int64_t* tokens, cudaStream_t s, int pdl);
+// Certified argmax of a BF16 LM head (cert_head.cu): am[r] = argmax over ids {0..n_text-1, extra_id} of
+// bf16(rows_gemm(head) . x_r) (ties to the lowest id, -0 == +0) for R <= 16 rows, exact, while reading an int8 copy
+// of the allowed rows plus the BF16 rows of the candidates the copy's error bound cannot exclude.
+typedef struct {
+  const void* q;     // int8 [ncp][K]: rows 0..n_text-1 = ids, row n_text = extra_id, rows nc.. zero
+  const void* cst;   // float [ncp][4]: scale, |w - scale q| + 2^-10 |w|, |scale q|, 0 (rounded up)
+  const void* w;     // the BF16 head [V][K] (frt_hy_rows_gemm's weight)
+  float scale;       // its segment scale
+  int K, nc, ncp, n_text, extra_id;  // nc = n_text + 1; ncp: multiple of 64
+  void* x16;         // scratch fp16 [16][K]
+  void* nrm;         // scratch float [48]
+  void* ub;          // scratch fp16 [16][ncp]
+  void* list;        // scratch int [ncp]
+  void* state;       // int [frt_hy_cert_state_ints()]: zero except the first 16 = 0x007FFFFF; left so by each call
+  int exact_blocks;
+} frt_hy_cert_head;
+int frt_hy_cert_state_ints(void);
+int frt_hy_cert_argmax(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);
 // Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
 // out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
 int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,

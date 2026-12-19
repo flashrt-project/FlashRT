@@ -434,6 +434,15 @@ class HybridDecoderRtx:
                         _p(self.am_pi), _p(self.am_cnt), self.am_slices, s, 1)
         return [run]
 
+    def head_norm(self, R: int):
+        """The final norm of head_rows alone: rows 0..R-1 of h into hn."""
+        g, H = self.g, self.g.hidden
+
+        def run():
+            s = torch.cuda.current_stream().cuda_stream
+            hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(self.w.final_norm), _p(self.hn), H, R, H, g.eps, 1.0, s, 1)
+        return [run]
+
     def fold(self, nrows: torch.Tensor):
         """Commit the first nrows (device int) rows of the last PEEK call into the DeltaNet states."""
         g = self.g

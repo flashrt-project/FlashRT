@@ -45,6 +45,9 @@ EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
 # action slots: select_index + repeat guard in one kernel per slot (frt_hy_topk_sample_guard); the Exp(1) draws of
 # torch.multinomial stay torch's (drawn in the same order before the slots)
 FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
+# verify rounds: the text head's masked greedy argmax certified from an int8 copy (frt_hy_cert_argmax: bitwise the
+# BF16 head's, reading ~half the bytes)
+CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "0"))
 
 
 @dataclass
@@ -142,7 +145,7 @@ class OraRtx:
         self.embed_map = self.embed_cache = None
         if embed_on_host:
             self._embed_hot(L)
-        self.drafter = None
+        self.drafter = self.cert = None
         if drafter_dir is not None:
             from flash_rt.models.dflash2.drafter_rtx import DFlash2DrafterRtx
             hp = self.w.head[0]
@@ -158,6 +161,7 @@ class OraRtx:
             self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
             self.ar = torch.arange(B, device=self.dev, dtype=I64)
             self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
+            self.cert = hy.CertHead(hp, L.text_vocab, L.done, device=device) if CERT_HEAD else None
         self.reset()
         torch.cuda.synchronize()
         self.load_s = time.perf_counter() - t0
@@ -556,8 +560,12 @@ class OraRtx:
         d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
         self._embed(B)
         d.run(d.rows(B, hy.PEEK))
-        d.run(d.head_rows(B, argmax=False))
-        am = self._masked_argmax(B)                                       # [B]: target token after row i
+        if self.cert is not None:                                         # [B]: target token after row i
+            d.run(d.head_norm(B))
+            am = self.cert(d.hn, B)
+        else:
+            d.run(d.head_rows(B, argmax=False))
+            am = self._masked_argmax(B)
         acc = torch.cumprod((drafts == am[: B - 1]).to(I64), 0)          # accepted drafts prefix
         a = acc.sum()
         idx = torch.arange(B - 1, device=self.dev, dtype=I64)

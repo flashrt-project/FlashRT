@@ -71,6 +71,8 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_topk_sample_guard"] = [P, I, I, P, P, P, P, P, P, P, P, I, P, P, I]
     sig["frt_hy_gdn_recur_wy16_gn"] = [P, P, I, P, I, I, P, P, P, I, I, I, P, P, I, P, P, F, P, I]
     sig["frt_hy_route_guard"] = [P, I, P, I, P, ctypes.c_int64, P, P, P, P, P, P, I]
+    sig["frt_hy_cert_argmax"] = [P, P, I, I, P, P, I]
+    _LIB.frt_hy_cert_state_ints.restype = ctypes.c_int
     sig["frt_hy_layernorm_mx8"] = [P, I, P, I, P, P, I, I, F, P, P, P, I]
     sig["frt_hy_rope2d_qk_rows"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
@@ -685,3 +687,70 @@ def _const_alpha(d: PrefillScratch, value: float) -> int:
     if t is None:
         t = _CONSTS[key] = torch.full((1,), float(value), dtype=torch.float32, device=d.ones.device)
     return t.data_ptr()
+
+
+class CertHeadArgs(ctypes.Structure):
+    _fields_ = [("q", ctypes.c_void_p), ("cst", ctypes.c_void_p), ("w", ctypes.c_void_p), ("scale", ctypes.c_float),
+                ("K", ctypes.c_int), ("nc", ctypes.c_int), ("ncp", ctypes.c_int), ("n_text", ctypes.c_int),
+                ("extra_id", ctypes.c_int), ("x16", ctypes.c_void_p), ("nrm", ctypes.c_void_p),
+                ("ub", ctypes.c_void_p), ("list", ctypes.c_void_p), ("state", ctypes.c_void_p),
+                ("exact_blocks", ctypes.c_int)]
+
+
+class CertHead:
+    """Greedy argmax of R <= 16 rows over a BF16 head restricted to ids [0, n_text) and extra_id (ties to the
+    lowest id, -0 == +0): bitwise the masked argmax of bf16(frt_hy_rows_gemm logits), reading an int8 copy of the
+    allowed rows plus the BF16 rows of the candidates its error bound cannot exclude (frt_hy_cert_argmax).
+    The copy (1 byte per weight) and the per-row bound constants are made here once, in FP64, rounded up."""
+    G_REF = 2.0 ** -10   # the reference rows GEMM's FP32 accumulation bound (see cert_head.cu)
+
+    def __init__(self, pw: PackedWeight, n_text: int, extra_id: int, device="cuda", exact_blocks: int = 0):
+        if pw.fmt != BF16 or len(pw.segments) != 1 or pw.row_scale is not None or pw.K % 256:
+            raise ValueError("CertHead: one BF16 segment, K a multiple of 256")
+        K = pw.K
+        W = pw.data.view(torch.bfloat16).view(pw.N, K)
+        nc = n_text + 1
+        ncp = (nc + 63) // 64 * 64
+        ids = torch.cat([torch.arange(n_text, device=device), torch.tensor([extra_id], device=device)])
+        self.q = torch.zeros(ncp, K, dtype=torch.int8, device=device)
+        cst = torch.zeros(ncp, 4, dtype=torch.float64, device=device)
+        with torch.no_grad():
+            for c0 in range(0, nc, 8192):
+                c1 = min(nc, c0 + 8192)
+                w = W[ids[c0:c1]].double()
+                sc = (w.abs().amax(1) / 127).float()
+                sc = torch.where(sc > 0, sc, torch.ones_like(sc)).double()
+                q = torch.round(w / sc[:, None]).clamp(-127, 127)
+                wq = q * sc[:, None]
+                cst[c0:c1, 0] = sc
+                cst[c0:c1, 1] = (w - wq).norm(dim=1) + self.G_REF * w.norm(dim=1)
+                cst[c0:c1, 2] = wq.norm(dim=1)
+                self.q[c0:c1] = q.to(torch.int8)
+            c32 = cst.float()
+            c32 = torch.where(c32.double() < cst, torch.nextafter(c32, torch.full_like(c32, float("inf"))), c32)
+        self.cst = c32.contiguous()
+        self.w = pw
+        self.x16 = torch.zeros(16, K, dtype=torch.float16, device=device)
+        self.nrm = torch.zeros(48, dtype=torch.float32, device=device)
+        self.ub = torch.zeros(16, ncp, dtype=torch.float16, device=device)
+        self.list = torch.zeros(ncp, dtype=torch.int32, device=device)
+        self.state = torch.zeros(lib().frt_hy_cert_state_ints(), dtype=torch.int32, device=device)
+        self.state[:16] = 0x007FFFFF
+        self.am = torch.zeros(16, dtype=torch.int64, device=device)
+        if not exact_blocks:
+            exact_blocks = 2 * torch.cuda.get_device_properties(device).multi_processor_count
+        self.args = CertHeadArgs(self.q.data_ptr(), self.cst.data_ptr(), pw.data.data_ptr(), float(pw.seg_scale[0]),
+                                 K, nc, ncp, n_text, extra_id, self.x16.data_ptr(), self.nrm.data_ptr(),
+                                 self.ub.data_ptr(), self.list.data_ptr(), self.state.data_ptr(), exact_blocks)
+
+    @property
+    def last_count(self) -> int:
+        """Candidates of the last call (device read)."""
+        return int(self.state[19])
+
+    def __call__(self, x: torch.Tensor, R: int, am: torch.Tensor | None = None, stream=None) -> torch.Tensor:
+        out = self.am if am is None else am
+        call("frt_hy_cert_argmax", ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
+             stream_handle(stream), 1)
+        return out[:R]
+
