@@ -19,7 +19,7 @@ namespace frt_hybrid {
 namespace {
 
 constexpr int kKeys = 16;  // keys per tile
-constexpr int kNS = 2;     // K / V pipeline stages
+constexpr int kNS = 2;     // K / V pipeline stages (attn_rows_kernel default; NS template parameter)
 
 // Key ranges: MODE 0 (cache, causal): keys [0, *base + R), row r sees keys <= *base + r.
 //             MODE 1 (ring, window, block bidirectional): keys [max(0, p - window), p + R) with p = *base, row r
@@ -50,14 +50,15 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t r[4], const void* sme
                : "r"(a));
 }
 
-template <int MT, int kD, int MODE>
+// NS: K / V tiles in flight (stages); the per-split arithmetic does not depend on it
+template <int MT, int kD, int MODE, int NS = kNS>
 __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constant__ AttnRows p) {
   constexpr int kLd = kD + 8;  // padded smem row (bf16)
   extern __shared__ __align__(16) uint8_t smem_raw[];
   // Q is staged through the start of the K / V area once, then held in registers (A fragments)
   __nv_bfloat16* sq = reinterpret_cast<__nv_bfloat16*>(smem_raw);              // [MT*16][kLd] (transient)
-  __nv_bfloat16* sk = reinterpret_cast<__nv_bfloat16*>(smem_raw);             // [kNS][kKeys][kLd]
-  __nv_bfloat16* sv = sk + kNS * kKeys * kLd;                                  // [kNS][kKeys][kLd]
+  __nv_bfloat16* sk = reinterpret_cast<__nv_bfloat16*>(smem_raw);             // [NS][kKeys][kLd]
+  __nv_bfloat16* sv = sk + NS * kKeys * kLd;                                  // [NS][kKeys][kLd]
   const int g = blockIdx.x, split = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int group = p.heads / p.kv_heads;
@@ -97,9 +98,9 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
     }
     asm volatile("cp.async.commit_group;");
   };
-  // prologue: kNS - 1 tiles in flight (empty groups keep the group count uniform)
+  // prologue: NS - 1 tiles in flight (empty groups keep the group count uniform)
 #pragma unroll
-  for (int st = 0; st < kNS - 1; ++st) {
+  for (int st = 0; st < NS - 1; ++st) {
     if (k0 + st * kKeys < k1) load_tile(st, k0 + st * kKeys);
     else asm volatile("cp.async.commit_group;");
   }
@@ -125,13 +126,13 @@ __global__ void __launch_bounds__(MT * 32) attn_rows_kernel(const __grid_constan
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
 
   int buf = 0, it = 0;
-  for (int kt = k0; kt < k1; kt += kKeys, ++it, buf = (buf + 1 == kNS ? 0 : buf + 1)) {
+  for (int kt = k0; kt < k1; kt += kKeys, ++it, buf = (buf + 1 == NS ? 0 : buf + 1)) {
     {
-      const int nk = kt + (kNS - 1) * kKeys;
-      const int nb = (it + kNS - 1) % kNS;
+      const int nk = kt + (NS - 1) * kKeys;
+      const int nb = (it + NS - 1) % NS;
       if (nk < k1) load_tile(nb, nk);
       else asm volatile("cp.async.commit_group;");
-      asm volatile("cp.async.wait_group %0;" ::"n"(kNS - 1) : "memory");
+      asm volatile("cp.async.wait_group %0;" ::"n"(NS - 1) : "memory");
     }
     __syncthreads();
     // scores: 16 query rows x 16 keys (2 n-tiles of 8)
@@ -508,19 +509,22 @@ static int g_attn_dec = getenv("FRT_HY_ATTN_DEC") ? atoi(getenv("FRT_HY_ATTN_DEC
 static int g_combine_wide_from = -1;   // splits at which decode-size calls take the wide merge (FRT_HY_COMBINE_WIDE)
 extern "C" void frt_hy_set_combine_wide(int from) { g_combine_wide_from = from; }   // 0: off (experiments)
 extern "C" void frt_hy_set_attn_dec(int on) { g_attn_dec = on; }
+// K / V stages of the 4-warp rows kernel (verification rows, drafter blocks): 2 (default), 3, 4
+static int g_attn_ns = getenv("FRT_HY_ATTN_NS") ? atoi(getenv("FRT_HY_ATTN_NS")) : 2;
+extern "C" void frt_hy_set_attn_ns(int ns) { g_attn_ns = ns; }
 
 template <int kD, int MODE>
 static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl) {
   const int group = p.heads / p.kv_heads;
   int mt = (p.R * group + 15) / 16;
   const dim3 grid(p.kv_heads, p.max_splits);
-  static bool attr_done[7] = {false, false, false, false, false, false, false};
+  static bool attr_done[7][5] = {};
   cudaError_t e;
-  auto go = [&](auto kern, int MT) {
-    const size_t smem = (size_t)(max(MT * 16, 2 * kNS * kKeys)) * (kD + 8) * sizeof(__nv_bfloat16);
-    if (!attr_done[MT]) {
+  auto go = [&](auto kern, int MT, int NS = kNS) {
+    const size_t smem = (size_t)(max(MT * 16, 2 * NS * kKeys)) * (kD + 8) * sizeof(__nv_bfloat16);
+    if (!attr_done[MT][NS]) {
       cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-      attr_done[MT] = true;
+      attr_done[MT][NS] = true;
     }
     return launch_k(kern, grid, dim3(MT * 32), smem, s, pdl, p);
   };
@@ -536,7 +540,10 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
     case 1: e = go(attn_rows_kernel<1, kD, MODE>, 1); break;
     case 2: e = go(attn_rows_kernel<2, kD, MODE>, 2); break;
     case 3: e = go(attn_rows_kernel<3, kD, MODE>, 3); break;
-    case 4: e = go(attn_rows_kernel<4, kD, MODE>, 4); break;
+    case 4:
+      e = g_attn_ns == 4 ? go(attn_rows_kernel<4, kD, MODE, 4>, 4, 4)
+        : g_attn_ns == 3 ? go(attn_rows_kernel<4, kD, MODE, 3>, 4, 3) : go(attn_rows_kernel<4, kD, MODE>, 4);
+      break;
     case 5: e = go(attn_rows_kernel<5, kD, MODE>, 5); break;
     case 6: e = go(attn_rows_kernel<6, kD, MODE>, 6); break;
     default: return 2;
