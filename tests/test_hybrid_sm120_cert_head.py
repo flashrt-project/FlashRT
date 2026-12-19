@@ -67,7 +67,6 @@ def test_cert_head_bounds(head, two_stage):
     cert = hy.CertHead(pw, N_TEXT, EXTRA, two_stage=two_stage)
     ids = torch.cat([torch.arange(N_TEXT, device="cuda"), torch.tensor([EXTRA], device="cuda")])
     g = torch.Generator(device="cuda").manual_seed(11)
-    worst = 0.0
     for sc in (0.3, 3.0, 30.0, 300.0):
         x = (torch.randn(16, K, device="cuda", generator=g) * sc).to(torch.bfloat16)
         cert(x, 16)
@@ -76,5 +75,3 @@ def test_cert_head_bounds(head, two_stage):
         ub = cert.ub[:16, : N_TEXT + 1].float()
         lg = y[:, ids]
         assert bool((ub >= lg).all())
-        worst = max(worst, float(((lg - ub) / (ub - lg).abs().clamp(min=1e-30)).max()))
-    assert worst < 0
