@@ -364,3 +364,30 @@ def test_spec_accept(seed):
     assert torch.equal(nc_k, nc_r) and torch.equal(old_k, old_r.view(1)) and torch.equal(anchor_k, bonus_r)
     assert torch.equal(kv_k, kv_r) and torch.equal(pos_k, pos_r) and torch.equal(apos_k, apos_r.view(1))
     assert torch.equal(stat_k, stat_r)
+
+
+@pytest.mark.parametrize("R", [1, 8, 16])
+@pytest.mark.parametrize("kv_len", [5, 1000, 4000])
+def test_attn_rows_gated(R, kv_len):
+    """attn_rows_gated == attn_rows then attn_gate, bitwise."""
+    g = torch.Generator(device="cuda").manual_seed(R * 7 + kv_len)
+    H, KV, D, slots, chunk = 24, 4, 256, 4096, 256
+    q = torch.randn(R, H, D, device="cuda", generator=g).to(BF16)
+    k = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
+    v = torch.randn(slots, KV, D, device="cuda", generator=g).to(BF16)
+    qg = (torch.randn(R, H * 2 * D + 2 * KV * D, device="cuda", generator=g) * 3).to(BF16)
+    kl = torch.tensor([kv_len], dtype=I32, device="cuda")
+    max_splits = slots // 16
+    o_part = torch.empty(max_splits * R * H * D, dtype=F32, device="cuda")
+    ml = torch.empty(max_splits * R * H * 2, dtype=F32, device="cuda")
+    mix = torch.empty(R, H, D, dtype=BF16, device="cuda")
+    ref = torch.empty_like(mix)
+    out = torch.empty_like(mix)
+    s = torch.cuda.current_stream().cuda_stream
+    args = (q.data_ptr(), k.data_ptr(), v.data_ptr(), kl.data_ptr())
+    tail = (o_part.data_ptr(), ml.data_ptr(), R, H, KV, D, chunk, max_splits, 42, D ** -0.5)
+    hy.call("frt_hy_attn_rows", *args, mix.data_ptr(), *tail, s, 1)
+    hy.call("frt_hy_attn_gate", mix.data_ptr(), qg.data_ptr(), qg.shape[1], ref.data_ptr(), R, H, D, s, 1)
+    hy.call("frt_hy_attn_rows_gated", *args, out.data_ptr(), *tail, qg.data_ptr(), qg.shape[1], s, 1)
+    torch.cuda.synchronize()
+    assert torch.equal(out, ref)

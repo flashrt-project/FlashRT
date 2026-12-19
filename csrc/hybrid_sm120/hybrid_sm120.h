@@ -148,6 +148,11 @@ int frt_hy_gdn_chunked(const float* qk, const void* v, int ldv, const void* ab, 
 int frt_hy_attn_rows(const void* q, const void* k_cache, const void* v_cache, const int* kv_len, void* out,
                      float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int chunk, int max_splits,
                      int target_splits, float scale, cudaStream_t s, int pdl);
+// frt_hy_attn_rows with the gated attention's output gate fused (= attn_rows then attn_gate).
+int frt_hy_attn_rows_gated(const void* q, const void* k_cache, const void* v_cache, const int* kv_len,
+                           void* out, float* o_part, float* ml_part, int R, int heads, int kv_heads, int D,
+                           int chunk, int max_splits, int target_splits, float scale, const void* qg,
+                           int ldq, cudaStream_t s, int pdl);
 
 // Ring + sliding window attention (DFlash drafters): keys at positions [max(0, *pos - window), *pos + R) in slot
 // position & (ring - 1); row r sees positions >= *pos + r - window (the block itself bidirectionally).

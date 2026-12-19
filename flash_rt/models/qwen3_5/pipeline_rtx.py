@@ -260,19 +260,19 @@ class HybridDecoderRtx:
                             _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.kv_len),
                             _p(self.pos3) if pos3 else None, _p(self.pos), _p(w.inv_freq), R, g.heads, g.kv_heads,
                             g.head_dim, g.rotary_dim, g.eps, sh, 1)
-                    if R <= VERIFY_ROWS:
-                        hy.call("frt_hy_attn_rows", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
-                                _p(self.kv_len), _p(self.mix), _p(self.o_part), _p(self.ml_part), R, g.heads,
+                    if R <= VERIFY_ROWS:   # split-KV rows attention, output gate fused into its combine
+                        hy.call("frt_hy_attn_rows_gated", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
+                                _p(self.kv_len), _p(self.gated), _p(self.o_part), _p(self.ml_part), R, g.heads,
                                 g.kv_heads, g.head_dim, ATTN_CHUNK, self.max_splits,
-                                hy.attn_target_splits(g.kv_heads), self.scale, sh, 1)
+                                hy.attn_target_splits(g.kv_heads), self.scale, _p(big), big.stride(0), sh, 1)
                     else:
                         if self.fa2 is None:
                             self.fa2 = _Fa2()
                         T = self.host_len + R
                         self.fa2.causal(_p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.mix),
                                         _p(self.lse), R, T, g.heads, g.kv_heads, g.head_dim, self.scale, sh)
-                    hy.call("frt_hy_attn_gate", _p(self.mix), _p(big), big.stride(0), _p(self.gated), R, g.heads,
-                            g.head_dim, sh, 1)
+                        hy.call("frt_hy_attn_gate", _p(self.mix), _p(big), big.stride(0), _p(self.gated), R, g.heads,
+                                g.head_dim, sh, 1)
                     self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
                 hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
                 gu = self.big[:, : 2 * g.inter]

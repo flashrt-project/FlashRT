@@ -444,7 +444,8 @@ __global__ void __launch_bounds__(MT * KG * 32, 1) attn_rows_kg_kernel(const __g
 // out[r][h][d] = sum_s exp2(m_s - M) O_s / sum_s exp2(m_s - M) l_s over the splits that saw keys
 template <int kD, int MODE>
 __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_constant__ AttnRows p,
-                                                                __nv_bfloat16* __restrict__ out) {
+                                                                __nv_bfloat16* __restrict__ out,
+                                                                const __nv_bfloat16* __restrict__ qg, int ldq) {
   pdl_wait();
   const float* o_part = p.o_part;
   const float* ml_part = p.ml_part;
@@ -486,7 +487,15 @@ __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_con
   const size_t stride = (size_t)R * heads * kD;
 #pragma unroll 8
   for (int s = 0; s < ns; ++s) acc += sw[s] * op[s * stride];
-  out[(size_t)item * kD + d] = __float2bfloat16_rn(acc / L);
+  const __nv_bfloat16 o = __float2bfloat16_rn(acc / L);
+  if (qg) {   // output gate (the arithmetic of attn_gate): o * bf16(sigmoid(gate)), gate after the head's q in qg
+    const int r = item / heads, h = item - r * heads;
+    const float g = __bfloat162float(qg[(size_t)r * ldq + (size_t)h * 2 * kD + kD + d]);
+    const float sg = round_bf16(1.f / (1.f + expf(-g)));
+    out[(size_t)item * kD + d] = __float2bfloat16_rn(__bfloat162float(o) * sg);
+  } else {
+    out[(size_t)item * kD + d] = o;
+  }
 }
 
 }  // namespace
@@ -495,7 +504,8 @@ __global__ void __launch_bounds__(256) attn_rows_combine_kernel(const __grid_con
 using namespace frt_hybrid;
 
 template <int kD, int MODE>
-static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl) {
+static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pdl,
+                            const __nv_bfloat16* qg = nullptr, int ldq = 0) {
   const int group = p.heads / p.kv_heads;
   const int mt = (p.R * group + 15) / 16;
   const dim3 grid(p.kv_heads, p.max_splits);
@@ -524,7 +534,7 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
     }
     if (e != cudaSuccess) return rc_of(e);
     return rc_of(launch_k(attn_rows_combine_kernel<kD, MODE>, dim3(p.R * p.heads), dim3(kD), 0, s, pdl, p,
-                          (__nv_bfloat16*)out));
+                          (__nv_bfloat16*)out, qg, ldq));
   }
   static bool attr_done[7] = {false, false, false, false, false, false, false};
   cudaError_t e;
@@ -547,7 +557,7 @@ static int attn_rows_launch(const AttnRows& p, void* out, cudaStream_t s, int pd
   }
   if (e != cudaSuccess) return rc_of(e);
   return rc_of(launch_k(attn_rows_combine_kernel<kD, MODE>, dim3(p.R * p.heads), dim3(kD), 0, s, pdl, p,
-                        (__nv_bfloat16*)out));
+                        (__nv_bfloat16*)out, qg, ldq));
 }
 
 extern "C" int frt_hy_attn_rows(const void* q, const void* k_cache, const void* v_cache, const int* kv_len, void* out,
@@ -557,6 +567,19 @@ extern "C" int frt_hy_attn_rows(const void* q, const void* k_cache, const void* 
   AttnRows p{(const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, kv_len, o_part,
              ml_part, R, heads, kv_heads, chunk, max_splits, scale * 1.4426950408889634f, 0, 0, target_splits};
   return attn_rows_launch<256, 0>(p, out, s, pdl);
+}
+
+// frt_hy_attn_rows with the output gate of the gated attention fused into the combine: out = o * bf16(sigmoid(g)),
+// g at qg[r * ldq + h * 2D + D + d] (the head's gate after its q, as attn_gate reads it). Same values as attn_rows
+// then attn_gate.
+extern "C" int frt_hy_attn_rows_gated(const void* q, const void* k_cache, const void* v_cache, const int* kv_len,
+                                      void* out, float* o_part, float* ml_part, int R, int heads, int kv_heads, int D,
+                                      int chunk, int max_splits, int target_splits, float scale, const void* qg,
+                                      int ldq, cudaStream_t s, int pdl) {
+  if (D != 256 || R < 1 || R > 16 || heads % kv_heads || chunk % kKeys || !qg) return 1;
+  AttnRows p{(const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, kv_len, o_part,
+             ml_part, R, heads, kv_heads, chunk, max_splits, scale * 1.4426950408889634f, 0, 0, target_splits};
+  return attn_rows_launch<256, 0>(p, out, s, pdl, (const __nv_bfloat16*)qg, ldq);
 }
 
 // Ring + sliding window, block keys bidirectional (DFlash drafters): keys at positions
