@@ -3,7 +3,8 @@ NVFP4 policy directory) and FRT_TEST_ORA_DRAFTER (its DFlash 2 drafter).
 
 Isolation: N sessions advanced unit by unit in a random order compute, bit for bit, what each computes alone: routes,
 text and action tokens, actions, every verify round's drafts, and the whole session state after every unit. The same
-comparison must FAIL when one item of the session state is left out of the switch (the test of the test)."""
+comparison must FAIL when one item of the session state is left out of the switch (the test of the test).
+Action turns of several sessions run together (act_batch) give each session the same bits again."""
 import hashlib
 import os
 import random
@@ -71,8 +72,11 @@ def _episode(m, i, rec):
         resend = False
         if m.L.is_action(r):
             rec.append(_state(m))
-            yield                                     # between observe() and act()
-            a = m.act()
+            a = yield "act"                           # between observe() and act(); a: its act_batch() result
+            if a is None:
+                a = m.act()
+            else:
+                m.act_finish()
             rec.append(("action", r, tuple(a.tokens), _h(torch.from_numpy(np.ascontiguousarray(a.actions))),
                         a.repeat_triggered))
         elif r == m.L.done:
@@ -83,36 +87,56 @@ def _episode(m, i, rec):
             m.think_begin()
             while not m.think_done():
                 rec.append(_state(m))
-                yield                                 # between verify rounds
+                yield "round"                         # between verify rounds
                 new = m.think_round()
                 rec.append(("round", tuple(new), tuple(m.spec_host.tolist())))
             rec.append(_state(m))
-            yield
+            yield "end"
             t = m.think_end()
             rec.append(("text", tuple(t.tokens)))
             resend = True                             # the harness sends the same frames again
         rec.append(_state(m))
-        yield
+        yield "turn"
 
 
-def _run(m, order_seed, seeded=True):
-    """N episodes; order_seed None: one after another, else interleaved unit by unit in a random order."""
+def _run(m, order_seed, seeded=True, batch=None):
+    """N episodes; order_seed None: one after another, else interleaved unit by unit in a random order.
+    batch ("eager" / "graph"): the sessions that wait at an action turn run it together (OraRtx.act_batch)."""
     recs = [[] for _ in range(N)]
     sessions = [m.new_session(seed=1000 + i if seeded else None) for i in range(N)]
-    gens = []
+    if batch == "graph":
+        m.capture_action_batches(sessions)
+    gens, at = [], [None] * N
     for i in range(N):
         m.activate(sessions[i])
         m.reset_session(seed=1000 + i if seeded else None)
         gens.append(_episode(m, i, recs[i]))
     alive = list(range(N))
     rng = random.Random(order_seed)
-    while alive:
-        i = alive[0] if order_seed is None else rng.choice(alive)
+    batches = []
+
+    def step(i, value=None):
         m.activate(sessions[i])
         try:
-            next(gens[i])
+            at[i] = gens[i].send(value)
         except StopIteration:
             alive.remove(i)
+            at[i] = "over"
+
+    while alive:
+        if batch:
+            rest = [i for i in alive if at[i] != "act"]       # bring the others to their action turn first
+            if rest:
+                step(rng.choice(rest))
+                continue
+            if len(alive) > 1:
+                grp = sorted(alive, key=lambda _: rng.random())
+                batches.append(len(grp))
+                for i, res in zip(grp, m.act_batch([sessions[i] for i in grp])):
+                    step(i, res)
+                continue
+        step(alive[0] if order_seed is None else rng.choice(alive))
+    _run.batches = batches
     return recs
 
 
@@ -134,6 +158,15 @@ def test_interleaved_sessions_equal_solo(model, solo, order_seed):
     for i in range(N):
         first = next((k for k, (a, b) in enumerate(zip(solo[i], got[i])) if a != b), None)
         assert solo[i] == got[i], f"session {i}: first difference at record {first}"
+
+
+@pytest.mark.parametrize("how", ["eager", "graph"])
+def test_batched_action_turns_equal_solo(model, solo, how):
+    got = _run(model, 5, batch=how)
+    assert sum(_run.batches) >= 6 and max(_run.batches) == N       # action turns were shared, also by all sessions
+    for i in range(N):
+        first = next((k for k, (a, b) in enumerate(zip(solo[i], got[i])) if a != b), None)
+        assert solo[i] == got[i], f"session {i}: first difference at record {first}: {solo[i][first]} {got[i][first]}"
 
 
 def test_solo_is_reproducible(model, solo):

@@ -18,6 +18,9 @@ bit for bit and fails when an item is left out):
 
 Switching is allowed between units: observe() (followed at once by think_begin() on a text route), act(),
 think_round(), think_end().
+
+Action turns of several sessions can share their weight passes (OraRtx.act_batch): the batch runs on the sessions'
+parked state directly (no session is active meanwhile, nothing is copied), one row per session.
 """
 from __future__ import annotations
 
@@ -35,11 +38,21 @@ def _rings(D):
     return (list(k) if isinstance(k, (list, tuple)) else [k]) + (list(v) if isinstance(v, (list, tuple)) else [v])
 
 
+class _Refs:
+    """A parked session's state under the decoder's names (HybridDecoderRtx.rows(bound=...))."""
+
+    def __init__(self, s):
+        self.conv_state, self.rec_state = s.dec["conv_state"], s.dec["rec_state"]
+        self.kv_len, self.pos = s.dec["kv_len"], s.dec["pos"]
+        self.k_cache, self.v_cache = s.k, s.v
+
+
 class OraSession:
     """A parked episode state of model m (fresh: the state reset() leaves)."""
 
     def __init__(self, m, seed: int | None = None):
         d = m.dec
+        self.index = m._n_sessions = getattr(m, "_n_sessions", -1) + 1     # creation order (batch row order)
         self.dec = {k: torch.zeros_like(getattr(d, k)) for k in _DEC}
         self.model = {k: torch.zeros_like(getattr(m, k)) for k in _MODEL}
         self.model["temp"].fill_(m.t_base0)
@@ -52,6 +65,9 @@ class OraSession:
         self.vision = torch.zeros_like(m.vision.result)
         self.host = dict(preserved_len=0, preserved_end=0, opening=True, turn_rows=0, decode_start=0,
                          t_base=m.t_base0, _think=None)
+        self.refs = _Refs(self)
+        # the sample / guard draws of one action turn (OraRtx.act_batch draws them from this session's stream)
+        self.q = torch.zeros(2 * (m.L.horizon - 1), 1, m.k_action, dtype=torch.float32, device=m.dev)
         self.draft = None                           # parked drafter context (buffers, allocated on first use)
         self.draft_fresh = True                     # ... not yet written: the context starts empty
         self.rng = None
@@ -68,6 +84,20 @@ class OraSession:
             torch.cuda.manual_seed(int(seed))
         self.rng = torch.cuda.get_rng_state(self.dev)
         torch.cuda.set_rng_state(keep, self.dev)
+
+    def clear(self, m):
+        """Back to the fresh state (parked)."""
+        for t in self.dec.values():
+            t.zero_()
+        for k, t in self.model.items():
+            t.zero_()
+        self.model["temp"].fill_(m.t_base0)
+        self.model["prev"].fill_(-1)
+        self.model["repeat_slot"].fill_(m.L.horizon - 1)
+        self.rows = self.host_len = 0
+        self.host = dict(preserved_len=0, preserved_end=0, opening=True, turn_rows=0, decode_start=0,
+                         t_base=m.t_base0, _think=None)
+        self.draft_fresh = True
 
     def nbytes(self) -> int:
         ts = list(self.dec.values()) + list(self.model.values()) + [self.k, self.v, self.vision]

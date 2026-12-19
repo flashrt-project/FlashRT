@@ -145,6 +145,8 @@ class OraRtx:
         self.n_route = len(rid)
         self.route_scores = torch.zeros(1, nr, dtype=F32, device=self.dev)
         self.action_scores = torch.zeros(1, L.n_action, dtype=F32, device=self.dev)
+        self.batch_scores = torch.zeros(4, L.n_action, dtype=F32, device=self.dev)   # act_batch: a row per session
+        self.batch_graphs = {}                       # (session indices) -> the captured batched action slots
         self.fsq = FsqDecoder(self.dir / "action_tokenizer.pt", L.action0, device)
         # sampling state (device): adaptive temperature, repeat guard
         self.k_action = action_top_k
@@ -230,6 +232,14 @@ class OraRtx:
         ss.load(self, session)
         self.active = session
         self._taps_fresh = False
+
+    def deactivate(self):
+        """Park the active session: every session's state is then in its own buffers (act_batch runs on those)."""
+        if self.active is not None:
+            from flash_rt.models.ora import sessions_rtx as ss
+            ss.park(self, self.active)
+            self.active = None
+            self._taps_fresh = False
 
     def reset_session(self, seed: int | None = None):
         """Start a new episode on the active session: reset(), a fresh drafter context and random stream."""
@@ -423,6 +433,116 @@ class OraRtx:
         d.ids[:1].copy_(self.tokens[-1:].to(I32))
         d.ids[1:3].copy_(self.tail_ids)
         self._append_rows(3)
+
+    def _act_batch_slots(self, sessions):
+        """Slots 1..4 of R parked sessions at once, one row each (device only): the GEMMs read their weights once for
+        the R rows; the state kernels, the sampler and the guard run per row on that session's own state and draws
+        (session.q), exactly as in _action_slots_fused."""
+        d, H, k, R = self.dec, self.L.horizon, self.k_action, len(sessions)
+        refs = [s.refs for s in sessions]
+        sh = torch.cuda.current_stream().cuda_stream
+        Hd, eps = self.g.hidden, self.g.eps
+        for r, s in enumerate(sessions):
+            d.ids[r:r + 1].copy_(s.model["tokens"][0:1].to(I32))
+        for slot in range(1, H):
+            self._embed(R)
+            d.run(d.rows(R, hy.COMMIT, bound=refs))
+            for b in refs:
+                b.kv_len.add_(1)
+                b.pos.add_(1)
+            # final norm, then the head (from 2 rows the norm is its own kernel: the same bits as inside the head)
+            hy.call(d.rms, _p(d.h), Hd, _p(self.w.final_norm), _p(d.hn), Hd, R, Hd, eps, 1.0, sh, 1)
+            self.action_head(d.hn, self.batch_scores, R, hy.EPI_F32)
+            for r, s in enumerate(sessions):
+                st = s.model
+                hy.call("frt_hy_topk_sample_guard", _p(self.batch_scores) + r * self.L.n_action * 4, self.L.n_action, k,
+                        _p(st["temp"]), _p(s.q[2 * (slot - 1)]), _p(s.q[2 * (slot - 1) + 1]), _p(self.action_ids),
+                        _p(st["tokens"]), _p(st["prev"]), _p(st["repeat_slot"]), _p(st["triggered"]), slot,
+                        _p(d.ids) + 4 * r if slot < H - 1 else None, sh, 1)
+
+    def batch_ok(self, n: int) -> bool:
+        """Can n sessions' action turns share their weight passes? (2..4 rows: the decode GEMMs give each row the
+        bits of a 1-row call; the per-row sampler is the fused one act() runs.)"""
+        return 2 <= n <= 4 and self._fused_sampler_ok()
+
+    def capture_action_batches(self, sessions, sizes=(2, 3, 4)):
+        """CUDA graphs of the batched action slots for every group of the given (fresh, parked) sessions; their
+        state is cleared afterwards. The graphs address the sessions' own buffers, so one per group."""
+        import itertools
+        self.deactivate()
+        sessions = sorted(sessions, key=lambda s: s.index)
+        for n in sizes:
+            if n > len(sessions) or not self.batch_ok(n):
+                continue
+            for grp in itertools.combinations(sessions, n):
+                st = torch.cuda.Stream(device=self.dev)
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st):
+                    self._act_batch_slots(grp)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=st):
+                        self._act_batch_slots(grp)
+                torch.cuda.current_stream().wait_stream(st)
+                self.batch_graphs[tuple(s.index for s in grp)] = g
+        for s in sessions:
+            s.clear(self)
+        torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def act_batch(self, sessions, timing: dict | None = None) -> list:
+        """The action slots of several sessions (each after its observe() returned an action route) in shared weight
+        passes: per session what act() computes up to the FSQ decode. Every session then needs act_finish() (its
+        turn's tail rows, adaptive sampling state, eviction) before its next turn. Returns a TurnResult per session."""
+        tm = timing if timing is not None else {}
+        if not self.batch_ok(len(sessions)):
+            raise ValueError("act_batch: 2..4 sessions")
+        H = self.L.horizon
+        self.deactivate()
+        order = sorted(sessions, key=lambda s: s.index)
+        for s in order:                              # each session's draws from its own stream, in act()'s order
+            if s.rng is not None:
+                torch.cuda.set_rng_state(s.rng, self.dev)
+            for i in range(2 * (H - 1)):
+                s.q[i].exponential_(1)
+            if s.rng is not None:
+                s.rng = torch.cuda.get_rng_state(self.dev)
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        ev[0].record()
+        g = self.batch_graphs.get(tuple(s.index for s in order))
+        if g is not None:
+            g.replay()
+        else:
+            self._act_batch_slots(order)
+        ev[1].record()
+        out = {}
+        for s in order:
+            self.fsq.tokens.copy_(s.model["tokens"])
+            chunk = self.fsq.decode()
+            self.host_tok[:H].copy_(s.model["tokens"], non_blocking=True)
+            self.host_chunk.copy_(chunk, non_blocking=True)
+            self.host_trig.copy_(s.model["triggered"], non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            out[s.index] = TurnResult("action", self.host_tok[:H].tolist(),
+                                      self.L.action_unnormalize(self.host_chunk.numpy().copy()), tm,
+                                      bool(self.host_trig))
+            s.rows += H - 1                          # the slots' rows are in its K / V
+        tm["action_ms"] = ev[0].elapsed_time(ev[1])
+        return [out[s.index] for s in sessions]
+
+    @torch.no_grad()
+    def act_finish(self):
+        """After act_batch(), on the active session: the turn's tail rows, the adaptive temperature and guard slot,
+        eviction (what act() does after the FSQ decode)."""
+        if "tail" in self.graphs:
+            self.graphs["tail"].replay()
+        else:
+            self._action_tail()
+        self.temp.copy_(torch.where(self.triggered, (self.temp + 0.1).clamp(max=1.0),
+                                    (self.temp - 0.1).clamp(min=self.t_base)))
+        self.repeat_slot.copy_(torch.where(self.triggered, (self.repeat_slot - 1).clamp(min=0),
+                                           (self.repeat_slot + 1).clamp(max=self.L.horizon - 1)))
+        self.prev.copy_(self.tokens)
+        self._finish(preserve=False)
 
     def capture_action(self):
         s = torch.cuda.Stream(device=self.dev)
