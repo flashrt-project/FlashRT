@@ -430,17 +430,29 @@ class OraRtx:
         d.pos.fill_(self.decode_start)
         ev[2].record()
         # route: FP32 restricted scores, greedy; opening turn forced to <think> unless task-done
-        self._final_norm_row(0)                        # last_row_out: the turn's last row is row 0
-        self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
-        sc = self.route_scores[:, : self.n_route]
-        r = sc.argmax(-1).reshape(1)
-        tok_route = self.route_ids_dev.index_select(0, r).reshape(())
-        self.triggered.zero_()
-        guarded = self._guard(sc[:, 1:1 + L.n_action], 0, tok_route, torch.zeros((), dtype=F32, device=self.dev),
-                              0)
-        is_action = (tok_route >= L.action0) & (tok_route < L.action0 + L.n_action)
-        self.route_tok.copy_(torch.where(is_action, guarded, tok_route))
-        self.tokens[0] = self.route_tok
+        if FUSED_SAMPLER and self.route_head.norm_ok(1):
+            # final norm inside the head kernel; argmax + slot-0 guard in one kernel. The guard's draw runs at
+            # temperature 0 (its value is the argmax), but torch.multinomial still draws Exp(1) over the n_action
+            # probabilities: the same draw keeps the generator where select_index leaves it.
+            self.route_head.call_norm(d.h, self.route_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            if getattr(self, "route_q", None) is None:
+                self.route_q = torch.empty(1, L.n_action, dtype=F32, device=self.dev)
+            self.route_q.exponential_(1)
+            hy.call("frt_hy_route_guard", _p(self.route_scores), self.n_route, _p(self.route_ids_dev), L.n_action,
+                    _p(self.action_ids), int(L.action0), _p(self.prev), _p(self.repeat_slot), _p(self.triggered),
+                    _p(self.route_tok), _p(self.tokens), torch.cuda.current_stream().cuda_stream, 1)
+        else:
+            self._final_norm_row(0)                        # last_row_out: the turn's last row is row 0
+            self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
+            sc = self.route_scores[:, : self.n_route]
+            r = sc.argmax(-1).reshape(1)
+            tok_route = self.route_ids_dev.index_select(0, r).reshape(())
+            self.triggered.zero_()
+            guarded = self._guard(sc[:, 1:1 + L.n_action], 0, tok_route, torch.zeros((), dtype=F32, device=self.dev),
+                                  0)
+            is_action = (tok_route >= L.action0) & (tok_route < L.action0 + L.n_action)
+            self.route_tok.copy_(torch.where(is_action, guarded, tok_route))
+            self.tokens[0] = self.route_tok
         ev[3].record()
         self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
         torch.cuda.current_stream().synchronize()

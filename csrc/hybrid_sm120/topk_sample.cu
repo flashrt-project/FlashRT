@@ -224,6 +224,63 @@ __global__ void __launch_bounds__(kT) topk_sample_guard_kernel(const __grid_cons
   }
 }
 
+// Greedy route token + the guard of slot 0 (the observe's last step): r = argmax(scores[0, n_route)) (first index),
+// tok = route_ids[r]; active = repeat_slot == 0 && tok == prev[0]; the guard's draw at temperature 0 is the argmax of
+// the action scores (scores + 1, n_action entries) with ids == prev[0] masked to -inf (its Exp(1) draw is made by
+// the caller, unused); route_tok = tokens[0] = (tok is an action id) ? (active ? ids[rep] : tok) : tok;
+// triggered = active.
+__global__ void __launch_bounds__(kT) route_guard_kernel(const float* scores, int n_route, const int64_t* route_ids,
+                                                         int n_action, const int64_t* ids, int64_t action0,
+                                                         const int64_t* prev, const int64_t* repeat_slot,
+                                                         bool* triggered, int64_t* route_tok, int64_t* tokens) {
+  __shared__ float wv[kT / 32];
+  __shared__ int wi[kT / 32];
+  __shared__ int s_r;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  pdl_wait();
+  auto argmax = [&](auto val, int n) {   // first index of the maximum of val(i), i < n
+    float bv = -INFINITY; int bi = 0x7fffffff;
+    for (int i = tid; i < n; i += kT) {
+      const float x = val(i);
+      if (bi == 0x7fffffff || x > bv) { bv = x; bi = i; }   // i increases: ties keep the first
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (oi != 0x7fffffff && (bi == 0x7fffffff || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { wv[warp] = bv; wi[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+      float xv = wv[0]; int xi = wi[0];
+      for (int w = 1; w < kT / 32; ++w)
+        if (wi[w] != 0x7fffffff && (xi == 0x7fffffff || wv[w] > xv || (wv[w] == xv && wi[w] < xi))) { xv = wv[w]; xi = wi[w]; }
+      s_r = xi;
+    }
+    __syncthreads();
+    const int r = s_r;
+    __syncthreads();
+    return r;
+  };
+  const int r = argmax([&](int i) { return scores[i]; }, n_route);
+  const int64_t tok = route_ids[r];
+  const int64_t pv = prev[0];
+  const bool active = *repeat_slot == 0 && tok == pv;
+  int64_t guarded = tok;
+  if (active) {
+    const int rep = argmax([&](int i) { return ids[i] == pv ? -INFINITY : scores[1 + i]; }, n_action);
+    guarded = ids[rep];
+  }
+  if (tid == 0) {
+    const bool is_action = tok >= action0 && tok < action0 + n_action;
+    const int64_t out = is_action ? guarded : tok;
+    *route_tok = out;
+    tokens[0] = out;
+    *triggered = active;
+  }
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
@@ -236,4 +293,12 @@ extern "C" int frt_hy_topk_sample_guard(const float* scores, int N, int k, const
   if (k < 2 || k > kMaxK || k >= N || N > kT * kMaxPer || slot < 0) return 1;
   SampleArgs a{scores, N, k, temp, q1, q2, ids, tokens, prev, repeat_slot, triggered, slot, next_id};
   return rc_of(launch_k(topk_sample_guard_kernel, dim3(1), dim3(kT), 0, s, pdl, a));
+}
+
+extern "C" int frt_hy_route_guard(const float* scores, int n_route, const int64_t* route_ids, int n_action,
+                                  const int64_t* ids, int64_t action0, const int64_t* prev, const int64_t* repeat_slot,
+                                  bool* triggered, int64_t* route_tok, int64_t* tokens, cudaStream_t s, int pdl) {
+  if (n_route < 1 || n_action < 1 || n_action + 1 > n_route) return 1;
+  return rc_of(launch_k(route_guard_kernel, dim3(1), dim3(kT), 0, s, pdl, scores, n_route, route_ids, n_action, ids,
+                        action0, prev, repeat_slot, triggered, route_tok, tokens));
 }

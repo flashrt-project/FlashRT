@@ -158,6 +158,10 @@ void frt_hy_set_gu_persist(int per_sm);
 int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
                              const int64_t* ids, int64_t* tokens, const int64_t* prev, const int64_t* repeat_slot,
                              bool* triggered, int slot, int* next_id, cudaStream_t s, int pdl);
+// greedy route token over route scores + the repeat guard of slot 0 (temperature 0)
+int frt_hy_route_guard(const float* scores, int n_route, const int64_t* route_ids, int n_action, const int64_t* ids,
+                       int64_t action0, const int64_t* prev, const int64_t* repeat_slot, bool* triggered,
+                       int64_t* route_tok, int64_t* tokens, cudaStream_t s, int pdl);
 // Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
 // out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
 int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,

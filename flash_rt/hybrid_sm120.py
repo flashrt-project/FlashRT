@@ -70,6 +70,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_rows_gu_norm"] = [P, P, P, I, I, I, I, F, F, P, P, I, P, F, F, P, I]
     sig["frt_hy_topk_sample_guard"] = [P, I, I, P, P, P, P, P, P, P, P, I, P, P, I]
     sig["frt_hy_gdn_recur_wy16_gn"] = [P, P, I, P, I, I, P, P, P, I, I, I, P, P, I, P, P, F, P, I]
+    sig["frt_hy_route_guard"] = [P, I, P, I, P, ctypes.c_int64, P, P, P, P, P, P, I]
     sig["frt_hy_layernorm_mx8"] = [P, I, P, I, P, P, I, I, F, P, P, P, I]
     sig["frt_hy_rope2d_qk_rows"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
