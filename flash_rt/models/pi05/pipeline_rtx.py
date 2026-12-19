@@ -603,9 +603,8 @@ class Pi05Pipeline(Pi05Loops):
     def _build_rope_table(self) -> None:
         """Build the BF16 interleaved cos/sin RoPE table (max_pos, 256).
 
-        Uploaded to ``bufs['encoder_rope_weights']`` for the prefix range
-        [0 .. encoder_seq_len). The decoder RoPE slice [encoder_seq_len ..
-        encoder_seq_len+chunk_size) is set per-prompt by :meth:`forward`.
+        The encoder uses the prefix of the table. The decoder uses a slice
+        starting at the current valid prefix length.
         """
         max_pos = self.encoder_seq_len + self.chunk_size
         inv_freq = 1.0 / (10000 ** (np.arange(0, 256, 2, dtype=np.float64) / 256))
@@ -614,11 +613,14 @@ class Pi05Pipeline(Pi05Loops):
         cos = np.cos(phase).astype(BF16_NP)
         sin = np.sin(phase).astype(BF16_NP)
         # Interleaved [cos0, sin0, cos1, sin1, ...] → (max_pos, 256)
-        interleaved = np.stack([cos, sin], axis=-1).reshape(max_pos, 256)
-        self._rope_table_np = interleaved  # keep on host for per-prompt decoder slice
+        self._upload_rope_table(np.stack([cos, sin], axis=-1).reshape(max_pos, 256))
 
-        # Initial encoder RoPE slice = first encoder_seq_len rows
-        enc_rope_slice = interleaved[:self.encoder_seq_len]
+    def _upload_rope_table(self, interleaved: np.ndarray) -> None:
+        self._rope_table_np = interleaved
+
+        # Keep the suffix rows on device in fixed-shape mode so the decoder
+        # can copy its current slice on the replay stream.
+        enc_rope_slice = interleaved if self._fixed_shape else interleaved[:self.encoder_seq_len]
         # Need to allocate a correctly-sized CudaBuffer, overwriting the placeholder
         self.bufs["encoder_rope_weights"] = CudaBuffer.from_numpy(
             np.ascontiguousarray(enc_rope_slice))
@@ -634,12 +636,20 @@ class Pi05Pipeline(Pi05Loops):
         self.bufs["decoder_rope_weights"] = CudaBuffer.from_numpy(
             np.ascontiguousarray(dec_rope_slice))
 
-    def _set_decoder_rope_for_prompt(self, prompt_len: int) -> None:
+    def _set_decoder_rope_for_prompt(
+            self, prompt_len: int, *, stream: ctypes.c_void_p | None = None) -> None:
         """Update ``decoder_rope_weights`` for a new prompt length."""
         start = self.vision_seq_enc + prompt_len
-        end = start + self.chunk_size
-        self.bufs["decoder_rope_weights"].upload(
-            np.ascontiguousarray(self._rope_table_np[start:end]))
+        decoder_rope = self.bufs["decoder_rope_weights"]
+        if stream is None:
+            end = start + self.chunk_size
+            decoder_rope.upload(np.ascontiguousarray(self._rope_table_np[start:end]))
+        else:
+            table_ptr = self.bufs["encoder_rope_weights"].ptr.value
+            offset = start * self._rope_table_np.strides[0]
+            _check_cuda(self._cudart.cudaMemcpyAsync(
+                decoder_rope.ptr, ctypes.c_void_p(table_ptr + offset),
+                decoder_rope.nbytes, 3, stream), "decoder RoPE copy")
 
     def _build_pos_embed_expanded(self) -> None:
         """Replicate (256, VIS_D) pos_emb ``num_views`` times into a pipeline buffer.
@@ -2930,6 +2940,8 @@ class Pi05Pipeline(Pi05Loops):
             stream_int = int(external_stream_int)
             stream_handle = ctypes.c_void_p(stream_int)
         self._graph_stream = stream_handle
+        if self._fixed_shape and self._lang_ids_buf is None:
+            self._allocate_language_token_buffers(self.max_prompt_len, stream_handle)
 
         # Warmup on the capture stream to stabilize allocations
         for _ in range(3):
@@ -3168,6 +3180,15 @@ class Pi05Pipeline(Pi05Loops):
         # the correct lang embeds without needing a prior forward() call).
         self._copy_lang_embeds_to_encoder_x()
 
+    def _allocate_language_token_buffers(self, rows: int, stream: ctypes.c_void_p) -> None:
+        ids = CudaBuffer.device_empty(rows, np.int64)
+        text_rows = CudaBuffer.device_empty(rows, np.int32)
+        # All rows are text. An all-ones int32 is the embedding kernel's -1 sentinel.
+        _check_cuda(self._cudart.cudaMemsetAsync(
+            text_rows.ptr, 0xff, text_rows.nbytes, stream), "prompt text row initialization")
+        self._lang_ids_buf = ids
+        self._lang_text_rows = text_rows
+
     def set_language_tokens(self, token_ids: np.ndarray, embedding_ptr: int,
                             scale: float) -> None:
         """Embed the next prompt on the device; needs a captured graph.
@@ -3175,8 +3196,8 @@ class Pi05Pipeline(Pi05Loops):
         Writes ``bf16(embedding[id] * scale)`` for each token id into the
         language buffer the graph reads: the rows :meth:`set_language_embeds`
         uploads, without moving them through host memory. The work is queued on
-        the graph's replay stream, so the next replay reads the new prompt and
-        the host does not wait for it.
+        the graph's replay stream, so the next replay reads the new prompt
+        without a device-wide synchronization.
 
         ``token_ids`` is an ``int64`` array in ordinary (pageable) memory: the
         driver has staged it when the call returns. ``embedding_ptr`` is the
@@ -3192,13 +3213,9 @@ class Pi05Pipeline(Pi05Loops):
         rows = self._lang_embeds_buf.nbytes // row_bytes  # max_prompt_len in fixed-shape mode
         if token_ids.dtype != np.int64 or not (n == rows or (self._fixed_shape and 0 < n < rows)):
             raise ValueError(f"expected {rows} int64 token ids, got {n} ({token_ids.dtype})")
-        if self._lang_ids_buf is None:
-            self._lang_ids_buf = CudaBuffer.device_empty(rows, np.int64)
-            # embedding_lookup_merge_bf16 copies image rows where this index is
-            # non-negative; a prompt has text rows only.
-            self._lang_text_rows = CudaBuffer.from_numpy(np.full(rows, -1, dtype=np.int32))
-            self._cudart.cudaDeviceSynchronize()  # that upload is not on the replay stream
         stream = self._graph_stream
+        if self._lang_ids_buf is None:
+            self._allocate_language_token_buffers(rows, stream)
         _check_cuda(self._cudart.cudaMemcpyAsync(
             self._lang_ids_buf.ptr, ctypes.c_void_p(token_ids.ctypes.data), n * 8, 1, stream), "prompt id upload")
         self.fvk.embedding_lookup_merge_bf16(
@@ -3210,10 +3227,10 @@ class Pi05Pipeline(Pi05Loops):
                 ctypes.c_void_p(self._lang_embeds_buf.ptr.value + n * row_bytes), 0, (prev - n) * row_bytes,
                 stream), "prompt padding")
         if n != prev:  # fixed-shape mode only: a per-length pipeline keeps its RoPE slice
-            self._set_decoder_rope_for_prompt(n)
-            self._current_prompt_len = n
-        if self._fixed_shape:  # synchronizes, which also completes the RoPE upload
-            self.attn.set_fixed_valid_len(self.vision_seq_enc + n)
+            self._set_decoder_rope_for_prompt(n, stream=stream)
+        if self._fixed_shape:
+            self.attn.set_fixed_valid_len(self.vision_seq_enc + n, stream=stream.value or 0)
+        self._current_prompt_len = n
 
     def _copy_lang_embeds_to_encoder_x(self, stream: int = 0) -> None:
         """D2D copy stored lang embeds into encoder_x[vs:vs+prompt_len]."""
