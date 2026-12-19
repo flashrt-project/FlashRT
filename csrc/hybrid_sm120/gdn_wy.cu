@@ -60,6 +60,12 @@ __device__ __forceinline__ WsPtr ws_at(const WyArgs& p, int h, int c) {
 }
 
 __device__ __forceinline__ uint32_t ld32(const __nv_bfloat16* p) { return *reinterpret_cast<const uint32_t*>(p); }
+// B fragment (16 x 8) from row-major storage [k][n] (n contiguous) at (k0, n0): two transposed 8 x 8 loads
+__device__ __forceinline__ void frag_b_trans(uint32_t& b0, uint32_t& b1, const __nv_bfloat16* base, int ld, int n0,
+                                             int k0, int lane) {
+  const uint32_t a = (uint32_t)__cvta_generic_to_shared(base + (k0 + (lane & 15)) * ld + n0);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(a));
+}
 
 // A fragment (16 x 16, row-major [m][k] bf16 rows of ld) at (m0, k0)
 __device__ __forceinline__ void frag_a(uint32_t a[4], const __nv_bfloat16* base, int ld, int m0, int k0, int g, int tq) {
@@ -90,8 +96,8 @@ __device__ __forceinline__ void load_rows_bf16(const WyArgs& p, int r0, int n, i
 __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant__ WyArgs p) {
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sk = reinterpret_cast<__nv_bfloat16*>(smem);   // [C][kLdB] k
-  __nv_bfloat16* skb = sk + kC * kLdB;                           // [D][kLdT] (beta e^gamma k)^T
-  __nv_bfloat16* svb = skb + kD * kLdT;                          // [D][kLdT] (beta v)^T
+  __nv_bfloat16* skb = sk + kC * kLdB;                           // [C][kLdB] beta e^gamma k (region [D][kLdT])
+  __nv_bfloat16* svb = skb + kD * kLdT;                          // [C][kLdB] beta v (region [D][kLdT])
   __nv_bfloat16* sTb = svb + kD * kLdT;                          // [C][kLdT] T (bf16, A operand)
   float* sA = reinterpret_cast<float*>(sTb + kC * kLdT);         // [C][C + 1] A
   float* sT = sA + kC * (kC + 1);                                // [C][C + 1] T
@@ -135,26 +141,30 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
     sc[2 * lane] = sb[2 * lane] * expf(prev + a0);
     sc[2 * lane + 1] = sb[2 * lane + 1] * expf(prev + a0 + a1);
   }
-  // (beta v)^T: 16-byte loads of v rows (coalesced), transposed into smem
+  // beta v: 16-byte loads of v rows (coalesced) into smem rows (the u product reads them transposed by ldmatrix)
   for (int e = tid; e < kC * (kD / 8); e += 256) {
     const int i = e / (kD / 8), d8 = (e % (kD / 8)) * 8;
     uint4 x = make_uint4(0, 0, 0, 0);
     if (i < n) x = *reinterpret_cast<const uint4*>(p.v + (size_t)(r0 + i) * p.ldv + h * kD + d8);
-    const uint32_t w4[4] = {x.x, x.y, x.z, x.w};
     const float bi = sb[i];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      svb[(d8 + 2 * q) * kLdT + i] = __float2bfloat16_rn(bi * bf16lo(w4[q]));
-      svb[(d8 + 2 * q + 1) * kLdT + i] = __float2bfloat16_rn(bi * bf16hi(w4[q]));
-    }
+    *reinterpret_cast<uint4*>(svb + i * kLdB + d8) =
+        make_uint4(pack_bf16x2(bi * bf16lo(x.x), bi * bf16hi(x.x)), pack_bf16x2(bi * bf16lo(x.y), bi * bf16hi(x.y)),
+                   pack_bf16x2(bi * bf16lo(x.z), bi * bf16hi(x.z)), pack_bf16x2(bi * bf16lo(x.w), bi * bf16hi(x.w)));
   }
   __syncthreads();
-  // (beta e^gamma k)^T into smem and k^T to the workspace, row i fastest (coalesced global writes)
+  // beta e^gamma k into smem rows (read transposed by ldmatrix in the w product); k^T to the workspace, row i fastest
+  // (coalesced global writes)
+  for (int e = tid; e < kC * (kD / 8); e += 256) {
+    const int i = e / (kD / 8), d8 = (e % (kD / 8)) * 8;
+    const uint4 x = *reinterpret_cast<const uint4*>(sk + i * kLdB + d8);
+    const float ci = sc[i];
+    *reinterpret_cast<uint4*>(skb + i * kLdB + d8) =
+        make_uint4(pack_bf16x2(ci * bf16lo(x.x), ci * bf16hi(x.x)), pack_bf16x2(ci * bf16lo(x.y), ci * bf16hi(x.y)),
+                   pack_bf16x2(ci * bf16lo(x.z), ci * bf16hi(x.z)), pack_bf16x2(ci * bf16lo(x.w), ci * bf16hi(x.w)));
+  }
   for (int e = tid; e < kD * (kC / 2); e += 256) {
     const int d = e / (kC / 2), i = (e % (kC / 2)) * 2;
-    const __nv_bfloat16 k0 = sk[i * kLdB + d], k1 = sk[(i + 1) * kLdB + d];
-    *reinterpret_cast<uint32_t*>(skb + d * kLdT + i) = pack_bf16x2(sc[i] * bf2f(k0), sc[i + 1] * bf2f(k1));
-    __nv_bfloat162 kk; kk.x = k0; kk.y = k1;
+    __nv_bfloat162 kk; kk.x = sk[i * kLdB + d]; kk.y = sk[(i + 1) * kLdB + d];
     *reinterpret_cast<__nv_bfloat162*>(ws.kT + d * kC + i) = kk;
   }
   // G = K K^T (warp -> m-tile warp / 2, n-tiles (warp % 2) * 4 + j) -> A (strictly lower, gated)
@@ -181,35 +191,65 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
       }
   }
   __syncthreads();
-  // T = (I + A)^-1, blocked by 16: diagonal blocks (warps 0-3, lane = column), then off-diagonal block rows
-  if (warp < 4 && lane < 16) {
-    const int b0 = warp * 16, j = b0 + lane;
-    sT[j * (kC + 1) + j] = 1.f;
-    for (int t = j + 1; t < b0 + 16; ++t) {
-      float s = 0.f;
-      for (int i = j; i < t; ++i) s = fmaf(sA[t * (kC + 1) + i], sT[i * (kC + 1) + j], s);
-      sT[t * (kC + 1) + j] = -s;
+  // T = (I + A)^-1, blocked by 16. Diagonal blocks (warps 0-3): lane -> column j (lane % 16) and 8 rows (half
+  // lane / 16); row il's sum is complete after step il - 1 and every later row adds its term at step il, so each
+  // T[t][j] = -sum_{i=j}^{t-1} A[t][i] T[i][j] keeps its ascending-i fmaf chain (15 steps instead of a column's 120)
+  if (warp < 4) {
+    const int b0 = warp * 16, jl = lane & 15, j = b0 + jl, hs = (lane >> 4) * 8;
+    float sacc[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) sacc[r] = 0.f;
+#pragma unroll
+    for (int il = 0; il < 15; ++il) {
+      float mine = 0.f;
+#pragma unroll
+      for (int r = 0; r < 8; ++r)
+        if (r == (il & 7)) mine = sacc[r];
+      const float other = __shfl_xor_sync(0xffffffffu, mine, 16);
+      const float tij = il == jl ? 1.f : -(((il >> 3) == (lane >> 4)) ? mine : other);
+      if (il >= jl) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+          if (hs + r > il) sacc[r] = fmaf(sA[(b0 + hs + r) * (kC + 1) + b0 + il], tij, sacc[r]);
+      }
     }
+    if (lane < 16) sT[j * (kC + 1) + j] = 1.f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      if (hs + r > jl) sT[(b0 + hs + r) * (kC + 1) + j] = -sacc[r];
   }
   __syncthreads();
-  for (int I = 1; I < 4; ++I) {
-    // X_J = sum_{K=J}^{I-1} A_IK T_KJ for J < I (I blocks of 16 x 16)
-    for (int e = tid; e < I * 256; e += 256) {
-      const int J = e / 256, r = (e % 256) / 16, cc = e % 16;
-      float s = 0.f;
-      for (int m = J * 16; m < I * 16; ++m) s = fmaf(sA[(I * 16 + r) * (kC + 1) + m], sT[m * (kC + 1) + J * 16 + cc], s);
-      sX[(J * 16 + r) * 17 + cc] = s;
-    }
-    __syncthreads();
-    // T_IJ = -T_II X_J
-    for (int e = tid; e < I * 256; e += 256) {
-      const int J = e / 256, r = (e % 256) / 16, cc = e % 16;
-      float s = 0.f;
+  // off-diagonal block rows I: X_J = sum_{m=J*16}^{I*16-1} A_Im T_mJ, then T_IJ = -T_II X_J; thread -> (r, cc) of every
+  // J < I, the J chains interleaved (each in ascending m)
+  {
+    const int r = tid / 16, cc = tid % 16;
 #pragma unroll
-      for (int m = 0; m < 16; ++m) s = fmaf(sT[(I * 16 + r) * (kC + 1) + I * 16 + m], sX[(J * 16 + m) * 17 + cc], s);
-      sT[(I * 16 + r) * (kC + 1) + J * 16 + cc] = -s;
+    for (int I = 1; I < 4; ++I) {
+      float x[3] = {0.f, 0.f, 0.f};
+#pragma unroll
+      for (int m = 0; m < I * 16; ++m) {
+        const float a = sA[(I * 16 + r) * (kC + 1) + m];
+#pragma unroll
+        for (int J = 0; J < 3; ++J)
+          if (J < I && m >= J * 16) x[J] = fmaf(a, sT[m * (kC + 1) + J * 16 + cc], x[J]);
+      }
+#pragma unroll
+      for (int J = 0; J < 3; ++J)
+        if (J < I) sX[(J * 16 + r) * 17 + cc] = x[J];
+      __syncthreads();
+      float y[3] = {0.f, 0.f, 0.f};
+#pragma unroll
+      for (int m = 0; m < 16; ++m) {
+        const float t = sT[(I * 16 + r) * (kC + 1) + I * 16 + m];
+#pragma unroll
+        for (int J = 0; J < 3; ++J)
+          if (J < I) y[J] = fmaf(t, sX[(J * 16 + m) * 17 + cc], y[J]);
+      }
+#pragma unroll
+      for (int J = 0; J < 3; ++J)
+        if (J < I) sT[(I * 16 + r) * (kC + 1) + J * 16 + cc] = -y[J];
+      __syncthreads();
     }
-    __syncthreads();
   }
   for (int e = tid; e < kC * kC / 2; e += 256) {
     const int t = e / (kC / 2), i = (e % (kC / 2)) * 2;
@@ -228,9 +268,9 @@ __global__ void __launch_bounds__(256) gdn_wy_prep_kernel(const __grid_constant_
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         uint32_t b0, b1;
-        frag_b(b0, b1, skb, kLdT, (nb + j) * 8, ks * 16, g, tq);
+        frag_b_trans(b0, b1, skb, kLdB, (nb + j) * 8, ks * 16, lane);
         mma_bf16_16816(aw[j], a, b0, b1);
-        frag_b(b0, b1, svb, kLdT, (nb + j) * 8, ks * 16, g, tq);
+        frag_b_trans(b0, b1, svb, kLdB, (nb + j) * 8, ks * 16, lane);
         mma_bf16_16816(au[j], a, b0, b1);
       }
     }
