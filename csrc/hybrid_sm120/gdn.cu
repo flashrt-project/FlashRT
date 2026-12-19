@@ -79,6 +79,87 @@ __global__ void __launch_bounds__(64) gdn_conv_kernel(const __nv_bfloat16* __res
   }
 }
 
+// Long runs (prefill): warp per (group, RW consecutive rows); the 4-row window slides in registers, so each input
+// row is read once per warp (RW + 3 loads for RW rows instead of 4 RW). Lane l holds channels 2l, 2l+1 (first
+// half of the group) and 64 + 2l, 64 + 2l + 1 (second half); the half sums reduce exactly as gdn_conv_kernel's two
+// warps (butterfly per half, then half0 + half1), so every output is bitwise gdn_conv_kernel's. q / k are written
+// as QK (FP32, or BF16 rounded from the same FP32 value for consumers that round to BF16 on load).
+template <int RW, typename QK>
+__global__ void __launch_bounds__(128) gdn_conv_run_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
+                                                           const __nv_bfloat16* __restrict__ w,
+                                                           const __nv_bfloat16* __restrict__ state,
+                                                           QK* __restrict__ qk, __nv_bfloat16* __restrict__ vout,
+                                                           int ldv, int R, int C, int kh) {
+  const int grp = blockIdx.x, lane = threadIdx.x & 31;
+  const int r0 = (blockIdx.y * 4 + (threadIdx.x >> 5)) * RW;
+  const int ca = grp * 128 + lane * 2, cb = ca + 64;
+  float wv[4][4];  // [channel ca, ca+1, cb, cb+1][tap]
+  {
+    const uint4 ua = *reinterpret_cast<const uint4*>(w + (size_t)ca * 4);
+    const uint4 ub = *reinterpret_cast<const uint4*>(w + (size_t)cb * 4);
+    const uint32_t u[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      wv[j][0] = bf16lo(u[2 * j]);
+      wv[j][1] = bf16hi(u[2 * j]);
+      wv[j][2] = bf16lo(u[2 * j + 1]);
+      wv[j][3] = bf16hi(u[2 * j + 1]);
+    }
+  }
+  pdl_wait();
+  if (r0 >= R) return;
+  float s[RW + 3][4];
+#pragma unroll
+  for (int i = 0; i < RW + 3; ++i) {
+    const int rr = r0 - 3 + i;
+    uint32_t a = 0u, b = 0u;
+    if (rr < 0) {
+      a = *reinterpret_cast<const uint32_t*>(state + (size_t)(3 + rr) * C + ca);
+      b = *reinterpret_cast<const uint32_t*>(state + (size_t)(3 + rr) * C + cb);
+    } else if (rr < R) {
+      a = *reinterpret_cast<const uint32_t*>(x + (size_t)rr * ldx + ca);
+      b = *reinterpret_cast<const uint32_t*>(x + (size_t)rr * ldx + cb);
+    }
+    s[i][0] = bf16lo(a);
+    s[i][1] = bf16hi(a);
+    s[i][2] = bf16lo(b);
+    s[i][3] = bf16hi(b);
+  }
+#pragma unroll
+  for (int i = 0; i < RW; ++i) {
+    const int r = r0 + i;
+    float o[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float acc = wv[j][0] * s[i][j];
+      acc = fmaf(wv[j][1], s[i + 1][j], acc);
+      acc = fmaf(wv[j][2], s[i + 2][j], acc);
+      acc = fmaf(wv[j][3], s[i + 3][j], acc);
+      acc = round_bf16(acc);
+      o[j] = round_bf16(acc / (1.f + expf(-acc)));
+    }
+    if (grp < 2 * kh) {
+      const float h0 = warp_sum(o[0] * o[0] + o[1] * o[1]);
+      const float h1 = warp_sum(o[2] * o[2] + o[3] * o[3]);
+      const float inv = rsqrtf(h0 + h1 + 1e-6f) * (grp < kh ? rsqrtf(128.f) : 1.f);
+      if (r < R) {
+        QK* dst = qk + ((size_t)r * 2 * kh + grp) * 128 + lane * 2;
+        if constexpr (sizeof(QK) == 4) {
+          *reinterpret_cast<float2*>(dst) = make_float2(o[0] * inv, o[1] * inv);
+          *reinterpret_cast<float2*>(dst + 64) = make_float2(o[2] * inv, o[3] * inv);
+        } else {
+          *reinterpret_cast<uint32_t*>(dst) = pack_bf16x2(o[0] * inv, o[1] * inv);
+          *reinterpret_cast<uint32_t*>(dst + 64) = pack_bf16x2(o[2] * inv, o[3] * inv);
+        }
+      }
+    } else if (r < R) {
+      __nv_bfloat16* dst = vout + (size_t)r * ldv + (ca - 2 * kh * 128);
+      *reinterpret_cast<uint32_t*>(dst) = pack_bf16x2(o[0], o[1]);
+      *reinterpret_cast<uint32_t*>(dst + 64) = pack_bf16x2(o[2], o[3]);
+    }
+  }
+}
+
 // State: the last 3 inputs after folding the first n rows of x (n = *nrows or R).
 __global__ void __launch_bounds__(256) gdn_conv_state_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
                                                              __nv_bfloat16* __restrict__ state, int R,
@@ -409,6 +490,23 @@ int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* q
     return rc_of(launch_k(gdn_conv_state_kernel, dim3((C + 255) / 256), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x,
                           ldx, (__nv_bfloat16*)state, R, mode == FRT_HY_FOLD ? nrows : (const int*)nullptr, C));
   return 0;
+}
+
+int frt_hy_gdn_conv_run(const void* x, int ldx, const void* w, void* state, void* qk, int qk_bf16, void* v_out, int ldv,
+                        int R, int C, int kh, int mode, cudaStream_t s, int pdl) {
+  constexpr int RW = 8;
+  if (C % 128 || mode == FRT_HY_FOLD) return 1;
+  const dim3 grid(C / 128, (R + 4 * RW - 1) / (4 * RW));
+  const auto* xx = (const __nv_bfloat16*)x;
+  const auto* ww = (const __nv_bfloat16*)w;
+  const auto* ss = (const __nv_bfloat16*)state;
+  const int rc = qk_bf16 ? rc_of(launch_k(gdn_conv_run_kernel<RW, __nv_bfloat16>, grid, dim3(128), 0, s, pdl, xx, ldx,
+                                          ww, ss, (__nv_bfloat16*)qk, (__nv_bfloat16*)v_out, ldv, R, C, kh))
+                         : rc_of(launch_k(gdn_conv_run_kernel<RW, float>, grid, dim3(128), 0, s, pdl, xx, ldx, ww, ss,
+                                          (float*)qk, (__nv_bfloat16*)v_out, ldv, R, C, kh));
+  if (rc || mode == FRT_HY_PEEK) return rc;
+  return rc_of(launch_k(gdn_conv_state_kernel, dim3((C + 255) / 256), dim3(256), 0, s, pdl, xx, ldx,
+                        (__nv_bfloat16*)state, R, (const int*)nullptr, C));
 }
 
 int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,

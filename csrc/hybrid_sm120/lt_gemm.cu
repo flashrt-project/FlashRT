@@ -17,6 +17,8 @@
 #include <cublasLt.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -53,17 +55,22 @@ __global__ void __launch_bounds__(256) amax_rows_kernel(const __nv_bfloat16* __r
 }
 
 // grid: rows (NVFP4: padded to 128; the padding rows write zero block scales)
-template <int FMT>
+// STATIC (NVFP4): the global scale is the calibrated device scalar *gscale (a checkpoint's input_scale), not the
+// tensor's amax / (448 * 6); block scales saturate to E4M3 like the calibrated W4A4 path
+template <int FMT, bool STATIC = false>
 __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K,
                                                        const float* __restrict__ rmax, uint8_t* __restrict__ xq,
                                                        uint8_t* __restrict__ xsf, int kb_tiles,
                                                        float* __restrict__ xscale, float4 seg_scale,
-                                                       float* __restrict__ alpha) {
+                                                       float* __restrict__ alpha,
+                                                       const float* __restrict__ gscale = nullptr) {
   __shared__ float red[8];
   pdl_wait_only();
   const int r = blockIdx.x;
   float s = 1.f;   // MXFP8: no tensor scale (the block scales carry it all)
-  if constexpr (FMT == FRT_HY_NVFP4) {
+  if constexpr (STATIC) {
+    s = *gscale;
+  } else if constexpr (FMT == FRT_HY_NVFP4) {
     float mx = 0.f;
     for (int i = threadIdx.x; i < M; i += 256) mx = fmaxf(mx, rmax[i]);
     mx = warp_max(mx);
@@ -147,6 +154,120 @@ __global__ void __launch_bounds__(256) lt_quant_kernel(const __nv_bfloat16* __re
   }
 }
 
+// MLP activation straight into the static-scale NVFP4 operand of the down projection: per 16-element block the
+// values bf16(bf16(bf16(silu(g)) * u) * pqs) of silu_mul_scale_kernel, quantized as lt_quant_kernel<NVFP4, true>
+// (the BF16 activation never goes to memory). grid: rows padded to 128 (padding rows: zero block scales).
+__global__ void __launch_bounds__(256) silu_mul_quant_static_kernel(const __nv_bfloat16* __restrict__ gu, int ldg,
+                                                                    const __nv_bfloat16* __restrict__ pqs, int M,
+                                                                    int I, const float* __restrict__ gscale,
+                                                                    uint8_t* __restrict__ xq, uint8_t* __restrict__ xsf,
+                                                                    int kb_tiles, float* __restrict__ xscale,
+                                                                    float4 seg_scale, float* __restrict__ alpha) {
+  pdl_wait_only();
+  const int r = blockIdx.x;
+  const float s = *gscale;
+  if (r == 0 && threadIdx.x == 0) {
+    xscale[0] = s;
+    alpha[0] = s * seg_scale.x;
+    alpha[1] = s * seg_scale.y;
+    alpha[2] = s * seg_scale.z;
+    alpha[3] = s * seg_scale.w;
+  }
+  const __nv_bfloat16* row = gu + (size_t)r * ldg;
+  for (int b = threadIdx.x; b < I / 16; b += 256) {
+    if (r >= M) {
+      xsf[sf_offset(r, b, kb_tiles)] = 0;
+      continue;
+    }
+    uint32_t gw[8], uw[8], sw[8];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint4 g4 = *reinterpret_cast<const uint4*>(row + b * 16 + 8 * h);
+      const uint4 u4 = *reinterpret_cast<const uint4*>(row + I + b * 16 + 8 * h);
+      const uint4 s4 = *reinterpret_cast<const uint4*>(pqs + b * 16 + 8 * h);
+      gw[4 * h] = g4.x; gw[4 * h + 1] = g4.y; gw[4 * h + 2] = g4.z; gw[4 * h + 3] = g4.w;
+      uw[4 * h] = u4.x; uw[4 * h + 1] = u4.y; uw[4 * h + 2] = u4.z; uw[4 * h + 3] = u4.w;
+      sw[4 * h] = s4.x; sw[4 * h + 1] = s4.y; sw[4 * h + 2] = s4.z; sw[4 * h + 3] = s4.w;
+    }
+    float v[16];
+    float bm = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float g0 = bf16lo(gw[k]), g1 = bf16hi(gw[k]);
+      const float s0 = round_bf16(g0 / (1.f + expf(-g0))), s1 = round_bf16(g1 / (1.f + expf(-g1)));
+      const float m0 = round_bf16(s0 * bf16lo(uw[k])), m1 = round_bf16(s1 * bf16hi(uw[k]));
+      v[2 * k] = round_bf16(m0 * bf16lo(sw[k]));
+      v[2 * k + 1] = round_bf16(m1 * bf16hi(sw[k]));
+      bm = fmaxf(bm, fmaxf(fabsf(v[2 * k]), fabsf(v[2 * k + 1])));
+    }
+    const uint8_t sq = cvt_e4m3(bm / 6.f / s);
+    const float sd = e4m3_to_f32(sq) * s;
+    const float inv = sd > 0.f ? 1.f / sd : 0.f;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) v[k] *= inv;
+    const uint32_t q0 = cvt_e2m1x8(v), q1 = cvt_e2m1x8(v + 8);
+    *reinterpret_cast<uint2*>(xq + (size_t)r * (I / 2) + b * 8) = make_uint2(q0, q1);
+    xsf[sf_offset(r, b, kb_tiles)] = sq;
+  }
+}
+
+// MXFP8 operand of BF16 rows [M, K] (K % 32 == 0), the values of lt_quant_kernel<FP8>: warp per row, lanes over the
+// 32-element blocks (lt_quant_kernel keeps one row per 256 threads: K / 32 of them busy). grid: rows padded to 128
+// / 8; padding rows get unit scales.
+__global__ void __launch_bounds__(256) quant_mx8_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K,
+                                                        uint8_t* __restrict__ xq, uint8_t* __restrict__ xsf,
+                                                        int kb_tiles) {
+  pdl_wait_only();
+  const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  const __nv_bfloat16* row = x + (size_t)r * ldx;
+  for (int b = lane; b < K / 32; b += 32) {
+    if (r >= M) {
+      xsf[sf_offset(r, b, kb_tiles)] = 127;
+      continue;
+    }
+    uint32_t w[16];
+    float bm = 0.f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint4 v = *reinterpret_cast<const uint4*>(row + b * 32 + 8 * q);
+      w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+    }
+#pragma unroll
+    for (int k = 0; k < 16; ++k) bm = fmaxf(bm, fmaxf(fabsf(bf16lo(w[k])), fabsf(bf16hi(w[k]))));
+    int e = bm > 0.f ? (int)ceilf(log2f(bm / 448.f)) : -127;
+    if (bm > 0.f && ldexpf(448.f, e - 1) >= bm) e -= 1;
+    if (bm > 0.f && ldexpf(448.f, e) < bm) e += 1;
+    e = max(-127, min(127, e));
+    const float inv = ldexpf(1.f, -e);
+    uint32_t o[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const uint32_t a0 = cvt_e4m3(bf16lo(w[2 * k]) * inv), a1 = cvt_e4m3(bf16hi(w[2 * k]) * inv);
+      const uint32_t a2 = cvt_e4m3(bf16lo(w[2 * k + 1]) * inv), a3 = cvt_e4m3(bf16hi(w[2 * k + 1]) * inv);
+      o[k] = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(xq + (size_t)r * K + b * 32);
+    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+    xsf[sf_offset(r, b, kb_tiles)] = (uint8_t)(e + 127);
+  }
+}
+
+// y[m][n] = bf16(y[m][n] * rs[n]) in place (BF16-output GEMM, per-row weight scales after it: one more BF16
+// rounding than rowscale_out, half its traffic). 8 columns per thread.
+__global__ void __launch_bounds__(256) rowscale_bf16_kernel(__nv_bfloat16* __restrict__ y, int ldy, int N,
+                                                            const float* __restrict__ rs) {
+  pdl_wait();
+  const int m = blockIdx.y;
+  for (int n = (blockIdx.x * 256 + threadIdx.x) * 8; n < N; n += gridDim.x * 256 * 8) {
+    uint4* p = reinterpret_cast<uint4*>(y + (size_t)m * ldy + n);
+    const uint4 v = *p;
+    const float4 s0 = *reinterpret_cast<const float4*>(rs + n), s1 = *reinterpret_cast<const float4*>(rs + n + 4);
+    *p = make_uint4(pack_bf16x2(bf16lo(v.x) * s0.x, bf16hi(v.x) * s0.y), pack_bf16x2(bf16lo(v.y) * s0.z, bf16hi(v.y) * s0.w),
+                    pack_bf16x2(bf16lo(v.z) * s1.x, bf16hi(v.z) * s1.y), pack_bf16x2(bf16lo(v.w) * s1.z, bf16hi(v.w) * s1.w));
+  }
+}
+
 // mode: 0 y = bf16(v), 1 y = bf16(y + v), 2 y = v (FP32 y)
 __global__ void __launch_bounds__(256) rowscale_out_kernel(const float* __restrict__ acc, int N,
                                                            const float* __restrict__ rs, void* __restrict__ y,
@@ -199,8 +320,8 @@ cudaDataType_t dtype_of(int fmt) {
 Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   Lt& L = lt();
   char key[160];
-  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
-           a.accumulate, a.bias ? 1 : 0);
+  snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
+           a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0, a.split_k ? 1 : 0);
   auto it = L.plans.find(key);
   if (it != L.plans.end()) return &it->second;
   Plan p;
@@ -208,8 +329,17 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
-  const cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+  const cublasLtPointerMode_t pm =
+      a.alpha_vec ? CUBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST : CUBLASLT_POINTER_MODE_DEVICE;
   LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof pm));
+  if (a.bias) {
+    const cublasLtEpilogue_t ep = a.gelu ? CUBLASLT_EPILOGUE_GELU_BIAS : CUBLASLT_EPILOGUE_BIAS;
+    const cudaDataType_t bt = CUDA_R_16BF;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof ep));
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
+    const void* dummy = L.ws;
+    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy, sizeof dummy));
+  }
   if (a.format != FRT_HY_BF16) {
     const cublasLtMatmulMatrixScale_t sm =
         a.format == FRT_HY_NVFP4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
@@ -220,14 +350,6 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy, sizeof dummy));
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy, sizeof dummy));
   }
-  if (a.bias) {   // bias epilogue (BF16 [N]); the pointer is set per call
-    const cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
-    const cudaDataType_t bt = CUDA_R_16BF;
-    const void* dummy = L.ws;
-    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof epi));
-    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
-    LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy, sizeof dummy));
-  }
   const cudaDataType_t t = dtype_of(a.format);
   const int ldb = a.format == FRT_HY_BF16 ? a.ldx : a.K;
   LT_OK(cublasLtMatrixLayoutCreate(&p.la, t, a.K, a.N, a.K));
@@ -237,12 +359,24 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   LT_OK(cublasLtMatmulPreferenceCreate(&pref));
   LT_OK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &L.ws_bytes,
                                              sizeof L.ws_bytes));
-  cublasLtMatmulHeuristicResult_t res;
+  cublasLtMatmulHeuristicResult_t res[8];
   int n = 0;
-  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 1, &res, &n);
+  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 8, res, &n);
   cublasLtMatmulPreferenceDestroy(pref);
   if (st != CUBLAS_STATUS_SUCCESS || n < 1) return nullptr;
-  p.algo = res.algo;
+  int pick = 0;
+  // narrow outputs (N <= 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
+  // the first split-K candidate (FP32 partial sums, deterministic reduction) is 7-13% faster there (959 rows:
+  // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0; vision fc2 1152 x 4352 at 3192 rows 70.0 -> 58.9)
+  if (a.split_k && a.N <= 4096 && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
+    for (int i = 0; i < n; ++i) {
+      int sk = 1;
+      size_t w;
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof sk, &w);
+      if (sk != 1 && res[i].workspaceSize <= L.ws_bytes) { pick = i; break; }
+    }
+  }
+  p.algo = res[pick < n ? pick : 0].algo;
   return &(L.plans[key] = p);
 }
 
@@ -262,13 +396,47 @@ int frt_hy_lt_quant(int format, const void* x, int ldx, int M, int K, float* rma
   if (format == FRT_HY_FP8) {   // MXFP8: block scales only, no row maxima pass
     if (K % 32) return 1;
     return rc_of(launch_k(lt_quant_kernel<FRT_HY_FP8>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M,
-                          K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha));
+                          K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4, xscale, ss, alpha,
+                          (const float*)nullptr));
   }
   int rc = rc_of(launch_k(amax_rows_kernel, dim3(M), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, K, rmax));
   if (rc) return rc;
   const int kb_tiles = (K / 16 + 3) / 4;
   return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx,
-                        M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha));
+                        M, K, (const float*)rmax, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha,
+                        (const float*)nullptr));
+}
+
+int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
+                           float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl) {
+  float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
+  if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
+  if (K % 16 || ldx % 8 || M < 1 || !gscale) return 1;
+  const int Mp = (M + 127) / 128 * 128;
+  const int kb_tiles = (K / 16 + 3) / 4;
+  return rc_of(launch_k(lt_quant_kernel<FRT_HY_NVFP4, true>, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x,
+                        ldx, M, K, (const float*)nullptr, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss, alpha,
+                        gscale));
+}
+
+int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M, int I, const float* gscale, void* xq,
+                                 void* xsf, float* xscale, const float* seg_scale, float* alpha, cudaStream_t s,
+                                 int pdl) {
+  float4 ss = make_float4(1.f, 1.f, 1.f, 1.f);
+  if (seg_scale) ss = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
+  if (I % 16 || ldg % 8 || M < 1 || !gscale || !alpha) return 1;
+  const int Mp = (M + 127) / 128 * 128;
+  const int kb_tiles = (I / 16 + 3) / 4;
+  return rc_of(launch_k(silu_mul_quant_static_kernel, dim3(Mp), dim3(256), 0, s, pdl, (const __nv_bfloat16*)gu, ldg,
+                        (const __nv_bfloat16*)pqs, M, I, gscale, (uint8_t*)xq, (uint8_t*)xsf, kb_tiles, xscale, ss,
+                        alpha));
+}
+
+int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl) {
+  if (K % 32 || ldx % 8 || M < 1) return 1;
+  const int Mp = (M + 127) / 128 * 128;
+  return rc_of(launch_k(quant_mx8_kernel, dim3(Mp / 8), dim3(256), 0, s, pdl, (const __nv_bfloat16*)x, ldx, M, K,
+                        (uint8_t*)xq, (uint8_t*)xsf, (K / 32 + 3) / 4));
 }
 
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
@@ -293,13 +461,22 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
         cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a->x_sf, sizeof a->x_sf))
       return 23;
   }
-  const float* beta = L.consts + (a->accumulate ? 1 : 0);
+  if (a->bias && cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &a->bias, sizeof a->bias))
+    return 23;
+  static const float host_beta[2] = {0.f, 1.f};
+  const float* beta = a->alpha_vec ? host_beta + (a->accumulate ? 1 : 0) : L.consts + (a->accumulate ? 1 : 0);
   // a caller-owned workspace no smaller than the one the algorithm was chosen for (the library's)
   void* ws = a->ws && a->ws_bytes >= (long long)L.ws_bytes ? a->ws : L.ws;
   if (a->ws && ws != a->ws) return 26;
-  const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha, a->w, p->la, a->x, p->lb, beta, a->y, p->lc, a->y,
-                                           p->lc, &p->algo, ws, L.ws_bytes, s);
+  const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha_vec ? a->alpha_vec : a->alpha, a->w, p->la, a->x,
+                                           p->lb, beta, a->y, p->lc, a->y, p->lc, &p->algo, ws, L.ws_bytes, s);
   return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
+}
+
+int frt_hy_rowscale_bf16(void* y, int ldy, int M, int N, const float* rs, cudaStream_t s, int pdl) {
+  if (N % 8 || ldy % 8 || (reinterpret_cast<uintptr_t>(rs) & 15)) return 1;
+  return rc_of(launch_k(rowscale_bf16_kernel, dim3(min((N / 8 + 255) / 256, 16), M), dim3(256), 0, s, pdl,
+                        (__nv_bfloat16*)y, ldy, N, rs));
 }
 
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,

@@ -2070,24 +2070,35 @@ else()
 endif()
 
 # ── Hybrid (gated DeltaNet + attention) decoder library, SM120 ──
-# libflashrt_hybrid_sm120.so: a C ABI (csrc/hybrid_sm120/hybrid_sm120.h) that flash_rt/hybrid_sm120.py binds
-# through ctypes; the Fast-RUA frontend runs on it (docs/fast_rua_rtx_sm120.md). sm_120a only: block-scaled
-# NVFP4 / MXFP8 mma.sync, tiles sized for the RTX shared-memory budget. Without fast-math.
+# libflashrt_hybrid_sm120.so: a C ABI (csrc/hybrid_sm120/hybrid_sm120.h) bound through ctypes by
+# flash_rt/hardware/blackwell/hybrid_sm120.py; the Fast-RUA and Ora frontends run on it (docs/fast_rua_rtx_sm120.md,
+# docs/ora_rtx_sm120.md). sm_120a only: block-scaled NVFP4 / MXFP8 mma.sync, tiles sized for the RTX shared-memory
+# budget. Without fast-math.
 option(FLASHRT_ENABLE_HYBRID_SM120 "Build the SM120 hybrid decoder library (libflashrt_hybrid_sm120)" OFF)
 if(FLASHRT_ENABLE_HYBRID_SM120 AND NOT GPU_ARCH STREQUAL "120")
   message(FATAL_ERROR "FLASHRT_ENABLE_HYBRID_SM120 requires GPU_ARCH=120")
 endif()
 if(FLASHRT_ENABLE_HYBRID_SM120)
   add_library(flashrt_hybrid_sm120 SHARED
+    csrc/hybrid_sm120/attn_prefill.cu
     csrc/hybrid_sm120/attn_rows.cu
+    csrc/hybrid_sm120/cert_head.cu
     csrc/hybrid_sm120/dflash2.cu
     csrc/hybrid_sm120/gdn.cu
     csrc/hybrid_sm120/gdn_chunk.cu
+    csrc/hybrid_sm120/gdn_wy.cu
     csrc/hybrid_sm120/lt_gemm.cu
+    csrc/hybrid_sm120/norm_quant.cu
+    csrc/hybrid_sm120/rows_fp4.cu
     csrc/hybrid_sm120/rows_gemm.cu
+    csrc/hybrid_sm120/rows_gemm_n.cu
+    csrc/hybrid_sm120/rows_gu.cu
     csrc/hybrid_sm120/rows_ops.cu
     csrc/hybrid_sm120/spec.cu
-    csrc/hybrid_sm120/vision.cu)
+    csrc/hybrid_sm120/topk_sample.cu
+    csrc/hybrid_sm120/vision.cu
+    csrc/hybrid_sm120/vit_attn72.cu
+    csrc/hybrid_sm120/vit_ops.cu)
   set_target_properties(flashrt_hybrid_sm120 PROPERTIES
     CUDA_STANDARD 17
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)

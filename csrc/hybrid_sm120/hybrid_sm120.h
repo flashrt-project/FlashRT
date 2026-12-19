@@ -6,6 +6,8 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +54,49 @@ typedef struct {
 } frt_hy_rows_gemm_args;
 
 int frt_hy_rows_gemm(const frt_hy_rows_gemm_args* a, cudaStream_t stream);
+// R <= 4 rows: frt_hy_rmsnorm_strided of x (the residual stream; norm_w, eps, offset as there) + frt_hy_rows_gemm,
+// one kernel (each block normalizes the rows for itself; same values)
+int frt_hy_rows_gemm_norm(const frt_hy_rows_gemm_args* a, const void* norm_w, float eps, float offset,
+                          cudaStream_t stream);
+// Decode-size gate|up -> MLP activation (rows_gu.cu): w = NVFP4 [2I][K/2] (gate rows, then up rows), units_sf its
+// frt_hy_repack_fp4 scales; act[r][c] = bf16(bf16(bf16(silu(g)) * u) * pqs[c]) (pqs null: no last product) with g, u
+// the rows GEMM's BF16 outputs (segment scales scale_gate / scale_up). R <= 16, K / 256 <= 16.
+int frt_hy_rows_gu(const void* w, const void* units_sf, const void* x, int ldx, int R, int I, int K, float scale_gate,
+                   float scale_up, const void* pqs, void* act, int lda, cudaStream_t s, int pdl);
+
+// Rows FP4 GEMM (rows_fp4.cu): W4A4 for R <= 16 on the FP4 tensor cores. Weights as units (frt_hy_repack_fp4 of a
+// checkpoint NVFP4 weight [N, K/2] with linear E4M3 scales [N, K/16]); activations per row from
+// frt_hy_quant_rows_fp4 (E2M1 [R][K/2], E4M3 per 16 [R][K/16], FP32 per row).
+typedef struct {
+  const void* units;
+  const void* units_sf;
+  const void* xq;
+  const void* xsf;
+  const float* xgs;
+  int R, N, K;
+  void* y;
+  int ldy;
+  int epilogue;
+  int seg_end[4];
+  float seg_scale[4];
+  int pdl;
+  const void* row_scale;
+} frt_hy_rows_fp4_args;
+// 9..16-row W4A4 operands with the op before them: frt_hy_rmsnorm_strided (also written to xn) +
+// quant_rows_fp4_static, and frt_hy_silu_mul_scaled + quant_rows_fp4_static (the activation is not written), same
+// values
+int frt_hy_norm_quant_rows_fp4_static(const void* x, int ldx, int R, int K, const void* norm_w, float eps, float offset,
+                                      void* xn, int ldn, const float* gs, void* xq, void* xsf, float* xgs,
+                                      cudaStream_t s, int pdl);
+int frt_hy_silu_quant_rows_fp4_static(const void* gu, int ldg, const void* pqs, int R, int I, const float* gs, void* xq,
+                                      void* xsf, float* xgs, cudaStream_t s, int pdl);
+int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s);
+int frt_hy_quant_rows_fp4(const void* x, int ldx, int R, int K, void* xq, void* xsf, float* xgs, cudaStream_t s,
+                          int pdl);
+// as frt_hy_quant_rows_fp4 with a calibrated global (device scalar gs: a checkpoint's input_scale) for every row
+int frt_hy_quant_rows_fp4_static(const void* x, int ldx, int R, int K, const float* gs, void* xq, void* xsf, float* xgs,
+                                 cudaStream_t s, int pdl);
+int frt_hy_repack_fp4(const void* w, const void* sf, void* units, void* units_sf, int N, int K, cudaStream_t s);
 
 
 // x BF16 [M][ldx] -> NVFP4 (codes [M][K/2], E4M3 per 16 [M][K/16], FP32 per row) or FP8 (E4M3 [M][K], FP32 per row)
@@ -69,9 +114,14 @@ typedef struct {
   int ldy;
   int out_f32;           // FP32 output instead of BF16
   int accumulate;        // y = alpha * acc + y
-  const void* bias;      // optional BF16 [N], added after alpha (BF16 output only)
+  const void* bias;      // optional BF16 [N], added in the epilogue after alpha (BF16 output only)
   void* ws;              // optional workspace (else the library's): GEMMs that may run concurrently on different
   long long ws_bytes;    //   streams need their own (split-K reductions keep state in it)
+  const float* alpha_vec;  // non-null: per output column multiplier [N] (device) instead of alpha (per-row weight
+                           // scales in the epilogue: BF16 y = bf16(alpha_vec[n] * acc (+ y)))
+  int gelu;                // with bias: y = gelu_tanh(alpha * acc + bias) (cuBLASLt GELU_BIAS)
+  int split_k;             // 1: narrow outputs over many rows (N <= 4096, K >= 4096, M >= 256) take the heuristic's
+                           // first split-K algorithm (deterministic reduction); 0: its first algorithm
 } frt_hy_lt_gemm_args;
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // Activation quantization for frt_hy_lt_gemm (NVFP4: per-tensor global + E4M3 per 16; FP8: MXFP8, UE8M0 per 32);
@@ -89,6 +139,89 @@ int frt_hy_act_quant(void* x, int ldx, int M, int K, int act, int write_bf16, vo
 // 2D rotary in place on the q and k heads of qkv rows ([S][ld]: q heads, k heads, ...), cos / sin FP32 [S][Dh].
 int frt_hy_rotary_2d(void* qkv, int ld, int S, int H, int Dh, const float* cs, const float* sn, cudaStream_t s,
                      int pdl);
+// NVFP4 activations with a calibrated global scale (device scalar gscale, e.g. a checkpoint's input_scale; W4A4 as
+// exported): E4M3 per 16 relative to it; alpha[i] = gscale * seg_scale[i]
+int frt_hy_lt_quant_static(const void* x, int ldx, int M, int K, const float* gscale, void* xq, void* xsf,
+                           float* xscale, const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// RMSNorm of h [M, H] (weight offset + w) straight into the operand of the next frt_hy_lt_gemm: format FRT_HY_FP8
+// (MXFP8) or FRT_HY_NVFP4 (static global scale *gscale); writes xscale / alpha as frt_hy_lt_quant(_static). With
+// acc / rs (add_mode 1: FMUL + FADD, 2: FMA): first h = bf16(acc * rs + h) (frt_hy_rowscale_out mode 1), h updated.
+// Bitwise the unfused chain.
+int frt_hy_norm_quant(int format, const float* acc, const float* rs, int add_mode, void* h, int ldh, const void* w,
+                      float eps, float offset, int M, int H, const float* gscale, void* xq, void* xsf, float* xscale,
+                      const float* seg_scale, float* alpha, cudaStream_t s, int pdl);
+// frt_hy_layernorm_res (optionally x += res first, x updated) straight into the MXFP8 operand of the next GEMM (xq
+// [M][H], tiled UE8M0 scales, rows padded to 128): the values of frt_hy_layernorm_res then frt_hy_quant_mx8.
+int frt_hy_layernorm_mx8(void* x, int ldx, const void* res, int ldr, const void* w, const void* b, int M, int H,
+                         float eps, void* xq, void* xsf, cudaStream_t s, int pdl);
+// frt_hy_rope2d_qk, block per row (32-bit indexing, two columns per thread; D % 4 == 0): the same values.
+int frt_hy_rope2d_qk_rows(void* qkv, int N, int heads, int D, const float* cos_t, const float* sin_t, cudaStream_t s,
+                          int pdl);
+// Causal attention of the last R of T cached keys (prefill), head_dim 256, heads == 4 * kv_heads: q [R][ldq] (head h at
+// h * 256), k / v [T][kv_heads][256], out [R][ldo] (attn_prefill.cu). splits 0: automatic (stream-K over the SMs once a
+// cached prefix of >= R / 2 keys exists, else one block per tile and key chunk); > 0: stream-K with that many blocks.
+// Scratch: o_part >= 2 * SMs * 64 * 256 and ml_part >= 2 * SMs * 64 * 2 FP32, counters >= ceil(R / 16) * kv_heads ints
+// zero-initialized once (the kernels leave them zero). Partials are merged in a fixed order (deterministic).
+int frt_hy_attn_prefill(const void* q, int ldq, const void* k, const void* v, void* out, int ldo, float* o_part,
+                        float* ml_part, int* counters, int R, int T, int heads, int kv_heads, int D, int splits,
+                        float scale, cudaStream_t s, int pdl);
+// Vision-tower attention, 16 heads of 72, non-causal per image (vit_attn72.cu): qkv [images * L][ld] (Q | K | V, 1152
+// each), out [images * L][ldo]; stream-K over the SMs (blocks 0: two per SM), FP16 P.V per 64-key tile. Scratch: o_part
+// >= 2 * 2 * SMs * 64 * 72 and ml_part >= 2 * 2 * SMs * 64 * 2 FP32 (two slots per block), counters >= images * 16 *
+// ceil(L / 64) ints zeroed once (the kernel leaves them zero).
+int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, int L, float scale, float* o_part,
+                      float* ml_part, int* counters, int blocks, cudaStream_t s, int pdl);
+// frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)
+void frt_hy_set_combine_wide(int from);
+void frt_hy_set_attn_dec(int on);
+void frt_hy_set_gu_persist(int per_sm);
+void frt_hy_set_attn_ns(int ns);
+void frt_hy_set_rows_xp(int on);
+// top-k temperature sampling of one score row + the progressive repeat guard (topk_sample.cu)
+int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
+                             const int64_t* ids, int64_t* tokens, const int64_t* prev, const int64_t* repeat_slot,
+                             bool* triggered, int slot, int* next_id, cudaStream_t s, int pdl);
+// greedy route token over route scores + the repeat guard of slot 0 (temperature 0)
+int frt_hy_route_guard(const float* scores, int n_route, const int64_t* route_ids, int n_action, const int64_t* ids,
+                       int64_t action0, const int64_t* prev, const int64_t* repeat_slot, bool* triggered,
+                       int64_t* route_tok, int64_t* tokens, cudaStream_t s, int pdl);
+// Certified argmax of a BF16 LM head (cert_head.cu): am[r] = argmax over ids {0..n_text-1, extra_id} of
+// bf16(rows_gemm(head) . x_r) (ties to the lowest id, -0 == +0) for R <= 16 rows, exact, while reading an int8 copy
+// of the allowed rows plus the BF16 rows of the candidates the copy's error bound cannot exclude.
+typedef struct {
+  const void* q;     // int8 [ncp][K]: rows 0..n_text-1 = ids, row n_text = extra_id, rows nc.. zero
+  const void* cst;   // float [ncp][4]: scale, |w - scale q| + 2^-10 |w|, |scale q|, 0 (rounded up)
+  const void* w;     // the BF16 head [V][K] (frt_hy_rows_gemm's weight)
+  float scale;       // its segment scale
+  int K, nc, ncp, n_text, extra_id;  // nc = n_text + 1; ncp: multiple of 64
+  void* x16;         // scratch fp16 [16][K]
+  void* nrm;         // scratch float [48]
+  void* ub;          // scratch fp16 [16][ncp]
+  void* list;        // scratch int [ncp]
+  void* state;       // int [frt_hy_cert_state_ints()]: zero except the first 32 = 0x007FFFFF; left so by each call
+  int exact_blocks;
+  // optional int4 first stage (q4 null: one int8 stage): nibbles q + 8 [ncp][K/2] (a lane's 32 bytes of a 256-element
+  // chunk: words of 8 elements, bits e0 0, e2 4, e4 8, e6 12, e1 16, e3 20, e5 24, e7 28), FP16 block scales of 16
+  // elements with 8 significant bits [ncp][K/16], cst4 [ncp][4] (1, |w - w4| + 2^-10 |w|, |w4|, 0); the int8 stage
+  // then bounds only the rows the int4 stage keeps
+  const void* q4;
+  const void* s4;
+  const void* cst4;
+  void* ub2;         // scratch fp16 [16][ncp]
+  void* list2;       // scratch int [ncp]
+} frt_hy_cert_head;
+int frt_hy_cert_state_ints(void);
+int frt_hy_cert_argmax(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);
+// MXFP8 operand (E4M3, UE8M0 per 32, tiled scales, rows padded to 128) of BF16 rows [M, K]: frt_hy_lt_quant's FP8
+// values, a warp per row.
+int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, cudaStream_t s, int pdl);
+// MLP activation bf16(silu(g) * u * pqs) (gu = [g | u], I columns each, as frt_hy_silu_mul_scaled) quantized straight
+// to the static-scale NVFP4 operand of frt_hy_lt_gemm (as frt_hy_lt_quant_static of that activation).
+int frt_hy_silu_mul_quant_static(const void* gu, int ldg, const void* pqs, int M, int I, const float* gscale, void* xq,
+                                 void* xsf, float* xscale, const float* seg_scale, float* alpha, cudaStream_t s,
+                                 int pdl);
+// y[m, n] = bf16(y[m, n] * rs[n]) in place: per-row weight scales after a BF16-output frt_hy_lt_gemm (alpha 1).
+int frt_hy_rowscale_bf16(void* y, int ldy, int M, int N, const float* rs, cudaStream_t s, int pdl);
 // y[m, n] = acc[m, n] * rs[n]: per-row weight scales after an FP32-output frt_hy_lt_gemm.
 // mode 0: BF16 y; 1: BF16 y += (one rounding); 2: FP32 y.
 int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y, int ldy, int mode, cudaStream_t s,
@@ -96,11 +229,26 @@ int frt_hy_rowscale_out(const float* acc, int M, int N, const float* rs, void* y
 
 
 int frt_hy_embed(const int* ids, const void* table, void* out, int ldo, int R, int H, cudaStream_t s, int pdl);
+// frt_hy_embed with a device copy of some rows: map [vocab] -> slot in cache [n, H] or -1 (row from table); rows
+// whose id is skip_id are left untouched (skip_id -1: none)
+int frt_hy_embed_cached(const int* ids, const int* map, const void* cache, const void* table, void* out, int ldo, int R,
+                        int H, int skip_id, cudaStream_t s, int pdl);
+// frt_hy_embed leaving rows whose id is skip_id untouched (placeholders another producer fills)
+int frt_hy_embed_skip(const int* ids, const void* table, void* out, int ldo, int R, int H, int skip_id, cudaStream_t s,
+                      int pdl);
 // n_words (<= 4096) 64-bit words from device memory to pinned host memory (its UVA pointer) with plain stores
 int frt_hy_put_host(const void* src, void* host_dst, int n_words, cudaStream_t s, int pdl);
 int frt_hy_rmsnorm(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps, float offset,
                    cudaStream_t s, int pdl);
+// frt_hy_rmsnorm with a block of 256 threads per row, thread t summing columns t, t + 256, .. (any width; the order
+// of the kernels that apply the norm inside another: frt_hy_rows_gemm_norm, frt_hy_rows_gu_norm, frt_hy_norm_quant,
+// frt_hy_norm_quant_rows_fp4_static). frt_hy_rmsnorm takes a thread per 8 columns where the width allows.
+int frt_hy_rmsnorm_strided(const void* x, int ldx, const void* w, void* out, int ldo, int R, int H, float eps,
+                           float offset, cudaStream_t s, int pdl);
 int frt_hy_silu_mul(const void* gu, int ldg, void* out, int ldo, int R, int I, cudaStream_t s, int pdl);
+// silu_mul, then times scale[c] (BF16 [I]; AWQ pre_quant_scale of the down projection), each product rounded
+int frt_hy_silu_mul_scaled(const void* gu, int ldg, const void* scale, void* out, int ldo, int R, int I,
+                           cudaStream_t s, int pdl);
 int frt_hy_attn_gate(const void* o, const void* qg, int ldq, void* out, int R, int heads, int D, cudaStream_t s, int pdl);
 int frt_hy_attn_prep(const void* qkv, int ldq, const void* q_norm, const void* k_norm, void* q_out, void* k_cache,
                      void* v_cache, const int* kv_len, const int* pos3, const int* pos_base, const float* inv_freq,
@@ -114,6 +262,10 @@ int frt_hy_argmax(const float* x, int ldx, int R, int V, int* out, float* pv, in
 // first *nrows rows).
 int frt_hy_gdn_conv(const void* x, int ldx, const void* w, void* state, float* qk, void* v_out, int ldv, int R,
                     const int* nrows, int C, int kh, int mode, cudaStream_t s, int pdl);
+// The same conv for long runs (warp per 8 consecutive rows, sliding window; bitwise frt_hy_gdn_conv): COMMIT / PEEK;
+// qk_bf16: q / k written as BF16 (rounded from the same FP32 values) for consumers that load them as BF16.
+int frt_hy_gdn_conv_run(const void* x, int ldx, const void* w, void* state, void* qk, int qk_bf16, void* v_out, int ldv,
+                        int R, int C, int kh, int mode, cudaStream_t s, int pdl);
 // DeltaNet recurrence over R rows (or *nrows in FOLD mode). State FP32 [vh][Dv][Dk]. ab: a (vh), b (vh) per row;
 // ab_lo > 0: a and b are sums of two parts (the second at ab + ab_lo).
 int frt_hy_gdn_recur(const float* qk, const void* v, int ldv, const void* ab, int lda, int ab_lo, const float* neg_exp_a,
@@ -142,6 +294,14 @@ int frt_hy_gdn_chunked(const float* qk, const void* v, int ldv, const void* ab, 
                        const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
                        float* scratch, long long scratch_floats, cudaStream_t s, int pdl);
 
+// Chunked DeltaNet in three kernels (gdn_wy.cu: parallel prep w / u, sequential state scan, parallel output), BF16
+// tensor cores; ws: frt_hy_gdn_wy_ws_bytes(R, vh) bytes.
+// q / k in BF16 [R][2 kh][128] (frt_hy_gdn_conv_run with qk_bf16).
+size_t frt_hy_gdn_wy_ws_bytes(int R, int vh);
+int frt_hy_gdn_recur_wy16(const void* qk16, const void* v, int ldv, const void* ab, int lda, int ab_lo,
+                          const float* neg_exp_a, const float* dt_bias, float* state, void* out, int R, int kh, int vh,
+                          void* ws, cudaStream_t s, int pdl);
+
 // Causal attention of R <= 16 new rows (already written to the cache at *kv_len ..) over the cache; split-KV
 // with `chunk` keys per split (max_splits * chunk >= slots). o_part: FP32 [max_splits][R*heads][D],
 // ml_part: FP32 [max_splits][R*heads][2]. out: BF16 [R][heads][D].
@@ -163,6 +323,18 @@ int frt_hy_attn_ring(const void* q, const void* k_ring, const void* v_ring, cons
 // target_splits > 0: keys per split sized on the device from the live key count (about target_splits splits per kv
 // head, the grid's other blocks exit) and the key-group kernel; 0: fixed `chunk` and the one-group kernel.
 
+// As frt_hy_attn_ring with the block causal: row r sees positions [*pos + r - window, *pos + r].
+int frt_hy_attn_ring_causal(const void* q, const void* k_ring, const void* v_ring, const int* pos, void* out,
+                            float* o_part, float* ml_part, int R, int heads, int kv_heads, int D, int window, int ring,
+                            int chunk, int max_splits, int target_splits, float scale, cudaStream_t s, int pdl);
+
+// ViT row ops (vit_ops.cu). LayerNorm of rows of H (<= 2048) with weight and bias; res non-null: x <- bf16(x + res)
+// and the norm of the unrounded sum. rope2d_qk: in place on q and k of qkv [N][3][heads][D], cos / sin FP32 [N][D/2].
+int frt_hy_layernorm_res(void* x, int ldx, const void* res, int ldr, const void* w, const void* b, void* y, int ldy,
+                         int R, int H, float eps, cudaStream_t s, int pdl);
+int frt_hy_rope2d_qk(void* qkv, int N, int heads, int D, const float* cos_t, const float* sin_t, cudaStream_t s,
+                     int pdl);
+
 // DFlash 2 drafter block operations (see dflash2.cu).
 int frt_hy_df_conv(const void* x, int ldx, const void* coef, int ldc, int side_off, const void* base, void* out,
                    void* res, const void* norm_w, void* out_norm, int B, int H, int G, float eps, cudaStream_t s,
@@ -175,6 +347,20 @@ int frt_hy_df_topk(const float* logits, int rows, int V, int slices, float* pv, 
                    const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
                    float* top_vals, int rank, float softcap, const int* vmap, int* ids32, cudaStream_t s,
                    int pdl);
+// DFlash 2 verify round bookkeeping (Ora stops): the round program's integer steps as kernels
+int frt_hy_df_round_prep(long long* drafts, const long long* anchor, int* ids, int n, long long im_end, long long nl,
+                         cudaStream_t s, int pdl);
+int frt_hy_df_round_accept(const long long* am, const long long* drafts, int B, long long im_end, long long done,
+                           int* n_commit, long long* stat, long long* anchor, const int* kv_len, long long* old_len,
+                           cudaStream_t s, int pdl);
+int frt_hy_df_round_advance(int* kv_len, int* pos, const int* n_commit, long long* anchor_pos, cudaStream_t s,
+                            int pdl);
+// frt_hy_df_topk, same drafts in fewer serial steps (warp-per-slice top-k, per-step score tables, walk)
+int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* pv, int* pi, const void* hid,
+                      const void* pred_cb, const void* succ_cb, const long long* anchor, long long* drafts,
+                      float* top_vals, int rank, float softcap, const int* vmap, int* ids32, void* scratch,
+                      cudaStream_t s, int pdl);  // scratch: float [16 * 16 * 16] + int [16 * 16] + int counter (zero,
+                                                 // left zero)
 
 // Acceptance of one greedy speculative cycle in one launch (see spec.cu): accepted count, emitted tokens, the
 // output / counters / positions the drafter and host read next, stat = [n + 1, done, emitted].
