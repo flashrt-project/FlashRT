@@ -50,7 +50,7 @@ FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
 CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
 # verify rounds: the integer bookkeeping (\n after <|im_end|>, acceptance, kept rows, finish, counters) as three
 # small kernels instead of ~25 torch ops
-FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "0"))
+FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "1"))
 
 
 @dataclass
