@@ -60,6 +60,16 @@ def test_openpi_first_hit_wins(tmp_path):
     assert out["actions"]["q01"] == [1.0]
 
 
+def test_empty_openpi_state_candidate_does_not_mask_later_stats(tmp_path):
+    empty = _write(tmp_path / "empty.json", {"state": {}})
+    good = _write(tmp_path / "good.json",
+                  {"actions": {"q01": [0.0], "q99": [1.0]}})
+
+    out = load_norm_stats([empty, good])
+
+    assert out == {"actions": {"q01": [0.0], "q99": [1.0]}}
+
+
 # ─── lerobot schema ───────────────────────────────────────────────────
 
 
