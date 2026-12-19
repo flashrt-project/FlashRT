@@ -67,6 +67,7 @@ def load(path: str) -> ctypes.CDLL:
     sig["frt_hy_attn_prefill"] = [P, I, P, P, P, I, P, P, P, I, I, I, I, I, I, F, P, I]
     sig["frt_hy_vit_attn72"] = [P, I, P, I, I, I, F, P, P, P, I, P, I]
     sig["frt_hy_rows_gu"] = [P, P, P, I, I, I, I, F, F, P, P, I, P, I]
+    sig["frt_hy_rows_gu_norm"] = [P, P, P, I, I, I, I, F, F, P, P, I, P, F, F, P, I]
     sig["frt_hy_layernorm_mx8"] = [P, I, P, I, P, P, I, I, F, P, P, P, I]
     sig["frt_hy_rope2d_qk_rows"] = [P, I, I, I, P, P, P, I]
     sig["frt_hy_norm_quant"] = [I, P, P, I, P, I, P, F, F, I, I, P, P, P, P, P, P, P, I]
@@ -80,6 +81,9 @@ def load(path: str) -> ctypes.CDLL:
     _LIB.frt_hy_rows_gemm_tn.restype = ctypes.c_int
     _LIB.frt_hy_rows_gemm_ef.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_gemm_ef.restype = ctypes.c_int
+    _LIB.frt_hy_rows_gemm_norm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float,
+                                           ctypes.c_void_p]
+    _LIB.frt_hy_rows_gemm_norm.restype = ctypes.c_int
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
     _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -304,6 +308,8 @@ ROWS_EF = int(os.environ.get("FRT_HY_ROWS_EF", "0"))
 ROWS_TN = int(os.environ.get("FRT_HY_ROWS_TN", "0"))   # experiments: rows GEMMs through the rows_gemm_tn copy
 # decode-size gate|up straight into the MLP activation (rows_gu.cu, bitwise the rows GEMM + SiLU at R <= 4)
 ROWS_GU = int(os.environ.get("FRT_HY_ROWS_GU", "1"))
+# decode projections behind an RMSNorm take the residual stream and normalize it themselves (rows_gemm_n.cu)
+ROWS_NORM = int(os.environ.get("FRT_HY_ROWS_NORM", "1"))
 # long rows, per-row-scaled weights: scales as the cuBLASLt alpha vector (BF16 out) instead of FP32 out + rowscale_out
 # (off: cuBLASLt 12.8 has no algorithm for an alpha vector with block-scaled FP8)
 LT_ROWSCALE = int(os.environ.get("FRT_HY_LT_ROWSCALE", "0"))
@@ -326,6 +332,29 @@ class RowsGemm:
         if w.fmt == NVFP4 and w.K // 256 <= 16 and w.N // 16 >= 1024:
             return 1 if R <= 4 else 2
         return 0
+
+    def call_norm(self, x: int, ldx: int, y: int, ldy: int, R: int, norm, epilogue=EPI_BF16, stream=None, pdl=1):
+        """frt_hy_rmsnorm of the R rows at x (norm = (weight, eps, offset)) + this GEMM, one kernel (R <= 4)."""
+        a = self._args(x, ldx, y, ldy, R, epilogue, pdl)
+        nw, eps, offset = norm
+        rc = lib().frt_hy_rows_gemm_norm(ctypes.byref(a), nw.data_ptr(), ctypes.c_float(eps), ctypes.c_float(offset),
+                                         stream_handle(stream))
+        if rc:
+            raise RuntimeError(f"frt_hy_rows_gemm_norm failed ({rc})")
+
+    def _args(self, x, ldx, y, ldy, R, epilogue, pdl):
+        a = RowsGemmArgs()
+        w = self.w
+        a.format, a.w = w.fmt, w.data.data_ptr()
+        a.sf = w.sf.data_ptr() if w.sf is not None else None
+        a.x, a.ldx, a.N, a.K, a.R = x, ldx, w.N, w.K, R
+        a.y, a.ldy, a.epilogue = y, ldy, epilogue
+        for i, (e, sc) in enumerate(zip(w.seg_end, w.seg_scale)):
+            a.seg_end[i], a.seg_scale[i] = e, sc
+        a.pdl = pdl if (PDL and GEMM_PDL) else 0
+        a.row_scale = w.row_scale.data_ptr() if w.row_scale is not None else None
+        a.tpb = TPB or self._tpb(R)
+        return a
 
     def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1, tail=None):
         """tail: TailNormArgs -> after this EPI_ADD GEMM, RMSNorm of the R rows of y into tail.out (frt_hy_rows_gemm_tn)."""
@@ -424,15 +453,41 @@ class Linear:
                     or segs[0][0] * 2 != pw.N or segs[1][0] != pw.N or segs[0][1] is None or segs[1][1] is None
                     or pw.K % 256 or pw.K // 256 > 16)
 
-    def rows_gu(self, x: torch.Tensor, R: int, pqs, act: torch.Tensor, stream=None):
+    def rows_gu(self, x: torch.Tensor, R: int, pqs, act: torch.Tensor, stream=None, norm=None):
         """Decode-size gate|up straight into the MLP activation (frt_hy_rows_gu: the rows GEMM's gate / up values and
-        the SiLU of silu_mul_scale, one kernel); requires rows_gu_ok(R)."""
+        the SiLU of silu_mul_scale, one kernel); requires rows_gu_ok(R). norm = (weight, eps, offset), R <= 4: x is
+        the residual stream and the kernel applies frt_hy_rmsnorm itself (frt_hy_rows_gu_norm, same values)."""
         pw = self.parts[0].w
         s = stream or torch.cuda.current_stream()
         I = pw.N // 2
+        if norm is not None:
+            nw, eps, offset = norm
+            call("frt_hy_rows_gu_norm", pw.data.data_ptr(), pw.units_sf.data_ptr(), x.data_ptr(), x.stride(0), R, I,
+                 pw.K, ctypes.c_float(pw.seg_scale[0]), ctypes.c_float(pw.seg_scale[1]),
+                 pqs.data_ptr() if pqs is not None else None, act.data_ptr(), act.stride(0), nw.data_ptr(),
+                 ctypes.c_float(eps), ctypes.c_float(offset), s.cuda_stream, 1)
+            return
         call("frt_hy_rows_gu", pw.data.data_ptr(), pw.units_sf.data_ptr(), x.data_ptr(), x.stride(0), R, I, pw.K,
              ctypes.c_float(pw.seg_scale[0]), ctypes.c_float(pw.seg_scale[1]),
              pqs.data_ptr() if pqs is not None else None, act.data_ptr(), act.stride(0), s.cuda_stream, 1)
+
+    def norm_ok(self, R: int) -> bool:
+        """call_norm applies: one row (the kernel takes R <= 4, but from 2 rows the per-row block reductions and the
+        larger shared-memory copy cost more than the norm launch: qkvz at R = 3 36.3 vs 34.7 us), rows GEMM path
+        (A16 weight-only), K <= 5120."""
+        return bool(ROWS_NORM) and R == 1 and all(
+            p.w.K <= 5120 and not (FP4_ROWS and FP4_ROWS <= R and p.w.fmt == NVFP4 and p.w.units is not None)
+            and not (p.w.fmt == NVFP4 and R >= LT_NVFP4_FROM) for p in self.parts)
+
+    def call_norm(self, h: torch.Tensor, y: torch.Tensor, R: int, norm, epi: int = EPI_BF16, stream=None):
+        """y = this linear of rmsnorm(h) (norm = (weight, eps, offset)), the norm inside each part's kernel;
+        requires norm_ok(R)."""
+        s = stream or torch.cuda.current_stream()
+        col = 0
+        for gm in self.parts:
+            yy = y[:, col:col + gm.w.N]
+            gm.call_norm(h.data_ptr(), h.stride(0), yy.data_ptr(), yy.stride(0), R, norm, epi, stream=s)
+            col += gm.w.N
 
     def tail_ok(self, R: int) -> bool:
         """This weight's R-row call can carry an RMSNorm tail (one part on the rows GEMM, residual-add epilogue)."""

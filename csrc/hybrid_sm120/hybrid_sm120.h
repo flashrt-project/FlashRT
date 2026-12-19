@@ -54,6 +54,10 @@ typedef struct {
   int* counter;
 } frt_hy_tail_norm;
 int frt_hy_rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* tn, cudaStream_t stream);
+// R <= 4 rows: frt_hy_rmsnorm of x (the residual stream; norm_w, eps, offset as there) + frt_hy_rows_gemm, one kernel
+// (each block normalizes the rows for itself; same values)
+int frt_hy_rows_gemm_norm(const frt_hy_rows_gemm_args* a, const void* norm_w, float eps, float offset,
+                          cudaStream_t stream);
 // Decode-size gate|up -> MLP activation (rows_gu.cu): w = NVFP4 [2I][K/2] (gate rows, then up rows), units_sf its
 // frt_hy_repack_fp4 scales; act[r][c] = bf16(bf16(bf16(silu(g)) * u) * pqs[c]) (pqs null: no last product) with g, u
 // the rows GEMM's BF16 outputs (segment scales scale_gate / scale_up). R <= 16, K / 256 <= 16.
@@ -146,6 +150,7 @@ int frt_hy_vit_attn72(const void* qkv, int ld, void* out, int ldo, int images, i
                       float* ml_part, int* counters, int blocks, cudaStream_t s, int pdl);
 // frt_hy_attn_rows merge: calls with at least `from` splits take the wide merge (default 128; 0 = never)
 void frt_hy_set_combine_wide(int from);
+void frt_hy_set_gu_persist(int per_sm);
 // Vision-tower attention, 16 heads of 72, non-causal per image: qkv [images * seqlen][ld] (Q | K | V, 1152 each),
 // out [images * seqlen][ldo]; f16pv: P.V in FP16 with FP16 accumulation inside a key tile (not bitwise the BF16 one).
 int frt_hy_vit_attn_hd72(const void* qkv, int ld, void* out, int ldo, int images, int seqlen, float scale, int f16pv,

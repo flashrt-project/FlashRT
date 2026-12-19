@@ -61,6 +61,7 @@ PF_SPLITS = int(os.environ.get("FRT_HY_PF_SPLITS", "0"))
 PF_PDL = int(os.environ.get("FRT_HY_PF_PDL", "0"))   # whole-SM blocks: not an early-released dependent
 # decode-size programs (<= TAIL_ROWS rows): the residual-add GEMMs (out / o, down) normalise their output rows for the
 # next GEMM in their last block (frt_hy_rows_gemm_tn: the post norm, the next layer's input norm) -- no norm launches
+GU_NORM = int(os.environ.get("FRT_HY_GU_NORM", "1"))   # post-attention RMSNorm inside the decode gate|up kernel
 TAIL_NORM = int(os.environ.get("FRT_HY_TAIL_NORM", "0"))   # off: bitwise, but the serial tail + fences cost more (+0.11 ms / action turn)
 TAIL_ROWS = 4
 
@@ -272,8 +273,12 @@ class HybridDecoderRtx:
                 op_gu = gm["gu"].operand() if long else None
                 fuse_mid = (op_gu is not None and op_gu[0] == hy.NVFP4 and self._acc_ok(lin_out)
                             and not (last_row_out and i == last))
+                in_norm = (not pre_in and not (i > 0 and tail_in[i]) and lin_in.norm_ok(R)
+                           and (not gdn or self.ab_fused))     # RMSNorm inside the qkvz / qkv kernel
                 if pre_in:
                     self._norm_quant(op_in, lin_in, L.in_norm, R, sh)
+                elif in_norm:
+                    pass
                 elif not (i > 0 and tail_in[i]):
                     hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.in_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
                 acc_rs = None
@@ -285,6 +290,8 @@ class HybridDecoderRtx:
                         qkvz, qk, vb, ab = self.big[:, :qkvz_n], self.qk, self.vbuf, self.ab
                     if pre_in:
                         lin_in.long_prequant(qkvz, R, hy.EPI_BF16, s)
+                    elif in_norm:
+                        lin_in.call_norm(self.h, qkvz, R, (L.in_norm, g.eps, 1.0), hy.EPI_BF16, s)
                     else:
                         self._gemm(gm["qkvz"], self.xn, qkvz, R, hy.EPI_BF16, s)
                     if self.ab_fused:
@@ -334,6 +341,8 @@ class HybridDecoderRtx:
                     big = self.big[:, :attn_n]
                     if pre_in:
                         lin_in.long_prequant(big, R, hy.EPI_BF16, s)
+                    elif in_norm:
+                        lin_in.call_norm(self.h, big, R, (L.in_norm, g.eps, 1.0), hy.EPI_BF16, s)
                     else:
                         self._gemm(gm["qkv"], self.xn, big, R, hy.EPI_BF16, s)
                     hy.call("frt_hy_attn_prep", _p(big), big.stride(0), _p(L.q_norm), _p(L.k_norm), _p(self.q),
@@ -371,6 +380,8 @@ class HybridDecoderRtx:
                 if fuse_mid:
                     self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
+                elif small_gu and GU_NORM and not tail_post and rr <= 4:   # RMSNorm + gate|up + SiLU, one kernel
+                    gm["gu"].rows_gu(self.h, rr, L.down_pqs, self.act, s, norm=(L.post_norm, g.eps, 1.0))
                 else:
                     if not tail_post:
                         hy.call("frt_hy_rmsnorm", _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0,

@@ -291,8 +291,11 @@ class OraRtx:
         for s in range(1, self.L.horizon):
             d.ids[:1].copy_(self.tokens[s - 1:s].to(I32))
             self._append_rows(1)
-            self._final_norm_row(0)
-            self.action_head(d.hn, self.action_scores, 1, hy.EPI_F32)
+            if self.action_head.norm_ok(1):   # final norm inside the head kernel (d.hn is not written)
+                self.action_head.call_norm(d.h, self.action_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            else:
+                self._final_norm_row(0)
+                self.action_head(d.hn, self.action_scores, 1, hy.EPI_F32)
             cand = self.action_ids.index_select(0, select_index(self.action_scores, self.temp, self.k_action)
                                                 .reshape(1)).reshape(())
             self.tokens[s] = self._guard(self.action_scores, s, cand, self.temp, self.k_action)
