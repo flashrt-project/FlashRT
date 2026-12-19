@@ -443,7 +443,7 @@ constexpr int kRankMax = 256;
 
 // scratch: tab float [16][16][16], ci int [16][16], counter int (zero; left zero)
 __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ DfSelect p, float* __restrict__ gtab,
-                                                       int* __restrict__ gci, int* __restrict__ counter, int dbg) {
+                                                       int* __restrict__ gci, int* __restrict__ counter) {
   __shared__ float cv[2][kTopK];
   __shared__ int ci[2][kTopK];
   __shared__ __align__(16) uint8_t pool[2 * 128 * kTopK * 8];   // slice lists of rows s - 1, s; then codebook rows
@@ -463,13 +463,8 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
     li[h * n + k * p.slices + sl] = p.pi[(size_t)row * n + e];
   }
   __syncthreads();
-  if (dbg & 1) {   // timing experiments only (wrong results): no merge
-    if (threadIdx.x < kTopK) { cv[1][threadIdx.x] = lv[n + threadIdx.x]; ci[1][threadIdx.x] = li[n + threadIdx.x];
-                               cv[0][threadIdx.x] = lv[threadIdx.x]; ci[0][threadIdx.x] = li[threadIdx.x]; }
-  } else {
-    if (warp == 0) df_merge_row_t(p, s, lv + n, li + n, cv[1], ci[1], true);
-    if (warp == 1 && s > 0) df_merge_row_t(p, s - 1, lv, li, cv[0], ci[0], false);
-  }
+  if (warp == 0) df_merge_row_t(p, s, lv + n, li + n, cv[1], ci[1], true);
+  if (warp == 1 && s > 0) df_merge_row_t(p, s - 1, lv, li, cv[0], ci[0], false);
   __syncthreads();
   __nv_bfloat16* spr = reinterpret_cast<__nv_bfloat16*>(pool);   // [16][rank]
   __nv_bfloat16* ssu = spr + kTopK * kRankMax;                    // [16][rank]
@@ -487,7 +482,7 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
     if (c == 0) *reinterpret_cast<uint4*>(shs + k) = *reinterpret_cast<const uint4*>(p.hid + (size_t)s * p.rank + k);
   }
   __syncthreads();
-  for (int t = warp; t < ((dbg & 2) ? 0 : np * kTopK); t += 16) {
+  for (int t = warp; t < np * kTopK; t += 16) {
     const int q = t / kTopK, c = t % kTopK;
     float acc = 0.f;
     for (int k = lane; k < p.rank; k += 32)
@@ -501,7 +496,7 @@ __global__ void __launch_bounds__(512) df_steps_kernel(const __grid_constant__ D
   __syncthreads();
   if (threadIdx.x == 0) s_last = atomicAdd(counter, 1) == (int)gridDim.x - 1;
   __syncthreads();
-  if (!s_last || (dbg & 4)) { if (s_last && threadIdx.x == 0) *counter = 0; return; }
+  if (!s_last) return;
   __threadfence();
   float* tt = reinterpret_cast<float*>(pool);                     // [rows][16][16]
   int* tc = reinterpret_cast<int*>(pool + 16 * kTopK * kTopK * 4); // [rows][16]
@@ -659,8 +654,7 @@ int frt_hy_df_topk_v2(const float* logits, int rows, int V, int slices, float* p
              (const __nv_bfloat16*)succ_cb, anchor, drafts, top_vals, rank, softcap, vmap};
   float* gtab = static_cast<float*>(scratch);
   int* gci = reinterpret_cast<int*>(gtab + 16 * kTopK * kTopK);
-  static const int dbg = getenv("FRT_DF_DBG") ? atoi(getenv("FRT_DF_DBG")) : 0;   // timing experiments only
-  return rc_of(launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci, gci + 16 * kTopK, dbg));
+  return rc_of(launch_k(df_steps_kernel, dim3(rows), dim3(512), 0, s, pdl, p, gtab, gci, gci + 16 * kTopK));
 }
 
 int frt_hy_df_round_prep(long long* drafts, const long long* anchor, int* ids, int n, long long im_end, long long nl,

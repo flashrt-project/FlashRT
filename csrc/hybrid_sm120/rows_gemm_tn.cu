@@ -66,7 +66,6 @@ struct Params {
   Out out;
   TailNorm tn;
   int evict_first;   // weights as evict-first L2 traffic
-  int dbg;           // timing attribution: 1 no mma, 2 no decode, 4 no scale loads, 8 no weight loads (values wrong)
 };
 
 // rmsnorm_kernel<20> of rows_ops.cu on R rows of y (bf16 [R][ldy]), 256 threads, values read through L2
@@ -187,9 +186,7 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
   uint32_t sa = 0, sb = 0;
   auto load_w = [&](int c, uint4 (&qa)[2], uint4 (&qb)[2], uint32_t& xa, uint32_t& xb) {
     const size_t o = (size_t)c * 128;
-    if (p.dbg & 8) {
-      qa[0] = qa[1] = qb[0] = qb[1] = make_uint4(0x11111111u * (c + 1), 0x22222222u, 0x33333333u, (uint32_t)c);
-    } else if (p.evict_first) {
+    if (p.evict_first) {
       qa[0] = ldg_stream_ef(pa + o, pol); qa[1] = ldg_stream_ef(pa + o + 16, pol);
       qb[0] = ldg_stream_ef(pb + o, pol); qb[1] = ldg_stream_ef(pb + o + 16, pol);
     } else {
@@ -198,12 +195,8 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
     }
     if constexpr (FMT == FRT_HY_NVFP4) {
       const int kb = (c0 + c) * 16 + 4 * l;
-      if (p.dbg & 4) {
-        xa = 0x38383838u + kb; xb = 0x38383838u;
-      } else {
-        xa = __ldg(reinterpret_cast<const uint32_t*>(p.sf + sf_offset(r0, kb, p.kb_tiles)));
-        xb = __ldg(reinterpret_cast<const uint32_t*>(p.sf + sf_offset(r0 + 8, kb, p.kb_tiles)));
-      }
+      xa = __ldg(reinterpret_cast<const uint32_t*>(p.sf + sf_offset(r0, kb, p.kb_tiles)));
+      xb = __ldg(reinterpret_cast<const uint32_t*>(p.sf + sf_offset(r0 + 8, kb, p.kb_tiles)));
     }
   };
   if (nc > 0) load_w(0, wa, wb, sa, sb);  // static data only: before the wait
@@ -226,25 +219,11 @@ __global__ void __launch_bounds__(kThreads) rows_gemm_kernel(const __grid_consta
 #pragma unroll
     for (int j = 0; j < F::xloads; ++j) {
       uint32_t a[2][4];
-      if (p.dbg & 2) {
-        const uint32_t* A = reinterpret_cast<const uint32_t*>(wa);
-        const uint32_t* B = reinterpret_cast<const uint32_t*>(wb);
-        a[0][0] = A[j & 7] ^ sa; a[0][1] = B[j & 7]; a[0][2] = A[(j + 1) & 7]; a[0][3] = B[(j + 1) & 7] ^ sb;
-        a[1][0] = A[(j + 2) & 7]; a[1][1] = B[(j + 2) & 7]; a[1][2] = A[(j + 3) & 7]; a[1][3] = B[(j + 3) & 7];
-      } else {
-        decode<FMT>(wa, wb, sa, sb, j, a);
-      }
+      decode<FMT>(wa, wb, sa, sb, j, a);
 #pragma unroll
       for (int n = 0; n < NT; ++n) {
-        if (p.dbg & 1) {
-          c[n][0] += __uint_as_float((a[0][0] ^ a[1][1] ^ xv[n][j].x) & 0x3f800000u);
-          c[n][1] += __uint_as_float((a[0][1] ^ a[1][2] ^ xv[n][j].y) & 0x3f800000u);
-          c[n][2] += __uint_as_float((a[0][2] ^ a[1][3] ^ xv[n][j].z) & 0x3f800000u);
-          c[n][3] += __uint_as_float((a[0][3] ^ a[1][0] ^ xv[n][j].w) & 0x3f800000u);
-        } else {
-          mma_bf16_16816(c[n], a[0], xv[n][j].x, xv[n][j].y);
-          mma_bf16_16816(c[n], a[1], xv[n][j].z, xv[n][j].w);
-        }
+        mma_bf16_16816(c[n], a[0], xv[n][j].x, xv[n][j].y);
+        mma_bf16_16816(c[n], a[1], xv[n][j].z, xv[n][j].w);
       }
     }
     wa[0] = na[0]; wa[1] = na[1]; wb[0] = nb[0]; wb[1] = nb[1];
@@ -340,8 +319,6 @@ static int rows_gemm_tn(const frt_hy_rows_gemm_args* a, const frt_hy_tail_norm* 
   for (int i = 0; i < 4; ++i) { p.out.seg_end[i] = a->seg_end[i]; p.out.seg_scale[i] = a->seg_scale[i]; }
   p.out.row_scale = static_cast<const float*>(a->row_scale);
   p.evict_first = evict_first;
-  static const int dbg = getenv("FRT_HY_RG_DBG") ? atoi(getenv("FRT_HY_RG_DBG")) : 0;
-  p.dbg = dbg;
   if (tn) {
     if (a->epilogue != FRT_HY_EPI_ADD || tn->H > 256 * 20 || tn->H != a->N || !tn->counter || a->R > 16) return 3;
     p.tn = TailNorm{static_cast<const __nv_bfloat16*>(tn->w), static_cast<__nv_bfloat16*>(tn->out), tn->ldo, tn->H,
