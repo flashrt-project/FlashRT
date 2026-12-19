@@ -12,7 +12,7 @@ there). Each turn then only prefills what changed since the last one.
 | Part | Where |
 |---|---|
 | Kernels: rows GEMM (R <= 16, NVFP4 / FP8 weight-only), cuBLASLt long-row GEMM wrapper, rows / ring attention, gated DeltaNet (row recurrence, verification + fold, chunked tensor-core prefill), norms, rotary, DFlash 2 drafter kernels, vision LayerNorm / rotary / quantization | `csrc/hybrid_sm120/` -> `libflashrt_hybrid_sm120.so` (C ABI, `hybrid_sm120.h`) |
-| ctypes binding, weight packing, `Linear` | `flash_rt/hybrid_sm120.py` |
+| ctypes binding, weight packing, `Linear` | `flash_rt/hardware/blackwell/hybrid_sm120.py` |
 | Decoder weights (checkpoint -> packed device tensors) | `flash_rt/models/qwen3_5/weights_rtx.py` |
 | Decoder: one resident sequence, rows program (`COMMIT` / `PEEK` / fold) | `flash_rt/models/qwen3_5/pipeline_rtx.py` |
 | Speculative cycle (verify, accept, commit, context, draft as one CUDA graph) | `flash_rt/models/qwen3_5/speculative_rtx.py` |
@@ -29,7 +29,8 @@ there). Each turn then only prefills what changed since the last one.
 | torch | SM 12.0 (RTX 5090 tested; `sm_120a` build) | ModelOpt `MIXED_PRECISION` export: MLP and `lm_head` NVFP4, attention and DeltaNet projections FP8 per tensor, the rest BF16 | validated |
 
 Not supported. These fail before any launch, or are absent:
-- Other GPUs. `hybrid_sm120.require_device` raises on anything but SM 12.0, including SM 12.1.
+- Other GPUs. `flash_rt.hardware.blackwell.hybrid_sm120.require_device` raises on anything but SM 12.0, including
+  SM 12.1.
 - Batch > 1. The frontend holds one resident sequence.
 - Sampling. Decoding is greedy, like the official serving script at temperature 0.
 - FP8 KV cache. KV is BF16.
@@ -162,7 +163,7 @@ Environment variables. Defaults are the validated configuration; the rest are tu
 |---|---|---|
 | `FRT_FASTRUA_VISION` | `native` | default of `vision` |
 | `FRT_FASTRUA_PROJ_FP4_SRC` | unset | default of `proj_fp4_src` |
-| `FLASHRT_HYBRID_SM120_LIB`, `FLASHRT_FA2_RAW_LIB` | beside `flash_rt/` | library paths |
+| `FLASHRT_HYBRID_SM120_LIB`, `FLASHRT_FA2_RAW_LIB` | in `flash_rt/` | library paths |
 | `FRT_GDN_CHUNK_MIN` | 48 | committed DeltaNet runs of this many rows or more use the chunked tensor-core kernel (0: always the row recurrence) |
 | `FRT_SPEC_SIDE_FOLD` | 1 | the accepted rows are folded into the DeltaNet states of all layers in one launch, on a side branch of the cycle graph beside the drafter. 0 goes back to `FRT_SPEC_LAZY_FOLD`. Same tokens in every mode. |
 | `FRT_SPEC_FOLD_HPB` | 24 | side fold: v-heads per block (48 layers x 48 heads / this = blocks) |

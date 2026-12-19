@@ -31,7 +31,7 @@ if not CKPT or not Path(CKPT).is_dir() or not DRAFTER or not Path(DRAFTER).is_di
     pytest.skip("set FRT_TEST_HYBRID_CKPT and FRT_TEST_DFLASH2_DRAFTER", allow_module_level=True)
 if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
     pytest.skip("needs an SM 12.0 GPU", allow_module_level=True)
-from flash_rt import hybrid_sm120 as hy  # noqa: E402
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy  # noqa: E402
 
 if not hy.available():
     pytest.skip("needs libflashrt_hybrid_sm120 (-DFLASHRT_ENABLE_HYBRID_SM120=ON)", allow_module_level=True)

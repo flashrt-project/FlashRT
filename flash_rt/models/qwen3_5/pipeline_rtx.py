@@ -28,7 +28,7 @@ from pathlib import Path
 
 import torch
 
-from flash_rt import hybrid_sm120 as hy
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 
 BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
@@ -46,7 +46,7 @@ class _Fa2:
     """FA2 causal forward (vendored FlashRT build, C ABI)."""
 
     def __init__(self):
-        path = os.environ.get("FLASHRT_FA2_RAW_LIB") or str(Path(hy.__file__).with_name("libflashrt_fa2_raw.so"))
+        path = os.environ.get("FLASHRT_FA2_RAW_LIB") or str(hy.LIB_DIR / "libflashrt_fa2_raw.so")
         if not Path(path).is_file():
             raise FileNotFoundError(
                 f"{path} not found. Build it with -DFLASHRT_ENABLE_NATIVE_CPP=ON -DFA2_HDIMS=256 -DFA2_DTYPES=bf16 "

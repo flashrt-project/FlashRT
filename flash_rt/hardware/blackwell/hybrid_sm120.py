@@ -15,14 +15,16 @@ NVFP4, FP8, BF16 = 0, 1, 2
 EPI_BF16, EPI_F32, EPI_ADD = 0, 1, 2
 COMMIT, PEEK, FOLD = 0, 1, 2
 
+# where CMake writes the shared libraries (the flash_rt package directory)
+LIB_DIR = Path(__file__).resolve().parents[2]
 _LIB = None
 PDL = int(os.environ.get("FRT_HY_PDL", "1"))   # 0: launch every kernel without programmatic dependent launch
 _PDL_LAST = set()
 
 
 def library_path() -> str:
-    """The library this module binds: env FLASHRT_HYBRID_SM120_LIB, else the one beside this file."""
-    return os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(Path(__file__).with_name("libflashrt_hybrid_sm120.so"))
+    """The library this module binds: env FLASHRT_HYBRID_SM120_LIB, else the one in the flash_rt package directory."""
+    return os.environ.get("FLASHRT_HYBRID_SM120_LIB") or str(LIB_DIR / "libflashrt_hybrid_sm120.so")
 
 
 def available() -> bool:
