@@ -47,7 +47,7 @@ EMBED_CACHE = int(os.environ.get("FRT_ORA_EMBED_CACHE", "1"))
 FUSED_SAMPLER = int(os.environ.get("FRT_ORA_FUSED_SAMPLER", "1"))
 # verify rounds: the text head's masked greedy argmax certified from an int8 copy (frt_hy_cert_argmax: bitwise the
 # BF16 head's, reading ~half the bytes)
-CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "0"))
+CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
 
 
 @dataclass
