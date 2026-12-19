@@ -1656,6 +1656,10 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         self.encoder_qkv_swap = 0
         self.encoder_fa4_pack = 1
         self.siglip_qkv_cutlass = 0
+        self._static_thor = (
+            self.use_fp4_decoder and self.encoder_down_variant == 47
+            and self.encoder_p1_combiner == "epilogue_hw_nod_2sm"
+        )
         self.siglip_l2_touch = 1
         self.siglip_l2_touch_mask = 5
         self.siglip_l2_touch_hint = 4
@@ -2406,8 +2410,9 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             "hid_act": FP4ActScratch(self.sig_S, H_pad, device="cuda"),
             "H_pad": H_pad,
             "rowops_v2": True,
-            "siglip_up_variant": 2,
-            "siglip_down_variant": 4,
+            "quant_fp8_v2": self._static_thor,
+            "siglip_up_variant": 9 if self._static_thor else 2,
+            "siglip_down_variant": 12 if self._static_thor and self.num_views == 3 else 4,
             "rowops_v5": 7,
             "ln32": self._sig_ln32_tables(),
         }
@@ -2686,7 +2691,8 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         attn = getattr(self, "_attn", None)
         if attn is not None:
             attn.siglip_attn_custom = int(getattr(self, "siglip_attn_custom", 0))
-            attn.fa4_pack_heads = int(getattr(self, "encoder_fa4_pack", 0))
+            # Calibration and inference must use the same FA4 reduction.
+            attn.pi05_packed_heads = bool(getattr(self, "_static_thor", False))
         if not getattr(self, "use_fp4_siglip_ffn", False) or not hasattr(
             self, "_sig_fp4_weights"
         ):
@@ -2705,16 +2711,33 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                     4, dtype=torch.int32, device="cuda"
                 )
                 fp4_optimized.pi05_l2_touch_init()
-            mask = 5
+            mask = 7 if self._static_thor else 5
             regs = {}
             for l in range(self.sig_L):
                 r = []
+                if self._static_thor:
+                    def region(t):
+                        return (t.data_ptr(), t.numel() * t.element_size())
+
+                    # The fork follows the previous layer's O projection.
+                    previous = self._sig_fp4_weights.get(l - 1)
+                    if previous is not None:
+                        r.extend(region(previous["down"][key]) for key in ("packed", "sfb"))
+                    ln = self._sig_ln32_keep
+                    r.extend((region(ln["ln_attn_w"][l]), region(ln["ln_attn_b"][l]),
+                              region(self._sig_qkv_b[l])))
                 if mask & 1:
                     t = self._sig_qkv_w[l]
                     r.append((t.data_ptr(), t.numel() * t.element_size()))
                 if mask & 2:
                     t = self._sig_o_w[l]
                     r.append((t.data_ptr(), t.numel() * t.element_size()))
+                if self._static_thor:
+                    r.extend((region(ln["ln_ffn_w"][l]), region(ln["ln_ffn_b"][l])))
+                    inv = getattr(self, "_sig_awq_inv_s32", None)
+                    if inv is not None and l in inv:
+                        r.append(region(inv[l]))
+                    r.append(region(self._sig_up_b[l]))
                 e = self._sig_fp4_weights.get(l)
                 if e is not None:
                     if mask & 4:
@@ -2739,7 +2762,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                     "sig_l2_touch_depth": 16,
                     "sig_l2_touch_pace": 12288,
                     "sig_l2_touch_threads": 128,
-                    "sig_l2_touch_fork": 0,
+                    "sig_l2_touch_fork": int(self._static_thor),
                     "sig_l2_touch_sink": self._decoder_l2_touch_sink.data_ptr(),
                 }
             )
@@ -3358,7 +3381,37 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             "act_scales": self._enc_calib_scales.data_ptr(),
             "alpha_host": self._enc_alpha_host,
         }
+        # The final Q projection has no attention consumer. Require contiguous
+        # row-major FP8 weights before applying a byte offset to the last matrix.
+        tail_weight = self._enc_qkv_w[-1]
+        scheduled = self._static_thor
+        if scheduled:
+            from flash_rt.models.pi05.thor_schedule import ThorSchedule
+
+            if not (
+                (self.num_views, Se) in ((2, 526), (3, 782))
+                and (De, He, Le, NHe, HDe) == (2048, 16384, 18, 8, 256)
+                and total_keys == Se + 10 and self._fp4_layers == frozenset(range(17))
+                and self.use_p1_split_gu and self.use_fp4_encoder_attn
+                and not self.use_fp4_encoder_attn_qkv and not self._fixed_shape_active
+                and self.decoder_weight_format == self.decoder_act_format == "nvfp4"
+                and self.decoder_fused_geglu and not self.decoder_rht
+                and self._decoder_fp4_variants == (28, 28, 10, 28)
+                and getattr(self._attn, "_use_fa4", False)
+                and self.pdl and torch.cuda.get_device_capability() == (11, 0)
+                and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 20
+            ):
+                raise ValueError("The static Thor schedule needs full NVFP4 and 526 or 782 prefix rows")
+            self._thor_schedule = ThorSchedule(Se)
         enc_dims = {
+            "static_tiles": scheduled,
+            "final_kv_only": (
+                scheduled
+                and (self.num_views, Se) in ((2, 526), (3, 782))
+                and tail_weight.dtype == torch.float8_e4m3fn
+                and tuple(tail_weight.shape) == (2560, 2048)
+                and tail_weight.is_contiguous()
+            ),
             "Se": Se,
             "D": De,
             "H": He,
@@ -3535,6 +3588,11 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             ae_dims["dec_seq_slots"] = 10
             if self._attn is not None:
                 self._attn.use_fused_softmax = self.decoder_fused_attn
+        if scheduled:
+            if not enc_dims["final_kv_only"]:
+                raise ValueError("The static schedule requires contiguous FP8 QKV weights")
+            ae_dims["schedule"] = self._thor_schedule
+            ae_dims["dec_l2_touch"] = 0
         fp4_layers = self._fp4_layers
         fp4_weights = self._fp4_weights if fp4_layers else None
         fp4_scratch = self._fp4_scratch_dict if fp4_layers else None

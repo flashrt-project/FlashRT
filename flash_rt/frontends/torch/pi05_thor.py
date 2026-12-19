@@ -2625,16 +2625,24 @@ class Pi05TorchFrontendThor:
         # CFG path's β=1.0 output collapse cleanly to this cond-only
         # baseline — both use the same numpy seed → same R).
         R_np = np.random.randn(self.Sa, 32).astype(np.float16)
-        R = torch.from_numpy(R_np).to('cuda', non_blocking=True)
-        self._g_noise.view(-1, 32).copy_(R)
-        self._enc_ae_graph.replay()
-        torch.cuda.synchronize()
+        schedule = getattr(self, "_thor_schedule", None)
+        replay_io = schedule.replay_io if schedule is not None else None
+        if replay_io is None:
+            R = torch.from_numpy(R_np).to('cuda', non_blocking=True)
+            self._g_noise.view(-1, 32).copy_(R)
+            self._enc_ae_graph.replay()
+            torch.cuda.synchronize()
+        else:
+            replay_io.replay(self._enc_ae_graph, self._g_noise, R_np)
 
         latency_ms = (time.perf_counter() - t0) * 1000
         self.latency_records.append(latency_ms)
 
         # ---- Post-process ----
-        raw_actions = self._g_noise.float().cpu().numpy()
+        if replay_io is None:
+            raw_actions = self._g_noise.float().cpu().numpy()
+        else:
+            raw_actions = replay_io.actions()
         unnorm = unnormalize_actions(raw_actions, self.norm_stats)
         robot_actions = unnorm[:, :LIBERO_ACTION_DIM]
 
