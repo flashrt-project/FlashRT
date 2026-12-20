@@ -88,18 +88,27 @@ Long-row GEMMs at 920 rows (us per call):
 
 ## Results
 
-A800-SXM4-80GB, CUDA 12.3, three 450 x 600 cameras, 917 rows per observation, CUDA graphs for the tower and the action
-turn, medians of 12 steps:
+Three 450 x 600 cameras, 917 rows per observation, CUDA graphs for the tower and the action turn, medians of 30
+steps (two runs):
 
-| Stage | `bf16` long rows | `s8` long rows |
+| | A800 80 GB (CUDA 12.3) | A100 80 GB (CUDA 13.0, Hugging Face Jobs) |
 |---|---|---|
-| Vision tower (3 x 1064 patches) | 23.3 ms | 22.9 ms |
-| Prefill of the observation | 69.1 ms | 52.1 ms |
-| Action turn (4 tokens) | 20.5 ms | 20.2 ms |
-| **Step** | **113.8 ms** | **96.1 ms** |
+| **Step, `s8` long rows (default)** | **96.5 ms** | **97.1 ms** |
+| vision tower / prefill / action turn | 22.9 / 52.5 / 20.2 ms | 23.1 / 52.5 / 20.3 ms |
+| Step, `bf16` long rows | 114.8 ms | 117.9 ms |
+| vision tower / prefill / action turn | 23.1 / 69.9 / 20.6 ms | 23.4 / 72.1 / 21.0 ms |
+| Device memory, `s8` / `bf16` | 24.9 / 27.0 GiB | 24.9 / 27.0 GiB |
 
-Device memory: 27 GiB (`bf16`: the checkpoint's codes and the BF16 image), 25 GiB (`s8`: the codes, the INT8 image and
-the codes once more in K-major order, which the second group's weights are read from; no BF16 image is kept).
+Memory: `bf16` holds the checkpoint's codes and the BF16 image; `s8` the codes, the INT8 image and the codes once
+more in K-major order, which the second group's weights are read from (no BF16 image is kept).
+
+On the reference station's clock (a chunk every 166.7 ms, its answer due 101.3 ms after the request) one card serves
+one robot: 96 to 97 ms from request to action with the `s8` long rows, every chunk on time, on both cards; a second
+robot does not fit in the period. The `bf16` mode answers in 114 to 117 ms: late for every chunk without stopping
+the robot. Several cards and several robots: FlashRT Nexus, `docs/fleet_admission.md`.
+
+A request grows with the episode's context (the prefill attention reads all of it): on an A800 97 ms at 2.9 K rows,
+108 ms at 12 K. An episode with many reasoning turns passes the station's 101 ms on the way.
 
 ## Usage
 
