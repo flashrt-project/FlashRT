@@ -131,8 +131,15 @@ turn = m.act() if m.L.is_action(route) else m.think_spec()
 Everything else -- sessions, shared action turns, capsules -- is the SM120 program's
 ([docs/ora_rtx_sm120.md](ora_rtx_sm120.md)).
 
+One architecture per process. The SM 8.0 and SM 12.0 libraries are bound through one ctypes layer (a library handle
+and the PDL switch for the process). A program claims its backend when it is constructed (`hybrid_sm120.claim`):
+with a model of the other architecture already in the process, `OraRtxSm80` -- or, the other way round, `OraRtx` --
+raises and leaves the running model's binding as it is. Several cards of different architectures take a process
+each.
+
 ## Tests
 
 On an A800: `tests/test_hybrid_sm80_kernels.py` (the hybrid library's kernel tests against the sm_80 build plus the
 SM80 kernels: 338 pass, 31 need FP8 / FP4 instructions), `tests/test_ora_rtx_sm80_model.py` (8) and
-`tests/test_ora_rtx_sm80_sessions.py` (19), the last two in both long-row modes.
+`tests/test_ora_rtx_sm80_sessions.py` (19), the last two in both long-row modes. `tests/test_hybrid_backend_binding.py`
+(no GPU): binding the other architecture's library is refused in both directions and changes nothing.

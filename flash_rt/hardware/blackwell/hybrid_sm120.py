@@ -19,6 +19,7 @@ COMMIT, PEEK, FOLD = 0, 1, 2
 # where CMake writes the shared libraries (the flash_rt package directory)
 LIB_DIR = Path(__file__).resolve().parents[2]
 _LIB = None
+_BACKEND = None   # the architecture the bound library is built for: "sm120" here, another binding module's own name
 PDL = int(os.environ.get("FRT_HY_PDL", "1"))   # 0: launch every kernel without programmatic dependent launch
 _PDL_LAST = set()
 
@@ -39,6 +40,32 @@ def require_device(device=None):
     if cap != (12, 0):
         raise RuntimeError(f"libflashrt_hybrid_sm120 runs on SM 12.0 GPUs (RTX 50 series, RTX PRO Blackwell); "
                            f"this device is SM {cap[0]}.{cap[1]}")
+    if _LIB is not None and _BACKEND != "sm120":
+        raise _conflict("sm120")
+
+
+def bound_backend() -> str | None:
+    """The architecture the bound library is built for (None: nothing is bound yet)."""
+    return _BACKEND
+
+
+def _conflict(backend: str) -> RuntimeError:
+    return RuntimeError(
+        f"this process runs the hybrid library built for {_BACKEND} ({getattr(_LIB, '_name', '?')}); a {backend} "
+        f"model cannot be bound next to it. The library handle and its launch settings are the process's: one "
+        f"architecture per process (a worker process per card).")
+
+
+def claim(backend: str = "sm120"):
+    """A model built for `backend` is about to use the bound library: load this module's library when nothing is
+    bound (backend "sm120"; another backend binds its own through its binding module), refuse when a library of
+    another backend is bound. Nothing of the bound library changes on a refusal."""
+    if _LIB is None:
+        if backend != "sm120":
+            raise RuntimeError(f"no {backend} hybrid library is bound: bind it through its own module first")
+        load(library_path())
+    elif _BACKEND != backend:
+        raise _conflict(backend)
 
 
 def lib() -> ctypes.CDLL:
@@ -47,14 +74,19 @@ def lib() -> ctypes.CDLL:
     return _LIB
 
 
-def load(path: str) -> ctypes.CDLL:
-    """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing)."""
-    global _LIB
+def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
+    """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing).
+    backend: the architecture it is built for. Re-binding is for variants of one backend: a library of another
+    backend is refused while one is bound (the models that run on the bound one keep it)."""
+    global _LIB, _BACKEND
+    if _LIB is not None and _BACKEND != backend:
+        raise _conflict(backend)
     if not Path(path).is_file():
         raise FileNotFoundError(
             f"{path} not found. Build it with -DGPU_ARCH=120 -DFLASHRT_ENABLE_HYBRID_SM120=ON (CMake target "
             f"flashrt_hybrid_sm120) or csrc/hybrid_sm120/build.sh, or name it in FLASHRT_HYBRID_SM120_LIB.")
     _LIB = ctypes.CDLL(path)
+    _BACKEND = backend
     _LIB.frt_hy_rows_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {

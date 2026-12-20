@@ -38,6 +38,7 @@ def ora_sm80_options() -> DecoderOptions:
 
 class OraRtxSm80(OraRtx):
     options = staticmethod(ora_sm80_options)
+    backend = hybrid_sm80.BACKEND
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,

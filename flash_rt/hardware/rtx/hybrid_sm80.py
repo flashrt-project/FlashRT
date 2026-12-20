@@ -96,16 +96,23 @@ def _refused_with_operand(name: str, fn, arg: int):
     return f
 
 
+BACKEND = "sm80"
+
+
 def bind(device=None):
-    """Check the device, load the sm_80 build into the shared ctypes layer and return that module."""
+    """Check the device, load the sm_80 build into the shared ctypes layer and return that module.
+
+    The ctypes layer (its library handle, the PDL switch) is one per process, so a process runs one architecture:
+    with the SM 12.0 library already bound this raises and changes nothing (hy.load refuses the other backend), and
+    after it an SM 12.0 model is refused the same way (hy.claim)."""
     require_device(device)
     path = library_path()
     if not Path(path).is_file():
         raise FileNotFoundError(
             f"{path} not found. Build it with -DGPU_ARCH=80 -DFLASHRT_ENABLE_HYBRID_SM80=ON (CMake target "
             f"flashrt_hybrid_sm80), or name it in FLASHRT_HYBRID_SM80_LIB.")
-    if hy._LIB is None or getattr(hy._LIB, "_name", None) != path:
-        hy.load(path)
+    if hy._LIB is None or hy.bound_backend() != BACKEND or getattr(hy._LIB, "_name", None) != path:
+        hy.load(path, backend=BACKEND)     # (raises when another backend's library is bound: before any change here)
     if not getattr(hy._LIB, "_sm80_bound", False):
         for name in QUANT_ENTRIES:
             setattr(hy._LIB, name, _refused(name))

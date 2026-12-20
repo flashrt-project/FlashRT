@@ -99,6 +99,7 @@ def select_index(scores: torch.Tensor, temp: torch.Tensor, top_k: int) -> torch.
 class OraRtx:
     # the hardware parts: a program for another target subclasses OraRtx and makes its own (models/ora/pipeline_thor.py)
     options = staticmethod(ora_options)
+    backend = "sm120"       # the hybrid library its kernels are bound to (one architecture per process: hy.claim)
 
     def _make_decoder(self, w, max_seq: int, device):
         return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device, opt=self.opt)
@@ -110,6 +111,7 @@ class OraRtx:
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
                  embed_on_host: bool = True, device="cuda"):
         t0 = time.perf_counter()
+        hy.claim(self.backend)
         self.dir = Path(policy_dir)
         self.dev = torch.device(device)
         self.L = L = OraLayout(policy_dir)
