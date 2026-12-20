@@ -44,6 +44,18 @@ SKINNY_CFG = {
     (D, FF): 11,       # FFN down             256x512, 8 warps
 }
 
+# Tile configuration for several samples' rows at once (M = 82 to 656):
+# fewer K splits than at M = 41, so fewer FP32 partials to write and sum;
+# chosen on a captured multi-sample DiT graph (RTX 5090, 2 to 16 samples). One
+# configuration for any number of samples keeps a row's bits the same in any
+# batch (at M = 41 it takes 3.85 ms for 4 DiT steps against 3.74 in SKINNY_CFG).
+SKINNY_CFG_SAMPLES = {
+    (3 * D, D): 25,    # fused self-attn QKV  256x768, 8 warps
+    (D, D): 25,        # cross Q, O           256x768, 8 warps
+    (FF, D): 25,       # FFN up               256x768, 8 warps
+    (D, FF): 19,       # FFN down             256x1024, 8 warps
+}
+
 
 def partial_floats(fvk, rows: int, cfg: dict | None = None) -> int:
     """FP32 partial scratch needed by the DiT GEMMs at ``rows`` rows."""
@@ -67,13 +79,22 @@ def dit_forward_nvfp4(fvk, bufs: dict, weights: dict, dims: dict, *, attn,
             layers), ``q`` (16 cross layers), ``o``, ``ff_up``, ``ff_down``
             (32 layers), each entry ``(w_packed, sf_packed, w_gs, bias)``.
         dims: ``Sa``, ``Skv_text``, ``Skv_image``, optional ``kv_ld`` (row
-            stride of the cross K / V, default ``D``).
+            stride of the cross K / V, default ``D``). Several samples:
+            ``samples`` (``Sa`` their rows together, ``Sa / samples`` each),
+            ``Skv_text`` / ``Skv_image`` then the cross K/V rows of one sample
+            (sample b's at row ``b * Skv``), optional ``text_used`` (device
+            int32 per sample: its valid text rows); each sample attends to
+            its own rows only, in the single sample's arithmetic.
     """
     cfg = cfg or SKINNY_CFG
     Sa = int(dims["Sa"])
     Skv_text = int(dims["Skv_text"])
     Skv_image = int(dims["Skv_image"])
     kv_ld = int(dims.get("kv_ld", D))   # row stride of the cross K / V
+    samples = int(dims.get("samples", 0))   # 0: one sample (the single-sample kernel)
+    text_used = int(dims.get("text_used", 0))
+    if samples and Sa % samples:
+        raise ValueError(f"{Sa} DiT rows for {samples} samples")
     h = int(bufs["h"])
     xn, xn_sf = int(bufs["xn"]), int(bufs["xn_sf"])
     hid, hid_sf = int(bufs["hid"]), int(bufs["hid_sf"])
@@ -103,16 +124,29 @@ def dit_forward_nvfp4(fvk, bufs: dict, weights: dict, dims: dict, *, attn,
         if is_self:
             site = weights["qkv"][j]
             splits = _gemm(xn, xn_sf, site, 3 * D, D, li, "qkv gemm")
-            _ck(fvk.nvfp4_skinny_partials_attention(part, splits, one, site[2], site[3], 3 * D, 0, 0, 0, Sa,
-                                                    False, slots["O"], Sa, HEADS, HEAD_DIM, HEAD_DIM ** -0.5,
-                                                    pdl, stream), "self attention", li)
+            if samples:
+                rows = Sa // samples
+                _ck(fvk.nvfp4_skinny_partials_attention_batched(
+                    part, splits, one, site[2], site[3], 3 * D, 0, 0, 0, rows, 0, False, slots["O"], samples,
+                    rows, HEADS, HEAD_DIM, HEAD_DIM ** -0.5, pdl, stream), "self attention", li)
+            else:
+                _ck(fvk.nvfp4_skinny_partials_attention(part, splits, one, site[2], site[3], 3 * D, 0, 0, 0, Sa,
+                                                        False, slots["O"], Sa, HEADS, HEAD_DIM, HEAD_DIM ** -0.5,
+                                                        pdl, stream), "self attention", li)
         else:
             site = weights["q"][j]
             splits = _gemm(xn, xn_sf, site, D, D, li, "q gemm")
             kv = Skv_text if li % 4 == 0 else Skv_image
-            _ck(fvk.nvfp4_skinny_partials_attention(part, splits, one, site[2], site[3], D, slots["K"],
-                                                    slots["V"], kv_ld, kv, True, slots["O"], Sa, HEADS, HEAD_DIM,
-                                                    HEAD_DIM ** -0.5, pdl, stream), "cross attention", li)
+            if samples:
+                _ck(fvk.nvfp4_skinny_partials_attention_batched(
+                    part, splits, one, site[2], site[3], D, slots["K"], slots["V"], kv_ld, kv,
+                    text_used if li % 4 == 0 else 0, True, slots["O"], samples, Sa // samples, HEADS, HEAD_DIM,
+                    HEAD_DIM ** -0.5, pdl, stream), "cross attention", li)
+            else:
+                _ck(fvk.nvfp4_skinny_partials_attention(part, splits, one, site[2], site[3], D, slots["K"],
+                                                        slots["V"], kv_ld, kv, True, slots["O"], Sa, HEADS,
+                                                        HEAD_DIM, HEAD_DIM ** -0.5, pdl, stream),
+                    "cross attention", li)
 
         # O projection (attention output quantized on load) -> bias + residual
         # -> pre-FF LayerNorm (no affine) -> fp4.

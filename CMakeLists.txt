@@ -1022,6 +1022,7 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
     csrc/gemm/fp4/nvfp4_skinny_gemm_sm120.cu
     csrc/gemm/fp4/nvfp4_skinny_consumers_sm120.cu
     csrc/gemm/fp4/nvfp4_skinny_attention_sm120.cu
+    csrc/gemm/fp4/nvfp4_skinny_attention_batched_sm120.cu
     csrc/kernels/nvfp4_prefill_sm120.cu
     csrc/kernels/fp8_prefill_fp16.cu
     csrc/kernels/fused_qkv_attention.cu)
@@ -2908,6 +2909,20 @@ if(FLASHRT_ENABLE_SHARED_ARITH)
     $<TARGET_OBJECTS:shared_arith_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_SHARED_ARITH=1)
+endif()
+
+# ── Adaptive norms with a repeating style ──
+# The action expert's adaptive RMS norms reading style row r % style_rows: a
+# batch of action chunks over one chunk's styles. Compiled as sources of
+# flash_rt_kernels (its math flags): they are its norms with one change to
+# the style row. Off by default.
+option(FLASHRT_ENABLE_PERIODIC_STYLE_NORMS "Build the adaptive norms with a repeating style" OFF)
+if(FLASHRT_ENABLE_PERIODIC_STYLE_NORMS)
+  message(STATUS "Adaptive norms with a repeating style: ENABLED")
+  target_sources(flash_rt_kernels PRIVATE csrc/kernels/ada_norm_periodic_style.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_PERIODIC_STYLE_NORMS=1)
+else()
+  message(STATUS "Adaptive norms with a repeating style: DISABLED")
 endif()
 
 # ── Skinny FP8 decoder family for up to 64 rows a CTA (sm_120a) ──

@@ -96,6 +96,9 @@
 #ifdef FLASHRT_SHARED_ARITH
 #include "kernels/shared_arith/shared_arith.cuh"
 #endif
+#ifdef FLASHRT_PERIODIC_STYLE_NORMS
+#include "kernels/ada_norm_periodic_style.cuh"
+#endif
 #ifdef FLASHRT_PI05_DECODER_SKINNY_WIDE_SM120
 #include "kernels/pi05/pi05_decoder_skinny_wide_sm120.cuh"
 #endif
@@ -103,6 +106,7 @@
 #include "gemm/fp4/nvfp4_skinny_gemm_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_consumers_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_attention_sm120.cuh"
+#include "gemm/fp4/nvfp4_skinny_attention_batched_sm120.cuh"
 #include "gemm/fp4/cutlass_nvfp4_gemm_bias_res_sm120.cuh"
 #include "gemm/fp4/cutlass_nvfp4_gemm_bias_res_k128_sm120.cuh"
 #include "gemm/fp4/cutlass_nvfp4_gemm_bias_gelu_fp8out_k128_sm120.cuh"
@@ -939,6 +943,101 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             config["cluster"] = c.cluster;
             return config;
         }, py::arg("M"), py::arg("N"), py::arg("K"))
+        // The cached products on M rows with the algorithm the plain entry
+        // runs for select_rows rows (gemm_runner.h).
+        .def("fp16_nn_at", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                              int M, int N, int K, int select_rows, uintptr_t stream) {
+            self.fp16_nn_at(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, select_rows, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("select_rows"), py::arg("stream") = 0)
+        .def("bf16_nn_at", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                              int M, int N, int K, int select_rows, uintptr_t stream) {
+            self.bf16_nn_at(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K, select_rows, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("select_rows"), py::arg("stream") = 0)
+        .def("fp8_nt_dev_at", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                                 int M, int N, int K, uintptr_t d_scale_a, uintptr_t d_scale_b,
+                                 int select_rows, uintptr_t stream) {
+            self.fp8_nt_dev_at(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K,
+                               reinterpret_cast<float*>(d_scale_a), reinterpret_cast<float*>(d_scale_b),
+                               select_rows, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("d_scale_a"), py::arg("d_scale_b"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("fp8_descale_fp16_at", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                                       int M, int N, int K, uintptr_t act_descale, uintptr_t w_descale,
+                                       int select_rows, uintptr_t stream) {
+            self.fp8_descale_fp16_at(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K,
+                                     reinterpret_cast<float*>(act_descale), reinterpret_cast<float*>(w_descale),
+                                     select_rows, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("act_descale"), py::arg("w_descale"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("fp8_nn_dev_at", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                                 int M, int N, int K, uintptr_t d_scale_a, uintptr_t d_scale_b,
+                                 int select_rows, uintptr_t stream) {
+            self.fp8_nn_dev_at(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K,
+                               reinterpret_cast<float*>(d_scale_a), reinterpret_cast<float*>(d_scale_b),
+                               select_rows, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("d_scale_a"), py::arg("d_scale_b"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("fp8_nt_dev_fp16_at", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                                      int M, int N, int K, uintptr_t d_scale_a, uintptr_t d_scale_b,
+                                      int select_rows, uintptr_t stream) {
+            self.fp8_nt_dev_fp16_at(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K,
+                                    reinterpret_cast<float*>(d_scale_a), reinterpret_cast<float*>(d_scale_b),
+                                    select_rows, to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("d_scale_a"), py::arg("d_scale_b"), py::arg("select_rows"), py::arg("stream") = 0)
+        .def("at_config", [](GemmRunner& self, const std::string& kind, int M, int N, int K, int select_rows) {
+            static const std::map<std::string, int> kinds{
+                {"fp16_nn", GemmRunner::AT_FP16_NN}, {"bf16_nn", GemmRunner::AT_BF16_NN},
+                {"fp8_nt_dev", GemmRunner::AT_FP8_NT_DEV}, {"fp8_descale_fp16", GemmRunner::AT_FP8_DESCALE_FP16},
+                {"fp8_nt_dev_fp16", GemmRunner::AT_FP8_NT_DEV_FP16}, {"fp8_nn_dev", GemmRunner::AT_FP8_NN_DEV}};
+            const auto k = kinds.find(kind);
+            if (k == kinds.end()) throw std::invalid_argument("at_config: unknown kind " + kind);
+            const GemmRunner::AlgoConfig c = self.at_config(k->second, M, N, K, select_rows);
+            py::dict config;
+            config["id"] = c.id;
+            config["tile"] = c.tile;
+            config["stages"] = c.stages;
+            config["split_k"] = c.split_k;
+            config["reduction"] = c.reduction;
+            config["swizzle"] = c.swizzle;
+            config["custom"] = c.custom;
+            config["cluster"] = c.cluster;
+            return config;
+        }, py::arg("kind"), py::arg("M"), py::arg("N"), py::arg("K"), py::arg("select_rows"))
+        .def("at_runs", [](GemmRunner& self, const std::string& kind, int M, int N, int K, int select_rows) {
+            static const std::map<std::string, int> kinds{
+                {"fp16_nn", GemmRunner::AT_FP16_NN}, {"bf16_nn", GemmRunner::AT_BF16_NN},
+                {"fp8_nt_dev", GemmRunner::AT_FP8_NT_DEV}, {"fp8_descale_fp16", GemmRunner::AT_FP8_DESCALE_FP16},
+                {"fp8_nt_dev_fp16", GemmRunner::AT_FP8_NT_DEV_FP16}, {"fp8_nn_dev", GemmRunner::AT_FP8_NN_DEV}};
+            const auto k = kinds.find(kind);
+            if (k == kinds.end()) throw std::invalid_argument("at_runs: unknown kind " + kind);
+            return self.at_runs(k->second, M, N, K, select_rows);
+        }, py::arg("kind"), py::arg("M"), py::arg("N"), py::arg("K"), py::arg("select_rows"))
+        .def("at_match", [](GemmRunner& self, const std::string& kind, int M, int N, int K, int select_rows) {
+            static const std::map<std::string, int> kinds{
+                {"fp16_nn", GemmRunner::AT_FP16_NN}, {"bf16_nn", GemmRunner::AT_BF16_NN},
+                {"fp8_nt_dev", GemmRunner::AT_FP8_NT_DEV}, {"fp8_descale_fp16", GemmRunner::AT_FP8_DESCALE_FP16},
+                {"fp8_nt_dev_fp16", GemmRunner::AT_FP8_NT_DEV_FP16}, {"fp8_nn_dev", GemmRunner::AT_FP8_NN_DEV}};
+            const auto k = kinds.find(kind);
+            if (k == kinds.end()) throw std::invalid_argument("at_match: unknown kind " + kind);
+            const GemmRunner::MatchReport r = self.at_match(k->second, M, N, K, select_rows);
+            auto config = [](const GemmRunner::AlgoConfig& c) {
+                py::dict d;
+                d["id"] = c.id; d["tile"] = c.tile; d["stages"] = c.stages; d["split_k"] = c.split_k;
+                d["reduction"] = c.reduction; d["swizzle"] = c.swizzle; d["custom"] = c.custom;
+                return d;
+            };
+            py::dict report;
+            report["candidates"] = r.candidates;
+            report["equal"] = r.equal;
+            report["selected_us"] = r.selected_us;
+            report["matched_us"] = r.matched_us;
+            report["selected"] = config(r.selected);
+            report["matched"] = config(r.matched);
+            return report;
+        }, py::arg("kind"), py::arg("M"), py::arg("N"), py::arg("K"), py::arg("select_rows"))
         .def("bf16_nn_bias_f32", [](GemmRunner& self,
                                      uintptr_t A, uintptr_t B, uintptr_t D,
                                      uintptr_t bias, int M, int N, int K,
@@ -10736,6 +10835,41 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("scale"), py::arg("scratch"), py::arg("tiles_per_cta"), py::arg("pdl") = true, py::arg("stream") = 0);
 #endif  // FLASHRT_PI05_DECODER_SKINNY_WIDE_SM120
 
+#ifdef FLASHRT_PERIODIC_STYLE_NORMS
+    // Adaptive norms whose style row r is r % style_rows (a batch of action
+    // chunks over one chunk's styles): kernels/ada_norm_periodic_style.cuh.
+    m.def("ada_rms_norm_style_periodic", [](uintptr_t x, uintptr_t weight, uintptr_t style, uintptr_t out,
+                                            uintptr_t gate_out, int seq_len, int dim, int style_rows, float eps,
+                                            uintptr_t stream) {
+        return flash_rt::periodic_style::ada_rms_norm_style(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style),
+            typed_ptr<__nv_bfloat16>(out), typed_ptr<__nv_bfloat16>(gate_out), seq_len, dim, style_rows, eps,
+            to_stream(stream));
+    }, py::arg("x"), py::arg("weight"), py::arg("style"), py::arg("out"), py::arg("gate_out"),
+       py::arg("seq_len"), py::arg("dim"), py::arg("style_rows"), py::arg("eps") = 1e-6f, py::arg("stream") = 0);
+    m.def("ada_rms_norm_style_fp8_periodic", [](uintptr_t x, uintptr_t weight, uintptr_t style, uintptr_t out,
+                                                uintptr_t gate_out, int seq_len, int dim, int style_rows, float eps,
+                                                uintptr_t d_scale, uintptr_t stream) {
+        return flash_rt::periodic_style::ada_rms_norm_style_fp8(
+            typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style),
+            typed_ptr<__nv_fp8_e4m3>(out), typed_ptr<__nv_bfloat16>(gate_out), seq_len, dim, style_rows, eps,
+            reinterpret_cast<const float*>(d_scale), to_stream(stream));
+    }, py::arg("x"), py::arg("weight"), py::arg("style"), py::arg("out"), py::arg("gate_out"),
+       py::arg("seq_len"), py::arg("dim"), py::arg("style_rows"), py::arg("eps"), py::arg("d_scale"),
+       py::arg("stream") = 0);
+    m.def("gate_residual_ada_norm_fp8_periodic", [](uintptr_t residual, uintptr_t x, uintptr_t gate,
+                                                    uintptr_t weight, uintptr_t style, uintptr_t out,
+                                                    uintptr_t gate_out, int seq_len, int dim, int style_rows,
+                                                    float eps, uintptr_t d_scale, uintptr_t stream) {
+        return flash_rt::periodic_style::gate_residual_ada_norm_fp8(
+            typed_ptr<__nv_bfloat16>(residual), typed_ptr<__nv_bfloat16>(x), typed_ptr<__nv_bfloat16>(gate),
+            typed_ptr<__nv_bfloat16>(weight), typed_ptr<__nv_bfloat16>(style), typed_ptr<__nv_fp8_e4m3>(out),
+            typed_ptr<__nv_bfloat16>(gate_out), seq_len, dim, style_rows, eps,
+            reinterpret_cast<const float*>(d_scale), to_stream(stream));
+    }, py::arg("residual"), py::arg("x"), py::arg("gate"), py::arg("weight"), py::arg("style"), py::arg("out"),
+       py::arg("gate_out"), py::arg("seq_len"), py::arg("dim"), py::arg("style_rows"), py::arg("eps"),
+       py::arg("d_scale"), py::arg("stream") = 0);
+#endif  // FLASHRT_PERIODIC_STYLE_NORMS
 
 #ifdef FLASHRT_SHARED_ARITH
     // Kernels of stated arithmetic (the same source a training engine
@@ -10905,6 +11039,19 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("k_ext"), py::arg("v_ext"), py::arg("kv_ld"), py::arg("kv_seq"), py::arg("kv_static"), py::arg("out"),
        py::arg("rows"), py::arg("heads"), py::arg("hd"), py::arg("scale"), py::arg("pdl") = true,
        py::arg("stream") = 0, py::arg("out4") = 0, py::arg("out_sf") = 0);
+    m.def("nvfp4_skinny_partials_attention_batched",
+          [](uintptr_t partials, int splits, uintptr_t a_gs, uintptr_t w_gs, uintptr_t bias, int n_proj,
+             uintptr_t k_ext, uintptr_t v_ext, int kv_ld, int kv_rows, uintptr_t kv_used, bool kv_static,
+             uintptr_t out, int batch, int rows, int heads, int hd, float scale, bool pdl, uintptr_t stream) {
+        return flash_rt::nvfp4_skinny::partials_attention_batched(
+            typed_ptr<float>(partials), splits, typed_ptr<float>(a_gs), typed_ptr<float>(w_gs),
+            typed_ptr<__nv_bfloat16>(bias), n_proj, typed_ptr<__nv_bfloat16>(k_ext), typed_ptr<__nv_bfloat16>(v_ext),
+            kv_ld, kv_rows, typed_ptr<int>(kv_used), kv_static, typed_ptr<__nv_bfloat16>(out), batch, rows, heads,
+            hd, scale, pdl, to_stream(stream));
+    }, py::arg("partials"), py::arg("splits"), py::arg("a_gs"), py::arg("w_gs"), py::arg("bias"), py::arg("n_proj"),
+       py::arg("k_ext"), py::arg("v_ext"), py::arg("kv_ld"), py::arg("kv_rows"), py::arg("kv_used"),
+       py::arg("kv_static"), py::arg("out"), py::arg("batch"), py::arg("rows"), py::arg("heads"), py::arg("hd"),
+       py::arg("scale"), py::arg("pdl") = true, py::arg("stream") = 0);
     m.def("nvfp4_skinny_q_cross_attention", [](uintptr_t A, uintptr_t SFA, uintptr_t W, uintptr_t SFB,
                                               uintptr_t a_gs, uintptr_t w_gs, uintptr_t bias, uintptr_t k_ext,
                                               uintptr_t v_ext, int kv_ld, int kv_seq, uintptr_t out, int rows,

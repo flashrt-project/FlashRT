@@ -302,6 +302,17 @@ PYBIND11_MODULE(flash_rt_fa2, m) {
         py::arg("softmax_scale") = 1.0f, py::arg("num_sms") = 0,
         py::arg("stream") = 0);
 
+    m.def("fwd_fp16_seqused", make_fwd_seqused(&fvk_attention_fa2_fwd_fp16_seqused),
+        py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("softmax_lse"),
+        py::arg("seqused_k"),
+        py::arg("batch"), py::arg("seqlen_q"), py::arg("seqlen_k"),
+        py::arg("num_heads_q"), py::arg("num_heads_kv"), py::arg("head_dim"),
+        py::arg("q_strides"), py::arg("k_strides"),
+        py::arg("v_strides"), py::arg("o_strides"),
+        py::arg("softmax_scale") = 1.0f, py::arg("num_sms") = 0,
+        py::arg("stream") = 0,
+        "fwd_fp16 with the K/V length of batch entry b read from seqused_k[b] (device int32); one split.");
+
     m.def("fwd_bf16_tile", make_fwd_seqused(&fvk_attention_fa2_fwd_bf16_tile),
         py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("softmax_lse"),
         py::arg("seqused_k"),

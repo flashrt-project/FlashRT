@@ -62,14 +62,22 @@ def test_a_runner_for_nk_weights_runs_the_twin():
     nk = L.fp8_runner(raw, "nk")
     assert L.fp8_runner(raw, "kn") is raw and L.fp8_runner(nk, "nk") is nk
     nk.fp8_descale_fp16(1, 2, 3, 4, 5, 6, 7, 8, 9)
+    nk.fp8_descale_fp16_at(1, 2, 3, 4, 5, 6, 7, 8, 64, 9)
     nk.fp8_nt_dev(1, 2, 3, 4, 5, 6, 7, 8, 9)
     nk.fp16_nn(1, 2, 3, 4, 5, 6, 9)
+    nk.at_config("fp8_descale_fp16", 4, 5, 6, 64)
+    nk.at_runs("bf16_nn", 4, 5, 6, 64)
     assert raw.calls == [("fp8_nt_dev_fp16", (1, 2, 3, 4, 5, 6, 7, 8, 9)),
+                         ("fp8_nt_dev_fp16_at", (1, 2, 3, 4, 5, 6, 7, 8, 64, 9)),
                          ("fp8_nt_dev", (1, 2, 3, 4, 5, 6, 7, 8, 9)),
-                         ("fp16_nn", (1, 2, 3, 4, 5, 6, 9))]
+                         ("fp16_nn", (1, 2, 3, 4, 5, 6, 9)),
+                         ("at_config", ("fp8_nt_dev_fp16", 4, 5, 6, 64)),
+                         ("at_runs", ("bf16_nn", 4, 5, 6, 64))]
     for name in ("fp8_nn_dev", "fp8_nn_bias", "fp8_nn_dev_fp16", "autotune_fp8_nn_dev"):
         with pytest.raises(AttributeError, match=r"\[K, N\]"):
             getattr(nk, name)
+    with pytest.raises(ValueError, match=r"\[K, N\]"):
+        nk.at_config("fp8_nn_dev", 4, 5, 6, 64)
 
 
 def test_a_runner_for_nk_weights_copies():

@@ -35,6 +35,7 @@ EXPECTED_RAW_EXPORTS = {
     "fvk_attention_fa2_fwd_bf16_window",
     "fvk_attention_fa2_fwd_bf16_seqused",
     "fvk_attention_fa2_fwd_bf16_seqused_splitkv",
+    "fvk_attention_fa2_fwd_fp16_seqused",
     "fvk_attention_fa2_fwd_bf16_causal",
     "fvk_attention_fa2_fwd_bf16_tile",
 }
