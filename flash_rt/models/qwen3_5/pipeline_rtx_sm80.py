@@ -5,8 +5,9 @@ same state layout and the same hybrid-library kernels, built for sm_80 by :mod:`
 SM 8.0 has BF16 tensor cores only, so:
 
 * activations are BF16 on every path; every weight is the checkpoint's, read exactly: rows of 16 or fewer through the
-  rows GEMM (the codes dequantized in registers), longer rows through the weight's exact BF16 image on cuBLASLt
-  (``LinearOptions.fp8_long = "w8a16"``, ``nvfp4_long = "w4a16"``; the images are made at load);
+  rows GEMM (the codes dequantized in registers), longer rows through the weight's exact BF16 image on the SM80 GEMM
+  (``hybrid_sm80.Linear``: one FP32 accumulator per output, scales and rounding as the rows GEMM's; the images are
+  made at load);
 * 9..16 NVFP4 rows (verification) run on the rows GEMM like the shorter ones (no rows FP4 kernel);
 * the long-row steps that write a quantized operand (``norm_quant``, ``mlp_fused_quant``, ``fp4_fused_ops``) are off;
 * long-row attention is the hybrid library's ``frt_hy_attn_prefill`` (mma.sync on BF16).
@@ -38,6 +39,8 @@ def check_options(opt: DecoderOptions):
 
 
 class HybridDecoderRtxSm80(HybridDecoderRtx):
+    linear_cls = hybrid_sm80.Linear   # long rows on the SM80 GEMM
+
     def __init__(self, w: DecoderWeights, max_seq: int, prefill_chunk: int = 1024, taps=(), device="cuda",
                  opt: DecoderOptions | None = None):
         if opt is None:
