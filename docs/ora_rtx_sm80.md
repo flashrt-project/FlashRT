@@ -106,12 +106,13 @@ the codes once more in K-major order, which the second group's weights are read 
 ```bash
 cmake -S . -B build-hybrid -G Ninja -DGPU_ARCH=80 -DFLASHRT_SLIM_BUILD=ON -DFLASHRT_ENABLE_HYBRID_SM80=ON
 cmake --build build-hybrid --target flashrt_hybrid_sm80     # -> flash_rt/libflashrt_hybrid_sm80.so
+# or, the library alone: bash csrc/hybrid_sm80/build.sh
 ```
 
 ```python
 from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80
 
-m = OraRtxSm80("<Ora-NVFP4>", "<Ora-DFlash2-NVFP4>", camera_shapes=[(450, 600)] * 3)
+m = OraRtxSm80("<Ora-NVFP4>", "<Ora-DFlash2-NVFP4>", camera_shapes=[(450, 600)] * 3)   # long_rows="bf16": exact mode
 m.capture_all()
 m.reset()
 route = m.observe(frames, state, prompt="turn the mug right side up")
@@ -124,5 +125,5 @@ Everything else -- sessions, shared action turns, capsules -- is the SM120 progr
 ## Tests
 
 On an A800: `tests/test_hybrid_sm80_kernels.py` (the hybrid library's kernel tests against the sm_80 build plus the
-SM80 kernels: 329 pass, 31 need FP8 / FP4 instructions), `tests/test_ora_rtx_sm80_model.py` (8) and
+SM80 kernels: 338 pass, 31 need FP8 / FP4 instructions), `tests/test_ora_rtx_sm80_model.py` (8) and
 `tests/test_ora_rtx_sm80_sessions.py` (19), the last two in both long-row modes.
