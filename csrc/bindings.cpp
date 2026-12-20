@@ -807,6 +807,10 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
             return reinterpret_cast<uintptr_t>(ctx.cublas_handle);
         });
 
+    // Whether the loaded cuBLASLt has FP8 kernels for a (K,N) weight here
+    // (cuBLAS 12 has none on sm_120): the FP8 weight layout to pack.
+    m.def("fp8_kn_available", &GemmRunner::fp8_kn_available);
+
     // ── GemmRunner ──
     py::class_<GemmRunner>(m, "GemmRunner")
         .def(py::init<>())
@@ -1045,6 +1049,15 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
         }, py::arg("A"), py::arg("B"), py::arg("D"),
            py::arg("M"), py::arg("N"), py::arg("K"),
            py::arg("act_descale"), py::arg("w_descale"), py::arg("stream") = 0)
+        // FP8 with an (N,K) weight and an FP16 output, device scales
+        .def("fp8_nt_dev_fp16", [](GemmRunner& self, uintptr_t A, uintptr_t B, uintptr_t D,
+                                   int M, int N, int K, uintptr_t d_scale_a, uintptr_t d_scale_b,
+                                   uintptr_t stream) {
+            self.fp8_nt_dev_fp16(to_ptr(A), to_ptr(B), to_ptr(D), M, N, K,
+                                 reinterpret_cast<float*>(d_scale_a), reinterpret_cast<float*>(d_scale_b),
+                                 to_stream(stream));
+        }, py::arg("A"), py::arg("B"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"),
+           py::arg("d_scale_a"), py::arg("d_scale_b"), py::arg("stream") = 0)
         // FP8 GEMM with epilogues (matches pi05 cublaslt_fp8.cuh)
         .def("fp8_nn_bias", [](GemmRunner& self,
                                 uintptr_t A, uintptr_t B, uintptr_t D, uintptr_t bias,

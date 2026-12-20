@@ -1967,3 +1967,105 @@ void GemmRunner::autotune_fp4_nn_dev(void* A_fp4, void* SFA, void* B_fp4, void* 
     autotune_cached(entry, A_fp4, B_fp4, D, 1.0f, 0.0f, num_algos);
 }
 #endif  // ENABLE_NVFP4
+
+// ================================================================
+//  fp8_nt_dev_fp16: D_fp16(M,N) = A_fp8(M,K) @ B_fp8(N,K)^T, device scales
+// ================================================================
+GemmRunner::CachedGemm& GemmRunner::nt_fp16_cached(int M, int N, int K) {
+    // fp8_nt_dev's descriptors with an FP16 output
+    GemmKey key{104, M, N + 7000000, K};
+    auto it = gemm_cache_.find(key);
+    if (it != gemm_cache_.end()) return it->second;
+    const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
+    const cublasOperation_t op_N = CUBLAS_OP_N, op_T = CUBLAS_OP_T;
+    CachedGemm entry;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&entry.matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_T, sizeof(op_T)));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.A_desc, CUDA_R_8F_E4M3, M, K, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.A_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.B_desc, CUDA_R_8F_E4M3, N, K, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.B_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.D_desc, CUDA_R_16F, M, N, N));
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.D_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+    cublasLtMatmulPreference_t pref;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                      &workspace_size_, sizeof(workspace_size_)));
+    cublasLtMatmulHeuristicResult_t result;
+    int ret = 0;
+    const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(handle_, entry.matmul_desc, entry.A_desc,
+        entry.B_desc, entry.D_desc, entry.D_desc, pref, 1, &result, &ret);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (status != CUBLAS_STATUS_SUCCESS || ret == 0) {
+        cublasLtMatrixLayoutDestroy(entry.A_desc);
+        cublasLtMatrixLayoutDestroy(entry.B_desc);
+        cublasLtMatrixLayoutDestroy(entry.D_desc);
+        cublasLtMatmulDescDestroy(entry.matmul_desc);
+        throw std::runtime_error("cuBLASLt: no algorithm for fp8_nt_dev_fp16 " + std::to_string(M) + "x"
+                                 + std::to_string(N) + "x" + std::to_string(K) + " (status "
+                                 + std::to_string(static_cast<int>(status)) + ")");
+    }
+    entry.algo = result.algo;
+    return gemm_cache_.emplace(key, entry).first->second;
+}
+
+void GemmRunner::fp8_nt_dev_fp16(void* A, void* B, void* D, int M, int N, int K,
+                                 float* d_scale_a, float* d_scale_b, cudaStream_t stream) {
+    auto& e = nt_fp16_cached(M, N, K);
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(e.matmul_desc,
+        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(e.matmul_desc,
+        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b)));
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, e.matmul_desc, &alpha, A, e.A_desc, B, e.B_desc,
+        &beta, D, e.D_desc, D, e.D_desc, &e.algo, workspace_, workspace_size_, stream));
+}
+
+// ================================================================
+//  fp8_kn_available: FP8 kernels for a (K,N) weight in this cuBLASLt
+// ================================================================
+bool GemmRunner::fp8_kn_available() {
+    cublasLtHandle_t handle = nullptr;
+    if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) return false;
+    const int M = 128, N = 4096, K = 4096;
+    const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
+    const cublasOperation_t op_N = CUBLAS_OP_N;
+    size_t workspace = 256u << 20;
+    auto heuristics = [&](bool rows) {
+        // rows: fp8_nn_dev's row-major descriptors (BF16 out); else fp8_descale_fp16's column-major ones (FP16 out)
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t a = nullptr, b = nullptr, d = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        int found = 0;
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_N, sizeof(op_N));
+            if (rows) {
+                cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, M, K, K);
+                cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, K, N, N);
+                cublasLtMatrixLayoutCreate(&d, CUDA_R_16BF, M, N, N);
+                for (auto l : {a, b, d})
+                    if (l) cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order));
+            } else {
+                cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, N, K, N);
+                cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, K, M, K);
+                cublasLtMatrixLayoutCreate(&d, CUDA_R_16F, N, M, N);
+            }
+            if (a && b && d && cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace,
+                                                     sizeof(workspace));
+                cublasLtMatmulHeuristicResult_t result;
+                if (cublasLtMatmulAlgoGetHeuristic(handle, desc, a, b, d, d, pref, 1, &result, &found)
+                        != CUBLAS_STATUS_SUCCESS) found = 0;
+            }
+        }
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        for (auto l : {a, b, d}) if (l) cublasLtMatrixLayoutDestroy(l);
+        if (desc) cublasLtMatmulDescDestroy(desc);
+        return found > 0;
+    };
+    const bool available = heuristics(true) && heuristics(false);
+    cublasLtDestroy(handle);
+    return available;
+}
