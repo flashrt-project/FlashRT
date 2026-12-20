@@ -62,31 +62,18 @@ class GrootN17TorchFrontendThorFP8(GrootN17TorchFrontendThor):
         Independent of the calibration shadow (which is freed) and valid on
         both warm and cold paths. Stored split-per-projection in
         ``self._llm_protect_fp16`` keyed by ``(li, name)``."""
-        import glob as _glob
-        import os as _os
-        from safetensors import safe_open
-
-        shards = sorted(_glob.glob(
-            _os.path.join(self.checkpoint_path, "model-*.safetensors")))
-        handles = [safe_open(p, framework="pt", device=self.device) for p in shards]
-        index = {}
-        for h in handles:
-            for k in h.keys():
-                index[k] = h
+        get = self._tensor_getter()
 
         def load_w(key):
-            return index[key].get_tensor(key).to(_FP16).t().contiguous()
+            return get(key).to(_FP16).t().contiguous()
 
         lp = "backbone.model.model.language_model.layers.{i}"
         store = {}
         for li in self.PROTECT_LLM_FP16:
             p = lp.format(i=li)
-            q = index[f"{p}.self_attn.q_proj.weight"].get_tensor(
-                f"{p}.self_attn.q_proj.weight").to(_FP16)
-            k = index[f"{p}.self_attn.k_proj.weight"].get_tensor(
-                f"{p}.self_attn.k_proj.weight").to(_FP16)
-            v = index[f"{p}.self_attn.v_proj.weight"].get_tensor(
-                f"{p}.self_attn.v_proj.weight").to(_FP16)
+            q = get(f"{p}.self_attn.q_proj.weight").to(_FP16)
+            k = get(f"{p}.self_attn.k_proj.weight").to(_FP16)
+            v = get(f"{p}.self_attn.v_proj.weight").to(_FP16)
             store[(li, "q")] = q.t().contiguous()
             store[(li, "k")] = k.t().contiguous()
             store[(li, "v")] = v.t().contiguous()
@@ -98,6 +85,8 @@ class GrootN17TorchFrontendThorFP8(GrootN17TorchFrontendThor):
 
     # ── Calibration cache (load side; save side inherited from base) ──
     def _load_calibration_cache(self) -> "dict | None":
+        if getattr(self, "_weights_mapping", None) is not None:
+            return None                     # the cache is keyed by the checkpoint's files, not by these weights
         import json
         from flash_rt.core.quant.calibrator import _checkpoint_hash, CACHE_DIR
 
@@ -265,18 +254,10 @@ class GrootN17TorchFrontendThorFP8(GrootN17TorchFrontendThor):
     def _load_merger_fp16(self) -> None:
         """Load the ViT final-merger fc1/fc2 as FP16 [K, N] (norm weights come
         from the spec). Used to compute the image-token embeddings in-kernel."""
-        import glob as _glob
-        import os as _os
-        from safetensors import safe_open
-        idx = {}
-        for p in sorted(_glob.glob(_os.path.join(self.checkpoint_path,
-                                                  "model-*.safetensors"))):
-            h = safe_open(p, framework="pt", device=self.device)
-            for k in h.keys():
-                idx[k] = h
+        get = self._tensor_getter()
         pre = "backbone.model.model.visual.merger"
         def g(name):
-            return idx[f"{pre}.{name}"].get_tensor(f"{pre}.{name}")
+            return get(f"{pre}.{name}")
         self._mg_fc1_w = g("linear_fc1.weight").t().contiguous().to(_FP16)  # [4096,4096]
         self._mg_fc1_b = g("linear_fc1.bias").to(_FP16).contiguous()
         self._mg_fc2_w = g("linear_fc2.weight").t().contiguous().to(_FP16)  # [4096,2048]

@@ -715,8 +715,16 @@ class Pi05TorchFrontendRtx:
                  decoder_precision: Optional[str] = None,
                  smoothquant_stats_path: Optional[Union[str, pathlib.Path]] = None,
                  smoothquant_alpha: float = 0.25,
-                 smoothquant_preprocessing_id: Optional[str] = None):
-        checkpoint_dir = pathlib.Path(checkpoint_dir)
+                 smoothquant_preprocessing_id: Optional[str] = None,
+                 weights=None):
+        # ``weights``: a mapping of safetensors-style names to tensors (a
+        # model already in memory) converted instead of
+        # ``checkpoint_dir/model.safetensors``; ``checkpoint_dir`` then only
+        # locates the norm stats.
+        if checkpoint_dir is None and weights is None:
+            raise ValueError("pass checkpoint_dir or weights")
+        checkpoint_dir = (pathlib.Path(checkpoint_dir)
+                          if checkpoint_dir is not None else None)
         # Stochastic sampler: pipelines take a per-step noise scale and
         # per-step noise (infer(..., sde_sigma=, step_noise=)); with no
         # sigma the sampler is the ODE one bit for bit. Construction-time
@@ -874,12 +882,19 @@ class Pi05TorchFrontendRtx:
         self._load_norm_stats(checkpoint_dir)
 
         # ── Load + convert safetensors ──
-        safetensors_path = checkpoint_dir / "model.safetensors"
-        if not safetensors_path.exists():
-            raise FileNotFoundError(
-                f"safetensors not found at {safetensors_path} — "
-                "Pi05TorchFrontendRtx expects a HuggingFace-style PyTorch checkpoint")
-        self._checkpoint_path = str(safetensors_path)
+        if weights is not None:
+            if smoothquant_stats_path is not None:
+                raise ValueError("SmoothQuant identifies the checkpoint by its file; "
+                                 "pass checkpoint_dir instead of weights")
+            safetensors_path = weights
+            self._checkpoint_path = None
+        else:
+            safetensors_path = checkpoint_dir / "model.safetensors"
+            if not safetensors_path.exists():
+                raise FileNotFoundError(
+                    f"safetensors not found at {safetensors_path} — "
+                    "Pi05TorchFrontendRtx expects a HuggingFace-style PyTorch checkpoint")
+            self._checkpoint_path = str(safetensors_path)
         if smoothquant_stats_path is not None:
             identity = self._smoothquant_identity(smoothquant_preprocessing_id)
             encoder_activation_max = load_activation_max(
@@ -1064,6 +1079,8 @@ class Pi05TorchFrontendRtx:
             norm_stats=self.norm_stats, preprocessing_id=preprocessing_id)
 
     def _load_norm_stats(self, checkpoint_dir: pathlib.Path) -> None:
+        if checkpoint_dir is None:
+            raise ValueError("the norm stats are read beside checkpoint_dir; pass it with in-memory weights")
         from flash_rt.core.utils.norm_stats import (
             load_norm_stats, pi05_candidates,
         )

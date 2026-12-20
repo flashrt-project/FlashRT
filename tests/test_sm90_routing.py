@@ -239,7 +239,8 @@ def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path
                  vision_pool_factor=2, vision_num_layers=20, cache_frames=2,
                  fp8_layout="nk", state_prompt_mode="fixed", use_cuda_graph=False,
                  denoise_trace=True, prefix_features=True, decoder_kernel="cublaslt",
-                 prefix_precision="fp8", sde=True, decoder_precision="fp8")
+                 prefix_precision="fp8", sde=True, decoder_precision="fp8",
+                 weights={"name": None})
     Pi05TorchFrontendRtxSm90(tmp_path, **given)
     # (the arithmetic mode and its trainer's prefix rows are the binding's own options)
     names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters) - {"arithmetic", "isomorphic_prefix_rows"}

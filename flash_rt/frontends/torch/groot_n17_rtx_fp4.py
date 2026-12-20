@@ -14,8 +14,9 @@ GEMMs (see ``flash_rt.models.groot_n17.pipeline_rtx_nvfp4``):
   bias in the epilogue; activation global scale from the set_prompt frame.
 
 DiT and cross-K/V weights are quantized from the checkpoint's BF16 tensors
-(not from the FP8-rounded copies the shared loader keeps) with a
-squared-error block-scale search.
+(not from the FP8-rounded copies the shared loader keeps; from the in-memory
+weights when the frontend was given them) with a squared-error block-scale
+search.
 
 ``FLASHRT_GROOT_N17_BB_NVFP4`` additionally builds NVFP4 backbone stages
 (``vit``, ``llm``, ``vlsa``) for experiments only: W4A4 errors compound
@@ -57,6 +58,10 @@ class GrootN17TorchFrontendRtxFP4(GrootN17TorchFrontendRtxFP8):
     _DIT_WEIGHT_MSE_STEPS = int(os.environ.get("FLASHRT_GROOT_N17_DIT_FP4_MSE", "4"))
 
     def _ckpt_bf16_tensor(self, key: str) -> torch.Tensor:
+        """A checkpoint tensor in BF16 on this frontend's device (from the
+        in-memory weights when given, else from the shards)."""
+        if getattr(self, "_weights_mapping", None) is not None:
+            return self._tensor_getter()(key).to(device=self.device, dtype=torch.bfloat16)
         from safetensors import safe_open
         if not hasattr(self, "_ckpt_key_index"):
             index = {}

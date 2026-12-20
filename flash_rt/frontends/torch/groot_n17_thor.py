@@ -25,6 +25,20 @@ import torch
 from flash_rt.frontends._fp8_layout import select_fp8_layout
 
 
+class _DeviceDictSource:
+    """A weight source over an in-memory mapping, each tensor moved to the
+    frontend's device as the loader reads it."""
+
+    def __init__(self, mapping, device):
+        self._mapping, self._device = mapping, device
+
+    def get(self, key: str):
+        return self._mapping[key].to(self._device)
+
+    def has(self, key: str) -> bool:
+        return key in self._mapping
+
+
 class GrootN17TorchFrontendThor:
     """N1.7 Thor inference frontend.
 
@@ -54,12 +68,19 @@ class GrootN17TorchFrontendThor:
         embodiment_tag: str = "oxe_droid_relative_eef_relative_joint",
         device: str = "cuda:0",
         load_strided_fmha: bool = True,
+        weights=None,
     ):
         from flash_rt.models.groot_n17.embodiments import (
             EMBODIMENT_TAG_TO_INDEX, EMBODIMENT_NUM_VIEWS,
         )
 
-        self.checkpoint_path = str(checkpoint_path)
+        # ``weights``: a mapping of the checkpoint's tensor names to tensors
+        # (a model already in memory) read instead of the checkpoint's shards;
+        # ``checkpoint_path`` may then be None.
+        if checkpoint_path is None and weights is None:
+            raise ValueError("pass checkpoint_path or weights")
+        self._weights_mapping = weights
+        self.checkpoint_path = None if checkpoint_path is None else str(checkpoint_path)
         self.num_views = int(num_views)
         self.embodiment_tag = str(embodiment_tag)
         self.device = device
@@ -83,11 +104,28 @@ class GrootN17TorchFrontendThor:
     # Weight loading
     # ────────────────────────────────────────────────────────────────
 
+    def _tensor_getter(self):
+        """``name -> tensor`` on this frontend's device: from the in-memory
+        weights when the frontend was given them, else from the
+        checkpoint's shards."""
+        mapping = self._weights_mapping
+        if mapping is not None:
+            return lambda key: mapping[key].to(self.device)
+        from safetensors import safe_open
+
+        index: dict = {}
+        for p in sorted(glob.glob(os.path.join(self.checkpoint_path, "model-*.safetensors"))):
+            h = safe_open(p, framework="pt", device=self.device)
+            for k in h.keys():
+                index[k] = h
+        return lambda key: index[key].get_tensor(key)
+
     def _load_fmha_strided(self) -> None:
         import flash_rt.flash_rt_kernels as fvk
         candidates = [
             "/workspace/libfmha_fp16_strided.so",
-            str(pathlib.Path(self.checkpoint_path).parent / "libfmha_fp16_strided.so"),
+            *([str(pathlib.Path(self.checkpoint_path).parent / "libfmha_fp16_strided.so")]
+              if self.checkpoint_path else []),
             str(pathlib.Path(__file__).parent.parent.parent / "libfmha_fp16_strided.so"),
             str(pathlib.Path(__file__).parent.parent.parent.parent / "build" / "libfmha_fp16_strided.so"),
         ]
@@ -109,12 +147,15 @@ class GrootN17TorchFrontendThor:
         from flash_rt.executors.weight_loader import WeightLoader
         from flash_rt.frontends.torch._groot_n17_thor_spec import WEIGHT_SPEC
 
-        shards = sorted(
-            glob.glob(os.path.join(self.checkpoint_path, "model-*.safetensors")))
-        if not shards:
-            raise FileNotFoundError(
-                f"no model-*.safetensors shards in {self.checkpoint_path}")
-        source = MultiSafetensorsSource(shards, device=self.device)
+        if self._weights_mapping is not None:
+            source = _DeviceDictSource(self._weights_mapping, self.device)
+        else:
+            shards = sorted(
+                glob.glob(os.path.join(self.checkpoint_path, "model-*.safetensors")))
+            if not shards:
+                raise FileNotFoundError(
+                    f"no model-*.safetensors shards in {self.checkpoint_path}")
+            source = MultiSafetensorsSource(shards, device=self.device)
         WeightLoader(source=source, target=self, spec=WEIGHT_SPEC).run()
 
         # DiT weights are loaded FP8 per spec (Quant() in WEIGHT_SPEC). N1.7
@@ -169,19 +210,11 @@ class GrootN17TorchFrontendThor:
         are covered (DiT does not run in the shadow). Released by
         ``set_prompt`` immediately after the calibration chain finishes.
         """
-        from safetensors import safe_open
-
-        shards = sorted(
-            glob.glob(os.path.join(self.checkpoint_path, "model-*.safetensors")))
-        handles = [safe_open(p, framework="pt", device=self.device) for p in shards]
-        index: dict = {}
-        for h in handles:
-            for k in h.keys():
-                index[k] = h
+        get = self._tensor_getter()
 
         def load_w(key: str) -> torch.Tensor:
             # Mirror spec ops: ToFp16 → T (transpose dim 0/1).
-            t = index[key].get_tensor(key).to(torch.float16)
+            t = get(key).to(torch.float16)
             return t.t().contiguous()
 
         shadow: dict = {}
@@ -204,12 +237,9 @@ class GrootN17TorchFrontendThor:
         # Cat is along dim=0 BEFORE transpose, matching spec FusedQKV.
         lp = "backbone.model.model.language_model.layers.{i}"
         for i in range(16):
-            q = index[f"{lp.format(i=i)}.self_attn.q_proj.weight"].get_tensor(
-                f"{lp.format(i=i)}.self_attn.q_proj.weight").to(torch.float16)
-            k = index[f"{lp.format(i=i)}.self_attn.k_proj.weight"].get_tensor(
-                f"{lp.format(i=i)}.self_attn.k_proj.weight").to(torch.float16)
-            v = index[f"{lp.format(i=i)}.self_attn.v_proj.weight"].get_tensor(
-                f"{lp.format(i=i)}.self_attn.v_proj.weight").to(torch.float16)
+            q = get(f"{lp.format(i=i)}.self_attn.q_proj.weight").to(torch.float16)
+            k = get(f"{lp.format(i=i)}.self_attn.k_proj.weight").to(torch.float16)
+            v = get(f"{lp.format(i=i)}.self_attn.v_proj.weight").to(torch.float16)
             shadow[("llm", i, "qkv")] = torch.cat([q, k, v], dim=0).t().contiguous()
             shadow[("llm", i, "o")]    = load_w(f"{lp.format(i=i)}.self_attn.o_proj.weight")
             shadow[("llm", i, "gate")] = load_w(f"{lp.format(i=i)}.mlp.gate_proj.weight")
@@ -972,6 +1002,8 @@ class GrootN17TorchFrontendThor:
         Schema is N1.7-specific (Pi05 ``save_calibration`` layout doesn't fit
         — different stages). Stored at ``~/.cache/flash_rt/<ckpt_hash>_n17_Se<n>.json``.
         """
+        if getattr(self, "_weights_mapping", None) is not None:
+            return                          # the cache is keyed by the checkpoint's files, not by these weights
         import json
         from flash_rt.core.quant.calibrator import _checkpoint_hash, CACHE_DIR
 
