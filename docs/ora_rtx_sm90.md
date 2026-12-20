@@ -14,33 +14,42 @@ Two checkpoint pairs run:
 
 ## Results
 
-An H100 80 GB, three 450 x 600 cameras (917 rows per observation), DFlash 2, CUDA graphs for the tower and the
-action turn; medians of 30 steps:
+An H100 80 GB and an H200 (Hugging Face Jobs), three 450 x 600 cameras (917 rows per observation), DFlash 2, CUDA
+graphs for the tower and the action turn; medians of 30 steps:
 
-| | FP8 pair | NVFP4 pair |
-|---|---|---|
-| **Step** | **46.0 ms** | **47.8 ms** |
-| vision tower / prefill / action turn | 10.5 / 20.5 / 14.2 ms | 10.5 / 24.0 / 12.5 ms |
-| Device memory | 16.8 GiB | 23.5 GiB |
+| | H100, FP8 pair | H100, NVFP4 pair | H200, FP8 pair | H200, NVFP4 pair |
+|---|---|---|---|---|
+| **Step** | **46.0 ms** | **47.8 ms** | **42.8 ms** | **46.0 ms** |
+| vision tower / prefill / action turn | 10.5 / 20.5 / 14.2 ms | 10.5 / 24.0 / 12.5 ms | 10.0 / 20.0 / 11.8 ms | 10.0 / 23.3 / 11.6 ms |
+| Device memory | 16.8 GiB | 23.5 GiB | 16.8 GiB | 23.5 GiB |
 
 **Against the official stacks**, same card, same FP8 pair, every server behind the official streaming protocol
 (the native program through FlashRT-Nexus `examples/ora_robot`). Robots on the reference station's clock (a chunk
 every 166.7 ms, its answer due 101.3 ms after the request), 100 chunks each, two rounds: request to action
 (median) and the chunks that arrived in time.
 
-| Robots | FlashRT native, one server | Official TensorRT-LLM, a process per robot | Official SGLang, one engine |
+| Robots, H100 | FlashRT native, one server | Official TensorRT-LLM, a process per robot | Official SGLang, one engine |
 |---|---|---|---|
 | 1 | **59 ms, 99 %** | 107 ms, 1 - 2 % | 121 - 124 ms, 1 - 2 % |
 | 2 | **60 - 64 ms, 99 %** | 215 - 218 ms, 1 % | 175 - 177 ms, 1 % |
 | 3 | 63 - 95 ms, 71 - 99 % | no third process (31.5 GB each) | 222 - 226 ms, 0.5 % |
 | 4 | 120 - 122 ms, 46 % | | 275 - 278 ms, 0.3 % |
 
-The official answers take longer than the station's 101 ms with a single robot. Of the native server's 59 ms the
-model is 47; 7.5 ms are the three JPEGs (the node's CPU governor lets idle cores fall to 800 MHz between requests;
-the same pictures decode in 2.5 ms on a busy core -- the official servers pay the same). With admission in front
-(FlashRT-Nexus `cards.py`): of four robots on the station's clock two are placed and run 100 % on time at 47 ms; four
-at half rate run together, 100 % on time. The NVFP4 pair: 60 ms for one and two robots (97 - 98 % on time), 70 ms
-for three (90 %).
+| Robots, H200 | FlashRT native, one server | Official TensorRT-LLM, a process per robot | Official SGLang, one engine |
+|---|---|---|---|
+| 1 | **47 ms, 99 %** | 94 ms, 99 - 100 % | 89 - 90 ms, 99 % |
+| 2 | **47 ms, 99 %** | 173 - 196 ms, 6 % | 118 - 123 ms, 7 - 22 % |
+| 3 | **62 - 74 ms, 99 %** | 279 - 293 ms, 3 % | 157 - 161 ms, 4 % |
+| 4 | 84 - 86 ms, 69 - 73 % | 381 - 383 ms, 3 % | 204 ms, 3 % |
+
+On the H100 the official answers take longer than the station's 101 ms with a single robot; on the H200 they make
+it for one robot and for no more. Of the native server's 59 ms on the H100 node the model is 47; 7.5 ms are the
+three JPEGs (its CPU governor lets idle cores fall to 800 MHz between requests; the same pictures decode in 2.5 ms
+on a busy core -- the official servers pay the same). On the H200 node a request is 47 ms of which the model is
+43.6. With admission in front (FlashRT-Nexus `cards.py`): of four robots on the station's clock two are placed and
+run 100 % on time (47 ms on the H100, 44 ms on the H200); four at half rate run together, 100 % on time. The NVFP4
+pair: 60 ms for one and two robots (97 - 98 % on time) and 70 ms for three (90 %) on the H100; 50 ms for one to three
+robots (99 %) on the H200.
 
 **Closed loop** on the same card: the official station in real time with GPU rendering, the official suite client,
 3 tasks x seeds 0..4 (120 chunks an episode).
@@ -56,6 +65,17 @@ for three (90 %).
 
 Per task (turn mug right side up / count one into opaque box / in-hand transfer, 5 seeds each): 1 / 5 / 5,
 3 / 5 / 3 and 2 / 5 / 5. Actions are sampled, so single episodes flip between runs.
+
+On the H200 the container has no GPU graphics, so the station renders on the CPU in lockstep (the latencies are
+the model's; the success rates are not comparable with the real-time runs above). The same 15 episodes, FP8 pair:
+
+| | FlashRT native | Official TensorRT-LLM |
+|---|---|---|
+| Action request, p50 / p95 | **47.2 / 49.7 ms** | 92.4 / 94.6 ms |
+| Request with reasoning text, p50 / p90 | **124.2 / 148.8 ms** | 219.5 / 240.5 ms |
+| First request of an episode (median) | 162 ms | 253 ms |
+| Model time per episode (median) | 6.1 s | 11.9 s |
+| **Task success** | **12 / 15** | **12 / 15** |
 
 ## What SM 9.0 has
 
@@ -193,7 +213,7 @@ model in the process the SM 8.0 and SM 12.0 programs raise and change nothing.
 
 ## Tests
 
-On an H100: `tests/test_hybrid_sm90_kernels.py` (the hybrid library's kernel tests and the SM80 kernels' against the
+On an H100 and on an H200: `tests/test_hybrid_sm90_kernels.py` (the hybrid library's kernel tests and the SM80 kernels' against the
 sm_90a build, and the SM90 kernels: 399 pass, 31 need FP4 instructions), `tests/test_ora_rtx_sm90_model.py` (9) and
 `tests/test_ora_rtx_sm90_sessions.py` (19), the last two with either checkpoint pair
 (`FRT_TEST_ORA_POLICY`, `FRT_TEST_ORA_DRAFTER`).
