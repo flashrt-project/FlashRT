@@ -14,7 +14,7 @@ extern "C" {
 // Long rows on the BF16 tensor cores: y[M][N] = epilogue(x[M][K] . w[N][K]^T), one FP32 accumulator per output (K in
 // ascending 16-element steps), BF16 operands. w is a weight's exact BF16 image (hybrid_sm120.py nvfp4_bf16 / the E4M3
 // values); scale [N] multiplies the accumulator per output column (segment scales and per-row scales), null: 1.
-// K % 64 == 0, ldx % 8 == 0, ldy % 2 == 0, 16-byte aligned x and w.
+// K % 64 == 0, N % 8 == 0, ldx % 8 == 0, ldy % 8 == 0, 16-byte aligned x, w and y.
 typedef struct {
   const void* w;       // BF16 [N][K]
   const void* x;       // BF16 [M][ldx]
@@ -23,13 +23,54 @@ typedef struct {
   void* y;             // BF16 [M][ldy]
   int ldy;
   const float* scale;  // FP32 [N] or null
-  int epilogue;        // FRT_HY_EPI_BF16: y = bf16(acc * scale); FRT_HY_EPI_ADD: y = bf16(y + bf16(acc * scale))
+  int epilogue;        // FRT_HY_EPI_BF16: y = bf16(v); FRT_HY_EPI_ADD: y = bf16(y + bf16(v)); v = acc * scale, or with
+                       // a bias v = act(bf16(acc * scale + bias[n]))
   int tile;            // 0: by shape (whole waves over the SMs); else 10 * mw + nw: a block covers 64 mw rows x
                        // 32 nw columns (mw 3..4, nw 2..4)
+  const void* bias;    // BF16 [N] or null
+  int act;             // with a bias: 0 none, 1 GELU (tanh form), 2 GELU (erf form)
 } frt_hy_gemm_bf16_args;
 int frt_hy_gemm_bf16(const frt_hy_gemm_bf16_args* a, cudaStream_t s);
-// the tile frt_hy_gemm_bf16 takes for a shape (10 * mw + nw) and its blocks
+// the tile frt_hy_gemm_bf16 / frt_hy_gemm_s8 take for a shape (10 * mw + nw) and its blocks
 int frt_hy_gemm_bf16_plan(int M, int N, int* blocks);
+
+// Long rows on the INT8 tensor cores (twice the multiply-adds per mma of the BF16 ones), INT32 accumulate:
+//   y[m][n] = epilogue( float(xq[m] . wq[n]) * (xs[m] * ws[n]) + float(xo[m] . wo[n]) * (xos[m] * wos[n]) )
+// xq [M][K] / wq [N][K]: INT8 activations and weights with FP32 row scales xs [M], ws [N] (ws includes the weight's
+// own segment / row scales). xo [M][32] / wo [N][32] (or null): a second group of 32 input channels with its own row
+// scales -- the channels of largest magnitude, which are zero in xq (frt_hy_s8_quant, frt_hy_s8_outlier_weights).
+// Every FP32 operation is rounded on its own. K % 128 == 0, N % 8 == 0, ldx % 16 == 0, ldy % 8 == 0, 16-byte
+// aligned operands and y.
+typedef struct {
+  const void* wq;      // INT8 [N][K]
+  const float* ws;     // FP32 [N]
+  const void* xq;      // INT8 [M][ldx]
+  const float* xs;     // FP32 [M]
+  int ldx;
+  int M, N, K;
+  const void* wo;      // INT8 [N][32] or null
+  const float* wos;    // FP32 [N]
+  const void* xo;      // INT8 [M][32] or null
+  const float* xos;    // FP32 [M]
+  void* y;             // BF16 [M][ldy]
+  int ldy;
+  int epilogue;        // FRT_HY_EPI_BF16: y = bf16(v); FRT_HY_EPI_ADD: y = bf16(y + bf16(v))
+  int tile;            // as frt_hy_gemm_bf16_args.tile
+} frt_hy_gemm_s8_args;
+int frt_hy_gemm_s8(const frt_hy_gemm_s8_args* a, cudaStream_t s);
+
+// Operands of frt_hy_gemm_s8 from BF16 rows x [R][ldx] (csrc/hybrid_sm80/quant_s8.cu), G = 32:
+// the 32 channels of largest magnitude over the R rows (ties: the lower channel) -> idx [32] (ascending) and
+// flag [K] = place in idx + 1 (0 for the others); cmax [K] is scratch (the channel maxima as float bits)
+int frt_hy_s8_select(const void* x, int ldx, int R, int K, uint32_t* cmax, int* idx, uint8_t* flag, cudaStream_t s);
+// per row: xs = max |x| over the unflagged channels / 127, xq [R][ldq] = rint(x * (127 / max)) in [-127, 127] with
+// the flagged channels 0; the row's 32 flagged values the same way -> xo [R][32], xos [R]
+int frt_hy_s8_quant(const void* x, int ldx, int R, int K, const uint8_t* flag, const int* idx, void* xq, int ldq,
+                    float* xs, void* xo, float* xos, cudaStream_t s);
+// the weights of the 32 channels from the weight's K-major BF16 image wt [K][N]: per output row n
+// wo [N][32] = rint(w * (127 / max)), wos [N] = max / 127 * scale[n] (scale null: 1)
+int frt_hy_s8_outlier_weights(const void* wt, int N, const int* idx, const float* scale, void* wo, float* wos,
+                              cudaStream_t s);
 
 #ifdef __cplusplus
 }

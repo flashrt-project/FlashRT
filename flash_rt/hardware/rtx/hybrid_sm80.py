@@ -32,6 +32,10 @@ LIB_NAME = "libflashrt_hybrid_sm80.so"
 GEMM = int(os.environ.get("FRT_SM80_GEMM", "1"))
 # its block tile, 10 * mw + nw (64 mw rows x 32 nw columns); 0: by shape
 GEMM_TILE = int(os.environ.get("FRT_SM80_GEMM_TILE", "0"))
+# operands of the long rows: "bf16" (the exact image x BF16 activations) or "s8" (INT8 x INT8 on the INT8 tensor
+# cores, twice the rate: weights per output row, activations per row in two groups -- the 32 channels of largest
+# magnitude of the call, and the rest)
+LONG = os.environ.get("FRT_SM80_LONG", "bf16")
 
 # entries whose kernels convert to FP8 / FP4 (activation quantization for the block-scaled GEMMs)
 QUANT_ENTRIES = (
@@ -103,23 +107,129 @@ def _bind_sm80(lib):
     lib.frt_hy_gemm_bf16.restype = I
     lib.frt_hy_gemm_bf16_plan.argtypes = [I, I, P]
     lib.frt_hy_gemm_bf16_plan.restype = I
+    lib.frt_hy_gemm_s8.argtypes = [P, P]
+    lib.frt_hy_gemm_s8.restype = I
+    lib.frt_hy_s8_select.argtypes = [P, I, I, I, P, P, P, P]
+    lib.frt_hy_s8_select.restype = I
+    lib.frt_hy_s8_quant.argtypes = [P, I, I, I, P, P, P, I, P, P, P, P]
+    lib.frt_hy_s8_quant.restype = I
+    lib.frt_hy_s8_outlier_weights.argtypes = [P, I, P, P, P, P, P]
+    lib.frt_hy_s8_outlier_weights.restype = I
 
 
 class GemmBf16Args(ctypes.Structure):
     _fields_ = [("w", ctypes.c_void_p), ("x", ctypes.c_void_p), ("ldx", ctypes.c_int), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
-                ("scale", ctypes.c_void_p), ("epilogue", ctypes.c_int), ("tile", ctypes.c_int)]
+                ("scale", ctypes.c_void_p), ("epilogue", ctypes.c_int), ("tile", ctypes.c_int),
+                ("bias", ctypes.c_void_p), ("act", ctypes.c_int)]
+
+
+GELU_TANH, GELU_ERF = 1, 2
 
 
 def gemm_bf16(w: torch.Tensor, x: torch.Tensor, y: torch.Tensor, M: int, N: int, K: int, scale=None,
-              epilogue: int = hy.EPI_BF16, tile: int = 0, stream=None):
+              epilogue: int = hy.EPI_BF16, tile: int = 0, stream=None, bias=None, act: int = 0):
     """y[:M, :N] = epilogue(x[:M, :K] . w[N, K]^T) on the SM80 GEMM: w a BF16 image (flat or [N, K]), scale FP32 [N]
-    or None, one FP32 accumulator per output."""
+    or None, one FP32 accumulator per output. bias (BF16 [N]): a linear layer's output bf16(acc + bias), with act its
+    GELU (GELU_TANH / GELU_ERF)."""
     a = GemmBf16Args(w.data_ptr(), x.data_ptr(), x.stride(0), M, N, K, y.data_ptr(), y.stride(0),
-                     scale.data_ptr() if scale is not None else None, epilogue, tile or GEMM_TILE)
+                     scale.data_ptr() if scale is not None else None, epilogue, tile or GEMM_TILE,
+                     bias.data_ptr() if bias is not None else None, act)
     rc = hy.lib().frt_hy_gemm_bf16(ctypes.byref(a), hy.stream_handle(stream))
     if rc:
         raise RuntimeError(f"frt_hy_gemm_bf16 failed ({rc})")
+
+
+class GemmS8Args(ctypes.Structure):
+    _fields_ = [("wq", ctypes.c_void_p), ("ws", ctypes.c_void_p), ("xq", ctypes.c_void_p), ("xs", ctypes.c_void_p),
+                ("ldx", ctypes.c_int), ("M", ctypes.c_int), ("N", ctypes.c_int), ("K", ctypes.c_int),
+                ("wo", ctypes.c_void_p), ("wos", ctypes.c_void_p), ("xo", ctypes.c_void_p), ("xos", ctypes.c_void_p),
+                ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int), ("tile", ctypes.c_int)]
+
+
+S8_GROUP = 32   # channels of the second activation group of the INT8 long rows
+
+
+class S8Scratch:
+    """Buffers of the INT8 long-row operands of one call (the activations of up to max_rows x max_k, the second
+    group's weights of up to max_n output rows); one per device, calls run in stream order."""
+
+    def __init__(self, max_rows: int, max_k: int, max_n: int, device="cuda"):
+        z = lambda n, dt: torch.zeros(n, dtype=dt, device=device)
+        self.xq = z(max_rows * max_k, torch.uint8)
+        self.xs, self.xos = z(max_rows, torch.float32), z(max_rows, torch.float32)
+        self.xo = z(max_rows * S8_GROUP, torch.uint8)
+        self.cmax = z(max_k, torch.int32)
+        self.idx = z(S8_GROUP, torch.int32)
+        self.flag = z(max_k, torch.uint8)
+        self.wo = z(max_n * S8_GROUP, torch.uint8)
+        self.wos = z(max_n, torch.float32)
+        self.max_rows, self.max_k, self.max_n = max_rows, max_k, max_n
+
+
+_S8: dict = {}
+
+
+def s8_scratch(R: int, K: int, N: int, device) -> S8Scratch:
+    key = str(device)
+    d = _S8.get(key)
+    if d is None or R > d.max_rows or K > d.max_k or N > d.max_n:
+        d = _S8[key] = S8Scratch(max(R, 1024, d.max_rows if d else 0), max(K, 32768, d.max_k if d else 0),
+                                 max(N, 32768, d.max_n if d else 0), device)
+    return d
+
+
+def s8_image(pw: "hy.PackedWeight"):
+    """The INT8 long-row operands of a weight, made once from its exact BF16 image: codes [N][K] with one scale per
+    output row (max |w| / 127, times the weight's own segment / row scale -> s8_ws) and the K-major BF16 image
+    [K][N] the second group's weights are read from."""
+    if getattr(pw, "s8_q", None) is None:
+        N, K = pw.N, pw.K
+        img = (pw.data.view(torch.bfloat16) if pw.fmt == hy.BF16 else bf16_image(pw).bf16).view(N, K)
+        q = torch.empty(N, K, dtype=torch.int8, device=img.device)
+        ws = torch.empty(N, dtype=torch.float32, device=img.device)
+        for r0 in range(0, N, 2048):   # row chunks: bounded FP32 temporaries
+            w = img[r0:r0 + 2048].float()
+            mx = w.abs().amax(1)
+            c127 = torch.full_like(mx, 127.0)   # tensor / tensor: IEEE division, as the kernels divide
+            inv = torch.where(mx > 0, c127 / mx, torch.zeros_like(mx))
+            q[r0:r0 + 2048] = torch.round(w * inv[:, None]).clamp(-127, 127).to(torch.int8)
+            ws[r0:r0 + 2048] = mx / c127
+        pw.s8_q = q.view(-1)
+        pw.s8_ws = (ws * scale_vector(pw)).contiguous()
+        pw.s8_wt = img.t().contiguous()
+    return pw
+
+
+def s8_operands(x: torch.Tensor, R: int, K: int, d: S8Scratch, stream=None):
+    """The INT8 activations of rows x[:R, :K] into the scratch: the 32 channels of largest magnitude selected, both
+    groups quantized per row."""
+    s = hy.stream_handle(stream)
+    lib = hy.lib()
+    rc = lib.frt_hy_s8_select(x.data_ptr(), x.stride(0), R, K, d.cmax.data_ptr(), d.idx.data_ptr(), d.flag.data_ptr(),
+                              s)
+    rc = rc or lib.frt_hy_s8_quant(x.data_ptr(), x.stride(0), R, K, d.flag.data_ptr(), d.idx.data_ptr(),
+                                   d.xq.data_ptr(), K, d.xs.data_ptr(), d.xo.data_ptr(), d.xos.data_ptr(), s)
+    if rc:
+        raise RuntimeError(f"frt_hy_s8_select / frt_hy_s8_quant failed ({rc})")
+
+
+def gemm_s8(pw: "hy.PackedWeight", d: S8Scratch, y: torch.Tensor, R: int, epilogue: int = hy.EPI_BF16,
+            tile: int = 0, stream=None):
+    """y[:R, :N] = epilogue of the INT8 product of the operands in the scratch (s8_operands) with pw's INT8 image
+    and, for the second group, the weights of the selected channels."""
+    s = hy.stream_handle(stream)
+    lib = hy.lib()
+    rc = lib.frt_hy_s8_outlier_weights(pw.s8_wt.data_ptr(), pw.N, d.idx.data_ptr(), scale_vector(pw).data_ptr(),
+                                       d.wo.data_ptr(), d.wos.data_ptr(), s)
+    if rc:
+        raise RuntimeError(f"frt_hy_s8_outlier_weights failed ({rc})")
+    a = GemmS8Args(pw.s8_q.data_ptr(), pw.s8_ws.data_ptr(), d.xq.data_ptr(), d.xs.data_ptr(), pw.K, R, pw.N, pw.K,
+                   d.wo.data_ptr(), d.wos.data_ptr(), d.xo.data_ptr(), d.xos.data_ptr(), y.data_ptr(), y.stride(0),
+                   epilogue, tile or GEMM_TILE)
+    rc = lib.frt_hy_gemm_s8(ctypes.byref(a), s)
+    if rc:
+        raise RuntimeError(f"frt_hy_gemm_s8 failed ({rc})")
 
 
 def scale_vector(pw: "hy.PackedWeight") -> torch.Tensor:
@@ -148,11 +258,17 @@ class Linear(hy.Linear):
 
     def _long(self, pw, x, y, R, epi, s, **kw):
         if (not GEMM or kw.get("quantized") or kw.get("acc_only") or x is None or epi == hy.EPI_F32
-                or pw.dense_rows is not None or pw.K % 64 or pw.N % 2 or x.data_ptr() % 16 or x.stride(0) % 8):
+                or pw.dense_rows is not None or pw.K % 64 or pw.N % 8 or x.data_ptr() % 16 or x.stride(0) % 8
+                or y.data_ptr() % 16 or y.stride(0) % 8):
             return super()._long(pw, x, y, R, epi, s, **kw)
         d = self.scratch
         if d is not None and (R > d.max_rows or pw.K > d.max_k):
             raise ValueError(f"long-row path: {R} rows x K {pw.K} exceeds the scratch")
+        if LONG == "s8" and pw.K % 128 == 0:   # INT8 tensor cores, two activation groups
+            q = s8_scratch(R, pw.K, pw.N, x.device)
+            s8_operands(x, R, pw.K, q, s)
+            gemm_s8(s8_image(pw), q, y, R, epi, stream=s)
+            return
         w = pw.data if pw.fmt == hy.BF16 else bf16_image(pw).bf16
         gemm_bf16(w, x, y, R, pw.N, pw.K, scale_vector(pw), epi, stream=s)
 
@@ -184,4 +300,6 @@ def prepare_long(lin: "hy.Linear"):
     for g in lin.parts:
         bf16_image(g.w)
         scale_vector(g.w)
+        if LONG == "s8" and g.w.K % 128 == 0:
+            s8_image(g.w)
     return lin

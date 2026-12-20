@@ -123,7 +123,7 @@ def _operands(M, N, K):
     return w, x
 
 
-@pytest.mark.parametrize("M,N,K", [(17, 4096, 4096), (100, 130, 256), (920, 4096, 12288), (1024, 12352, 4096),
+@pytest.mark.parametrize("M,N,K", [(17, 4096, 4096), (100, 136, 256), (920, 4096, 12288), (1024, 12352, 4096),
                                    (333, 10240, 1152 + 128), (64, 24576, 4096)])
 def test_gemm_bf16_tiles(M, N, K):
     """The SM80 GEMM keeps one FP32 accumulator per output with k ascending, whatever the tile: every tile (ragged
@@ -135,7 +135,7 @@ def test_gemm_bf16_tiles(M, N, K):
     exact = ((x[:M].double() @ w.double().t()) * sc.double()).float().to(torch.bfloat16)
     first = None
     for tile in (0, 44, 43, 42, 34, 33, 32):
-        y = torch.full((M + 3, N + 6), 7.0, dtype=torch.bfloat16, device="cuda")
+        y = torch.full((M + 3, N + 8), 7.0, dtype=torch.bfloat16, device="cuda")
         hybrid_sm80.gemm_bf16(w, x, y, M, N, K, sc, hy.EPI_BF16, tile)
         assert (y[M:] == 7).all() and (y[:, N:] == 7).all()
         out = y[:M, :N].clone()
@@ -200,3 +200,103 @@ def test_long_rows_round_like_the_rows_gemm(fmt):
         lin(x, ya, 16, epi)
         lin(x, yb, 17, epi)
         assert (ya[:16] != yb[:16]).float().mean().item() < 5e-3
+
+
+# ---------------------------------------------------------------------------------------------- INT8 long rows
+def _s8_reference(x, w, sc):
+    """The INT8 long-row arithmetic in PyTorch: (codes, scales) of both activation groups and of the weights, and
+    the product before rounding; x [M, K] BF16, w [N, K] BF16, sc [N] the weight's own scales."""
+    xf, wf = x.float(), w.float()
+    K = xf.shape[1]
+    cmax = xf.abs().amax(0)
+    idx = torch.sort(-cmax, stable=True).indices[:32].sort().values     # 32 largest, ties to the lower channel
+    flag = torch.zeros(K, dtype=torch.bool, device=x.device)
+    flag[idx] = True
+
+    def rows(v):
+        mx = v.abs().amax(1)
+        c127 = torch.full_like(mx, 127.0)   # tensor / tensor: IEEE division (tensor / scalar multiplies by 1 / scalar)
+        inv = torch.where(mx > 0, c127 / mx, torch.zeros_like(mx))
+        return torch.round(v * inv[:, None]).clamp(-127, 127), mx / c127
+
+    xq, xs = rows(torch.where(flag[None], torch.zeros_like(xf), xf))
+    xo, xos = rows(xf[:, idx])
+    wq, ws = rows(wf)
+    wo, wos = rows(wf[:, idx])
+    return dict(idx=idx, xq=xq, xs=xs, xo=xo, xos=xos, wq=wq, ws=ws * sc, wo=wo, wos=wos * sc)
+
+
+def _s8_inputs(M, N, K, seed):
+    from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    w = (torch.randn(N, K, device="cuda", generator=g) * 0.02).to(torch.bfloat16)
+    x = (torch.randn(M, K, device="cuda", generator=g) * torch.exp(0.7 * torch.randn(K, device="cuda", generator=g))
+         ).to(torch.bfloat16)
+    x[:, 7] *= 60                       # a channel far above the rest
+    x[min(3, M - 1), 11] = x[0, 13] = 3.0e4   # two channels with the same maximum: the tie goes to the lower one
+    pw = hy.PackedWeight(hy.BF16, hy._flat(w), None, N, K, [(N // 2, 0.000648135261144489), (N, 0.0021)])
+    return hy, w, x, pw
+
+
+@pytest.mark.parametrize("M,N,K", [(17, 1024, 4096), (920, 4096, 12288), (333, 2048, 256), (64, 4096, 4096)])
+def test_s8_operands(M, N, K):
+    """The INT8 operands of a call are the PyTorch form's, bit for bit: the 32 channels of largest magnitude (ties to
+    the lower channel, in channel order), each row's two groups quantized with their own maximum / 127, the second
+    group's weights per output row; the weight image per output row."""
+    hy, w, x, pw = _s8_inputs(M, N, K, M + N + K)
+    r = _s8_reference(x, w, hybrid_sm80.scale_vector(pw))
+    d = hybrid_sm80.s8_scratch(M, K, N, "cuda")
+    hybrid_sm80.s8_operands(x, M, K, d)
+    hybrid_sm80.s8_image(pw)
+    rc = hy.lib().frt_hy_s8_outlier_weights(pw.s8_wt.data_ptr(), N, d.idx.data_ptr(),
+                                            hybrid_sm80.scale_vector(pw).data_ptr(), d.wo.data_ptr(),
+                                            d.wos.data_ptr(), torch.cuda.current_stream().cuda_stream)
+    assert rc == 0
+    i8 = lambda t, rows, cols: t[: rows * cols].view(rows, cols).view(torch.int8).float()
+    assert torch.equal(d.idx.long(), r["idx"])
+    flag = torch.zeros(K, dtype=torch.uint8, device="cuda")
+    flag[r["idx"]] = torch.arange(1, 33, dtype=torch.uint8, device="cuda")
+    assert torch.equal(d.flag[:K], flag)
+    assert torch.equal(i8(d.xq, M, K), r["xq"]) and torch.equal(d.xs[:M], r["xs"])
+    assert torch.equal(i8(d.xo, M, 32), r["xo"]) and torch.equal(d.xos[:M], r["xos"])
+    assert torch.equal(i8(d.wo, N, 32), r["wo"]) and torch.equal(d.wos[:N], r["wos"])
+    assert torch.equal(pw.s8_q.view(N, K).float(), r["wq"]) and torch.equal(pw.s8_ws, r["ws"])
+    assert torch.equal(pw.s8_wt, w.t())
+
+
+def test_s8_select_all_equal():
+    """Equal maxima everywhere: the 32 lowest channels (a threshold bin holding every entry)."""
+    x = torch.ones(40, 4096, dtype=torch.bfloat16, device="cuda")
+    d = hybrid_sm80.s8_scratch(40, 4096, 16, "cuda")
+    hybrid_sm80.s8_operands(x, 40, 4096, d)
+    assert d.idx.tolist() == list(range(32))
+    assert int(d.flag[:4096].ne(0).sum()) == 32
+
+
+@pytest.mark.parametrize("M,N,K", [(17, 1024, 4096), (920, 4096, 12288), (333, 2048, 256), (200, 24576, 4096)])
+@pytest.mark.parametrize("tile", [0, 44, 33])
+def test_gemm_s8(M, N, K, tile):
+    """frt_hy_gemm_s8 is the INT8 product of both groups (exact integers) scaled and summed in FP32 operation by
+    operation, rounded to BF16 once -- bit for bit the PyTorch form, at any tile; FRT_HY_EPI_ADD adds it as the rows
+    GEMM does. Against the exact BF16 product the INT8 reading stays within a few percent although one channel holds
+    most of every row's energy."""
+    hy, w, x, pw = _s8_inputs(M, N, K, M + N + K + 1)
+    sc = hybrid_sm80.scale_vector(pw)
+    r = _s8_reference(x, w, sc)
+    d = hybrid_sm80.s8_scratch(M, K, N, "cuda")
+    hybrid_sm80.s8_operands(x, M, K, d)
+    y = torch.full((M + 2, N + 8), 7.0, dtype=torch.bfloat16, device="cuda")
+    hybrid_sm80.gemm_s8(hybrid_sm80.s8_image(pw), d, y, M, hy.EPI_BF16, tile)
+    rows = min(M, 48)
+    acc1 = r["xq"][:rows].double() @ r["wq"].double().t()
+    acc2 = r["xo"][:rows].double() @ r["wo"].double().t()
+    v = acc1.float() * (r["xs"][:rows, None] * r["ws"][None]) + acc2.float() * (r["xos"][:rows, None] * r["wos"][None])
+    assert torch.equal(y[:rows, :N], v.to(torch.bfloat16))
+    assert (y[M:] == 7).all() and (y[:, N:] == 7).all()
+    exact = (x[:rows].double() @ w.double().t()).float() * sc
+    assert ((y[:rows, :N].float() - exact).pow(2).sum() / exact.pow(2).sum()).sqrt().item() < 0.03
+    base = torch.randn(M + 2, N + 8, device="cuda").to(torch.bfloat16)
+    y2 = base.clone()
+    hybrid_sm80.gemm_s8(pw, d, y2, M, hy.EPI_ADD, tile)
+    assert torch.equal(y2[:M, :N], (base[:M, :N].float() + y[:M, :N].float()).to(torch.bfloat16))
+    assert torch.equal(y2[M:], base[M:]) and torch.equal(y2[:, N:], base[:, N:])
