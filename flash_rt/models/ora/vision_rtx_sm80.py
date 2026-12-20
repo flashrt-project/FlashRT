@@ -5,7 +5,8 @@ cores, so no MXFP8 block GEMMs): every linear multiplies the checkpoint's BF16 w
 accumulation. Here the linears run on the SM80 GEMM (csrc/hybrid_sm80/gemm.cu) with the bias and the residual add in
 its epilogue, the GELUs on the hybrid library's activation kernel -- the values of the parent's torch forms (linear
 -> BF16, GELU of that value -> BF16, x + that -> BF16) up to FP32 summation order and the GELU's last place. The MLP width is padded to a multiple of 64
-with zero weights (the kernel's K granularity). LayerNorm / RoPE / attention are the hybrid library's kernels.
+with zero weights (the kernel's K granularity). LayerNorm / RoPE are the hybrid library's kernels, attention is
+torch SDPA (faster on this card than the library's kernel).
 FRT_SM80_VISION_GEMM=0: the parent's torch linears.
 """
 from __future__ import annotations
@@ -17,10 +18,13 @@ import torch.nn.functional as F
 
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.hardware.rtx import hybrid_sm80
-from flash_rt.models.ora.vision_rtx import ATTN72, VisionTowerRtx
+from flash_rt.models.ora.vision_rtx import VisionTowerRtx
 
 BF16 = torch.bfloat16
 GEMM = int(os.environ.get("FRT_SM80_VISION_GEMM", "1"))
+# attention of 16 heads of 72: torch SDPA per group of equal grids (A800, 3 x 1064 patches: 142-150 us per layer);
+# 1: the hybrid library's stream-K kernel frt_hy_vit_attn72, laid out for the SM counts of SM 12 cards (207 us here)
+ATTN72 = int(os.environ.get("FRT_SM80_VISION_ATTN72", "0"))
 
 
 class VisionTowerRtxSm80(VisionTowerRtx):
