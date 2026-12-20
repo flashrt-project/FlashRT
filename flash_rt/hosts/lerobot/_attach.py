@@ -1,0 +1,150 @@
+"""What every LeRobot binding shares: attaching a frontend to a policy and
+detaching it, and the calibration file.
+
+A binding module provides ``check_supported(policy)``,
+``build_frontend(policy, **options)``, ``calibrate(frontend, policy,
+batches, *, percentile, save_to)`` and ``predict_chunk(frontend, policy,
+batch, noise=None, **kwargs)``; :func:`attach` wires them into the policy.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import os
+import pathlib
+import tempfile
+import time
+import traceback
+import types
+
+import torch
+
+from .._native import ensure_native_extensions
+
+
+class Unsupported(RuntimeError):
+    """The policy, the batch or the device asks for something this binding does not compute."""
+
+
+def read_calibration(path) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_calibration(state: dict, path) -> None:
+    """Write ``state`` to ``path`` whole or not at all."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=None, calibration_percentile=99.9,
+           offload_policy=True, **build_kwargs):
+    """Make ``policy.predict_action_chunk`` run on ``binding``'s frontend; returns ``policy``.
+
+    ``frontend`` is reused when given (no ``build_kwargs`` then), else built
+    by the binding's ``build_frontend`` with ``build_kwargs``.
+
+    The calibration comes from, in this order: ``calibration`` as a dict or
+    as the path of an existing file (checked against this frontend's model,
+    tier and shapes); ``sample_batch`` (a batch or a list of batches the
+    policy's preprocessor produced; written to ``calibration`` when that is
+    a path); the first batch the policy is asked for (likewise written).
+
+    With ``offload_policy`` the policy's own weights, which the attached
+    method does not read, move to host memory before the pipeline is built,
+    so the device holds one copy of the model; :func:`detach` moves them
+    back. Calls the pipeline does not compute raise :class:`Unsupported`.
+    """
+    if getattr(policy, "_flashrt_frontend", None) is not None:
+        raise RuntimeError("policy is already attached; detach it first")
+    if frontend is not None and build_kwargs:
+        raise Unsupported(f"{sorted(build_kwargs)} are options for building a frontend; "
+                          "the frontend given is built already")
+    binding.check_supported(policy)
+    t0 = time.perf_counter()
+    device = next(policy.parameters()).device
+    if device.type != "cuda":
+        raise Unsupported(f"policy on {device}; the pipeline runs on CUDA")
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if frontend is None:
+        with torch.cuda.device(device):
+            ensure_native_extensions(binding.KERNEL_COMPONENT)
+    if offload_policy:
+        with torch.cuda.device(device):
+            policy.to("cpu")
+            torch.cuda.empty_cache()
+        policy._flashrt_device = device
+    built = None
+    try:
+        with torch.cuda.device(device):
+            built = frontend if frontend is not None else binding.build_frontend(policy, **build_kwargs)
+            path = None
+            if isinstance(calibration, dict):
+                built.load_calibration_state(calibration)
+            elif calibration is not None:
+                path = pathlib.Path(calibration)
+                if path.exists():
+                    built.load_calibration_state(read_calibration(path))
+            if not built.holds_calibration and sample_batch is not None:
+                binding.calibrate(built, policy, sample_batch, percentile=calibration_percentile, save_to=path)
+            built.lerobot_calibration_path = path
+    except BaseException as exc:
+        if offload_policy:
+            # Release what this call built (held by the traceback's frames too)
+            # before the policy's weights come back to the device.
+            traceback.clear_frames(exc.__traceback__)
+            built = None
+            gc.collect()
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+                policy._flashrt_device = None
+                try:
+                    policy.to(device)
+                except torch.OutOfMemoryError:
+                    exc.add_note(f"the policy's weights stay in host memory; policy.to({str(device)!r}) restores them")
+        raise
+    frontend = built
+
+    def predict_action_chunk(self, batch, *, noise=None, **kwargs):
+        if self.training:
+            # The policy's own method leaves it in eval mode; walking every
+            # submodule on each call would cost more than the pipeline's
+            # input staging.
+            self.eval()
+        with torch.cuda.device(self._flashrt_compute_device):
+            return binding.predict_chunk(self._flashrt_frontend, self, batch, noise=noise, **kwargs)
+
+    policy._flashrt_frontend = frontend
+    policy._flashrt_compute_device = device
+    policy._flashrt_build_seconds = time.perf_counter() - t0
+    policy.predict_action_chunk = types.MethodType(predict_action_chunk, policy)
+    return policy
+
+
+def detach(policy):
+    """Undo :func:`attach`; the policy computes its chunks itself again. Returns ``policy``."""
+    if getattr(policy, "_flashrt_frontend", None) is None:
+        return policy
+    del policy.predict_action_chunk
+    policy._flashrt_frontend = None
+    device = getattr(policy, "_flashrt_device", None)
+    if device is not None:
+        # The frontend's device memory goes back first (unless the caller
+        # still holds the frontend), then the policy's weights come back.
+        gc.collect()
+        with torch.cuda.device(device):
+            torch.cuda.empty_cache()
+        policy._flashrt_device = None
+        policy.to(device)
+    return policy
