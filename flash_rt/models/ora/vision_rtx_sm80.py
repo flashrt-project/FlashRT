@@ -2,9 +2,9 @@
 
 The tower, its grid tensors and its numerics are models/ora/vision_rtx.py's BF16 tower (SM 8.0 has no FP8 tensor
 cores, so no MXFP8 block GEMMs): every linear multiplies the checkpoint's BF16 weights by BF16 activations with FP32
-accumulation. Here the linears run on the SM80 GEMM (csrc/hybrid_sm80/gemm.cu) with the bias, the GELU and the
-residual add in its epilogue -- the values of the parent's torch forms (linear -> BF16, GELU of that value -> BF16,
-x + that -> BF16) up to FP32 summation order and the GELU's last place. The MLP width is padded to a multiple of 64
+accumulation. Here the linears run on the SM80 GEMM (csrc/hybrid_sm80/gemm.cu) with the bias and the residual add in
+its epilogue, the GELUs on the hybrid library's activation kernel -- the values of the parent's torch forms (linear
+-> BF16, GELU of that value -> BF16, x + that -> BF16) up to FP32 summation order and the GELU's last place. The MLP width is padded to a multiple of 64
 with zero weights (the kernel's K granularity). LayerNorm / RoPE / attention are the hybrid library's kernels.
 FRT_SM80_VISION_GEMM=0: the parent's torch linears.
 """
@@ -82,13 +82,15 @@ class VisionTowerRtxSm80(VisionTowerRtx):
             lin(blk["proj_w"], o, a, N, H, H, stream=s, bias=blk["proj_b"])
             hy.call("frt_hy_layernorm_res", x.data_ptr(), H, a.data_ptr(), H, blk["n2w"].data_ptr(),
                     blk["n2b"].data_ptr(), y.data_ptr(), H, N, H, 1e-6, sh, 0)
-            lin(blk["g_fc1"], y, m, N, Ip, H, stream=s, bias=blk["g_fc1_b"], act=hybrid_sm80.GELU_TANH)
+            lin(blk["g_fc1"], y, m, N, Ip, H, stream=s, bias=blk["g_fc1_b"])
+            hy.call("frt_hy_act_quant", m.data_ptr(), Ip, N, Ip, 1, 1, None, None, sh, 0)      # GELU (tanh), in place
             lin(blk["g_fc2"], m, x, N, H, Ip, epilogue=hy.EPI_ADD, stream=s, bias=blk["fc2_b"])
         hy.call("frt_hy_layernorm_res", x.data_ptr(), H, None, 0, self.m_nw.data_ptr(), self.m_nb.data_ptr(), y.data_ptr(),
                 H, N, H, 1e-6, sh, 0)
         Nm, Km = N // self.merge ** 2, H * self.merge ** 2
         ym = y.view(Nm, Km)
-        lin(self.m_fc1_w, ym, gb["z"], Nm, self.m_fc1_w.shape[0], Km, stream=s, bias=self.m_fc1_b,
-            act=hybrid_sm80.GELU_ERF)
-        lin(self.m_fc2_w, gb["z"], self.result, Nm, self.out, self.m_fc2_w.shape[1], stream=s, bias=self.m_fc2_b)
+        zm = gb["z"]
+        lin(self.m_fc1_w, ym, zm, Nm, zm.shape[1], Km, stream=s, bias=self.m_fc1_b)
+        hy.call("frt_hy_act_quant", zm.data_ptr(), zm.shape[1], Nm, zm.shape[1], 2, 1, None, None, sh, 0)   # GELU (erf)
+        lin(self.m_fc2_w, zm, self.result, Nm, self.out, self.m_fc2_w.shape[1], stream=s, bias=self.m_fc2_b)
         return self.result

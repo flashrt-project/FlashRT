@@ -12,9 +12,10 @@
 // * a block is 8 warps, each with a 64-row (MW x 16) by NB x 8-column tile of accumulators (at MW 4, NB 8: 128
 //   per thread, 256 x 128 outputs per block): the larger the warp tile, the fewer operand bytes pass through shared
 //   memory per mma (128 bytes at 64 x 64);
-// * the grid is sized to whole waves over the SMs: the tile (MW 3..4, NB 4 / 6 / 8) with the least waves x tile area
-//   is taken per shape (e.g. 920 x 4096 outputs: 5 x 43 blocks of 192 x 96 = 2 waves on 108 SMs, where 4 x 32 blocks
-//   of 256 x 128 would leave 88 SMs idle in a second wave). No K split: one accumulator per output, k ascending;
+// * the grid is sized to whole waves over the SMs: the tile (MW 3..4, NB 4 / 6 / 8) with the least waves x time of
+//   a block is taken per shape (e.g. 920 x 4096 outputs: 5 x 43 blocks of 192 x 96 = 2 waves on 108 SMs, where 4 x 32
+//   blocks of 256 x 128 would leave 88 SMs idle in a second wave). No K split: one accumulator per output, k
+//   ascending;
 // * operands come through cp.async into shared memory, 128 bytes of a row per stage (64 BF16 or 128 INT8 elements,
 //   four mma steps), 3 stages in flight, a row's eight 16-byte chunks permuted by its index so that ldmatrix reads
 //   eight rows without bank conflicts (the INT8 fragments of mma.m16n8k32 have the byte layout of the BF16 ones of
@@ -29,8 +30,8 @@
 //
 // BF16 epilogue: scale[n] (FP32, segment and per-row scales of the weight) times the accumulator, rounded to BF16
 // once (FRT_HY_EPI_BF16) or added to y as the rows GEMM does, y = bf16(y + bf16(acc * scale)) (FRT_HY_EPI_ADD). With a
-// bias (a linear layer with BF16 outputs): v = bf16(acc * scale + bias[n]), optionally its GELU, then the same two
-// forms.
+// bias (a linear layer): acc * scale + bias[n] in the same two forms. (An activation stays a kernel of its own: a GELU
+// inside this epilogue cost a 3192 x 4352 linear 84 us -- 8 warps per SM hide no latency -- against 35 us apart.)
 #include <algorithm>
 #include <type_traits>
 
@@ -55,7 +56,6 @@ struct Gemm {
   int tm, epi;
   // BF16 only
   const __nv_bfloat16* bias; // [N] or null
-  int act;                   // 0: none; 1: GELU (tanh form); 2: GELU (erf form)
   // INT8 only
   const float* xs;           // [M] activation row scales
   const unsigned char* xo;   // [M][32] second activation group (or null)
@@ -63,12 +63,6 @@ struct Gemm {
   const float* xos;          // [M], [N] its scales
   const float* wos;
 };
-
-__device__ __forceinline__ float gelu_tanh(float x) {
-  const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-  return 0.5f * x * (1.f + tanhf(inner));
-}
-__device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.f + erff(x * 0.7071067811865476f)); }
 
 __device__ __forceinline__ void mma_s8_16832(int c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
   asm volatile(
@@ -325,12 +319,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(const Gemm p) {
           }
         } else {
           v0 = acc[i][j][2 * h] * s0; v1 = acc[i][j][2 * h + 1] * s1;
-          if (p.bias) {        // a linear layer's BF16 output bf16(acc + bias), then its activation on that value
-            v0 = round_bf16(v0 + e0);
-            v1 = round_bf16(v1 + e1);
-            if (p.act == 1) { v0 = gelu_tanh(v0); v1 = gelu_tanh(v1); }
-            else if (p.act == 2) { v0 = gelu_erf(v0); v1 = gelu_erf(v1); }
-          }
+          if (p.bias) { v0 += e0; v1 += e1; }   // a linear layer: bf16(acc * scale + bias)
         }
         if (add) {
           const uint32_t old = *out;
@@ -365,19 +354,27 @@ int sm_count() {
   return sms;
 }
 
-// the tile with the least waves x tile area (time of a wave ~ its tile's area); ties: the larger tile (fewer bytes per
-// product)
-int plan(int M, int N, int* tm, int* tn) {
+// The tile with the least waves x time of a block. A block's time = start + stages x stage + epilogue, measured per
+// tile on an A800 (us; 920 x 12288 outputs, globaltimer inside the kernel): larger tiles pass fewer operand bytes per
+// mma (256 x 128 runs its K loop at 95% of the tensor cores' rate, 192 x 64 at 68%) but leave more of the last wave
+// idle and have the longer epilogue.
+struct TileCost { int tile; float start, stage, stage_s8, epi, epi_add, epi_s8; };
+constexpr TileCost kTiles[] = {
+    {44, 2.7f, 1.59f, 1.65f, 4.4f, 9.8f, 8.7f}, {34, 2.3f, 1.25f, 1.30f, 3.6f, 5.3f, 6.8f},
+    {43, 2.3f, 1.34f, 1.40f, 3.5f, 6.0f, 7.0f}, {33, 2.1f, 1.04f, 1.07f, 2.8f, 4.1f, 5.3f},
+    {42, 2.2f, 1.12f, 1.13f, 2.3f, 3.5f, 4.8f}, {32, 1.8f, 0.82f, 0.82f, 1.9f, 2.7f, 3.7f}};
+
+int plan(int M, int N, int stages, bool s8, bool add, int* tm, int* tn) {
   const int sms = sm_count();
-  long best = -1;
+  float best = -1.f;
   int pick = 44;
-  for (int mw = 4; mw >= 3; --mw)
-    for (int nw = 4; nw >= 2; --nw) {
-      const int MT = 64 * mw, NT = 32 * nw;
-      const long blocks = (long)((M + MT - 1) / MT) * ((N + NT - 1) / NT);
-      const long cost = ((blocks + sms - 1) / sms) * mw * nw;
-      if (best < 0 || cost < best) { best = cost; pick = 10 * mw + nw; }
-    }
+  for (const TileCost& t : kTiles) {
+    const int MT = 64 * (t.tile / 10), NT = 32 * (t.tile % 10);
+    const long blocks = (long)((M + MT - 1) / MT) * ((N + NT - 1) / NT);
+    const float block = t.start + stages * (s8 ? t.stage_s8 : t.stage) + (s8 ? t.epi_s8 : add ? t.epi_add : t.epi);
+    const float cost = (float)((blocks + sms - 1) / sms) * block;
+    if (best < 0.f || cost < best) { best = cost; pick = t.tile; }
+  }
   const int MT = 64 * (pick / 10), NT = 32 * (pick % 10);
   *tm = (M + MT - 1) / MT;
   *tn = (N + NT - 1) / NT;
@@ -400,7 +397,7 @@ template <bool S8>
 int run(Gemm& p, int tile, cudaStream_t s) {
   int tn;
   if (!tile) {
-    tile = plan(p.M, p.N, &p.tm, &tn);
+    tile = plan(p.M, p.N, p.K / kStageB, S8, p.epi == FRT_HY_EPI_ADD, &p.tm, &tn);
   } else {
     const int MT = 64 * (tile / 10), NT = 32 * (tile % 10);
     if (tile / 10 < 3 || tile / 10 > 4 || tile % 10 < 2 || tile % 10 > 4) return 1;
@@ -423,9 +420,9 @@ int run(Gemm& p, int tile, cudaStream_t s) {
 
 using namespace frt_hybrid;
 
-extern "C" int frt_hy_gemm_bf16_plan(int M, int N, int* blocks) {
+extern "C" int frt_hy_gemm_plan(int M, int N, int K, int s8, int epilogue, int* blocks) {
   int tm, tn;
-  const int t = plan(M, N, &tm, &tn);
+  const int t = plan(M, N, (s8 ? K : 2 * K) / kStageB, s8 != 0, epilogue == FRT_HY_EPI_ADD, &tm, &tn);
   if (blocks) *blocks = tm * tn;
   return t;
 }
@@ -436,10 +433,9 @@ extern "C" int frt_hy_gemm_bf16(const frt_hy_gemm_bf16_args* a, cudaStream_t s) 
       (reinterpret_cast<uintptr_t>(a->y) & 15) ||
       (a->epilogue != FRT_HY_EPI_BF16 && a->epilogue != FRT_HY_EPI_ADD))
     return 1;
-  if (a->act < 0 || a->act > 2 || (a->act && !a->bias)) return 1;
   Gemm p{(const unsigned char*)a->x, (const unsigned char*)a->w, (__nv_bfloat16*)a->y, a->scale, 2 * a->ldx, a->ldy,
-         a->M, a->N, 2 * a->K, 1, a->epilogue, (const __nv_bfloat16*)a->bias, a->act, nullptr, nullptr, nullptr,
-         nullptr, nullptr};
+         a->M, a->N, 2 * a->K, 1, a->epilogue, (const __nv_bfloat16*)a->bias, nullptr, nullptr, nullptr, nullptr,
+         nullptr};
   return run<false>(p, a->tile, s);
 }
 
@@ -453,7 +449,7 @@ extern "C" int frt_hy_gemm_s8(const frt_hy_gemm_s8_args* a, cudaStream_t s) {
                 (reinterpret_cast<uintptr_t>(a->wo) & 15)))
     return 1;
   Gemm p{(const unsigned char*)a->xq, (const unsigned char*)a->wq, (__nv_bfloat16*)a->y, a->ws, a->ldx, a->ldy,
-         a->M, a->N, a->K, 1, a->epilogue, nullptr, 0, a->xs, (const unsigned char*)a->xo, (const unsigned char*)a->wo,
+         a->M, a->N, a->K, 1, a->epilogue, nullptr, a->xs, (const unsigned char*)a->xo, (const unsigned char*)a->wo,
          a->xos, a->wos};
   return run<true>(p, a->tile, s);
 }

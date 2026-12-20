@@ -105,8 +105,8 @@ def _bind_sm80(lib):
     P, I = ctypes.c_void_p, ctypes.c_int
     lib.frt_hy_gemm_bf16.argtypes = [P, P]
     lib.frt_hy_gemm_bf16.restype = I
-    lib.frt_hy_gemm_bf16_plan.argtypes = [I, I, P]
-    lib.frt_hy_gemm_bf16_plan.restype = I
+    lib.frt_hy_gemm_plan.argtypes = [I, I, I, I, I, P]
+    lib.frt_hy_gemm_plan.restype = I
     lib.frt_hy_gemm_s8.argtypes = [P, P]
     lib.frt_hy_gemm_s8.restype = I
     lib.frt_hy_s8_select.argtypes = [P, I, I, I, P, P, P, P]
@@ -121,20 +121,16 @@ class GemmBf16Args(ctypes.Structure):
     _fields_ = [("w", ctypes.c_void_p), ("x", ctypes.c_void_p), ("ldx", ctypes.c_int), ("M", ctypes.c_int),
                 ("N", ctypes.c_int), ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int),
                 ("scale", ctypes.c_void_p), ("epilogue", ctypes.c_int), ("tile", ctypes.c_int),
-                ("bias", ctypes.c_void_p), ("act", ctypes.c_int)]
-
-
-GELU_TANH, GELU_ERF = 1, 2
+                ("bias", ctypes.c_void_p)]
 
 
 def gemm_bf16(w: torch.Tensor, x: torch.Tensor, y: torch.Tensor, M: int, N: int, K: int, scale=None,
-              epilogue: int = hy.EPI_BF16, tile: int = 0, stream=None, bias=None, act: int = 0):
+              epilogue: int = hy.EPI_BF16, tile: int = 0, stream=None, bias=None):
     """y[:M, :N] = epilogue(x[:M, :K] . w[N, K]^T) on the SM80 GEMM: w a BF16 image (flat or [N, K]), scale FP32 [N]
-    or None, one FP32 accumulator per output. bias (BF16 [N]): a linear layer's output bf16(acc + bias), with act its
-    GELU (GELU_TANH / GELU_ERF)."""
+    or None, one FP32 accumulator per output. bias (BF16 [N]): a linear layer, acc + bias."""
     a = GemmBf16Args(w.data_ptr(), x.data_ptr(), x.stride(0), M, N, K, y.data_ptr(), y.stride(0),
                      scale.data_ptr() if scale is not None else None, epilogue, tile or GEMM_TILE,
-                     bias.data_ptr() if bias is not None else None, act)
+                     bias.data_ptr() if bias is not None else None)
     rc = hy.lib().frt_hy_gemm_bf16(ctypes.byref(a), hy.stream_handle(stream))
     if rc:
         raise RuntimeError(f"frt_hy_gemm_bf16 failed ({rc})")

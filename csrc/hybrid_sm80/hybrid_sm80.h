@@ -23,16 +23,15 @@ typedef struct {
   void* y;             // BF16 [M][ldy]
   int ldy;
   const float* scale;  // FP32 [N] or null
-  int epilogue;        // FRT_HY_EPI_BF16: y = bf16(v); FRT_HY_EPI_ADD: y = bf16(y + bf16(v)); v = acc * scale, or with
-                       // a bias v = act(bf16(acc * scale + bias[n]))
+  int epilogue;        // FRT_HY_EPI_BF16: y = bf16(v); FRT_HY_EPI_ADD: y = bf16(y + bf16(v)); v = acc * scale
+                       // (+ bias[n])
   int tile;            // 0: by shape (whole waves over the SMs); else 10 * mw + nw: a block covers 64 mw rows x
                        // 32 nw columns (mw 3..4, nw 2..4)
   const void* bias;    // BF16 [N] or null
-  int act;             // with a bias: 0 none, 1 GELU (tanh form), 2 GELU (erf form)
 } frt_hy_gemm_bf16_args;
 int frt_hy_gemm_bf16(const frt_hy_gemm_bf16_args* a, cudaStream_t s);
-// the tile frt_hy_gemm_bf16 / frt_hy_gemm_s8 take for a shape (10 * mw + nw) and its blocks
-int frt_hy_gemm_bf16_plan(int M, int N, int* blocks);
+// the tile frt_hy_gemm_bf16 (s8 0) / frt_hy_gemm_s8 (s8 1) take for a shape and epilogue (10 * mw + nw), its blocks
+int frt_hy_gemm_plan(int M, int N, int K, int s8, int epilogue, int* blocks);
 
 // Long rows on the INT8 tensor cores (twice the multiply-adds per mma of the BF16 ones), INT32 accumulate:
 //   y[m][n] = epilogue( float(xq[m] . wq[n]) * (xs[m] * ws[n]) + float(xo[m] . wo[n]) * (xos[m] * wos[n]) )
