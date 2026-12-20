@@ -28,3 +28,33 @@ void pi05_quantize_fp8_static_fp16(const __half* input, __nv_fp8_e4m3* output,
     int blocks = (n / 4 + threads - 1) / threads;
     flash_rt::fp4::launch_maybe_pdl(quantize_fp8_kernel, dim3(blocks), dim3(threads), 0, stream, input, output, d_scale, n);
 }
+
+namespace flash_rt {
+namespace fp4 {
+namespace {
+__global__ void __launch_bounds__(256)
+quantize_fp8_v2_kernel(const uint4* __restrict__ in, uint2* __restrict__ out, const float* __restrict__ descale_ptr, int n8) {
+  flashrt_pdl_wait_and_trigger();
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= n8) return;
+  const float inv_scale = 1.0f / fmaxf(*descale_ptr, 1e-12f);
+  const uint4 v = in[i];
+  const __half* h = reinterpret_cast<const __half*>(&v);
+  uint2 o;
+  __nv_fp8_e4m3* ob = reinterpret_cast<__nv_fp8_e4m3*>(&o);
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) ob[j] = __nv_fp8_e4m3(fminf(fmaxf(__half2float(h[j]) * inv_scale, -448.f), 448.f));
+  out[i] = o;
+}
+}  // namespace
+
+int quantize_fp8_static_fp16_v2(const void* in, void* out, const float* descale, int n, cudaStream_t stream) {
+  if (n <= 0 || (n & 7) || (reinterpret_cast<uintptr_t>(in) & 15) || (reinterpret_cast<uintptr_t>(out) & 7)) return -1;
+  const int n8 = n / 8;
+  launch_maybe_pdl(quantize_fp8_v2_kernel, dim3((n8 + 255) / 256), dim3(256), 0, stream,
+                   static_cast<const uint4*>(in), static_cast<uint2*>(out), descale, n8);
+  const cudaError_t e = cudaGetLastError();
+  return (e == cudaSuccess) ? 0 : -static_cast<int>(e);
+}
+}  // namespace fp4
+}  // namespace flash_rt

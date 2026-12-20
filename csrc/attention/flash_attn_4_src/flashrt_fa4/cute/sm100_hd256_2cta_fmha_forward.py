@@ -547,6 +547,7 @@ class BlackwellFusedMultiHeadAttentionForward:
             cluster=self.cluster_shape_mnk,
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=bool(getattr(self, "use_pdl", False)),
         )
 
     #  GPU device kernel
@@ -679,6 +680,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         tmem.allocate(self.tmem_alloc_cols)
         tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
+        if cutlass.const_expr(bool(getattr(self, "use_pdl", False))):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         # Initialize CLC state if using dynamic scheduler
         if cutlass.const_expr(self.use_clc_scheduler):
             clc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)

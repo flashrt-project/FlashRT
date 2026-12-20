@@ -342,7 +342,7 @@ class ThorFlashAttnBackend(AttentionBackendBase):
     # ────────────────────────────────────────────────────────────────
     def run(self, site: str, layer_idx: int, q_seq: int,
             *, kv_seq: Optional[int] = None, stream: int = 0,
-            state_nk: Optional[int] = None) -> int:
+            state_nk: Optional[int] = None, direct: bool = False) -> int:
         """Dispatch the fvk attention kernel for (site, layer_idx).
 
         Returns the output device pointer int. For Thor the output
@@ -388,7 +388,8 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 with self._fa4_stream_context(stream):
                     self._fa4_fwd(
                         q_tensor, k_tensor, v_tensor, causal=False,
-                        num_splits=1, pack_gqa=False, out=output)
+                        num_splits=1, pack_gqa=False, out=output,
+                        **({"pi05_pdl": True} if direct else {}))
             else:
                 fvk.fmha_strided_full(Q, K, V, int(s["O"]),
                                        nv, q_seq, kv_seq, NH, NH, HD,
@@ -438,6 +439,17 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                     int(s["logits"]),
                     (1, q_seq, site_spec.num_q_heads, site_spec.head_dim))
                 with self._fa4_stream_context(stream):
+                    if direct or getattr(self, "pi05_packed_heads", False):
+                        # Noncausal MQA uses one shared K/V head. Flatten the
+                        # query heads into rows for the 2-CTA hd256 kernel.
+                        shape = (1, q_seq * site_spec.num_q_heads, 1, site_spec.head_dim)
+                        self._fa4_fwd(q_tensor.view(shape), k_tensor, v_tensor,
+                                      causal=False, num_splits=1, pack_gqa=False,
+                                      out=output.view(shape), pi05_pdl=True)
+                        if direct:
+                            return int(s["logits"])
+                        q_tensor.copy_(output)
+                        return int(s["Q_O"])
                     self._fa4_fwd(
                         q_tensor, k_tensor, v_tensor, causal=False,
                         num_splits=1, pack_gqa=True, out=output)
