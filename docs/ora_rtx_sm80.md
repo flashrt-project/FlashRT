@@ -43,6 +43,20 @@ Teacher-forced on 48 held-out probes of the official calibration release, agains
 | SM 12 / official long-row numerics, emulated (W4A4 with the calibrated scales + MXFP8) | 0.729 / 0.0314 | 0.9581 / 0.0145 | 1.000 |
 | INT8 with one scale per row, no second group (emulated) | 0.609 / 0.061 | 0.948 / 0.023 | 1.000 |
 
+Closed loop. The official station and suite (three tasks, seeds 0..4, 15 episodes) against the same program with both
+long-row modes; the program ran on an RTX 5090 next to the station (its kernels are plain sm_80 instructions; the
+smallest GEMM tile, which the product does not depend on):
+
+| Server | Episodes solved | count one into box / in-hand transfer / turn mug |
+|---|---|---|
+| this program, `bf16` long rows | 11 / 15 | 5 / 4 / 2 of 5 |
+| this program, `s8` long rows | 11 / 15 | 5 / 4 / 2 of 5 |
+| the SM 12 program (two runs) | 11 / 15, 11 / 15 | 5 / 4 / 2 of 5 |
+| official server (TensorRT-LLM, mixed precision) | 9 / 15 | 5 / 4 / 0 of 5 |
+
+The in-hand transfer of seed 1 fails for every server; which mug episodes are solved changes from run to run of one
+server.
+
 ## Kernels (`csrc/hybrid_sm80`)
 
 `libflashrt_hybrid_sm80` is the `csrc/hybrid_sm120` sources built for sm_80 plus:
