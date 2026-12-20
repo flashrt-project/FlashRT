@@ -293,6 +293,7 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                  sde: bool = False,
                  decoder_precision: Optional[str] = None,
                  weights=None,
+                 decoder_wide_rows: bool = False,
                  arithmetic: str = "deploy",
                  isomorphic_prefix_rows: Optional[int] = None):
         if self.HARDWARE is None:
@@ -359,7 +360,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             prefix_precision=prefix_precision,
             sde=sde and not self._isomorphic,
             decoder_precision=decoder_precision,
-            weights=weights)
+            weights=weights,
+            decoder_wide_rows=decoder_wide_rows)
 
         # Device-side frame staging buffers, made on first use (_fill_img_buf).
         self._frame_table: Optional[torch.Tensor] = None

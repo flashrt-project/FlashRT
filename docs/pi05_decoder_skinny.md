@@ -92,6 +92,51 @@ The tests separately cover fused-consumer rounding, deterministic replay,
 attention parity and final-action agreement with cuBLASLt. Approximate FP8
 summation orders may differ; task-level qualification is still required.
 
+## More than 16 rows: the wide variants
+
+An action chunk of 50 (the LIBERO π0.5 checkpoints) has 50 decoder rows,
+four 16-row tiles. Source: `csrc/kernels/pi05/pi05_decoder_skinny_wide_sm120.cu`
+(bindings `pi05_dec_skinny_wide_*`), built with the family.
+
+- `gemm` / `gemm_bf16_act`: a CTA loads its weight slice into registers once
+  and runs it over `tiles_per_cta` (1 to 4) activation tiles, where the skinny
+  gemm re-reads the slice from L2 for every tile. Each tile's accumulation
+  is the skinny gemm's, so the partials are its bits and the consumers are
+  unchanged.
+- `attn`: the decoder attention for up to 64 query rows a sample, in the PDL
+  chain. A CTA stages 64 keys and values once and runs `tiles_per_cta` query
+  tiles over them; with at most 16 rows it is the skinny attn bit for bit.
+
+They are opt-in: the frontend option `decoder_wide_rows=True` (default
+`False`, the one-tile kernels and the FlashAttention-2 pair as above). With
+it, a chunk of more than 16 rows routes the
+decoder GEMMs to the wide variants (`FLASHRT_PI05_SKINNY_WIDE=0` keeps the
+one-tile kernels) with their own
+configuration table (`Pi05Pipeline._SKINNY_CFG_WIDE_ROWS`: configuration and
+tiles per CTA per shape). A chunk of 17 to 64 rows also takes the wide
+attention instead of the FlashAttention-2 pair, with 4 query tiles a CTA on
+the FP8 decoder and 2 on the NVFP4 one. The routing goes by the chunk, not by
+the total rows: a batch of short chunks keeps the one-tile kernels and their
+table.
+
+Choosing them: every candidate full graph captured in one process, then
+timed in shuffled rounds against the baseline of the same round, each call
+with fresh inputs (images, noise). Replaying a graph without
+resetting its inputs lets the denoising state drift; it made some variants
+look 5-10% faster and reordered them.
+
+At chunk 50 on the RTX 5090 (B = 1, state prompt, fixed shape), p50 of
+a call (images to normalised actions on the device):
+
+| decoder | one-tile kernels + FlashAttention-2 | wide variants |
+|---|---|---|
+| FP8 | 17.84 ms | 16.31 ms |
+| NVFP4 | 12.30 ms | 12.05 ms |
+
+On 16 LIBERO frames, the wide variants and the one-tile path agree to cosine
+0.99999 per sample (FP8) and 0.99995 (NVFP4); their distance to the PyTorch
+reference policy (FP32) is the same.
+
 ## Limits and next steps
 
 - sm_120a only (`mma.kind::f8f6f4`); other targets keep the library path

@@ -716,7 +716,8 @@ class Pi05TorchFrontendRtx:
                  smoothquant_stats_path: Optional[Union[str, pathlib.Path]] = None,
                  smoothquant_alpha: float = 0.25,
                  smoothquant_preprocessing_id: Optional[str] = None,
-                 weights=None):
+                 weights=None,
+                 decoder_wide_rows: bool = False):
         # ``weights``: a mapping of safetensors-style names to tensors (a
         # model already in memory) converted instead of
         # ``checkpoint_dir/model.safetensors``; ``checkpoint_dir`` then only
@@ -748,6 +749,9 @@ class Pi05TorchFrontendRtx:
         # variable FLASHRT_PI05_DECODER_KERNEL overrides the default.
         self._lifecycle_lock = threading.RLock()
         self._reload_failed = False
+        # A skinny decoder chunk of 17 to 64 rows on the wide kernels (opt-in:
+        # other kernels than the one-tile family, other bits).
+        self._decoder_wide_rows = bool(decoder_wide_rows)
         self._decoder_kernel = (decoder_kernel
                                 or os.environ.get("FLASHRT_PI05_DECODER_KERNEL", "cublaslt"))
         # Decoder GEMM precision: "fp8" (per-tensor, calibrated) or "nvfp4"
@@ -1670,6 +1674,8 @@ class Pi05TorchFrontendRtx:
             },
             "fp8_layout": self.fp8_layout,
             "hardware": self.hardware,
+            # (a subclass with a constructor of its own, the JAX frontend, may not set it)
+            "decoder_wide_rows": getattr(self, "_decoder_wide_rows", False),
 
             # Precomputed decoder styles (numpy bf16 as uint16 view)
             "precomputed": self._precomputed_styles,

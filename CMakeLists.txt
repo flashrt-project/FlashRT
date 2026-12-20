@@ -2910,6 +2910,33 @@ if(FLASHRT_ENABLE_SHARED_ARITH)
     FLASHRT_SHARED_ARITH=1)
 endif()
 
+# ── Skinny FP8 decoder family for up to 64 rows a CTA (sm_120a) ──
+# The skinny GEMM with its weight slice reused over four 16-row tiles, and the
+# decoder attention for up to 64 query rows a sample (an action chunk of 50).
+# Built with the skinny family (FLASHRT_ENABLE_PI05_SKINNY), as its own object.
+if(FLASHRT_ENABLE_PI05_SKINNY)
+  add_library(pi05_decoder_skinny_wide_sm120_obj OBJECT
+    csrc/kernels/pi05/pi05_decoder_skinny_wide_sm120.cu)
+  set_target_properties(pi05_decoder_skinny_wide_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(pi05_decoder_skinny_wide_sm120_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels
+  )
+  target_compile_options(pi05_decoder_skinny_wide_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_decoder_skinny_wide_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_PI05_DECODER_SKINNY_WIDE_SM120=1)
+endif()
+
 # Dedicated M=1 decode GEMV (FP8 + BF16); linked + macro defined wherever the
 # object is built (sm89 / sm110 / sm120) so the ENABLE_DECODE_GEMV_M1 bindings always
 # resolve, independent of FLASHRT_ENABLE_MOTUS.

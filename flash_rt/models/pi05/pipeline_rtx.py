@@ -436,6 +436,8 @@ class Pi05Pipeline(Pi05Loops):
         # NVFP4 decoder: the skinny family's GEMMs on block-scaled 4-bit
         # weights and activations; the consumers emit NVFP4 directly.
         self._dec_fp4 = self._init_decoder_nvfp4(decoder_precision)
+        if self._skinny and self._dec_fp4:
+            self._skinny_attn_tiles = self._SKINNY_ATTN_WIDE_TILES_NVFP4
         self._mega_requested = (decoder_kernel or "").lower() == "mega"
         if self._mega_requested and not self._dec_fp4:
             raise ValueError("decoder_kernel='mega' runs the NVFP4 decoder: it needs decoder_precision='nvfp4'")
@@ -965,6 +967,20 @@ class Pi05Pipeline(Pi05Loops):
         (DEC_D, DEC_H): 5,                             # down  64x512
     }
 
+    # More rows than one 16-row tile, on the wide variants: per (N, K) the
+    # configuration and the 16-row tiles one CTA takes; and the query tiles
+    # one attention CTA takes.
+    # Chosen on the full graph at chunk 50, every call with fresh inputs
+    # (RTX 5090, interleaved A/B against the baseline in the same round).
+    _SKINNY_CFG_WIDE_ROWS = {
+        ((DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D): (5, 1),   # qkv     64x512, 2 splits
+        (DEC_D, DEC_NH * DEC_HD): (7, 2),                   # o       256x256, 8 warps
+        (2 * DEC_H, DEC_D): (5, 4),                         # gate_up 64x512
+        (DEC_D, DEC_H): (5, 2),                             # down    64x512
+    }
+    _SKINNY_ATTN_WIDE_TILES = 4          # FP8 decoder
+    _SKINNY_ATTN_WIDE_TILES_NVFP4 = 2    # NVFP4 decoder (same A/B)
+
     def _init_skinny_decoder(self, mode: str) -> bool:
         mode = (mode or "auto").lower()
         if mode not in ("auto", "skinny", "mega", "cublaslt"):
@@ -996,16 +1012,30 @@ class Pi05Pipeline(Pi05Loops):
             return False
         self._skinny_pdl = os.environ.get("FLASHRT_PI05_SKINNY_PDL", "1") != "0"
         self._skinny_cfg: dict[tuple[int, int], int] = dict(self._SKINNY_CFG_SMALL_ROWS)
+        self._skinny_cfg_wide: dict[tuple[int, int], tuple[int, int]] = dict(self._SKINNY_CFG_WIDE_ROWS)
+        self._skinny_attn_tiles = self._SKINNY_ATTN_WIDE_TILES
+        # A chunk past one 16-row tile (up to 64 rows), where the frontend
+        # asks for it (decoder_wide_rows): the wide variants reuse each
+        # weight slice over the tiles (the same partials) and attend up to
+        # 64 rows a sample. A batch of short chunks keeps the one-tile
+        # kernels and their table, whatever its total rows.
+        # FLASHRT_PI05_SKINNY_WIDE=0 keeps the one-tile kernels.
+        self._skinny_wide = (bool(self.weights.get("decoder_wide_rows", False))
+                             and os.environ.get("FLASHRT_PI05_SKINNY_WIDE", "1") != "0"
+                             and hasattr(self.fvk, "pi05_dec_skinny_wide_gemm")
+                             and self.chunk_size > 16)
         self._skinny_partials: CudaBuffer | None = None
         self._skinny_partials_rows = 0
         self._skinny_ensure_partials(self.chunk_size)
-        # Single-launch split-KV cross-attention joining the PDL chain
+        # Split-KV cross-attention joining the PDL chain
         # (FLASHRT_PI05_SKINNY_ATTN=0 keeps the FlashAttention-2 pair).
-        # Needs the packed decoder output buffer and a chunk of <= 16 rows.
-        self._skinny_attn = (os.environ.get("FLASHRT_PI05_SKINNY_ATTN", "1") != "0"
-                             and hasattr(self.fvk, "pi05_dec_skinny_attn")
-                             and self.chunk_size <= 16
-                             and bool(self._attn_ptrs.get("dec_O", 0)))
+        # Needs the packed decoder output buffer and a chunk of <= 16 rows
+        # (<= 64 with the wide variants).
+        attn_on = (os.environ.get("FLASHRT_PI05_SKINNY_ATTN", "1") != "0"
+                   and bool(self._attn_ptrs.get("dec_O", 0)))
+        self._skinny_attn_wide = attn_on and self._skinny_wide and self.chunk_size <= 64
+        self._skinny_attn = attn_on and (self._skinny_attn_wide or (
+            hasattr(self.fvk, "pi05_dec_skinny_attn") and self.chunk_size <= 16))
         self._skinny_attn_scratch: CudaBuffer | None = None
         self._skinny_attn_counters: CudaBuffer | None = None
         self._skinny_attn_samples = 0
@@ -1019,8 +1049,9 @@ class Pi05Pipeline(Pi05Loops):
         if samples <= self._skinny_attn_samples:
             return
         kv_len = self.encoder_seq_len + self.chunk_size
-        splits = self.fvk.pi05_dec_skinny_attn_splits(kv_len)
-        floats = self.fvk.pi05_dec_skinny_attn_scratch_floats(splits, samples, DEC_NH)
+        prefix = "pi05_dec_skinny_wide_attn" if self._skinny_attn_wide else "pi05_dec_skinny_attn"
+        splits = getattr(self.fvk, prefix + "_splits")(kv_len)
+        floats = getattr(self.fvk, prefix + "_scratch_floats")(splits, samples, DEC_NH)
         self._skinny_attn_scratch = CudaBuffer.device_zeros(int(floats), FP32)
         self._skinny_attn_counters = CudaBuffer.device_zeros(samples * DEC_NH, INT32)
         self._skinny_attn_samples = samples
@@ -1036,7 +1067,10 @@ class Pi05Pipeline(Pi05Loops):
         if rows <= self._skinny_partials_rows:
             return
         elems = 0
-        for (n, k), cfg in self._skinny_cfg.items():
+        cfgs = list(self._skinny_cfg.items())
+        if getattr(self, "_skinny_wide", False):
+            cfgs += [(nk, cfg) for nk, (cfg, _) in self._skinny_cfg_wide.items()]
+        for (n, k), cfg in cfgs:
             splits = k // self.fvk.pi05_dec_skinny_config_k_chunk(cfg)
             elems = max(elems, splits * rows * n)
         for (n, k), cfg in getattr(self, "_dec_fp4_cfg", {}).items():
@@ -1046,9 +1080,44 @@ class Pi05Pipeline(Pi05Loops):
         self._skinny_partials_rows = rows
 
     def _skinny_shape(self, n: int, k: int) -> tuple[int, int]:
-        """(cfg, splits) for a decoder GEMM of weight shape (N, K)."""
-        cfg = self._skinny_cfg[(n, k)]
+        """(cfg, splits) for a decoder GEMM of weight shape (N, K) (a chunk
+        past one 16-row tile: the wide variants' table)."""
+        if self._skinny_wide:
+            cfg = self._skinny_cfg_wide[(n, k)][0]
+        else:
+            cfg = self._skinny_cfg[(n, k)]
         return cfg, k // self.fvk.pi05_dec_skinny_config_k_chunk(cfg)
+
+    def _skinny_gemms(self):
+        """(gemm, gemm_bf16_act) of the skinny family, called as the skinny
+        ones are: for a chunk past one 16-row tile the wide variants (the same
+        partials) with the tiles a CTA takes for the shape."""
+        fvk = self.fvk
+        if not self._skinny_wide:
+            return fvk.pi05_dec_skinny_gemm, fvk.pi05_dec_skinny_gemm_bf16_act
+        table = self._skinny_cfg_wide
+
+        def gemm(a, w, part, m, n, k, cfg, pdl, stream):
+            return fvk.pi05_dec_skinny_wide_gemm(a, w, part, m, n, k, cfg, table[(n, k)][1], pdl, stream)
+
+        def gemm_bf16_act(a, a_scale, w, part, m, n, k, cfg, pdl, stream):
+            return fvk.pi05_dec_skinny_wide_gemm_bf16_act(a, a_scale, w, part, m, n, k, cfg, table[(n, k)][1],
+                                                          pdl, stream)
+        return gemm, gemm_bf16_act
+
+    def _skinny_attention(self, q: int, k_base: int, v_base: int, o: int, ds: int, samples: int, kv_len: int,
+                          seqused_ptr: int, kv_sample_stride: int, pdl: bool, stream: int) -> int:
+        """The decoder cross-attention in the PDL chain (skinny attn, or its
+        wide variant past 16 rows a sample)."""
+        scale = 1.0 / math.sqrt(DEC_HD)
+        if self._skinny_attn_wide:
+            return self.fvk.pi05_dec_skinny_wide_attn(
+                q, k_base, v_base, o, ds, samples, DEC_NH, DEC_NH * DEC_HD, kv_len, seqused_ptr,
+                kv_sample_stride, scale, self._skinny_attn_scratch.ptr.value, self._skinny_attn_tiles, pdl, stream)
+        return self.fvk.pi05_dec_skinny_attn(
+            q, k_base, v_base, o, ds, samples, DEC_NH, DEC_NH * DEC_HD, kv_len, seqused_ptr,
+            kv_sample_stride, scale, self._skinny_attn_scratch.ptr.value,
+            self._skinny_attn_counters.ptr.value, pdl, stream)
 
     def _decoder_layer_skinny(self, i: int, step: int, enc_seq: int, ds: int,
                               skip_c1: bool, stream: int, *,
@@ -1110,8 +1179,9 @@ class Pi05Pipeline(Pi05Loops):
         # QKV projection -> RoPE + K/V cache append.
         w_qkv, ws_qkv = self._weight_fp8(qkv_name + self._skinny_weight_suffix)
         n_qkv = (DEC_NH + 2 * DEC_NKV) * DEC_HD
+        gemm, gemm_bf16_act = self._skinny_gemms()
         cfg, splits = self._skinny_shape(n_qkv, DEC_D)
-        _check(fvk.pi05_dec_skinny_gemm(act_fp8, w_qkv, part, m, n_qkv, DEC_D, cfg, pdl, stream), "qkv gemm")
+        _check(gemm(act_fp8, w_qkv, part, m, n_qkv, DEC_D, cfg, pdl, stream), "qkv gemm")
         if kv_ptrs is None:
             if self._fixed_shape:
                 kv_ptrs = self._enc_kv_layer_ptrs(i, offset_tokens=0)
@@ -1131,11 +1201,8 @@ class Pi05Pipeline(Pi05Loops):
             k_base, v_base = kv_base_ptrs if kv_base_ptrs is not None else self._enc_kv_layer_ptrs(i, 0)
             seqused_ptr = self.attn.dec_seqused.data_ptr() if self._fixed_shape else 0
             dec_o_ptr = ap["dec_O"]
-            _check(fvk.pi05_dec_skinny_attn(
-                ap["dec_Q"], k_base, v_base, dec_o_ptr, ds, samples, DEC_NH, DEC_NH * DEC_HD,
-                enc_seq + ds, seqused_ptr, kv_sample_stride, 1.0 / math.sqrt(DEC_HD),
-                self._skinny_attn_scratch.ptr.value, self._skinny_attn_counters.ptr.value,
-                pdl, stream), "attention")
+            _check(self._skinny_attention(ap["dec_Q"], k_base, v_base, dec_o_ptr, ds, samples, enc_seq + ds,
+                                          seqused_ptr, kv_sample_stride, pdl, stream), "attention")
         elif dec_o_ptr_fn is not None:
             dec_o_ptr = dec_o_ptr_fn()
         else:
@@ -1145,8 +1212,8 @@ class Pi05Pipeline(Pi05Loops):
         # gated residual + adaptive norm -> FP8 for gate_up.
         w_o, ws_o = self._weight_fp8(o_name + self._skinny_weight_suffix)
         cfg, splits = self._skinny_shape(DEC_D, DEC_NH * DEC_HD)
-        _check(fvk.pi05_dec_skinny_gemm_bf16_act(dec_o_ptr, act_scale_o, w_o, part, m, DEC_D,
-                                            DEC_NH * DEC_HD, cfg, pdl, stream), "o gemm")
+        _check(gemm_bf16_act(dec_o_ptr, act_scale_o, w_o, part, m, DEC_D,
+                             DEC_NH * DEC_HD, cfg, pdl, stream), "o gemm")
         _check(fvk.pi05_dec_skinny_residual_ada_norm(
             part, splits, act_scale_o, ws_o, x_ptr, gate, ones,
             self._style_slice_ptr("decoder_style_ffn", step, i),
@@ -1155,7 +1222,7 @@ class Pi05Pipeline(Pi05Loops):
         # gate_up -> GeGLU -> FP8 for down.
         w_gu, ws_gu = self._weight_fp8(gu_name + self._skinny_weight_suffix)
         cfg, splits = self._skinny_shape(2 * DEC_H, DEC_D)
-        _check(fvk.pi05_dec_skinny_gemm(act_fp8, w_gu, part, m, 2 * DEC_H, DEC_D, cfg, pdl, stream), "gate_up gemm")
+        _check(gemm(act_fp8, w_gu, part, m, 2 * DEC_H, DEC_D, cfg, pdl, stream), "gate_up gemm")
         _check(fvk.pi05_dec_skinny_gate_gelu_fp8(part, splits, act_scale_gu, ws_gu, act_fp8_large,
                                             m, DEC_H, act_scale_down, pdl, stream), "geglu")
 
@@ -1163,7 +1230,7 @@ class Pi05Pipeline(Pi05Loops):
         # final adaptive norm (BF16 into x_normed_buf) on the last layer.
         w_down, ws_down = self._weight_fp8(down_name + self._skinny_weight_suffix)
         cfg, splits = self._skinny_shape(DEC_D, DEC_H)
-        _check(fvk.pi05_dec_skinny_gemm(act_fp8_large, w_down, part, m, DEC_D, DEC_H, cfg, pdl, stream), "down gemm")
+        _check(gemm(act_fp8_large, w_down, part, m, DEC_D, DEC_H, cfg, pdl, stream), "down gemm")
         if i < DEC_L - 1:
             next_scale = self._fp8_static_scale_ptr(f"decoder_attn_qkv_w_{i + 1}")
             _check(fvk.pi05_dec_skinny_residual_ada_norm(
@@ -1314,11 +1381,8 @@ class Pi05Pipeline(Pi05Loops):
             k_base, v_base = kv_base_ptrs if kv_base_ptrs is not None else self._enc_kv_layer_ptrs(i, 0)
             seqused_ptr = self.attn.dec_seqused.data_ptr() if self._fixed_shape else 0
             dec_o_ptr = ap["dec_O"]
-            _check(fvk.pi05_dec_skinny_attn(
-                ap["dec_Q"], k_base, v_base, dec_o_ptr, ds, samples, DEC_NH, DEC_NH * DEC_HD,
-                enc_seq + ds, seqused_ptr, kv_sample_stride, 1.0 / math.sqrt(DEC_HD),
-                self._skinny_attn_scratch.ptr.value, self._skinny_attn_counters.ptr.value,
-                pdl, stream), "attention")
+            _check(self._skinny_attention(ap["dec_Q"], k_base, v_base, dec_o_ptr, ds, samples, enc_seq + ds,
+                                          seqused_ptr, kv_sample_stride, pdl, stream), "attention")
         elif dec_o_ptr_fn is not None:
             dec_o_ptr = dec_o_ptr_fn()
         else:

@@ -96,6 +96,9 @@
 #ifdef FLASHRT_SHARED_ARITH
 #include "kernels/shared_arith/shared_arith.cuh"
 #endif
+#ifdef FLASHRT_PI05_DECODER_SKINNY_WIDE_SM120
+#include "kernels/pi05/pi05_decoder_skinny_wide_sm120.cuh"
+#endif
 #ifdef FLASHRT_NVFP4_SKINNY_SM120
 #include "gemm/fp4/nvfp4_skinny_gemm_sm120.cuh"
 #include "gemm/fp4/nvfp4_skinny_consumers_sm120.cuh"
@@ -10695,6 +10698,44 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("heads"), py::arg("head_dim"), py::arg("kv_len"), py::arg("prefix"),
        py::arg("prefix_len"), py::arg("scale"), py::arg("scratch"), py::arg("stream") = 0);
 #endif  // FLASHRT_PI05_SM90
+
+#ifdef FLASHRT_PI05_DECODER_SKINNY_WIDE_SM120
+    // The skinny decoder family for up to 64 rows a CTA:
+    // kernels/pi05/pi05_decoder_skinny_wide_sm120.cuh.
+    m.def("pi05_dec_skinny_wide_gemm", [](uintptr_t A, uintptr_t W, uintptr_t partials, int M, int N, int K, int cfg,
+                                          int tiles_per_cta, bool pdl, uintptr_t stream) {
+        return flash_rt::pi05_dec_skinny_wide::gemm(to_ptr(A), to_ptr(W), typed_ptr<float>(partials), M, N, K, cfg,
+                                                    tiles_per_cta, pdl, to_stream(stream));
+    }, py::arg("A"), py::arg("W"), py::arg("partials"), py::arg("M"), py::arg("N"), py::arg("K"), py::arg("cfg"),
+       py::arg("tiles_per_cta"), py::arg("pdl") = true, py::arg("stream") = 0);
+    m.def("pi05_dec_skinny_wide_gemm_bf16_act", [](uintptr_t A, uintptr_t a_scale, uintptr_t W, uintptr_t partials,
+                                                   int M, int N, int K, int cfg, int tiles_per_cta, bool pdl,
+                                                   uintptr_t stream) {
+        return flash_rt::pi05_dec_skinny_wide::gemm_bf16_act(typed_ptr<__nv_bfloat16>(A), typed_ptr<float>(a_scale),
+                                                             to_ptr(W), typed_ptr<float>(partials), M, N, K, cfg,
+                                                             tiles_per_cta, pdl, to_stream(stream));
+    }, py::arg("A"), py::arg("a_scale"), py::arg("W"), py::arg("partials"), py::arg("M"), py::arg("N"), py::arg("K"),
+       py::arg("cfg"), py::arg("tiles_per_cta"), py::arg("pdl") = true, py::arg("stream") = 0);
+    m.def("pi05_dec_skinny_wide_attn_splits", [](int kv_len) {
+        return flash_rt::pi05_dec_skinny_wide::attn_splits(kv_len);
+    }, py::arg("kv_len"));
+    m.def("pi05_dec_skinny_wide_attn_scratch_floats", [](int splits, int samples, int heads) {
+        return flash_rt::pi05_dec_skinny_wide::attn_scratch_floats(splits, samples, heads);
+    }, py::arg("splits"), py::arg("samples"), py::arg("heads"));
+    m.def("pi05_dec_skinny_wide_attn", [](uintptr_t Q, uintptr_t K, uintptr_t V, uintptr_t O, int rows_per_sample,
+                                          int samples, int heads, int q_row_stride, int kv_len, uintptr_t seqused,
+                                          long long kv_sample_stride, float scale, uintptr_t scratch,
+                                          int tiles_per_cta, bool pdl, uintptr_t stream) {
+        return flash_rt::pi05_dec_skinny_wide::attn(
+            typed_ptr<__nv_bfloat16>(Q), typed_ptr<__nv_bfloat16>(K), typed_ptr<__nv_bfloat16>(V),
+            typed_ptr<__nv_bfloat16>(O), rows_per_sample, samples, heads, q_row_stride, kv_len,
+            typed_ptr<int>(seqused), kv_sample_stride, scale, typed_ptr<float>(scratch), tiles_per_cta, pdl,
+            to_stream(stream));
+    }, py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("rows_per_sample"), py::arg("samples"),
+       py::arg("heads"), py::arg("q_row_stride"), py::arg("kv_len"), py::arg("seqused"), py::arg("kv_sample_stride"),
+       py::arg("scale"), py::arg("scratch"), py::arg("tiles_per_cta"), py::arg("pdl") = true, py::arg("stream") = 0);
+#endif  // FLASHRT_PI05_DECODER_SKINNY_WIDE_SM120
+
 
 #ifdef FLASHRT_SHARED_ARITH
     // Kernels of stated arithmetic (the same source a training engine
