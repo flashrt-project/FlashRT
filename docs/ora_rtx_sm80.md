@@ -83,7 +83,8 @@ turn, medians of 12 steps:
 | Action turn (4 tokens) | 20.5 ms | 20.2 ms |
 | **Step** | **113.8 ms** | **96.1 ms** |
 
-Device memory: 27 GiB (`bf16`), plus the INT8 and K-major weight images in `s8`.
+Device memory: 27 GiB (`bf16`: the checkpoint's codes and the BF16 image), 25 GiB (`s8`: the codes, the INT8 image and
+the codes once more in K-major order, which the second group's weights are read from; no BF16 image is kept).
 
 ## Usage
 

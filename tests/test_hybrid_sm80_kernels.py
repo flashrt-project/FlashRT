@@ -264,6 +264,48 @@ def test_s8_operands(M, N, K):
     assert torch.equal(pw.s8_wt, w.t())
 
 
+@pytest.mark.parametrize("fmt", ["nvfp4", "fp8"])
+@pytest.mark.parametrize("N,K", [(1024, 4096), (24576, 4096), (4096, 12288), (2048, 256)])
+def test_s8_second_group_weights_from_the_codes(fmt, N, K):
+    """A quantized weight keeps no BF16 image for the INT8 long rows: the second group's weights come from its own
+    codes in K-major order (NVFP4 nibbles and block scales, FP8 bytes) and are, bit for bit, what the image gives --
+    through the image entry and in the PyTorch form."""
+    from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+    g = torch.Generator(device="cuda").manual_seed(N + K + len(fmt))
+    w = torch.randn(N, K, device="cuda", generator=g)
+    if fmt == "nvfp4":       # block magnitudes over a wide range: every code and many block scales occur
+        pw = hy.pack_nvfp4((w * torch.exp(2 * torch.randn(N, K // 16, device="cuda", generator=g))
+                            .repeat_interleave(16, 1)).to(torch.bfloat16))
+    else:
+        pw = hy.pack_fp8_rows((w * torch.exp(torch.randn(N, 1, device="cuda", generator=g))).to(torch.bfloat16))
+    img = hybrid_sm80.bf16_image_of(pw).view(N, K)
+    hybrid_sm80.s8_image(pw)
+    assert getattr(pw, "bf16", None) is None
+    assert pw.s8_wt.numel() == (N * K // 2 if fmt == "nvfp4" else N * K)
+    d = hybrid_sm80.s8_scratch(8, K, N, "cuda")
+    idx = torch.randperm(K, device="cuda", generator=g)[:32].sort().values
+    idx[0], idx[1] = 0, 1                              # both nibbles of a byte, the first block
+    idx = idx.sort().values.to(torch.int32)
+    sc = hybrid_sm80.scale_vector(pw)
+    stream = torch.cuda.current_stream().cuda_stream
+    i8 = lambda t: t[: N * 32].view(N, 32).view(torch.int8).clone()
+    wt = img.t().contiguous()
+    assert hy.lib().frt_hy_s8_outlier_weights(wt.data_ptr(), N, idx.data_ptr(), sc.data_ptr(), d.wo.data_ptr(),
+                                              d.wos.data_ptr(), stream) == 0
+    wo_img, wos_img = i8(d.wo), d.wos[:N].clone()
+    d.wo.zero_(), d.wos.zero_()
+    assert hy.lib().frt_hy_s8_outlier_weights_packed(
+        pw.s8_wt.data_ptr(), pw.s8_st.data_ptr() if pw.s8_st is not None else None, pw.fmt, N, idx.data_ptr(),
+        sc.data_ptr(), d.wo.data_ptr(), d.wos.data_ptr(), stream) == 0
+    assert torch.equal(i8(d.wo), wo_img) and torch.equal(d.wos[:N], wos_img)
+    v = img[:, idx.long()].float()
+    mx = v.abs().amax(1)
+    c127 = torch.full_like(mx, 127.0)
+    inv = torch.where(mx > 0, c127 / mx, torch.zeros_like(mx))
+    assert torch.equal(wo_img.float(), torch.round(v * inv[:, None]).clamp(-127, 127))
+    assert torch.equal(wos_img, mx / c127 * sc)
+
+
 def test_s8_select_all_equal():
     """Equal maxima everywhere: the 32 lowest channels (a threshold bin holding every entry)."""
     x = torch.ones(40, 4096, dtype=torch.bfloat16, device="cuda")

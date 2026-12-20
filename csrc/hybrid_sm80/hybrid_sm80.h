@@ -70,6 +70,11 @@ int frt_hy_s8_quant(const void* x, int ldx, int R, int K, const uint8_t* flag, c
 // wo [N][32] = rint(w * (127 / max)), wos [N] = max / 127 * scale[n] (scale null: 1)
 int frt_hy_s8_outlier_weights(const void* wt, int N, const int* idx, const float* scale, void* wo, float* wos,
                               cudaStream_t s);
+// the same values from the weight's own codes in K-major order instead of the image: format FRT_HY_NVFP4 -- codes
+// ct [K / 2][N] (the checkpoint's bytes transposed: low nibble = even column) and block scales st [K / 16][N] (E4M3);
+// FRT_HY_FP8 -- ct [K][N] (E4M3), st unused; FRT_HY_BF16 -- ct is the image
+int frt_hy_s8_outlier_weights_packed(const void* ct, const void* st, int format, int N, const int* idx,
+                                     const float* scale, void* wo, float* wos, cudaStream_t s);
 
 #ifdef __cplusplus
 }

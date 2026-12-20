@@ -13,11 +13,14 @@
 //   frt_hy_s8_outlier_weights
 //                      the weights of the G channels, from the weight's K-major BF16 image wt[K][N]: per output row n
 //                      s = max over the group / 127, wo[n][G] INT8, wos[n] = s * scale[n]
+//   frt_hy_s8_outlier_weights_packed
+//                      the same from the weight's own codes in K-major order (a quarter to a half of the image's bytes)
 //
 // A zero maximum gives scale 0 and codes 0. Deterministic: maxima and exact comparisons only.
 #include <algorithm>
 
 #include "hybrid_sm120/common.cuh"
+#include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
 #include "hybrid_sm80/hybrid_sm80.h"
 
@@ -237,6 +240,51 @@ __global__ void __launch_bounds__(256) outlier_weights_kernel(const __nv_bfloat1
   wos[n] = __fmul_rn(mx / 127.f, scale ? scale[n] : 1.f);
 }
 
+// E2M1 code (bit 3 = sign) -> FP32: 0, .5, 1, 1.5, 2, 3, 4, 6
+__device__ __forceinline__ float e2m1_to_f32(uint32_t c) {
+  const float m = __uint_as_float((c & 7u) << 22) * 0x1p126f;
+  return (c & 8u) ? -m : m;
+}
+
+// The same from the weight's own codes in K-major order (FMT: FRT_HY_NVFP4 codes ct[K/2][N], low nibble = even
+// column, with the block scales st[K/16][N]; FRT_HY_FP8 ct[K][N]). code value x block scale is exact in FP32 and is
+// the value the BF16 image holds.
+template <int FMT>
+__global__ void __launch_bounds__(256) outlier_weights_packed_kernel(const uint8_t* __restrict__ ct,
+                                                                     const uint8_t* __restrict__ st, int N,
+                                                                     const int* __restrict__ idx,
+                                                                     const float* __restrict__ scale,
+                                                                     int8_t* __restrict__ wo, float* __restrict__ wos) {
+  const int n = blockIdx.x * 256 + threadIdx.x;
+  if (n >= N) return;
+  float v[kG];
+  float mx = 0.f;
+#pragma unroll
+  for (int c = 0; c < kG; ++c) {
+    const int k = idx[c];
+    if (FMT == FRT_HY_NVFP4) {
+      const uint32_t code = (ct[(size_t)(k >> 1) * N + n] >> (4 * (k & 1))) & 15u;
+      v[c] = __fmul_rn(e2m1_to_f32(code), e4m3_to_f32(st[(size_t)(k >> 4) * N + n]));
+    } else {
+      v[c] = e4m3_to_f32(ct[(size_t)k * N + n]);
+    }
+    mx = fmaxf(mx, fabsf(v[c]));
+  }
+  const float inv = mx > 0.f ? 127.f / mx : 0.f;
+  uint32_t out[kG / 4];
+#pragma unroll
+  for (int c = 0; c < kG / 4; ++c) out[c] = 0;
+#pragma unroll
+  for (int c = 0; c < kG; ++c) {
+    int q = __float2int_rn(__fmul_rn(v[c], inv));
+    q = max(-127, min(127, q));
+    out[c >> 2] |= (uint32_t)(uint8_t)(int8_t)q << (8 * (c & 3));
+  }
+#pragma unroll
+  for (int c = 0; c < kG / 4; ++c) reinterpret_cast<uint32_t*>(wo + (size_t)n * kG)[c] = out[c];
+  wos[n] = __fmul_rn(mx / 127.f, scale ? scale[n] : 1.f);
+}
+
 }  // namespace
 }  // namespace frt_hybrid
 
@@ -267,4 +315,21 @@ extern "C" int frt_hy_s8_outlier_weights(const void* wt, int N, const int* idx, 
   if (N < 1 || (reinterpret_cast<uintptr_t>(wo) & 3)) return 1;
   return rc_of(launch_k(outlier_weights_kernel, dim3((N + 255) / 256), dim3(256), 0, s, 0, (const __nv_bfloat16*)wt,
                         N, idx, scale, (int8_t*)wo, wos));
+}
+
+extern "C" int frt_hy_s8_outlier_weights_packed(const void* ct, const void* st, int format, int N, const int* idx,
+                                                const float* scale, void* wo, float* wos, cudaStream_t s) {
+  if (N < 1 || (reinterpret_cast<uintptr_t>(wo) & 3)) return 1;
+  const dim3 grid((N + 255) / 256), block(256);
+  const uint8_t *c = (const uint8_t*)ct, *t = (const uint8_t*)st;
+  if (format == FRT_HY_NVFP4) {
+    if (!t) return 1;
+    return rc_of(launch_k(outlier_weights_packed_kernel<FRT_HY_NVFP4>, grid, block, 0, s, 0, c, t, N, idx, scale,
+                          (int8_t*)wo, wos));
+  }
+  if (format == FRT_HY_FP8)
+    return rc_of(launch_k(outlier_weights_packed_kernel<FRT_HY_FP8>, grid, block, 0, s, 0, c, t, N, idx, scale,
+                          (int8_t*)wo, wos));
+  if (format == FRT_HY_BF16) return frt_hy_s8_outlier_weights(ct, N, idx, scale, wo, wos, s);
+  return 1;
 }

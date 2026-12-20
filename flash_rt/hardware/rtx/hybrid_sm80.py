@@ -115,6 +115,8 @@ def _bind_sm80(lib):
     lib.frt_hy_s8_quant.restype = I
     lib.frt_hy_s8_outlier_weights.argtypes = [P, I, P, P, P, P, P]
     lib.frt_hy_s8_outlier_weights.restype = I
+    lib.frt_hy_s8_outlier_weights_packed.argtypes = [P, P, I, I, P, P, P, P, P]
+    lib.frt_hy_s8_outlier_weights_packed.restype = I
 
 
 class GemmBf16Args(ctypes.Structure):
@@ -177,11 +179,14 @@ def s8_scratch(R: int, K: int, N: int, device) -> S8Scratch:
 
 def s8_image(pw: "hy.PackedWeight"):
     """The INT8 long-row operands of a weight, made once from its exact BF16 image: codes [N][K] with one scale per
-    output row (max |w| / 127, times the weight's own segment / row scale -> s8_ws) and the K-major BF16 image
-    [K][N] the second group's weights are read from."""
+    output row (max |w| / 127, times the weight's own segment / row scale -> s8_ws) and what the second group's
+    weights are read from, in K-major order: the weight's own codes (NVFP4 [K / 2][N] with the block scales
+    [K / 16][N]; FP8 [K][N]), or the image [K][N] of a BF16 weight. The image of a quantized weight is not kept."""
     if getattr(pw, "s8_q", None) is None:
         N, K = pw.N, pw.K
-        img = (pw.data.view(torch.bfloat16) if pw.fmt == hy.BF16 else bf16_image(pw).bf16).view(N, K)
+        kept = getattr(pw, "bf16", None)
+        img = (pw.data.view(torch.bfloat16) if pw.fmt == hy.BF16 else kept if kept is not None
+               else bf16_image_of(pw)).view(N, K)
         q = torch.empty(N, K, dtype=torch.int8, device=img.device)
         ws = torch.empty(N, dtype=torch.float32, device=img.device)
         for r0 in range(0, N, 2048):   # row chunks: bounded FP32 temporaries
@@ -193,7 +198,14 @@ def s8_image(pw: "hy.PackedWeight"):
             ws[r0:r0 + 2048] = mx / c127
         pw.s8_q = q.view(-1)
         pw.s8_ws = (ws * scale_vector(pw)).contiguous()
-        pw.s8_wt = img.t().contiguous()
+        pw.s8_st = None
+        if pw.fmt == hy.NVFP4:
+            pw.s8_wt = pw.data.view(N, K // 2).t().contiguous()
+            pw.s8_st = hy.from_blocked(pw.sf, N, K // 16).t().contiguous()
+        elif pw.fmt == hy.FP8:
+            pw.s8_wt = pw.data.view(N, K).t().contiguous()
+        else:
+            pw.s8_wt = img.t().contiguous()
     return pw
 
 
@@ -216,10 +228,11 @@ def gemm_s8(pw: "hy.PackedWeight", d: S8Scratch, y: torch.Tensor, R: int, epilog
     and, for the second group, the weights of the selected channels."""
     s = hy.stream_handle(stream)
     lib = hy.lib()
-    rc = lib.frt_hy_s8_outlier_weights(pw.s8_wt.data_ptr(), pw.N, d.idx.data_ptr(), scale_vector(pw).data_ptr(),
-                                       d.wo.data_ptr(), d.wos.data_ptr(), s)
+    rc = lib.frt_hy_s8_outlier_weights_packed(pw.s8_wt.data_ptr(), pw.s8_st.data_ptr() if pw.s8_st is not None else None,
+                                              pw.fmt, pw.N, d.idx.data_ptr(), scale_vector(pw).data_ptr(),
+                                              d.wo.data_ptr(), d.wos.data_ptr(), s)
     if rc:
-        raise RuntimeError(f"frt_hy_s8_outlier_weights failed ({rc})")
+        raise RuntimeError(f"frt_hy_s8_outlier_weights_packed failed ({rc})")
     a = GemmS8Args(pw.s8_q.data_ptr(), pw.s8_ws.data_ptr(), d.xq.data_ptr(), d.xs.data_ptr(), pw.K, R, pw.N, pw.K,
                    d.wo.data_ptr(), d.wos.data_ptr(), d.xo.data_ptr(), d.xos.data_ptr(), y.data_ptr(), y.stride(0),
                    epilogue, tile or GEMM_TILE)
@@ -281,21 +294,29 @@ def unit_scales(pw: "hy.PackedWeight"):
     return pw
 
 
+def bf16_image_of(pw: "hy.PackedWeight") -> torch.Tensor:
+    """The exact BF16 image of a quantized weight, flat [N * K] (not stored on the weight)."""
+    if pw.fmt == hy.FP8:
+        return pw.data.view(torch.float8_e4m3fn).to(torch.bfloat16)
+    if pw.fmt == hy.NVFP4:
+        return hy.nvfp4_bf16(pw)
+    raise ValueError("bf16_image_of: a quantized weight")
+
+
 def bf16_image(pw: "hy.PackedWeight"):
     """Make the exact BF16 image the long-row path multiplies (it makes it on first use otherwise)."""
-    if getattr(pw, "bf16", None) is None:
-        if pw.fmt == hy.FP8:
-            pw.bf16 = pw.data.view(torch.float8_e4m3fn).to(torch.bfloat16)
-        elif pw.fmt == hy.NVFP4:
-            pw.bf16 = hy.nvfp4_bf16(pw)
+    if getattr(pw, "bf16", None) is None and pw.fmt != hy.BF16:
+        pw.bf16 = bf16_image_of(pw)
     return pw
 
 
 def prepare_long(lin: "hy.Linear"):
-    """bf16_image of every quantized weight of a Linear."""
+    """What the long-row path of every weight of a Linear multiplies, made at load: the INT8 operands in the s8 mode
+    (the weights it takes), the exact BF16 image otherwise."""
     for g in lin.parts:
-        bf16_image(g.w)
         scale_vector(g.w)
         if LONG == "s8" and g.w.K % 128 == 0:
             s8_image(g.w)
+        else:
+            bf16_image(g.w)
     return lin

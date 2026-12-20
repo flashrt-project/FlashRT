@@ -41,7 +41,8 @@ def test_sm80_paths_taken(model):
         for lin in gm.values():
             for p in lin.parts:
                 assert p.w.units is None                                   # no rows FP4 copy of the codes
-                assert p.w.fmt == hy.BF16 or p.w.bf16 is not None          # the long-row image, made at load
+                made = getattr(p.w, "s8_q", None) is not None or getattr(p.w, "bf16", None) is not None
+                assert p.w.fmt == hy.BF16 or made                          # what the long rows read, made at load
     assert m.vision.fp8 is None
     _opening(m, 3)          # an observation and a text turn run without any quantized-activation entry
     m.think_spec()
