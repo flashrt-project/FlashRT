@@ -8,9 +8,10 @@ this module supplies the SM 8.0 hardware parts:
 * kernels: the hybrid library built for sm_80 (:mod:`flash_rt.hardware.rtx.hybrid_sm80`, bound before anything else
   is constructed);
 * the decoder and the tower: ``HybridDecoderRtxSm80``, ``VisionTowerRtxSm80``;
-* options: Ora's RTX choices (``ora_options``) without the quantized-activation paths. The checkpoint is the mixed
-  NVFP4 / FP8 one; SM 8.0 reads its weights exactly and keeps activations in BF16 on every path (W4A16 / W8A16),
-  where the SM 12 program quantizes the activations of long and verification rows (W4A4 / W8A8).
+* options: Ora's RTX choices (``ora_options``) without the FP8 / FP4 activation paths. The checkpoint is the mixed
+  NVFP4 / FP8 one. Rows of 16 or fewer read its weights exactly and keep BF16 activations (W4A16 / W8A16); long
+  rows (prefill) run on the INT8 tensor cores by default (``long_rows="s8"``) or on the exact BF16 image
+  (``long_rows="bf16"``), see docs/ora_rtx_sm80.md.
 """
 from __future__ import annotations
 
@@ -40,8 +41,12 @@ class OraRtxSm80(OraRtx):
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
-                 embed_on_host: bool = True, device="cuda"):
+                 embed_on_host: bool = True, device="cuda", long_rows: str | None = None):
+        """long_rows: "s8" (default; env FRT_SM80_LONG) or "bf16" -- the operands of the prefill GEMMs. One mode per
+        process."""
         hybrid_sm80.bind(device)
+        hybrid_sm80.set_long_rows(long_rows)
+        self.long_rows = hybrid_sm80.LONG
         super().__init__(policy_dir, drafter_dir, max_seq=max_seq, camera_shapes=camera_shapes,
                          action_temperature=action_temperature, action_top_k=action_top_k,
                          max_text_tokens=max_text_tokens, embed_on_host=embed_on_host, device=device)

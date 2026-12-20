@@ -32,10 +32,27 @@ LIB_NAME = "libflashrt_hybrid_sm80.so"
 GEMM = int(os.environ.get("FRT_SM80_GEMM", "1"))
 # its block tile, 10 * mw + nw (64 mw rows x 32 nw columns); 0: by shape
 GEMM_TILE = int(os.environ.get("FRT_SM80_GEMM_TILE", "0"))
-# operands of the long rows: "bf16" (the exact image x BF16 activations) or "s8" (INT8 x INT8 on the INT8 tensor
-# cores, twice the rate: weights per output row, activations per row in two groups -- the 32 channels of largest
-# magnitude of the call, and the rest)
-LONG = os.environ.get("FRT_SM80_LONG", "bf16")
+# operands of the long rows: "s8" (INT8 x INT8 on the INT8 tensor cores, twice the rate: weights per output row,
+# activations per row in two groups -- the 32 channels of largest magnitude of the call, and the rest) or "bf16" (the
+# exact image x BF16 activations). One mode per process: set_long_rows before the weights are prepared.
+LONG_MODES = ("s8", "bf16")
+LONG = os.environ.get("FRT_SM80_LONG", "s8")
+if LONG not in LONG_MODES:
+    raise ValueError(f"FRT_SM80_LONG={LONG!r}: one of {LONG_MODES}")
+_LONG_USED = False   # a weight was prepared in the current mode
+
+
+def set_long_rows(mode: str | None):
+    """The operands of the long rows from here on ("s8" or "bf16"; None keeps the current mode). The mode is the
+    process's: weights are prepared for it when a model loads, so it cannot change after that."""
+    global LONG
+    if mode is None or mode == LONG:
+        return
+    if mode not in LONG_MODES:
+        raise ValueError(f"long rows: {mode!r} is not one of {LONG_MODES}")
+    if _LONG_USED:
+        raise RuntimeError(f"long rows: weights of this process were prepared for {LONG!r}")
+    LONG = mode
 
 # entries whose kernels convert to FP8 / FP4 (activation quantization for the block-scaled GEMMs)
 QUANT_ENTRIES = (
@@ -313,6 +330,8 @@ def bf16_image(pw: "hy.PackedWeight"):
 def prepare_long(lin: "hy.Linear"):
     """What the long-row path of every weight of a Linear multiplies, made at load: the INT8 operands in the s8 mode
     (the weights it takes), the exact BF16 image otherwise."""
+    global _LONG_USED
+    _LONG_USED = True
     for g in lin.parts:
         scale_vector(g.w)
         if LONG == "s8" and g.w.K % 128 == 0:

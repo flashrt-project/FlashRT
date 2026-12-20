@@ -24,13 +24,14 @@ activations.
 
 * **Rows of 16 or fewer** (decode, verification): the rows GEMM, weights dequantized in registers, BF16 activations --
   the SM 12 kernels as they are. (SM 12 runs 9..16 NVFP4 rows on W4A4; here they stay W4A16.)
-* **Long rows** (prefill), two modes:
-  * `bf16` (default): the weight's exact BF16 image times BF16 activations, one FP32 accumulator per output. Scales
-    and rounding are the rows GEMM's, so long rows and short rows differ by FP32 summation order only.
-  * `s8` (`FRT_SM80_LONG=s8`): INT8 x INT8 on the INT8 tensor cores. Weights are quantized per output row (max / 127).
+* **Long rows** (prefill), two modes (`OraRtxSm80(..., long_rows=...)` or `FRT_SM80_LONG`; one per process):
+  * `s8` (default): INT8 x INT8 on the INT8 tensor cores. Weights are quantized per output row (max / 127).
     A row of activations holds a few channels far above the rest -- in the normalized residual stream one channel
     carries most of a row's energy -- so the 32 channels of largest magnitude of a call form a second group with its
     own row scales; the rest is quantized per row. No calibration data.
+  * `bf16`: the weight's exact BF16 image times BF16 activations, one FP32 accumulator per output. Scales and
+    rounding are the rows GEMM's, so long rows and short rows differ by FP32 summation order only. The reference the
+    `s8` mode is gated against; 18 % slower per step.
 * **Vision tower**: BF16 (the tower the SM 12 MXFP8 tower was gated against).
 
 Teacher-forced on 48 held-out probes of the official calibration release, against the `bf16` mode (action slots:

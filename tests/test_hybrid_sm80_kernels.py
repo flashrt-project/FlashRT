@@ -6,6 +6,7 @@ skipped (the binding refuses the quantizers by name, the rows FP4 GEMM returns 2
 BF16 problems only, 27). Everything else -- the rows GEMMs, attention, DeltaNet, samplers, the certified head, the
 drafter kernels -- runs as on SM 12.
 """
+import contextlib
 import functools
 import importlib
 
@@ -182,24 +183,55 @@ def test_gemm_bf16_epilogues():
     assert torch.equal(y, (base.float() + prod.float()).to(torch.bfloat16))
 
 
+@contextlib.contextmanager
+def _long_rows(mode):
+    """hybrid_sm80.LONG = mode inside the block (the mode a model would have been loaded with)."""
+    was, hybrid_sm80.LONG = hybrid_sm80.LONG, mode
+    try:
+        yield
+    finally:
+        hybrid_sm80.LONG = was
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "fp8_rows"])
 def test_long_rows_round_like_the_rows_gemm(fmt):
-    """hybrid_sm80.Linear: 17 rows (the SM80 GEMM on the exact image) against the same 16 rows on the rows GEMM, both
-    epilogues: the same scales and rounding form, so only FP32 summation order differs (rare last-place flips)."""
+    """hybrid_sm80.Linear in the bf16 mode: 17 rows (the SM80 GEMM on the exact image) against the same 16 rows on
+    the rows GEMM, both epilogues: the same scales and rounding form, so only FP32 summation order differs (rare
+    last-place flips). In the s8 mode (the default) the 17 rows are the INT8 reading: within a few percent of the
+    rows GEMM's, and no BF16 image is made for them."""
     from flash_rt.hardware.blackwell import hybrid_sm120 as hy
     N, K = 2048, 4096
     g = torch.Generator(device="cuda").manual_seed(11)
     w = (torch.randn(N, K, device="cuda", generator=g) * 0.02).to(torch.bfloat16)
-    pw = hy.pack_nvfp4(w) if fmt == "nvfp4" else hy.pack_fp8_rows(w)
+    pack = hy.pack_nvfp4 if fmt == "nvfp4" else hy.pack_fp8_rows
     opt = hy.LinearOptions(nvfp4_long="w4a16", fp8_long="w8a16", lt_split_k=-1, lt_nvfp4_from=17)
-    lin = hybrid_sm80.Linear([pw], 16, hy.PrefillScratch(64, K, N), opt=opt)
     x = torch.randn(17, K, device="cuda", generator=g).to(torch.bfloat16)
-    for epi in (hy.EPI_BF16, hy.EPI_ADD):
-        base = torch.randn(17, N, device="cuda", generator=g).to(torch.bfloat16)
-        ya, yb = base.clone(), base.clone()
-        lin(x, ya, 16, epi)
-        lin(x, yb, 17, epi)
-        assert (ya[:16] != yb[:16]).float().mean().item() < 5e-3
+    with _long_rows("bf16"):
+        lin = hybrid_sm80.Linear([pack(w)], 16, hy.PrefillScratch(64, K, N), opt=opt)
+        for epi in (hy.EPI_BF16, hy.EPI_ADD):
+            base = torch.randn(17, N, device="cuda", generator=g).to(torch.bfloat16)
+            ya, yb = base.clone(), base.clone()
+            lin(x, ya, 16, epi)
+            lin(x, yb, 17, epi)
+            assert (ya[:16] != yb[:16]).float().mean().item() < 5e-3
+    with _long_rows("s8"):
+        pw = pack(w)
+        lin = hybrid_sm80.Linear([pw], 16, hy.PrefillScratch(64, K, N), opt=opt)
+        ya = torch.zeros(17, N, dtype=torch.bfloat16, device="cuda")
+        yb = torch.zeros(17, N, dtype=torch.bfloat16, device="cuda")
+        lin(x, ya, 16, hy.EPI_BF16)
+        lin(x, yb, 17, hy.EPI_BF16)
+        assert pw.s8_q is not None and getattr(pw, "bf16", None) is None
+        err = ((yb[:16].float() - ya[:16].float()).pow(2).sum() / ya[:16].float().pow(2).sum()).sqrt().item()
+        assert 0 < err < 0.03
+
+
+def test_long_row_modes():
+    assert hybrid_sm80.LONG in hybrid_sm80.LONG_MODES
+    hybrid_sm80.set_long_rows(None)
+    hybrid_sm80.set_long_rows(hybrid_sm80.LONG)          # the current mode: nothing to change
+    with pytest.raises(ValueError):
+        hybrid_sm80.set_long_rows("fp8")
 
 
 # ---------------------------------------------------------------------------------------------- INT8 long rows
