@@ -171,7 +171,7 @@ What differs from the RTX program, and why (measured on Thor):
 | `FRT_ORA_SILU_TABLE` | 1 | prefill gated norms take the SiLU from a table of the expression's values; 0: the expression (same values) |
 | `FRT_ORA_GU_ROWS_NORM` | 1 | decode post-attention RMSNorm inside the gate\|up rows GEMM; 0: the norm kernel (same values) |
 | `FRT_ORA_DECODE_FP4` | 1 | value-changing: 1 = NVFP4 images of the FP8 projections (qkvz, qkv, out, o) on the rows path, or a comma list of kinds; see Correctness |
-| `FRT_ORA_DECODE_FP4_ROWS` | 1 | rows calls of at most this many rows take those images (16: also the verification rounds) |
+| `FRT_ORA_DECODE_FP4_ROWS` | 4 | rows calls of at most this many rows take those images: one session's action rows (1) or a shared action turn's (2..4); 16 with scope `all`: also the verification rounds |
 | `FRT_ORA_DECODE_FP4_SCOPE` | action | where they are taken: `action` (the action program only) or `all` (any rows call; value-changing for the reasoning text too) |
 | `FRT_ORA_FA4_TILES` | 1 | FA4 tiles of the vision / prefill attention (128 x 64 / 128 x 96); 0: FA4's defaults (the values of the exact build) |
 | `FRT_HY_WYF_VB` | 32 | state rows per WY scan block (16: measured slower) |

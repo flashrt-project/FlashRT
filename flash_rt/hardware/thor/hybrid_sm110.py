@@ -20,6 +20,7 @@ import torch
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 
 LIB_NAME = "libflashrt_hybrid_sm110.so"
+BACKEND = "sm110"
 
 
 def library_path() -> str:
@@ -39,15 +40,17 @@ def require_device(device=None):
 
 
 def bind(device=None):
-    """Check the device, load the sm_110a build into the shared ctypes layer and return that module."""
+    """Check the device, load the sm_110a build into the shared ctypes layer and return that module. One
+    architecture per process (hybrid_sm120.load / claim): with another backend's library bound this raises and changes
+    nothing, and after it a model of another backend is refused."""
     require_device(device)
     path = library_path()
     if not Path(path).is_file():
         raise FileNotFoundError(
             f"{path} not found. Build it with -DGPU_ARCH=110 -DFLASHRT_ENABLE_HYBRID_SM110=ON (CMake target "
             f"flashrt_hybrid_sm110), or name it in FLASHRT_HYBRID_SM110_LIB.")
-    if hy._LIB is None or getattr(hy._LIB, "_name", None) != path:
-        hy.load(path)
+    if hy._LIB is None or hy.bound_backend() != BACKEND or getattr(hy._LIB, "_name", None) != path:
+        hy.load(path, backend=BACKEND)
     if not getattr(hy._LIB, "_thor_bound", False):
         _bind_thor(hy._LIB)
         hy._LIB._thor_bound = True

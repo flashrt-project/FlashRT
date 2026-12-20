@@ -167,12 +167,12 @@ class HybridDecoderThor(HybridDecoderRtx):
             return None
         return lin.parts[0].w.row_scale.data_ptr() + 4 * col
 
-    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False):
+    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None):
         if snaps and R > hy.Linear.ROWS_MAX and any(gm.get("qkvz") is not None and gm["qkvz"].defer_rowscale
                                                     for gm in self.gemms):
             raise ValueError("long rows with state snapshots read the projection outside the scaling readers")
         return super().rows(R, mode, pos3=pos3, parity=parity, pending=pending, snaps=snaps,
-                            last_row_out=last_row_out)
+                            last_row_out=last_row_out, bound=bound)
 
     def _attn_prep(self, lin, R, *args):
         if R > hy.Linear.ROWS_MAX:

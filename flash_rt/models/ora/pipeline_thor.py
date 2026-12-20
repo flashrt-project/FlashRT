@@ -54,10 +54,11 @@ SILU_TABLE = int(os.environ.get("FRT_ORA_SILU_TABLE", "1"))
 _DF4 = os.environ.get("FRT_ORA_DECODE_FP4", "1").strip()
 DECODE_FP4 = (("qkvz", "qkv", "out", "o") if _DF4 == "1" else
               tuple(k for k in _DF4.split(",") if k in ("qkvz", "qkv", "out", "o")) if _DF4 not in ("", "0") else ())
-# rows calls of at most this many rows take the NVFP4 images: 1 (default) = the action passes only (their slot
-# scores moved by KL 0.009 against a 2^-9 self-control's 0.054 on the probes); 16 also takes the verification rounds
-# of the reasoning text (KL 0.029 against the self-control's 0.021: above the noise floor, a separate opt-in)
-DECODE_FP4_ROWS = int(os.environ.get("FRT_ORA_DECODE_FP4_ROWS", "1"))
+# rows calls of at most this many rows take the NVFP4 images: 4 (default) = the action passes of one session (1 row)
+# or of a shared action turn (2..4 sessions, each row the bits of a 1-row call), which is where the images are taken
+# under the default scope; 16 with scope "all" also takes the verification rounds of the reasoning text (KL 0.029
+# against the self-control's 0.021: above the noise floor, a separate opt-in)
+DECODE_FP4_ROWS = int(os.environ.get("FRT_ORA_DECODE_FP4_ROWS", "4"))
 # where the images are streamed: "action" (default) = only inside the action program (slots 1..4, graph or eager), so
 # every reasoning-text row keeps FP8; "all" = every rows call within DECODE_FP4_ROWS
 DECODE_FP4_SCOPE = os.environ.get("FRT_ORA_DECODE_FP4_SCOPE", "action")
@@ -96,6 +97,7 @@ def image_groups(grids) -> list:
 
 class OraThor(OraRtx):
     options = staticmethod(ora_thor_options)
+    backend = hybrid_sm110.BACKEND   # the sm_110a hybrid library, bound in __init__ before anything else
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
@@ -114,6 +116,12 @@ class OraThor(OraRtx):
             return super()._action_slots()
         with hy.rows_copy_scope(True):
             return super()._action_slots()
+
+    def _act_batch_slots(self, sessions):
+        if not getattr(self, "_fp4_action_only", False):
+            return super()._act_batch_slots(sessions)
+        with hy.rows_copy_scope(True):   # the shared action turn takes the images a 1-row turn takes
+            return super()._act_batch_slots(sessions)
 
     def _make_decoder(self, w, max_seq: int, device):
         L, g = self.L, w.geo
