@@ -4,7 +4,9 @@ NVFP4 policy directory) and FRT_TEST_ORA_DRAFTER (its DFlash 2 drafter).
 Isolation: N sessions advanced unit by unit in a random order compute, bit for bit, what each computes alone: routes,
 text and action tokens, actions, every verify round's drafts, and the whole session state after every unit. The same
 comparison must FAIL when one item of the session state is left out of the switch (the test of the test).
-Action turns of several sessions run together (act_batch) give each session the same bits again."""
+Action turns of several sessions run together (act_batch) give each session the same bits again.
+Sampling parameters: the temperature belongs to its session, the top-k is the model's and fixed once sessions exist."""
+import contextlib
 import hashlib
 import os
 import random
@@ -171,6 +173,71 @@ def test_batched_action_turns_equal_solo(model, solo, how):
 
 def test_solo_is_reproducible(model, solo):
     assert _run(model, None) == solo
+
+
+@contextlib.contextmanager
+def _mode(m, how):
+    """how "eager": the action turn and its tail run without their CUDA graphs (the top-k is then not pinned by a
+    captured graph either); the graphs are put back afterwards."""
+    kept = {k: m.graphs.pop(k) for k in ("action", "tail") if how == "eager" and k in m.graphs}
+    try:
+        yield
+    finally:
+        m.graphs.update(kept)
+
+
+def test_interleaved_sessions_equal_solo_without_action_graphs(model):
+    with _mode(model, "eager"):                       # episodes 1 and 2 sample at T = 1, episode 0 at the default
+        alone, got = _run(model, None), _run(model, 4)
+    for i in range(N):
+        first = next((k for k, (a, b) in enumerate(zip(alone[i], got[i])) if a != b), None)
+        assert alone[i] == got[i], f"session {i}: first difference at record {first}"
+
+
+@pytest.mark.parametrize("how", ["eager", "graph"])
+def test_temperature_stays_with_its_session(model, how):
+    m = model
+    a, b = m.new_session(seed=1), m.new_session(seed=2)
+    with _mode(m, how):
+        m.activate(a)
+        m.reset_session(seed=1)
+        base = m.t_base
+        m.set_action_sampling(0.7, None)
+        m.activate(b)
+        m.reset_session(seed=2)
+        assert (m.t_base, round(float(m.temp.item()), 6)) == (base, round(base, 6))     # a's change is not b's
+        m.set_action_sampling(0.3, None)
+        m.activate(a)
+        assert (m.t_base, round(float(m.temp.item()), 6)) == (0.7, 0.7)
+        m.activate(b)
+        assert (m.t_base, round(float(m.temp.item()), 6)) == (0.3, 0.3)
+        m.deactivate()
+        assert (round(float(a.model["temp"].item()), 6), round(float(b.model["temp"].item()), 6)) == (0.7, 0.3)
+
+
+@pytest.mark.parametrize("how", ["eager", "graph"])
+def test_top_k_is_fixed_once_sessions_exist(model, how):
+    m = model
+    a, b = m.new_session(seed=1), m.new_session(seed=2)
+    k = m.k_action
+    with _mode(m, how):
+        m.activate(a)
+        m.reset_session(seed=1)
+        with pytest.raises(ValueError, match="top-k"):
+            m.set_action_sampling(m.t_base, k + 7)                # would outgrow every session's sampling buffers
+        assert m.k_action == k
+        m.set_action_sampling(m.t_base, k)                        # the same k is no change
+        m.activate(b)
+        assert m.k_action == k and a.q.shape[-1] == b.q.shape[-1] == k
+        m.deactivate()
+        m.k_action = k + 7                                        # past the setter: the shared turn still refuses
+        try:
+            with pytest.raises(ValueError, match="sampling buffers"):
+                m.act_batch([a, b])
+            with pytest.raises(ValueError, match="sampling buffers"):
+                m.capture_action_batches([a, b])
+        finally:
+            m.k_action = k
 
 
 def _keep_live(m, monkeypatch, tensors):

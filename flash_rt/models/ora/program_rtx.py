@@ -147,6 +147,7 @@ class OraRtx:
         self.action_scores = torch.zeros(1, L.n_action, dtype=F32, device=self.dev)
         self.batch_scores = torch.zeros(4, L.n_action, dtype=F32, device=self.dev)   # act_batch: a row per session
         self.batch_graphs = {}                       # (session indices) -> the captured batched action slots
+        self.session_k = None                        # the action top-k the sessions were made for (fixed by them)
         self.fsq = FsqDecoder(self.dir / "action_tokenizer.pt", L.action0, device)
         # sampling state (device): adaptive temperature, repeat guard
         self.k_action = action_top_k
@@ -217,8 +218,10 @@ class OraRtx:
     # ------------------------------------------------------------------------------------------ sessions
     def new_session(self, seed: int | None = None):
         """A fresh episode state, parked (sessions_rtx.OraSession). seed: its own random stream for action
-        sampling (None: the process-wide generator)."""
+        sampling (None: the process-wide generator). The action top-k is fixed from the first session on: every
+        session's sampling buffers are sized for it and the shared action turns are built for it."""
         from flash_rt.models.ora.sessions_rtx import OraSession
+        self.session_k = self.k_action
         return OraSession(self, seed)
 
     def activate(self, session):
@@ -256,10 +259,14 @@ class OraRtx:
             ss.own_drafter(self, self.active)
 
     def set_action_sampling(self, temperature: float, top_k: int | None):
-        """Base action temperature / top-k of later action turns (top-k is part of the captured action graph)."""
+        """Base action temperature / top-k of later action turns. The temperature belongs to the active session
+        (parked and loaded with it). Top-k is the model's: part of the captured action graph, and with sessions the
+        size of every session's sampling buffers, so it cannot change once either exists."""
         if top_k is not None and top_k != self.k_action:
             if "action" in self.graphs:
                 raise ValueError("action top-k changes need a new action graph")
+            if self.session_k is not None:
+                raise ValueError(f"action top-k is fixed at {self.session_k} once sessions exist")
             self.k_action = top_k
         if temperature != self.t_base:
             self.t_base = float(temperature)
@@ -465,10 +472,18 @@ class OraRtx:
         bits of a 1-row call; the per-row sampler is the fused one act() runs.)"""
         return 2 <= n <= 4 and self._fused_sampler_ok()
 
+    def _check_draws(self, sessions):
+        """The sampler reads k draws per slot from each session's buffer: the buffers must be sized for the model's k."""
+        for s in sessions:
+            if s.q.shape[-1] != self.k_action:
+                raise ValueError(f"session {s.index}: sampling buffers for top-k {s.q.shape[-1]}, the model's is "
+                                 f"{self.k_action}")
+
     def capture_action_batches(self, sessions, sizes=(2, 3, 4)):
         """CUDA graphs of the batched action slots for every group of the given (fresh, parked) sessions; their
         state is cleared afterwards. The graphs address the sessions' own buffers, so one per group."""
         import itertools
+        self._check_draws(sessions)
         self.deactivate()
         sessions = sorted(sessions, key=lambda s: s.index)
         for n in sizes:
@@ -496,6 +511,7 @@ class OraRtx:
         tm = timing if timing is not None else {}
         if not self.batch_ok(len(sessions)):
             raise ValueError("act_batch: 2..4 sessions")
+        self._check_draws(sessions)
         H = self.L.horizon
         self.deactivate()
         order = sorted(sessions, key=lambda s: s.index)

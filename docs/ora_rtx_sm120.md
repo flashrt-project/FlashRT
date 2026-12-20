@@ -146,6 +146,11 @@ buffers (nothing is copied). Up to 4 rows a decode row has exactly the bits of a
 equals `act()` bit for bit. Action tokens of one session take 16.5 ms on an RTX PRO 6000; of 2 / 3 / 4 sessions
 together 18.8 / 20.7 / 22.9 ms.
 
+The action temperature belongs to its session (`set_action_sampling` changes the active session's; it is parked
+and loaded with it). The action top-k is the model's: every session's sampling buffers are sized for it and the
+shared action turns are built for it, so it is fixed from the first `new_session()` on (set it before, or with
+`action_top_k=` at construction).
+
 Scheduling several robots on these units (deadlines, reasoning one round at a time, shared action turns) is
 FlashRT Nexus' stage scheduler: `docs/robot_fleet.md` and `examples/ora_robot` there. On one RTX PRO 6000 with the
 reference station in real time, two robots get their action chunks in 56 ms (median; 5 of 119 chunks per episode
@@ -214,4 +219,5 @@ the CUDA graphs equal the eager turns; the fused paths equal their PyTorch forms
 near `max_seq` stop with `token_limit` and never write past it. The session tests advance three sessions unit by
 unit in random orders, and share their action turns, and compare with each session's solo run bit for bit (tokens,
 actions, every verify round's drafts, the whole state after every unit); they also check that leaving any one item
-out of the session state is detected.
+out of the session state is detected; the temperature stays with its session and the top-k cannot change once
+sessions exist, with and without the action graphs.
