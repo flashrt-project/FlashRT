@@ -145,10 +145,18 @@ class OraRtx:
         self.n_route = len(rid)
         self.route_scores = torch.zeros(1, nr, dtype=F32, device=self.dev)
         self.action_scores = torch.zeros(1, L.n_action, dtype=F32, device=self.dev)
+        self.batch_scores = torch.zeros(4, L.n_action, dtype=F32, device=self.dev)   # act_batch: a row per session
+        self.batch_graphs = {}                       # (session indices) -> the captured batched action slots
+        self.session_k = None                        # the action top-k the sessions were made for (fixed by them)
         self.fsq = FsqDecoder(self.dir / "action_tokenizer.pt", L.action0, device)
         # sampling state (device): adaptive temperature, repeat guard
         self.k_action = action_top_k
-        self.t_base = action_temperature
+        self.t_base = self.t_base0 = action_temperature
+        # episode sessions (sessions_rtx.py): the session whose state is in the live buffers, the session whose
+        # drafter context is live, and whether dec.taps_buf still holds the last observe()'s rows
+        self.active = self.draft_owner = None
+        self._taps_fresh = False
+        self._think = None
         self.temp = torch.full((), action_temperature, dtype=F32, device=self.dev)
         self.prev = torch.full((L.horizon,), -1, dtype=I64, device=self.dev)
         self.repeat_slot = torch.full((), L.horizon - 1, dtype=I64, device=self.dev)
@@ -204,12 +212,61 @@ class OraRtx:
         self.prev.fill_(-1)
         self.repeat_slot.fill_(self.L.horizon - 1)
         self.triggered.zero_()
+        self._think = None
+        self._taps_fresh = False
+
+    # ------------------------------------------------------------------------------------------ sessions
+    def new_session(self, seed: int | None = None):
+        """A fresh episode state, parked (sessions_rtx.OraSession). seed: its own random stream for action
+        sampling (None: the process-wide generator). The action top-k is fixed from the first session on: every
+        session's sampling buffers are sized for it and the shared action turns are built for it."""
+        from flash_rt.models.ora.sessions_rtx import OraSession
+        self.session_k = self.k_action
+        return OraSession(self, seed)
+
+    def activate(self, session):
+        """Bind the model to session: the active session's state is parked, session's is loaded (device copies in
+        stream order). Call between units only: observe() (+ think_begin()), act(), think_round(), think_end()."""
+        from flash_rt.models.ora import sessions_rtx as ss
+        if session is self.active:
+            return
+        if self.active is not None:
+            ss.park(self, self.active)
+        ss.load(self, session)
+        self.active = session
+        self._taps_fresh = False
+
+    def deactivate(self):
+        """Park the active session: every session's state is then in its own buffers (act_batch runs on those)."""
+        if self.active is not None:
+            from flash_rt.models.ora import sessions_rtx as ss
+            ss.park(self, self.active)
+            self.active = None
+            self._taps_fresh = False
+
+    def reset_session(self, seed: int | None = None):
+        """Start a new episode on the active session: reset(), a fresh drafter context and random stream."""
+        from flash_rt.models.ora import sessions_rtx as ss
+        self.reset()
+        self.t_base = self.t_base0
+        self.temp.fill_(self.t_base)
+        ss.renew(self, self.active, seed)
+
+    def _own_drafter(self):
+        """The drafter's context (rings, anchor, drafts) belongs to the active session from here on."""
+        if self.active is not None and self.draft_owner is not self.active:
+            from flash_rt.models.ora import sessions_rtx as ss
+            ss.own_drafter(self, self.active)
 
     def set_action_sampling(self, temperature: float, top_k: int | None):
-        """Base action temperature / top-k of later action turns (top-k is part of the captured action graph)."""
+        """Base action temperature / top-k of later action turns. The temperature belongs to the active session
+        (parked and loaded with it). Top-k is the model's: part of the captured action graph, and with sessions the
+        size of every session's sampling buffers, so it cannot change once either exists."""
         if top_k is not None and top_k != self.k_action:
             if "action" in self.graphs:
                 raise ValueError("action top-k changes need a new action graph")
+            if self.session_k is not None:
+                raise ValueError(f"action top-k is fixed at {self.session_k} once sessions exist")
             self.k_action = top_k
         if temperature != self.t_base:
             self.t_base = float(temperature)
@@ -236,6 +293,9 @@ class OraRtx:
             c[k] = getattr(self, k).clone()
         c["host"] = (d.host_len, self.preserved_len, self.preserved_end, self.opening, getattr(self, "turn_rows", 0),
                      getattr(self, "decode_start", 0), self.t_base)
+        # a session with its own random stream: the stream too, so undone work leaves no trace
+        own = self.active is not None and self.active.rng is not None
+        c["rng"] = torch.cuda.get_rng_state(self.dev) if own else None
         return c
 
     def restore(self, c: dict):
@@ -246,6 +306,8 @@ class OraRtx:
             getattr(self, k).copy_(c[k])
         (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,
          self.t_base) = c["host"]
+        if c.get("rng") is not None:
+            torch.cuda.set_rng_state(c["rng"], self.dev)
 
     def _set_len(self, n: int):
         self.dec.kv_len.fill_(n)
@@ -379,6 +441,125 @@ class OraRtx:
         d.ids[1:3].copy_(self.tail_ids)
         self._append_rows(3)
 
+    def _act_batch_slots(self, sessions):
+        """Slots 1..4 of R parked sessions at once, one row each (device only): the GEMMs read their weights once for
+        the R rows; the state kernels, the sampler and the guard run per row on that session's own state and draws
+        (session.q), exactly as in _action_slots_fused."""
+        d, H, k, R = self.dec, self.L.horizon, self.k_action, len(sessions)
+        refs = [s.refs for s in sessions]
+        sh = torch.cuda.current_stream().cuda_stream
+        Hd, eps = self.g.hidden, self.g.eps
+        for r, s in enumerate(sessions):
+            d.ids[r:r + 1].copy_(s.model["tokens"][0:1].to(I32))
+        for slot in range(1, H):
+            self._embed(R)
+            d.run(d.rows(R, hy.COMMIT, bound=refs))
+            for b in refs:
+                b.kv_len.add_(1)
+                b.pos.add_(1)
+            # final norm, then the head (from 2 rows the norm is its own kernel: the same bits as inside the head)
+            hy.call(d.rms, _p(d.h), Hd, _p(self.w.final_norm), _p(d.hn), Hd, R, Hd, eps, 1.0, sh, 1)
+            self.action_head(d.hn, self.batch_scores, R, hy.EPI_F32)
+            for r, s in enumerate(sessions):
+                st = s.model
+                hy.call("frt_hy_topk_sample_guard", _p(self.batch_scores) + r * self.L.n_action * 4, self.L.n_action, k,
+                        _p(st["temp"]), _p(s.q[2 * (slot - 1)]), _p(s.q[2 * (slot - 1) + 1]), _p(self.action_ids),
+                        _p(st["tokens"]), _p(st["prev"]), _p(st["repeat_slot"]), _p(st["triggered"]), slot,
+                        _p(d.ids) + 4 * r if slot < H - 1 else None, sh, 1)
+
+    def batch_ok(self, n: int) -> bool:
+        """Can n sessions' action turns share their weight passes? (2..4 rows: the decode GEMMs give each row the
+        bits of a 1-row call; the per-row sampler is the fused one act() runs.)"""
+        return 2 <= n <= 4 and self._fused_sampler_ok()
+
+    def _check_draws(self, sessions):
+        """The sampler reads k draws per slot from each session's buffer: the buffers must be sized for the model's k."""
+        for s in sessions:
+            if s.q.shape[-1] != self.k_action:
+                raise ValueError(f"session {s.index}: sampling buffers for top-k {s.q.shape[-1]}, the model's is "
+                                 f"{self.k_action}")
+
+    def capture_action_batches(self, sessions, sizes=(2, 3, 4)):
+        """CUDA graphs of the batched action slots for every group of the given (fresh, parked) sessions; their
+        state is cleared afterwards. The graphs address the sessions' own buffers, so one per group."""
+        import itertools
+        self._check_draws(sessions)
+        self.deactivate()
+        sessions = sorted(sessions, key=lambda s: s.index)
+        for n in sizes:
+            if n > len(sessions) or not self.batch_ok(n):
+                continue
+            for grp in itertools.combinations(sessions, n):
+                st = torch.cuda.Stream(device=self.dev)
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st):
+                    self._act_batch_slots(grp)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=st):
+                        self._act_batch_slots(grp)
+                torch.cuda.current_stream().wait_stream(st)
+                self.batch_graphs[tuple(s.index for s in grp)] = g
+        for s in sessions:
+            s.clear(self)
+        torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def act_batch(self, sessions, timing: dict | None = None) -> list:
+        """The action slots of several sessions (each after its observe() returned an action route) in shared weight
+        passes: per session what act() computes up to the FSQ decode. Every session then needs act_finish() (its
+        turn's tail rows, adaptive sampling state, eviction) before its next turn. Returns a TurnResult per session."""
+        tm = timing if timing is not None else {}
+        if not self.batch_ok(len(sessions)):
+            raise ValueError("act_batch: 2..4 sessions")
+        self._check_draws(sessions)
+        H = self.L.horizon
+        self.deactivate()
+        order = sorted(sessions, key=lambda s: s.index)
+        for s in order:                              # each session's draws from its own stream, in act()'s order
+            if s.rng is not None:
+                torch.cuda.set_rng_state(s.rng, self.dev)
+            for i in range(2 * (H - 1)):
+                s.q[i].exponential_(1)
+            if s.rng is not None:
+                s.rng = torch.cuda.get_rng_state(self.dev)
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        ev[0].record()
+        g = self.batch_graphs.get(tuple(s.index for s in order))
+        if g is not None:
+            g.replay()
+        else:
+            self._act_batch_slots(order)
+        ev[1].record()
+        out = {}
+        for s in order:
+            self.fsq.tokens.copy_(s.model["tokens"])
+            chunk = self.fsq.decode()
+            self.host_tok[:H].copy_(s.model["tokens"], non_blocking=True)
+            self.host_chunk.copy_(chunk, non_blocking=True)
+            self.host_trig.copy_(s.model["triggered"], non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            out[s.index] = TurnResult("action", self.host_tok[:H].tolist(),
+                                      self.L.action_unnormalize(self.host_chunk.numpy().copy()), tm,
+                                      bool(self.host_trig))
+            s.rows += H - 1                          # the slots' rows are in its K / V
+        tm["action_ms"] = ev[0].elapsed_time(ev[1])
+        return [out[s.index] for s in sessions]
+
+    @torch.no_grad()
+    def act_finish(self):
+        """After act_batch(), on the active session: the turn's tail rows, the adaptive temperature and guard slot,
+        eviction (what act() does after the FSQ decode)."""
+        if "tail" in self.graphs:
+            self.graphs["tail"].replay()
+        else:
+            self._action_tail()
+        self.temp.copy_(torch.where(self.triggered, (self.temp + 0.1).clamp(max=1.0),
+                                    (self.temp - 0.1).clamp(min=self.t_base)))
+        self.repeat_slot.copy_(torch.where(self.triggered, (self.repeat_slot - 1).clamp(min=0),
+                                           (self.repeat_slot + 1).clamp(max=self.L.horizon - 1)))
+        self.prev.copy_(self.tokens)
+        self._finish(preserve=False)
+
     def capture_action(self):
         s = torch.cuda.Stream(device=self.dev)
         s.wait_stream(torch.cuda.current_stream())
@@ -500,6 +681,7 @@ class OraRtx:
             t = L.think
             self.route_tok.fill_(t)
         self.opening = False
+        self._taps_fresh = True
         return t
 
     @torch.no_grad()
@@ -670,55 +852,84 @@ class OraRtx:
         self.drafter.context(self.feats, rows, self.old_len)
 
     @torch.no_grad()
-    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
-        """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
-        tm = timing if timing is not None else {}
-        d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
+    def think_begin(self):
+        """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
+        activated: the turn's rows are still in dec.taps_buf): they go into the drafter context, first drafts."""
+        if not self._taps_fresh:
+            raise RuntimeError("think_begin() must follow this session's observe()")
+        d, D = self.dec, self.drafter
         t0 = time.perf_counter()
+        self._own_drafter()
         self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
         D.anchor.copy_(self.route_tok.view(1))
         D.anchor_pos.copy_(d.kv_len.to(I64))
         D.draft()
-        out = [int(self.route_tok)]
-        cycles, finish = 0, 0
-        n = d.host_len                   # cache rows (through this turn's observation)
-        while finish == 0:
-            self._room(n, B)             # a round writes its B rows at the cache's end (the kept ones stay)
-            if "spec" in self.graphs:
-                self.graphs["spec"].replay()
-            else:
-                self._spec_cycle()
-            torch.cuda.current_stream().synchronize()
-            cycles += 1
-            h = self.spec_host.tolist()
-            kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
-            n += kept
-            new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
-            if finish == 3 and bonus == L.done and kept == a + 1:
-                new = drafts[:a] + [bonus]
-            elif finish == 3:
-                new = drafts[: kept - 1] + [L.done]
-            if finish == 4:
-                new = drafts[:a] + [bonus]
-            out.extend(new)
-            if on_tokens:
-                on_tokens(new)
-            if len(out) >= self.max_text:
-                raise RuntimeError("text turn exceeded max_text_tokens")
+        # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation)
+        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0)
+
+    @torch.no_grad()
+    def think_round(self) -> list:
+        """One verify round; returns the tokens it added (the turn's text is complete once think_done())."""
+        th, L, B = self._think, self.L, self.spec_B
+        self._own_drafter()
+        self._room(th["n"], B)           # a round writes its B rows at the cache's end (the kept ones stay)
+        if "spec" in self.graphs:
+            self.graphs["spec"].replay()
+        else:
+            self._spec_cycle()
+        torch.cuda.current_stream().synchronize()
+        th["cycles"] += 1
+        h = self.spec_host.tolist()
+        kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
+        th["n"] += kept
+        th["finish"] = finish
+        new = drafts[: kept - 1] if finish in (1, 2, 3) else drafts[:a] + [bonus]
+        if finish == 3 and bonus == L.done and kept == a + 1:
+            new = drafts[:a] + [bonus]
+        elif finish == 3:
+            new = drafts[: kept - 1] + [L.done]
+        if finish == 4:
+            new = drafts[:a] + [bonus]
+        th["out"].extend(new)
+        if len(th["out"]) >= self.max_text:
+            raise RuntimeError("text turn exceeded max_text_tokens")
+        return new
+
+    def think_done(self) -> bool:
+        return self._think["finish"] != 0
+
+    @torch.no_grad()
+    def think_end(self, timing: dict | None = None) -> TurnResult:
+        """The rows the last round left uncommitted, then the turn is preserved."""
+        tm = timing if timing is not None else {}
+        th, d, L = self._think, self.dec, self.L
+        self._own_drafter()
+        out, finish = th["out"], th["finish"]
         tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
         if tail:                                                          # rows not committed by the round
-            self._room(n, len(tail))
+            self._room(th["n"], len(tail))
             n0 = int(d.kv_len.item())
             d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
             self._append_rows(len(tail))
             self._ingest(len(tail), n0)
             out.append(L.newline)
         torch.cuda.current_stream().synchronize()
-        tm["text_ms"] = (time.perf_counter() - t0) * 1e3
-        tm["cycles"] = cycles
+        tm["text_ms"] = (time.perf_counter() - th["t0"]) * 1e3
+        tm["cycles"] = th["cycles"]
         tm["tokens"] = len(out)
         self._finish(preserve=True)
+        self._think = None
         return TurnResult("done" if finish == 3 else "text", out, timing=tm)
+
+    @torch.no_grad()
+    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+        """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
+        self.think_begin()
+        while not self.think_done():
+            new = self.think_round()
+            if on_tokens:
+                on_tokens(new)
+        return self.think_end(timing)
 
     def _finish(self, preserve: bool):
         d = self.dec

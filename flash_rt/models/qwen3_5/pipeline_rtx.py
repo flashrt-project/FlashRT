@@ -78,6 +78,11 @@ class DecoderOptions:
     gdn_conv1: bool = False
 
 
+def _rp(t: torch.Tensor, r: int) -> int:
+    """Address of row r of a row buffer."""
+    return t.data_ptr() + r * t.stride(0) * t.element_size()
+
+
 def _p(t: torch.Tensor) -> int:
     return t.data_ptr()
 
@@ -278,7 +283,7 @@ class HybridDecoderRtx:
 
     # ------------------------------------------------------------------------------------------ programs
     def rows(self, R: int, mode: int, pos3: bool = False, parity: int = 0, pending: torch.Tensor | None = None,
-             snaps=(), last_row_out: bool = False):
+             snaps=(), last_row_out: bool = False, bound=None):
         """Kernel calls appending R rows (embeddings in self.h[:R]). pos3: per-row (T, H, W) positions in
         self.pos3 (prompt rows with images); else text rows at self.pos + r. PEEK: the rows are kept in
         verification set `parity`; pending (device int): first fold that many rows of the other set (lazy fold).
@@ -286,7 +291,12 @@ class HybridDecoderRtx:
         views["deltanet_recurrent"][j] / views["deltanet_conv"][j] (a state capture inside the chunk).
         last_row_out: only the last row's output is wanted (a prompt whose logits are read at its end): the last
         layer's MLP runs for that row alone, which ends in self.h[0] (the other rows' outputs have no reader: later
-        rows read the cached K / V and the recurrent state, both fixed before the last MLP)."""
+        rows read the cached K / V and the recurrent state, both fixed before the last MLP).
+        bound (COMMIT, R <= 4, text rows): row r belongs to another sequence, bound[r] (conv_state, rec_state,
+        k_cache, v_cache, kv_len, pos as this decoder's): the projections and MLPs run once over the R rows, the
+        state kernels once per row on that sequence's state, each exactly as in a 1-row call."""
+        if bound is not None and (mode != hy.COMMIT or len(bound) != R or R > 4 or pos3 or snaps):
+            raise ValueError("bound rows: COMMIT, one text row per sequence, at most 4")
         snaps = sorted((r, v) for r, v in snaps if 0 < r < R) if mode == hy.COMMIT else []
         g, w, H = self.g, self.w, self.g.hidden
         o = self.opt
@@ -367,6 +377,16 @@ class HybridDecoderRtx:
                     elif wy:   # conv by row windows (bitwise the row conv), q / k written in BF16 for the WY form
                         hy.call("frt_hy_gdn_conv_run", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), 1, _p(vb), vb.stride(0), R, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
+                    elif bound is not None:   # each row on its sequence's conv state
+                        for r, b in enumerate(bound):
+                            if o.gdn_conv1:
+                                hy.call("frt_hy_gdn_conv1", _rp(qkvz, r), qkvz.stride(0), _p(L.conv_w),
+                                        _p(b.conv_state[j]), _rp(qk, r), _rp(vb, r), vb.stride(0), g.lin_qkv,
+                                        g.lin_k_heads, sh, 1)
+                            else:
+                                hy.call("frt_hy_gdn_conv", _rp(qkvz, r), qkvz.stride(0), _p(L.conv_w),
+                                        _p(b.conv_state[j]), _rp(qk, r), _rp(vb, r), vb.stride(0), 1, None, g.lin_qkv,
+                                        g.lin_k_heads, mode, sh, 1)
                     elif o.gdn_conv1 and mode == hy.COMMIT and R == 1:
                         hy.call("frt_hy_gdn_conv1", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), g.lin_qkv, g.lin_k_heads, sh, 1)
@@ -384,6 +404,12 @@ class HybridDecoderRtx:
                         hy.call("frt_hy_gdn_recur_wy16", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                 g.lin_k_heads, g.lin_v_heads, _p(self.gdn_wy_ws), sh, 1)
+                    elif bound is not None:   # each row on its sequence's recurrent state
+                        for r, b in enumerate(bound):
+                            hy.call("frt_hy_gdn_recur", _rp(qk, r), _rp(vb, r), vb.stride(0), _rp(ab, r), ab.stride(0),
+                                    ab_lo, _p(L.neg_exp_a), _p(L.dt_bias), _p(b.rec_state[j]),
+                                    _p(self.mix) + r * g.lin_v * 2, 1, None, g.lin_k_heads, g.lin_v_heads, hy.COMMIT,
+                                    sh, 1)
                     elif mode == hy.COMMIT:
                         self._recur_commit(L, j, qk, vb, ab, ab_lo, self.mix, R, sh)
                     else:
@@ -400,26 +426,37 @@ class HybridDecoderRtx:
                     j = self.attn_index[i]
                     big = self.big[:, :attn_n]
                     project_in(big)
-                    hy.call("frt_hy_attn_prep", _p(big), big.stride(0), _p(L.q_norm), _p(L.k_norm), _p(self.q),
-                            _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.kv_len),
-                            _p(self.pos3) if pos3 else None, _p(self.pos), _p(w.inv_freq), R, g.heads, g.kv_heads,
-                            g.head_dim, g.rotary_dim, g.eps, sh, 1)
-                    if R <= VERIFY_ROWS:   # split-KV rows attention, output gate fused into its combine
-                        hy.call("frt_hy_attn_rows_gated", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
-                                _p(self.kv_len), _p(self.gated), _p(self.o_part), _p(self.ml_part), R, g.heads,
-                                g.kv_heads, g.head_dim, *self._attn_split(R), self.scale, _p(big), big.stride(0),
-                                sh, 1)
+                    if bound is not None:   # each row on its sequence's K / V cache, length and position
+                        hd2 = g.heads * g.head_dim * 2
+                        for r, b in enumerate(bound):
+                            hy.call("frt_hy_attn_prep", _rp(big, r), big.stride(0), _p(L.q_norm), _p(L.k_norm),
+                                    _rp(self.q, r), _p(b.k_cache[j]), _p(b.v_cache[j]), _p(b.kv_len), None, _p(b.pos),
+                                    _p(w.inv_freq), 1, g.heads, g.kv_heads, g.head_dim, g.rotary_dim, g.eps, sh, 1)
+                            hy.call("frt_hy_attn_rows_gated", _rp(self.q, r), _p(b.k_cache[j]), _p(b.v_cache[j]),
+                                    _p(b.kv_len), _p(self.gated) + r * hd2, _p(self.o_part), _p(self.ml_part), 1,
+                                    g.heads, g.kv_heads, g.head_dim, *self._attn_split(1), self.scale, _rp(big, r),
+                                    big.stride(0), sh, 1)
                     else:
-                        T = self.host_len + R
-                        if o.prefill_attn and g.heads == 4 * g.kv_heads and g.head_dim == 256:
-                            self._prefill_attn(j, R, T, sh)
+                        hy.call("frt_hy_attn_prep", _p(big), big.stride(0), _p(L.q_norm), _p(L.k_norm), _p(self.q),
+                                _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.kv_len),
+                                _p(self.pos3) if pos3 else None, _p(self.pos), _p(w.inv_freq), R, g.heads, g.kv_heads,
+                                g.head_dim, g.rotary_dim, g.eps, sh, 1)
+                        if R <= VERIFY_ROWS:   # split-KV rows attention, output gate fused into its combine
+                            hy.call("frt_hy_attn_rows_gated", _p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]),
+                                    _p(self.kv_len), _p(self.gated), _p(self.o_part), _p(self.ml_part), R, g.heads,
+                                    g.kv_heads, g.head_dim, *self._attn_split(R), self.scale, _p(big), big.stride(0),
+                                    sh, 1)
                         else:
-                            if self.fa2 is None:
-                                self.fa2 = _Fa2()
-                            self.fa2.causal(_p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.mix),
-                                            _p(self.lse), R, T, g.heads, g.kv_heads, g.head_dim, self.scale, sh)
-                        hy.call("frt_hy_attn_gate", _p(self.mix), _p(big), big.stride(0), _p(self.gated), R, g.heads,
-                                g.head_dim, sh, 1)
+                            T = self.host_len + R
+                            if o.prefill_attn and g.heads == 4 * g.kv_heads and g.head_dim == 256:
+                                self._prefill_attn(j, R, T, sh)
+                            else:
+                                if self.fa2 is None:
+                                    self.fa2 = _Fa2()
+                                self.fa2.causal(_p(self.q), _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.mix),
+                                                _p(self.lse), R, T, g.heads, g.kv_heads, g.head_dim, self.scale, sh)
+                            hy.call("frt_hy_attn_gate", _p(self.mix), _p(big), big.stride(0), _p(self.gated), R,
+                                    g.heads, g.head_dim, sh, 1)
                     if fuse_mid:
                         acc_rs = lin_out.long_acc(self.gated[:, : g.heads * g.head_dim], R, s)
                     else:
