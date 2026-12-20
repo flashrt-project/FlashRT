@@ -32,6 +32,7 @@ import warnings
 
 import torch
 
+from flash_rt.frontends._fp8_layout import fp8_runner, out_slice, select_fp8_layout, to_nk
 from flash_rt.frontends.torch.groot_n17_rtx import GrootN17TorchFrontendRtx
 from flash_rt.frontends.torch.groot_n17_rtx_fp16 import GrootN17TorchFrontendRtxFP16
 
@@ -54,6 +55,31 @@ def _fused_backbone_available(fvk) -> bool:
     return hasattr(fa2, "fwd_bf16_causal")
 
 
+def _signature_with_options(cls):
+    """The constructor signature of ``cls``: its base frontend's (the first
+    class after the mixin that defines ``__init__``) and the mixin's
+    keyword-only options."""
+    import inspect
+
+    mro = cls.__mro__
+    base = next(k for k in mro[mro.index(_GrootN17FP8BackboneMixin) + 1:] if "__init__" in vars(k))
+    params = list(inspect.signature(base.__init__).parameters.values())[1:]
+    own = [p for p in inspect.signature(_GrootN17FP8BackboneMixin.__init__).parameters.values()
+           if p.kind is p.KEYWORD_ONLY]
+    rest = [p for p in params if p.kind is p.VAR_KEYWORD]
+    params = [p for p in params if p.kind is not p.VAR_KEYWORD]
+    return inspect.Signature(params + [p for p in own if p.name not in {q.name for q in params}] + rest)
+
+
+def _on_sm120(hardware) -> bool:
+    if hardware is not None:
+        return str(hardware).startswith("rtx_sm12")
+    try:
+        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+    except Exception:
+        return False
+
+
 class _GrootN17FP8BackboneMixin:
     """set_prompt + FP8 kernel backbone + disk-cached activation scales.
 
@@ -63,6 +89,63 @@ class _GrootN17FP8BackboneMixin:
     through FP8 kernels. Everything downstream (DiT cross-KV, graph capture,
     infer) is inherited from the base.
     """
+
+    # The backbone's FP8 weights (loaded [K, N]); on the "nk" layout they are
+    # kept [N, K] (flash_rt.frontends._fp8_layout).
+    _FP8_BACKBONE_LISTS = ("_vit_qkv_w", "_vit_o_w", "_vit_fc1_w", "_vit_fc2_w", "_llm_qkv_w", "_llm_o_w",
+                           "_llm_gate_w", "_llm_up_w", "_llm_down_w", "_vlsa_q_w", "_vlsa_k_w", "_vlsa_v_w",
+                           "_vlsa_o_w", "_vlsa_fc1_w", "_vlsa_fc2_w")
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # A class constructed through this mixin's __init__ shows the base
+        # frontend's parameters and this mixin's options: callers that
+        # forward options by the signature (flash_rt.load_model) pass
+        # embodiment_tag and the rest as they do to the base. A class with an
+        # __init__ of its own keeps its own signature.
+        if cls.__init__ is _GrootN17FP8BackboneMixin.__init__:
+            cls.__signature__ = _signature_with_options(cls)
+        else:
+            cls.__signature__ = None
+
+    def __init__(self, *args, fp8_layout=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The FP8 weight layout: "kn" (weights [K, N]) unless asked for "nk" or
+        # on SM120 with a cuBLASLt that has no FP8 kernels for [K, N] weights
+        # (cuBLASLt 12, the CUDA 12.8 wheels); on "nk" the backbone's and the
+        # DiT's FFN-up FP8 weights are kept [N, K] and the GEMM runner runs
+        # the [N, K] entry for them (the _gemm property).
+        hardware = getattr(self, "hardware", None)
+        kernels = None
+        if fp8_layout is None and _on_sm120(hardware):
+            import flash_rt.flash_rt_kernels as kernels
+        self.fp8_layout = select_fp8_layout(hardware, fp8_layout, kernels=kernels)
+        self._fp8_backbone_nk = self.fp8_layout == "nk"
+        if self._fp8_backbone_nk:
+            import flash_rt.flash_rt_kernels as kernels
+            if not hasattr(kernels.GemmRunner, "fp8_nt_dev_fp16"):
+                raise RuntimeError("the FP8 'nk' layout needs GemmRunner.fp8_nt_dev_fp16, which this build has not")
+            for name in self._FP8_BACKBONE_LISTS:
+                weights = getattr(self, name)
+                for i, w in enumerate(weights):
+                    weights[i] = to_nk(w)
+            for j in range(3):
+                for part in ("fc1", "fc2"):
+                    name = f"_dsm{j}_{part}_w"
+                    setattr(self, name, to_nk(getattr(self, name)))
+
+    @property
+    def _gemm(self):
+        """The GEMM runner, as the FP8 weight layout has it (a plain runner on
+        "kn"; on "nk" its [K, N] FP8 entries run their [N, K] twins)."""
+        runner = self.__dict__.get("_gemm_runner")
+        if runner is None:
+            raise AttributeError("_gemm")
+        return fp8_runner(runner, getattr(self, "fp8_layout", "kn"))
+
+    @_gemm.setter
+    def _gemm(self, runner):
+        self.__dict__["_gemm_runner"] = getattr(runner, "runner", runner)
 
     # ── Calibration cache (load side; save side is inherited from Thor) ──
     def _load_calibration_cache(self) -> "dict | None":
@@ -336,8 +419,8 @@ class _GrootN17FP8BackboneMixin:
         for li in range(24):
             qkv = self._vit_qkv_w[li]               # fp8 (1024, 3072) [K, 3N]
             b = self._vit_qkv_b[li]                  # (3072,)
-            q = K(qkv[:, :1024].contiguous()); kk = K(qkv[:, 1024:2048].contiguous())
-            v = K(qkv[:, 2048:].contiguous())
+            q = K(out_slice(qkv, self.fp8_layout, 0, 1024)); kk = K(out_slice(qkv, self.fp8_layout, 1024, 2048))
+            v = K(out_slice(qkv, self.fp8_layout, 2048, 3072))
             qb = K(b[:1024].contiguous()); kb = K(b[1024:2048].contiguous())
             vb = K(b[2048:].contiguous())
             qkv_ws = wsc(self._vit_alpha[li * 4 + 0])
@@ -435,9 +518,9 @@ class _GrootN17FP8BackboneMixin:
         lw["deepstack_inject"] = inject
         for li in range(16):
             qkv = self._llm_qkv_w[li]               # fp8 (2048, 4096) [K, NHQ·HD+2·NHKV·HD]
-            q = K(qkv[:, :2048].contiguous())
-            kk = K(qkv[:, 2048:3072].contiguous())
-            v = K(qkv[:, 3072:4096].contiguous())
+            q = K(out_slice(qkv, self.fp8_layout, 0, 2048))
+            kk = K(out_slice(qkv, self.fp8_layout, 2048, 3072))
+            v = K(out_slice(qkv, self.fp8_layout, 3072, 4096))
             qkv_ws = wsc(self._llm_alpha[li * 5 + 0])
             lw["in_ln_w"].append(self._llm_input_ln_w[li].data_ptr())
             lw["post_ln_w"].append(self._llm_post_ln_w[li].data_ptr())

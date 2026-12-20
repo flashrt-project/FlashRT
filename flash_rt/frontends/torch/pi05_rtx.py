@@ -817,7 +817,8 @@ class Pi05TorchFrontendRtx:
         self.use_fp8 = bool(use_fp8)
         self.use_cuda_graph = bool(use_cuda_graph)
         self.hardware = _resolve_effective_hardware(hardware)
-        self.fp8_layout = select_fp8_layout(hardware, fp8_layout)
+        from flash_rt import flash_rt_kernels as _fvk     # the loaded cuBLASLt decides SM120's layout
+        self.fp8_layout = select_fp8_layout(hardware, fp8_layout, kernels=_fvk)
 
         self.latency_records: list[float] = []
         self.calibrated = False

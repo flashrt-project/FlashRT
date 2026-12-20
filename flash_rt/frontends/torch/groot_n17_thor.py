@@ -615,7 +615,9 @@ class GrootN17TorchFrontendThor:
                 act_fc2[li] = max(act_fc2[li], float(ff_t[:Sa].abs().max().item()))
             post_fwd(step, 0)
 
-        fp8_layout = select_fp8_layout(getattr(self, "hardware", None), None)
+        # the FP8 weight layout the frontend packed (the RTX FP8 frontends set
+        # it at construction), else the selection
+        fp8_layout = self.__dict__.get("fp8_layout") or select_fp8_layout(getattr(self, "hardware", None), None)
 
         # Quantize FFN weights to FP8 (per-tensor). The SM120-safe path keeps
         # the legacy descale+epilogue contract; the SM89 path carries explicit
@@ -642,6 +644,8 @@ class GrootN17TorchFrontendThor:
                 dw = dw.t().contiguous()
             pf = (pw / ws_p).to(f8).contiguous()
             df = (dw / ws_d).to(f8).contiguous()
+            if use_sm120_safe and fp8_layout == "nk":       # fc1 [N, K] too (fp8_nt_dev_fp16)
+                pf = pf.t().contiguous()
             pb = (self._dit_ff_proj_b[li].half().contiguous() if use_sm120_safe
                   else self._dit_ff_proj_b[li].bfloat16().contiguous())
             sf1 = torch.tensor([act_fc1[li] / FP8_MAX], dtype=torch.float32, device=dev)

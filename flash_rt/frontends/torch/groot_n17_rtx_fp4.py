@@ -29,6 +29,7 @@ import os
 
 import torch
 
+from flash_rt.frontends._fp8_layout import out_slice
 from flash_rt.frontends.torch.groot_n17_rtx_fp8 import GrootN17TorchFrontendRtxFP8
 
 _BLOCK = "action_head.model.transformer_blocks.{}.{}"
@@ -328,7 +329,7 @@ class GrootN17TorchFrontendRtxFP4(GrootN17TorchFrontendRtxFP8):
         vw["cos"], vw["sin"] = self._vit_cos.data_ptr(), self._vit_sin.data_ptr()
         for li in range(P.VIT_TAPS[-1] + 1):
             qkv, b = self._vit_qkv_w[li], self._vit_qkv_b[li]
-            parts = [qkv[:, i * 1024:(i + 1) * 1024].contiguous() for i in range(3)]
+            parts = [out_slice(qkv, self.fp8_layout, i * 1024, (i + 1) * 1024) for i in range(3)]
             bparts = [b[i * 1024:(i + 1) * 1024].contiguous() for i in range(3)]
             keep += parts + bparts
             ws = wsc(self._vit_alpha[li * 4 + 0])
