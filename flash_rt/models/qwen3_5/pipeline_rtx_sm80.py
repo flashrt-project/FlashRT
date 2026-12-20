@@ -14,9 +14,11 @@ SM 8.0 has BF16 tensor cores only, so:
 """
 from __future__ import annotations
 
+import torch
+
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.hardware.rtx import hybrid_sm80
-from flash_rt.models.qwen3_5.pipeline_rtx import DecoderOptions, HybridDecoderRtx
+from flash_rt.models.qwen3_5.pipeline_rtx import DecoderOptions, HybridDecoderRtx, _p
 from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 
 
@@ -58,3 +60,20 @@ class HybridDecoderRtxSm80(HybridDecoderRtx):
         for d in self.gemms:   # the long-row images, now rather than inside the first prefill
             for lin in d.values():
                 hybrid_sm80.prepare_long(lin)
+
+    def _prefill_attn(self, j, R, T, sh):
+        """Long-row attention on the SM80 kernel (32 query rows per block: half the K / V copies and per-tile work
+        of the library's kernel per product, which matters once the cached prefix is long). FRT_SM80_ATTN=0: the
+        library's."""
+        if not hybrid_sm80.ATTN:
+            return super()._prefill_attn(j, R, T, sh)
+        g = self.g
+        if getattr(self, "pf_o", None) is None:
+            sms = torch.cuda.get_device_properties(self.dev).multi_processor_count
+            items = max(4 * self.Rm * g.heads, 2 * sms * 128)
+            self.pf_o = torch.empty(items * g.head_dim, dtype=torch.float32, device=self.dev)
+            self.pf_ml = torch.empty(items * 2, dtype=torch.float32, device=self.dev)
+            self.pf_ctr = torch.zeros(((self.Rm + 15) // 16) * g.kv_heads, dtype=torch.int32, device=self.dev)
+        hy.call("frt_hy_attn_prefill_sm80", _p(self.q), g.heads * g.head_dim, _p(self.k_cache[j]), _p(self.v_cache[j]),
+                _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
+                g.kv_heads, g.head_dim, 0, self.scale, sh, 0)

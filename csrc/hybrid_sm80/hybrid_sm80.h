@@ -76,6 +76,15 @@ int frt_hy_s8_outlier_weights(const void* wt, int N, const int* idx, const float
 int frt_hy_s8_outlier_weights_packed(const void* ct, const void* st, int format, int N, const int* idx,
                                      const float* scale, void* wo, float* wos, cudaStream_t s);
 
+// frt_hy_attn_prefill (hybrid_sm120.h: causal attention of R new rows over a KV cache, head_dim 256, 4 query heads per
+// KV head) with 32 query rows per block (csrc/hybrid_sm80/attn_prefill.cu): the same arguments and arithmetic, FP32
+// sums in another order. Scratch: o_part >= max(2 * SMs * 128, 4 * R * heads) x 256 FP32, ml_part the same x 2,
+// counters >= ceil(R / 16) * kv_heads ints zeroed once (left zero). Without a cached prefix of at least R / 2 keys,
+// or with less than 135 KB of shared memory per block, it runs frt_hy_attn_prefill.
+int frt_hy_attn_prefill_sm80(const void* q, int ldq, const void* k, const void* v, void* out, int ldo, float* o_part,
+                             float* ml_part, int* counters, int R, int T, int heads, int kv_heads, int D, int splits,
+                             float scale, cudaStream_t s, int pdl);
+
 #ifdef __cplusplus
 }
 #endif

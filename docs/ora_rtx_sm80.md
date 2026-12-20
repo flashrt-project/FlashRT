@@ -72,6 +72,16 @@ server.
   PyTorch forms.
 * `quant_s8.cu` -- the INT8 operands of a call: column maxima, the 32 largest channels (histogram threshold + prefix
   sum), both groups quantized per row, the second group's weights.
+* `attn_prefill.cu` -- the prefill attention with 32 query rows per block (`frt_hy_attn_prefill_sm80`). The library's
+  kernel is laid out for 99 KB of shared memory: 16 query rows per block, so a K / V tile is copied into shared
+  memory once per 16 rows -- with a long cached prefix 58 times the K / V bytes, three quarters of what L2 can feed
+  the SMs -- and the work per tile that is no product is a third of the kernel. With 164 KB a block holds 32 rows
+  (Q 128 rows, K and V 64 keys: 135 KB), its 8 warps are 4 heads x 2 row tiles and each scores all 64 keys: copies
+  and per-tile work halve per product. 132 -> 104 us per 1000 cached keys and layer (36 % -> 45 % of the tensor
+  cores' rate; the products alone need 46 us, the fragment loads from shared memory 53). Same arithmetic, FP32 sums
+  in another order: from the same episode state both kernels give the same route in 36 of 36 observations, route
+  scores apart by KL 7e-5 (`bf16` long rows; with `s8` 1e-3, what any last-place change of an input does there).
+  `FRT_SM80_ATTN=0`: the library's kernel.
 
 cuBLASLt's default for BF16 narrow outputs over a long K (4096 x 12288) splits K and adds partial sums rounded to
 BF16: 40% of the outputs then differ from the single-accumulator product. The calls that still go to cuBLASLt take
@@ -107,8 +117,17 @@ one robot: 96 to 97 ms from request to action with the `s8` long rows, every chu
 robot does not fit in the period. The `bf16` mode answers in 114 to 117 ms: late for every chunk without stopping
 the robot. Several cards and several robots: FlashRT Nexus, `docs/fleet_admission.md`.
 
-A request grows with the episode's context (the prefill attention reads all of it): on an A800 97 ms at 2.9 K rows,
-108 ms at 12 K. An episode with many reasoning turns passes the station's 101 ms on the way.
+A request grows with the episode's context: the prefill attention reads all of it, and every reasoning turn leaves
+its observation there. A step of the program on an A800, `s8` long rows:
+
+| Rows of context | 3.8 K | 6.7 K | 12.4 K |
+|---|---|---|---|
+| Step, SM80 attention kernel | 95.3 ms | 98.4 ms | 103.8 ms |
+| Step, the library's attention kernel | 96.8 ms | 100.5 ms | 107.2 ms |
+
+With the server's host work on top (about 1.5 ms), an episode passes the station's 101 ms at about 7.5 K rows; a
+long episode with many reasoning turns gets there (300 chunks of drawn frames: 7.6 K rows, 101 ms, 56 % of the
+chunks on time and none stalled).
 
 ## Usage
 
@@ -140,6 +159,6 @@ each.
 ## Tests
 
 On an A800: `tests/test_hybrid_sm80_kernels.py` (the hybrid library's kernel tests against the sm_80 build plus the
-SM80 kernels: 338 pass, 31 need FP8 / FP4 instructions), `tests/test_ora_rtx_sm80_model.py` (8) and
+SM80 kernels: 346 pass, 31 need FP8 / FP4 instructions), `tests/test_ora_rtx_sm80_model.py` (8) and
 `tests/test_ora_rtx_sm80_sessions.py` (19), the last two in both long-row modes. `tests/test_hybrid_backend_binding.py`
 (no GPU): binding the other architecture's library is refused in both directions and changes nothing.

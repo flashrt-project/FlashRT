@@ -32,6 +32,8 @@ LIB_NAME = "libflashrt_hybrid_sm80.so"
 GEMM = int(os.environ.get("FRT_SM80_GEMM", "1"))
 # its block tile, 10 * mw + nw (64 mw rows x 32 nw columns); 0: by shape
 GEMM_TILE = int(os.environ.get("FRT_SM80_GEMM_TILE", "0"))
+# prefill attention on the SM80 kernel (csrc/hybrid_sm80/attn_prefill.cu: 32 query rows per block); 0: the library's
+ATTN = int(os.environ.get("FRT_SM80_ATTN", "1"))
 # operands of the long rows: "s8" (INT8 x INT8 on the INT8 tensor cores, twice the rate: weights per output row,
 # activations per row in two groups -- the 32 channels of largest magnitude of the call, and the rest) or "bf16" (the
 # exact image x BF16 activations). One mode per process: set_long_rows before the weights are prepared.
@@ -141,6 +143,8 @@ def _bind_sm80(lib):
     lib.frt_hy_s8_outlier_weights.restype = I
     lib.frt_hy_s8_outlier_weights_packed.argtypes = [P, P, I, I, P, P, P, P, P]
     lib.frt_hy_s8_outlier_weights_packed.restype = I
+    lib.frt_hy_attn_prefill_sm80.argtypes = [P, I, P, P, P, I, P, P, P, I, I, I, I, I, I, ctypes.c_float, P, I]
+    lib.frt_hy_attn_prefill_sm80.restype = I
 
 
 class GemmBf16Args(ctypes.Structure):

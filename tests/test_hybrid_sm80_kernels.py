@@ -234,6 +234,47 @@ def test_long_row_modes():
         hybrid_sm80.set_long_rows("fp8")
 
 
+# ---------------------------------------------------------------------------------------------- prefill attention
+@pytest.mark.parametrize("R,P", [(64, 0), (37, 300), (200, 900), (917, 1000), (917, 4100), (21, 4000), (33, 2000),
+                                 (920, 12000)])
+def test_attn_prefill_sm80(R, P):
+    """The SM80 prefill attention (32 query rows per block) is the softmax attention of the FP64 reference as closely
+    as the library's kernel is (both round the probabilities to BF16 before the value product, relative to another
+    running maximum: last places differ, the error does not), with and without a cached prefix, whole and partial
+    row tiles, and tiles cut by run boundaries; the counters are left zero; twice the same bits."""
+    from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+    g = torch.Generator(device="cuda").manual_seed(R + P)
+    H, KV, D = 16, 4, 256
+    T = P + R
+    q = torch.randn(R, H * D, device="cuda", generator=g).to(torch.bfloat16)
+    k = torch.randn(T, KV, D, device="cuda", generator=g).to(torch.bfloat16)
+    v = torch.randn(T, KV, D, device="cuda", generator=g).to(torch.bfloat16)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    items = max(4 * R * H, 2 * sms * 128)
+    o_part = torch.full((items * D,), float("nan"), dtype=torch.float32, device="cuda")     # stale scratch: unread
+    ml = torch.full((items * 2,), float("nan"), dtype=torch.float32, device="cuda")
+    ctr = torch.zeros(((R + 15) // 16) * KV, dtype=torch.int32, device="cuda")
+    outs = []
+    for entry in ("frt_hy_attn_prefill_sm80", "frt_hy_attn_prefill_sm80", "frt_hy_attn_prefill"):
+        out = torch.full((R + 1, H * D + 8), 7.0, dtype=torch.bfloat16, device="cuda")
+        hy.call(entry, q.data_ptr(), H * D, k.data_ptr(), v.data_ptr(), out.data_ptr(), out.stride(0), o_part.data_ptr(),
+                ml.data_ptr(), ctr.data_ptr(), R, T, H, KV, D, 0, D ** -0.5, torch.cuda.current_stream().cuda_stream, 0)
+        assert int(ctr.abs().sum()) == 0
+        assert (out[R:] == 7).all() and (out[:, H * D:] == 7).all()
+        outs.append(out[:R, : H * D].clone())
+    assert torch.equal(outs[0], outs[1])
+    ref = torch.empty(R, H, D, device="cuda")
+    for h in range(H):                         # a head at a time: FP64 scores of R x T keys
+        s = q.double().view(R, H, D)[:, h] @ k.double()[:, h // (H // KV)].t() * D ** -0.5
+        s = s.masked_fill(~torch.ones(R, T, dtype=torch.bool, device="cuda").tril(P), float("-inf"))
+        ref[:, h] = (torch.softmax(s, -1) @ v.double()[:, h // (H // KV)]).float()
+    ref = ref.reshape(R, H * D)
+    err = lambda o: (o.float() - ref).abs()
+    assert err(outs[0]).max().item() < 3e-2
+    assert err(outs[0]).mean().item() <= 1.1 * err(outs[2]).mean().item() + 1e-6   # as close as the library's kernel
+    assert (outs[0].float() - outs[2].float()).abs().max().item() < 2e-2
+
+
 # ---------------------------------------------------------------------------------------------- INT8 long rows
 def _s8_reference(x, w, sc):
     """The INT8 long-row arithmetic in PyTorch: (codes, scales) of both activation groups and of the weights, and
