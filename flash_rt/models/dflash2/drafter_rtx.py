@@ -43,8 +43,9 @@ class DFlash2DrafterRtx:
         selector walk in the fast form (frt_hy_df_topk_v2: the same drafts, fewer serial steps). rmsnorm: "vec" or
         "strided" (see DecoderOptions.rmsnorm; the target's).
 
-        Ora exports (config key ``ora``): native mixed weights (FP8 per-row q / o / fc, BF16 k / v / convs /
-        selector, NVFP4 MLPs with swizzled block scales), a learned mask embedding for the block's mask rows,
+        Ora exports (config key ``ora``): the mixed one (FP8 per-row q / o / fc, BF16 k / v / convs / selector, NVFP4
+        MLPs with swizzled block scales) or the FP8 one (every linear but the convs FP8 per row, gate and up stored
+        apart), a learned mask embedding for the block's mask rows,
         sliding layers causal inside the block, full layers over the whole kept context (rings of max_seq); the draft
         head is the target head's rows at ``draft_vocab.safetensors`` (FP8 per row; pass the target BF16 head as
         ``target_head``) and head_fn is then unused."""
@@ -173,6 +174,19 @@ class DFlash2DrafterRtx:
         def bf16(w):
             return hy.PackedWeight(hy.BF16, hy._flat(w.to(BF16)), None, w.shape[0], w.shape[1], [(w.shape[0], 1.0)])
 
+        def rows(*names):
+            """The linears `names` stacked along their outputs as one weight, as the export stores them: FP8 with a
+            scale per output row (the FP8 export) or BF16 (the mixed export keeps these in BF16)."""
+            ws = [t[n + ".weight"] for n in names]
+            if all(w.dtype == torch.float8_e4m3fn for w in ws):
+                w = torch.cat([w.view(torch.uint8) for w in ws], 0)
+                rs = torch.cat([t[n + ".row_scale"].float() for n in names]).contiguous()
+                return hy.PackedWeight(hy.FP8, hy._flat(w), None, w.shape[0], w.shape[1], [(w.shape[0], None)],
+                                       row_scale=rs)
+            if any(w.dtype == torch.float8_e4m3fn for w in ws):
+                raise ValueError(f"{names}: FP8 and BF16 linears on one input")
+            return bf16(torch.cat(ws, 0))
+
         def nvfp4(name):
             w = t[name + ".packed_weight"]
             N, K = w.shape[0], 2 * w.shape[1]
@@ -181,22 +195,29 @@ class DFlash2DrafterRtx:
             pw.act_scale = (1.0 / t[name + ".input_quant"].float()).reshape(1).contiguous()
             return hy.make_units(pw)
 
+        def mlp(l):
+            """(gate | up, down): the mixed export's calibrated NVFP4 pair, or the FP8 export's three FP8 linears."""
+            if f"layers.{l}.mlp.gate_up_proj.packed_weight" in t:
+                return lin(nvfp4(f"layers.{l}.mlp.gate_up_proj")), lin(nvfp4(f"layers.{l}.mlp.down_proj"))
+            return (lin(rows(f"layers.{l}.mlp.gate_proj", f"layers.{l}.mlp.up_proj")),
+                    lin(rows(f"layers.{l}.mlp.down_proj")))
+
         self.fc = lin(fp8_rows("fc"))
         self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
         self.mask_embedding = t["mask_embedding"].to(BF16).reshape(1, -1)
-        self.sel_proj = lin(bf16(t["candidate_selector.hidden_projection.weight"]))
+        self.sel_proj = lin(rows("candidate_selector.hidden_projection"))
         self.pred_cb = t["candidate_selector.predecessor_codebook.weight"]
         self.succ_cb = t["candidate_selector.successor_codebook.weight"]
         self.layers = []
         for l in range(self.L):
             g = lambda n: t[f"layers.{l}.{n}"]
-            kv = bf16(torch.cat([g("self_attn.k_proj.weight"), g("self_attn.v_proj.weight")], 0))
+            kv = rows(f"layers.{l}.self_attn.k_proj", f"layers.{l}.self_attn.v_proj")
+            gu, down = mlp(l)
             self.layers.append(dict(
                 in_norm=g("input_layernorm.weight"), post_norm=g("post_attention_layernorm.weight"),
                 qkv=lin(fp8_rows(f"layers.{l}.self_attn.q_proj"), kv), kv=lin(kv),
                 o=lin(fp8_rows(f"layers.{l}.self_attn.o_proj")), q_norm=g("self_attn.q_norm.weight"),
-                k_norm=g("self_attn.k_norm.weight"),
-                gu=lin(nvfp4(f"layers.{l}.mlp.gate_up_proj")), down=lin(nvfp4(f"layers.{l}.mlp.down_proj")),
+                k_norm=g("self_attn.k_norm.weight"), gu=gu, down=down,
                 ac_base=g("attention_conv.base_kernel"), ac_proj=lin(bf16(g("attention_conv.kernel_projection.weight"))),
                 mc_base=g("mlp_conv.base_kernel"), mc_proj=lin(bf16(g("mlp_conv.kernel_projection.weight")))))
         del t
