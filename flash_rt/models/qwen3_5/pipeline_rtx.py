@@ -122,6 +122,8 @@ class _Fa2:
 
 
 class HybridDecoderRtx:
+    linear_cls = hy.Linear   # the Linear of the layers and the head (a target may route its long rows)
+
     def __init__(self, w: DecoderWeights, max_seq: int, prefill_chunk: int = 1024, taps=(), device="cuda",
                  opt: DecoderOptions | None = None):
         g = self.g = w.geo
@@ -208,7 +210,7 @@ class HybridDecoderRtx:
         self.scratch = hy.PrefillScratch(max_rows=Rm, max_k=max(g.inter, g.hidden, g.lin_v,
                                                                 opt.scratch_taps * g.hidden),
                                          max_rowscaled_n=max([g.hidden] + rowscaled), device=dev)
-        mk = lambda pws: hy.Linear(pws, V, self.scratch, device=dev, opt=opt.linear)
+        mk = lambda pws: self.linear_cls(pws, V, self.scratch, device=dev, opt=opt.linear)
         self.gemms = []
         for L in w.layers:
             d = {"gu": mk(L.gu), "down": mk(L.down)}

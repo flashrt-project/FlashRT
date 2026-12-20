@@ -19,6 +19,7 @@ COMMIT, PEEK, FOLD = 0, 1, 2
 # where CMake writes the shared libraries (the flash_rt package directory)
 LIB_DIR = Path(__file__).resolve().parents[2]
 _LIB = None
+_BACKEND = None   # the architecture the bound library is built for: "sm120" here, another binding module's own name
 PDL = int(os.environ.get("FRT_HY_PDL", "1"))   # 0: launch every kernel without programmatic dependent launch
 _PDL_LAST = set()
 
@@ -39,6 +40,32 @@ def require_device(device=None):
     if cap != (12, 0):
         raise RuntimeError(f"libflashrt_hybrid_sm120 runs on SM 12.0 GPUs (RTX 50 series, RTX PRO Blackwell); "
                            f"this device is SM {cap[0]}.{cap[1]}")
+    if _LIB is not None and _BACKEND != "sm120":
+        raise _conflict("sm120")
+
+
+def bound_backend() -> str | None:
+    """The architecture the bound library is built for (None: nothing is bound yet)."""
+    return _BACKEND
+
+
+def _conflict(backend: str) -> RuntimeError:
+    return RuntimeError(
+        f"this process runs the hybrid library built for {_BACKEND} ({getattr(_LIB, '_name', '?')}); a {backend} "
+        f"model cannot be bound next to it. The library handle and its launch settings are the process's: one "
+        f"architecture per process (a worker process per card).")
+
+
+def claim(backend: str = "sm120"):
+    """A model built for `backend` is about to use the bound library: load this module's library when nothing is
+    bound (backend "sm120"; another backend binds its own through its binding module), refuse when a library of
+    another backend is bound. Nothing of the bound library changes on a refusal."""
+    if _LIB is None:
+        if backend != "sm120":
+            raise RuntimeError(f"no {backend} hybrid library is bound: bind it through its own module first")
+        load(library_path())
+    elif _BACKEND != backend:
+        raise _conflict(backend)
 
 
 def lib() -> ctypes.CDLL:
@@ -47,14 +74,19 @@ def lib() -> ctypes.CDLL:
     return _LIB
 
 
-def load(path: str) -> ctypes.CDLL:
-    """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing)."""
-    global _LIB
+def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
+    """Bind (or re-bind) the library at `path`; later calls use it (variants are compared by re-capturing).
+    backend: the architecture it is built for. Re-binding is for variants of one backend: a library of another
+    backend is refused while one is bound (the models that run on the bound one keep it)."""
+    global _LIB, _BACKEND
+    if _LIB is not None and _BACKEND != backend:
+        raise _conflict(backend)
     if not Path(path).is_file():
         raise FileNotFoundError(
             f"{path} not found. Build it with -DGPU_ARCH=120 -DFLASHRT_ENABLE_HYBRID_SM120=ON (CMake target "
             f"flashrt_hybrid_sm120) or csrc/hybrid_sm120/build.sh, or name it in FLASHRT_HYBRID_SM120_LIB.")
     _LIB = ctypes.CDLL(path)
+    _BACKEND = backend
     _LIB.frt_hy_rows_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {
@@ -427,6 +459,10 @@ class LinearOptions:
     # long-row FP8 weights: "w8a8" quantizes activations (MXFP8, FP8 tensor cores); "w8a16" keeps BF16 activations
     # and multiplies the exact BF16 image of the FP8 codes (a BF16 copy of the weight)
     fp8_long: str = "w8a8"
+    # long-row NVFP4 weights: "w4a4" quantizes activations (FP4 tensor cores); "w4a16" keeps BF16 activations and
+    # multiplies the exact BF16 image of code x block scale (a BF16 copy of the weight, nvfp4_bf16; the global scales
+    # stay in alpha): the weight-only reading of the rows GEMM, for targets without FP4 tensor cores
+    nvfp4_long: str = "w4a4"
     # long rows, per-row-scaled weights, BF16 epilogue: BF16 product scaled in place (one more BF16 rounding than the
     # FP32 product + frt_hy_rowscale_out)
     rowscale_bf16: bool = False
@@ -738,6 +774,10 @@ class Linear:
             if getattr(pw, "bf16", None) is None:
                 pw.bf16 = pw.data.view(torch.float8_e4m3fn).to(torch.bfloat16)
             pw = _Bf16View(pw)
+        elif pw.fmt == NVFP4 and self.opt.nvfp4_long == "w4a16":
+            if getattr(pw, "bf16", None) is None:
+                pw.bf16 = nvfp4_bf16(pw)
+            pw = _Bf16View(pw)
         if pw.fmt == BF16:
             xp, ldx, xsf, alpha = x.data_ptr(), x.stride(0), None, d.ones
             alpha_of = lambda i, sc: _const_alpha(d, sc)
@@ -803,8 +843,27 @@ class Linear:
             start = end
 
 
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def nvfp4_bf16(pw: PackedWeight) -> torch.Tensor:
+    """The BF16 image of an NVFP4 weight without its segment scales, flat [N * K]: code value x E4M3 block scale,
+    exact (2 x 4 significant bits)."""
+    N, K = pw.N, pw.K
+    dev = pw.data.device
+    lut = torch.tensor(_E2M1_VALUES + tuple(-v for v in _E2M1_VALUES), dtype=torch.bfloat16, device=dev)
+    sf = from_blocked(pw.sf, N, K // 16).view(torch.float8_e4m3fn)
+    out = torch.empty(N, K, dtype=torch.bfloat16, device=dev)
+    data = pw.data.view(N, K // 2)
+    for r0 in range(0, N, 2048):   # row chunks: bounded temporaries
+        b = data[r0:r0 + 2048]
+        codes = torch.stack([b & 15, b >> 4], -1).view(b.shape[0], K // 16, 16).long()
+        out[r0:r0 + 2048] = (lut[codes] * sf[r0:r0 + 2048].to(torch.bfloat16)[..., None]).view(-1, K)
+    return out.view(-1)
+
+
 class _Bf16View:
-    """A per-row-scaled FP8 weight seen through its exact BF16 copy (same segments and row scales)."""
+    """A quantized weight seen through its exact BF16 copy (same segments, segment scales and row scales)."""
 
     def __init__(self, pw: PackedWeight):
         self.fmt, self.data, self.sf, self.N, self.K = BF16, pw.bf16, None, pw.N, pw.K
