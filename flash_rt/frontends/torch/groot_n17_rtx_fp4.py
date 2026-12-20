@@ -400,21 +400,7 @@ class GrootN17TorchFrontendRtxFP4(GrootN17TorchFrontendRtxFP8):
         D, FF = P.D, P.FF
         dev = self.device
         if not hasattr(self, "_dit_nvfp4_sites"):
-            self._dit_nvfp4_keep = []
-            qkv, q, o, up, down = [], [], [], [], []
-            with torch.no_grad():
-                for li in range(P.LAYERS):
-                    t = lambda name: self._ckpt_bf16_tensor(_BLOCK.format(li, name))   # noqa: E731
-                    if li % 2 == 1:
-                        w = torch.cat([t("attn1.to_q.weight"), t("attn1.to_k.weight"), t("attn1.to_v.weight")], 0)
-                        b = torch.cat([self._dit_q_b[li], self._dit_k_b[li], self._dit_v_b[li]])
-                        qkv.append(self._quantize_nvfp4_site(w, b))
-                    else:
-                        q.append(self._quantize_nvfp4_site(t("attn1.to_q.weight"), self._dit_q_b[li]))
-                    o.append(self._quantize_nvfp4_site(t("attn1.to_out.0.weight"), self._dit_o_b[li]))
-                    up.append(self._quantize_nvfp4_site(t("ff.net.0.proj.weight"), self._dit_ff_proj_b[li]))
-                    down.append(self._quantize_nvfp4_site(t("ff.net.2.weight"), self._dit_ff_down_b[li]))
-            self._dit_nvfp4_sites = {"qkv": qkv, "q": q, "o": o, "ff_up": up, "ff_down": down}
+            self._dit_nvfp4_sites, self._dit_nvfp4_keep = self._quantize_dit_nvfp4()
             self._k_dit_xn_fp4 = torch.empty(Sa, D // 2, dtype=torch.uint8, device=dev)
             self._k_dit_xn_sf = torch.zeros(Sa, D // 16, dtype=torch.uint8, device=dev)
             self._k_dit_hid_fp4 = torch.empty(Sa, FF // 2, dtype=torch.uint8, device=dev)
@@ -457,6 +443,49 @@ class GrootN17TorchFrontendRtxFP4(GrootN17TorchFrontendRtxFP8):
         if fresh and self._CK_NVFP4 and hasattr(self._fvk, "nvfp4_gemm_bias_res_bf16out"):
             self._setup_cross_kv_nvfp4()
 
+    def _quantize_dit_nvfp4(self) -> tuple:
+        """The DiT's NVFP4 GEMM sites by kind (packed weights, scales, bias,
+        global scale; see :meth:`_quantize_nvfp4_site`) and the tensors that
+        hold them."""
+        from flash_rt.models.groot_n17 import pipeline_rtx_nvfp4 as P
+        self._dit_nvfp4_keep = []
+        qkv, q, o, up, down = [], [], [], [], []
+        with torch.no_grad():
+            for li in range(P.LAYERS):
+                t = lambda name: self._ckpt_bf16_tensor(_BLOCK.format(li, name))   # noqa: E731
+                if li % 2 == 1:
+                    w = torch.cat([t("attn1.to_q.weight"), t("attn1.to_k.weight"), t("attn1.to_v.weight")], 0)
+                    b = torch.cat([self._dit_q_b[li], self._dit_k_b[li], self._dit_v_b[li]])
+                    qkv.append(self._quantize_nvfp4_site(w, b))
+                else:
+                    q.append(self._quantize_nvfp4_site(t("attn1.to_q.weight"), self._dit_q_b[li]))
+                o.append(self._quantize_nvfp4_site(t("attn1.to_out.0.weight"), self._dit_o_b[li]))
+                up.append(self._quantize_nvfp4_site(t("ff.net.0.proj.weight"), self._dit_ff_proj_b[li]))
+                down.append(self._quantize_nvfp4_site(t("ff.net.2.weight"), self._dit_ff_down_b[li]))
+        return {"qkv": qkv, "q": q, "o": o, "ff_up": up, "ff_down": down}, self._dit_nvfp4_keep
+
+    def _cross_kv_nvfp4_weights(self, name: str) -> tuple:
+        """The concatenated K|V weights of the ``name`` ("text" / "image")
+        cross blocks on NVFP4: (packed, swizzled scales, bias, global scale,
+        N, blocks)."""
+        fvk, dev, Kd = self._fvk, self.device, 2048
+        blocks = [j for j in range(16) if ((2 * j) % 4 == 0) == (name == "text")]
+        w = torch.cat([self._ckpt_bf16_tensor(_BLOCK.format(2 * j, f"attn1.to_{kv}.weight"))
+                       for j in blocks for kv in ("k", "v")], 0).contiguous()        # [N, K]
+        b = torch.cat([getattr(self, f"_dit_{kv}_b")[2 * j].to(torch.bfloat16)
+                       for j in blocks for kv in ("k", "v")]).contiguous()
+        N = w.shape[0]
+        w_gs = (w.float().abs().amax() / (6.0 * 448.0)).clamp_min(1e-12).reshape(1).contiguous()
+        q = torch.empty(N, Kd // 2, dtype=torch.uint8, device=dev)
+        sf_lin = torch.empty(N, Kd // 16, dtype=torch.uint8, device=dev)
+        rc = fvk.nvfp4_skinny_quantize_weight(w.data_ptr(), w_gs.data_ptr(), q.data_ptr(), sf_lin.data_ptr(),
+                                              N, Kd, 0, self._DIT_WEIGHT_MSE_STEPS)
+        if rc != 0:
+            raise RuntimeError(f"N1.7 cross-KV NVFP4 weight quantization failed: cudaError {rc}")
+        sfb = torch.zeros(fvk.nvfp4_sf_swizzled_bytes(N, Kd), dtype=torch.uint8, device=dev)
+        fvk.nvfp4_sf_linear_to_swizzled(sf_lin.data_ptr(), sfb.data_ptr(), N, Kd, True, 0)
+        return q, sfb, b, w_gs, N, blocks
+
     def _setup_cross_kv_nvfp4(self) -> None:
         fvk = self._fvk
         dev = self.device
@@ -466,32 +495,17 @@ class GrootN17TorchFrontendRtxFP4(GrootN17TorchFrontendRtxFP8):
         with torch.no_grad():
             for name, src, rows in (("text", self._ck_text_src, self._ck_nt),
                                     ("image", self._ck_image_src, self._ck_ni)):
-                blocks = [j for j in range(16) if ((2 * j) % 4 == 0) == (name == "text")]
-                w = torch.cat([self._ckpt_bf16_tensor(_BLOCK.format(2 * j, f"attn1.to_{kv}.weight"))
-                               for j in blocks for kv in ("k", "v")], 0).contiguous()        # [N, K]
-                b = torch.cat([getattr(self, f"_dit_{kv}_b")[2 * j].to(torch.bfloat16)
-                               for j in blocks for kv in ("k", "v")]).contiguous()
-                N = w.shape[0]
-                w_gs = (w.float().abs().amax() / (6.0 * 448.0)).clamp_min(1e-12).reshape(1).contiguous()
-                q = torch.empty(N, Kd // 2, dtype=torch.uint8, device=dev)
-                sf_lin = torch.empty(N, Kd // 16, dtype=torch.uint8, device=dev)
-                rc = fvk.nvfp4_skinny_quantize_weight(w.data_ptr(), w_gs.data_ptr(), q.data_ptr(), sf_lin.data_ptr(),
-                                                      N, Kd, 0, self._DIT_WEIGHT_MSE_STEPS)
-                if rc != 0:
-                    raise RuntimeError(f"N1.7 cross-KV NVFP4 weight quantization failed: cudaError {rc}")
-                sfb = torch.zeros(fvk.nvfp4_sf_swizzled_bytes(N, Kd), dtype=torch.uint8, device=dev)
-                fvk.nvfp4_sf_linear_to_swizzled(sf_lin.data_ptr(), sfb.data_ptr(), N, Kd, True, 0)
-                # static activation global scale from the set_prompt frame
-                # (amax / 448: 6x headroom before the block scales saturate)
-                a_gs = (src.float().abs().amax() / 448.0).clamp_min(1e-12).reshape(1).contiguous()
+                q, sfb, b, w_gs, N, blocks = self._cross_kv_nvfp4_weights(name)
+                # static activation global scale (amax / 448: 6x headroom before
+                # the block scales saturate)
+                a_gs = (self._cross_kv_act_amax(name, src) / 448.0).clamp_min(1e-12).reshape(1).contiguous()
                 a = torch.empty(rows, Kd // 2, dtype=torch.uint8, device=dev)
                 sfa = torch.zeros(fvk.nvfp4_sf_bytes(rows, Kd), dtype=torch.uint8, device=dev)
                 out = torch.empty(rows, N, dtype=torch.bfloat16, device=dev)
                 alpha = (a_gs * w_gs).contiguous()          # device scalar the GEMM epilogue reads
-                keep += [q, sfb, b, w_gs, a_gs, alpha, a, sfa, out]
+                keep += [a_gs, alpha, a, sfa, out]
                 groups[name] = {"src": src, "rows": rows, "N": N, "w": q, "sfb": sfb, "b": b, "a": a, "sfa": sfa,
                                 "a_gs": a_gs, "alpha": alpha, "out": out, "blocks": blocks}
-                del w
         for g in groups.values():
             for t, j in enumerate(g["blocks"]):
                 self._dit_cross_K[j] = g["out"][:, 2 * t * D:(2 * t + 1) * D]
@@ -500,6 +514,11 @@ class GrootN17TorchFrontendRtxFP4(GrootN17TorchFrontendRtxFP8):
         if hasattr(self, "_dit_attn"):
             delattr(self, "_dit_attn")
         self._cross_kv_fwd(0)
+
+    def _cross_kv_act_amax(self, name: str, src) -> torch.Tensor:
+        """The activation maximum of the ``name`` ("text" / "image") cross
+        K/V input the static global scale is set from: the set_prompt frame's."""
+        return src.float().abs().amax().reshape(1)
 
     def _cross_kv_fwd(self, s: int) -> None:
         if not hasattr(self, "_ck_nvfp4"):

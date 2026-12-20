@@ -600,14 +600,52 @@ class GrootN17TorchFrontendThor:
         """Calibrate the DiT FFN activation scales over a representative bf16
         denoising run, quantize the FFN weights to FP8, and splice the FP8
         entries into ``step_weights`` / ``bp`` so the captured graph uses the
-        FP8 FFN path. Attention GEMMs stay bf16 (launch-bound at M=41)."""
+        FP8 FFN path. Attention GEMMs stay bf16 (launch-bound at M=41).
+        The maxima are measured by :meth:`_measure_dit_ffn_amax` and the FP8
+        weights made by :meth:`_quantize_dit_fp8`."""
+        dev = self.device
+        Sa = action_horizon + 1
+        act_fc1, act_fc2, act_qkv = self._measure_dit_ffn_amax(
+            num_inference_timesteps, action_horizon, state_fwd, ae_fwd,
+            post_fwd, step_weights, bp, dims)
+
+        # the FP8 weight layout the frontend packed (the RTX FP8 frontends set
+        # it at construction), else the selection
+        fp8_layout = self.__dict__.get("fp8_layout") or select_fp8_layout(getattr(self, "hardware", None), None)
+
+        # Quantize FFN weights to FP8 (per-tensor). The SM120-safe path keeps
+        # the legacy descale+epilogue contract; the SM89 path carries explicit
+        # act/weight scales and dispatches the GEMM by layout.
+        f8 = torch.float8_e4m3fn
+        self._k_xn_fp8 = torch.empty(Sa, 1536, dtype=f8, device=dev)
+        self._k_ff_fp16 = torch.empty(Sa, 6144, dtype=torch.float16, device=dev)
+        self._k_ff_fp8 = torch.empty(Sa, 6144, dtype=f8, device=dev)
+        self._k_qkv_buf = torch.empty(Sa, 3 * 1536, dtype=torch.bfloat16, device=dev)
+        self._k_qkv_xn_fp8 = torch.empty(Sa, 1536, dtype=f8, device=dev)
+        dit_fp8_impl = getattr(self, "_DIT_FP8_IMPL", "thor_epilogue")
+        use_sm120_safe = dit_fp8_impl == "sm120_safe"
+        self._dit_ff_fp8_keep, update = self._quantize_dit_fp8(act_fc1, act_fc2, act_qkv,
+                                                               use_sm120_safe, fp8_layout)
+        for step in range(num_inference_timesteps):
+            step_weights[step].update(update)
+        bp.update(xn_fp8=self._k_xn_fp8.data_ptr(),
+                  ff_fp16=self._k_ff_fp16.data_ptr(),
+                  ff_fp8=self._k_ff_fp8.data_ptr(),
+                  qkv_buf=self._k_qkv_buf.data_ptr(),
+                  qkv_xn_fp8=self._k_qkv_xn_fp8.data_ptr())
+
+    def _measure_dit_ffn_amax(self, num_inference_timesteps, action_horizon,
+                              state_fwd, ae_fwd, post_fwd, step_weights, bp,
+                              dims):
+        """The DiT's FP8 activation maxima (FFN in, FFN mid, self-attention
+        QKV in) over one bf16 denoising run: zero state, seed-0 noise, the
+        current backbone."""
         from flash_rt.models.groot_n17 import pipeline_thor
         dev = self.device
         Sa = action_horizon + 1
         bufs = self._infer_bufs
         xn_t = bufs["dit_xn"]
         ff_t = bufs["dit_ff_proj_out"]
-
         # Representative inputs: warmup state (zeros) + seeded noise.
         self._cross_kv_fwd(0)
         self._k_state_in.zero_()
@@ -644,22 +682,16 @@ class GrootN17TorchFrontendThor:
                 act_fc1[li] = max(act_fc1[li], float(xn_t[:Sa].abs().max().item()))
                 act_fc2[li] = max(act_fc2[li], float(ff_t[:Sa].abs().max().item()))
             post_fwd(step, 0)
+        return act_fc1, act_fc2, act_qkv
 
-        # the FP8 weight layout the frontend packed (the RTX FP8 frontends set
-        # it at construction), else the selection
-        fp8_layout = self.__dict__.get("fp8_layout") or select_fp8_layout(getattr(self, "hardware", None), None)
-
-        # Quantize FFN weights to FP8 (per-tensor). The SM120-safe path keeps
-        # the legacy descale+epilogue contract; the SM89 path carries explicit
-        # act/weight scales and dispatches the GEMM by layout.
+    def _quantize_dit_fp8(self, act_fc1, act_fc2, act_qkv, use_sm120_safe, fp8_layout):
+        """The DiT's FP8 FFN and self-attention QKV weights and the activation
+        scales of the given maxima: the tensors to keep alive and the entries
+        every step's weights take."""
+        dev = self.device
         FP8_MAX = 448.0
         f8 = torch.float8_e4m3fn
-        self._k_xn_fp8 = torch.empty(Sa, 1536, dtype=f8, device=dev)
-        self._k_ff_fp16 = torch.empty(Sa, 6144, dtype=torch.float16, device=dev)
-        self._k_ff_fp8 = torch.empty(Sa, 6144, dtype=f8, device=dev)
-        self._dit_ff_fp8_keep = []
-        dit_fp8_impl = getattr(self, "_DIT_FP8_IMPL", "thor_epilogue")
-        use_sm120_safe = dit_fp8_impl == "sm120_safe"
+        keep = []
         proj_fp8, down_fp8, projb16 = [], [], []
         proj_ws, down_fp8_nt, down_ws = [], [], []
         a_fc1, a_fc2, s_fc1, s_fc2 = [], [], [], []
@@ -680,7 +712,7 @@ class GrootN17TorchFrontendThor:
                   else self._dit_ff_proj_b[li].bfloat16().contiguous())
             sf1 = torch.tensor([act_fc1[li] / FP8_MAX], dtype=torch.float32, device=dev)
             sf2 = torch.tensor([act_fc2[li] / FP8_MAX], dtype=torch.float32, device=dev)
-            self._dit_ff_fp8_keep += [pf, df, pb, sf1, sf2]
+            keep += [pf, df, pb, sf1, sf2]
             proj_fp8.append(pf.data_ptr()); down_fp8.append(df.data_ptr())
             projb16.append(pb.data_ptr())
             s_fc1.append(sf1.data_ptr()); s_fc2.append(sf2.data_ptr())
@@ -688,23 +720,21 @@ class GrootN17TorchFrontendThor:
                 df_nt = df.t().contiguous()
                 sw_p = torch.tensor([ws_p], dtype=torch.float32, device=dev)
                 sw_d = torch.tensor([ws_d], dtype=torch.float32, device=dev)
-                self._dit_ff_fp8_keep += [df_nt, sw_p, sw_d]
+                keep += [df_nt, sw_p, sw_d]
                 proj_ws.append(sw_p.data_ptr())
                 down_fp8_nt.append(df_nt.data_ptr())
                 down_ws.append(sw_d.data_ptr())
             else:
-                self._dit_ff_fp8_keep += [
+                keep += [
                     torch.tensor([ws_p], dtype=torch.float32, device=dev),
                     torch.tensor([ws_d], dtype=torch.float32, device=dev),
                 ]
-                w_fc1.append(self._dit_ff_fp8_keep[-2].data_ptr())
-                w_fc2.append(self._dit_ff_fp8_keep[-1].data_ptr())
+                w_fc1.append(keep[-2].data_ptr())
+                w_fc2.append(keep[-1].data_ptr())
             a_fc1.append((act_fc1[li] / FP8_MAX) * ws_p)
             a_fc2.append((act_fc2[li] / FP8_MAX) * ws_d)
         # Fused FP8 QKV for the 16 self-attn layers: concat q/k/v ([D,D] each)
         # → [D, 3D], quantize per-tensor. j indexes self-attn layers (li=2j+1).
-        self._k_qkv_buf = torch.empty(Sa, 3 * 1536, dtype=torch.bfloat16, device=dev)
-        self._k_qkv_xn_fp8 = torch.empty(Sa, 1536, dtype=f8, device=dev)
         qkv_fp8, qkv_fp8_nt, qkv_b, a_qkv, s_qkv, qkv_ws = [], [], [], [], [], []
         w_qkv = []
         for j in range(16):
@@ -716,48 +746,43 @@ class GrootN17TorchFrontendThor:
                 qw = qw.t().contiguous()
             qf = (qw / ws_q).to(f8).contiguous()
             sq = torch.tensor([act_qkv[j] / FP8_MAX], dtype=torch.float32, device=dev)
-            self._dit_ff_fp8_keep += [qf, qb, sq]
+            keep += [qf, qb, sq]
             qkv_fp8.append(qf.data_ptr()); qkv_b.append(qb.data_ptr()); s_qkv.append(sq.data_ptr())
             if use_sm120_safe:
                 qf_nt = qf.t().contiguous()
                 sw_q = torch.tensor([ws_q], dtype=torch.float32, device=dev)
-                self._dit_ff_fp8_keep += [qf_nt, sw_q]
+                keep += [qf_nt, sw_q]
                 qkv_fp8_nt.append(qf_nt.data_ptr())
                 qkv_ws.append(sw_q.data_ptr())
             else:
                 wq = torch.tensor([ws_q], dtype=torch.float32, device=dev)
-                self._dit_ff_fp8_keep.append(wq)
+                keep.append(wq)
                 w_qkv.append(wq.data_ptr())
             a_qkv.append((act_qkv[j] / FP8_MAX) * ws_q)
-        for step in range(num_inference_timesteps):
-            if use_sm120_safe:
-                step_weights[step].update(
-                    ff_proj_w_fp8_sm120=proj_fp8,
-                    ff_proj_weight_scale=proj_ws,
-                    ff_down_w_fp8_nt=down_fp8_nt,
-                    ff_down_weight_scale=down_ws,
-                    ff_proj_b=projb16,  # fp16 bias for the explicit GELU path
-                    act_fc1_scale=s_fc1,
-                    act_fc2_scale=s_fc2,
-                    qkv_w_fp8_nt=qkv_fp8_nt,
-                    qkv_weight_scale=qkv_ws,
-                    qkv_b=qkv_b,
-                    act_qkv_scale=s_qkv)
-            else:
-                step_weights[step].update(
-                    ff_proj_w_fp8=proj_fp8, ff_down_w_fp8=down_fp8,
-                    ff_proj_b=projb16,
-                    act_fc1_scale=s_fc1, act_fc2_scale=s_fc2,
-                    w_fc1_scale=w_fc1, w_fc2_scale=w_fc2,
-                    ff_fp8_layout=fp8_layout,
-                    qkv_w_fp8=qkv_fp8, qkv_b=qkv_b,
-                    act_qkv_scale=s_qkv, w_qkv_scale=w_qkv,
-                    qkv_fp8_layout=fp8_layout)
-        bp.update(xn_fp8=self._k_xn_fp8.data_ptr(),
-                  ff_fp16=self._k_ff_fp16.data_ptr(),
-                  ff_fp8=self._k_ff_fp8.data_ptr(),
-                  qkv_buf=self._k_qkv_buf.data_ptr(),
-                  qkv_xn_fp8=self._k_qkv_xn_fp8.data_ptr())
+        if use_sm120_safe:
+            update = dict(
+                ff_proj_w_fp8_sm120=proj_fp8,
+                ff_proj_weight_scale=proj_ws,
+                ff_down_w_fp8_nt=down_fp8_nt,
+                ff_down_weight_scale=down_ws,
+                ff_proj_b=projb16,  # fp16 bias for the explicit GELU path
+                act_fc1_scale=s_fc1,
+                act_fc2_scale=s_fc2,
+                qkv_w_fp8_nt=qkv_fp8_nt,
+                qkv_weight_scale=qkv_ws,
+                qkv_b=qkv_b,
+                act_qkv_scale=s_qkv)
+        else:
+            update = dict(
+                ff_proj_w_fp8=proj_fp8, ff_down_w_fp8=down_fp8,
+                ff_proj_b=projb16,
+                act_fc1_scale=s_fc1, act_fc2_scale=s_fc2,
+                w_fc1_scale=w_fc1, w_fc2_scale=w_fc2,
+                ff_fp8_layout=fp8_layout,
+                qkv_w_fp8=qkv_fp8, qkv_b=qkv_b,
+                act_qkv_scale=s_qkv, w_qkv_scale=w_qkv,
+                qkv_fp8_layout=fp8_layout)
+        return keep, update
 
     def _capture_kernel_dit_graphs(self, num_inference_timesteps: int = 4,
                                     action_horizon: int = 40) -> None:
