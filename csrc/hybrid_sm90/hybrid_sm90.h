@@ -7,6 +7,7 @@
 #include <cuda_runtime_api.h>
 #include <stdint.h>
 
+#include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm80/hybrid_sm80.h"
 
 #ifdef __cplusplus
@@ -34,6 +35,24 @@ int frt_hy_gemm90_e4m3(const frt_hy_gemm_s8_args* a, cudaStream_t s);
 // (round to nearest even, saturating; a zero row: xs = 0, xq = 0). K % 16 == 0, 16-byte aligned x and xq,
 // ldx % 8 == 0, ldq % 16 == 0.
 int frt_hy_e4m3_quant_rows(const void* x, int ldx, int R, int K, void* xq, int ldq, float* xs, cudaStream_t s);
+
+// frt_hy_rows_gemm / frt_hy_rows_gemm_norm (hybrid_sm120.h: R <= 16 rows, weight-only, BF16 activations) for an FP8
+// weight through the FP16 tensor-core format (csrc/hybrid_sm90/rows_f16.cu): the same arguments. The codes become
+// FP16 exactly, in one instruction per two; the activations are converted to FP16 -- exactly when their magnitude is
+// in [2^-17, 65504] or zero, and then the outputs are frt_hy_rows_gemm's bit for bit; a smaller one is rounded to a
+// multiple of 2^-24, a larger one saturates. Returns 1 for a weight that is not FP8 (run the library entry).
+int frt_hy_rows_f16(const frt_hy_rows_gemm_args* a, cudaStream_t s);
+int frt_hy_rows_f16_norm(const frt_hy_rows_gemm_args* a, const void* norm_w, float eps, float offset, cudaStream_t s);
+// frt_hy_rows_gu / frt_hy_rows_gu_norm for an FP8 gate | up weight w [2 I][K] with row scales [2 I], through FP16:
+// act[r][c] = bf16(bf16(bf16(silu(g)) * u) * pqs[c]) with g, u the values frt_hy_rows_f16 gives for gate row c and
+// up row I + c at one tile per block (the decode gate|up projection straight into the MLP activation; with the norm:
+// frt_hy_rmsnorm_strided of the residual stream first). R <= 8 (norm: R <= 4, K <= 5120), I % 8 == 0,
+// K % 128 == 0, K >= 1024.
+int frt_hy_rows_f16_gu(const void* w, const float* row_scale, const void* x, int ldx, int R, int I, int K,
+                       const void* pqs, void* act, int lda, cudaStream_t s, int pdl);
+int frt_hy_rows_f16_gu_norm(const void* w, const float* row_scale, const void* x, int ldx, int R, int I, int K,
+                            const void* pqs, void* act, int lda, const void* norm_w, float eps, float offset,
+                            cudaStream_t s, int pdl);
 
 #ifdef __cplusplus
 }

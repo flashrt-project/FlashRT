@@ -292,3 +292,114 @@ def test_long_row_modes_sm90():
     hybrid_sm90.set_long_rows(hybrid_sm90.long_mode())     # the current mode: nothing to change
     with pytest.raises(ValueError):
         hybrid_sm90.set_long_rows("fp4")
+
+
+def _fp16_rows(rows, K, seed):
+    """BF16 activations whose magnitudes are FP16 values ([2^-17, 65504] or zero), one channel far above the rest."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(rows, K, device="cuda", generator=g) * torch.exp(0.7 * torch.randn(K, device="cuda", generator=g))
+    x[:, 3] *= 500.0
+    x = x.to(torch.bfloat16)
+    a = x.float().abs()
+    x = torch.where((a < 2.0 ** -17) & (a > 0), torch.zeros_like(x), x)
+    return x.float().clamp(-65504, 65504).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("N,K", [(4096, 4096), (24576, 4096), (4096, 12288), (1008, 1280), (16, 128)])
+def test_rows_f16_is_the_rows_gemm(N, K):
+    """FP8 weights through the FP16 tensor-core format: while every activation is an FP16 value the rows GEMM's
+    bits -- every row count (1..16: both tile shapes and the K split), every epilogue, and the norm-fused form."""
+    from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+    g = torch.Generator(device="cuda").manual_seed(N + K)
+    pw = hy.pack_fp8_rows((torch.randn(N, K, device="cuda", generator=g) * 0.02).to(torch.bfloat16))
+    opt = hy.LinearOptions()
+    new, old = hybrid_sm90.RowsGemm(pw, opt), hy.RowsGemm(pw, opt)
+    x = _fp16_rows(16, K, N)
+    for R in (1, 2, 4, 5, 8, 9, 16):
+        for epi in (hy.EPI_BF16, hy.EPI_ADD, hy.EPI_F32):
+            base = torch.randn(R + 1, N + 8, device="cuda", generator=g).to(
+                torch.float32 if epi == hy.EPI_F32 else torch.bfloat16)
+            y1, y0 = base.clone(), base.clone()
+            new(x.data_ptr(), x.stride(0), y1.data_ptr(), y1.stride(0), R, epi)
+            old(x.data_ptr(), x.stride(0), y0.data_ptr(), y0.stride(0), R, epi)
+            assert torch.equal(y1.view(-1).view(torch.uint8), y0.view(-1).view(torch.uint8)), (R, epi)
+    if K <= 5120:
+        nw = (torch.rand(K, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
+        h = (torch.randn(4, K, device="cuda", generator=g) * 3).to(torch.bfloat16)
+        for R in (1, 2, 4):
+            y1, y0 = (torch.zeros(R, N, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+            new.call_norm(h.data_ptr(), h.stride(0), y1.data_ptr(), y1.stride(0), R, (nw, 1e-6, 0.0))
+            old.call_norm(h.data_ptr(), h.stride(0), y0.data_ptr(), y0.stride(0), R, (nw, 1e-6, 0.0))
+            assert torch.equal(y1.view(torch.int16), y0.view(torch.int16)), R
+
+
+def test_rows_f16_outside_fp16():
+    """An activation that is not an FP16 value: below 2^-17 it is rounded to a multiple of 2^-24 (the outputs move by
+    less than FP32 rounding does), above 65504 it saturates there (finite, not the product)."""
+    from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+    N, K = 1024, 1024
+    g = torch.Generator(device="cuda").manual_seed(3)
+    pw = hy.pack_fp8_rows((torch.randn(N, K, device="cuda", generator=g) * 0.02).to(torch.bfloat16))
+    opt = hy.LinearOptions()
+    new, old = hybrid_sm90.RowsGemm(pw, opt), hy.RowsGemm(pw, opt)
+    x = _fp16_rows(2, K, 4)
+    x[0, 7], x[0, 9], x[1, 5] = 1e-9, -1e-6, 3e5
+    y1, y0 = (torch.zeros(2, N, dtype=torch.float32, device="cuda") for _ in range(2))
+    new(x.data_ptr(), x.stride(0), y1.data_ptr(), y1.stride(0), 2, hy.EPI_F32)
+    old(x.data_ptr(), x.stride(0), y0.data_ptr(), y0.stride(0), 2, hy.EPI_F32)
+    assert ((y1[0] - y0[0]).abs().max() / y0[0].abs().max()).item() < 1e-6
+    assert torch.isfinite(y1).all() and not torch.equal(y1[1], y0[1])
+    # what the kernel multiplied: 65504 (not a BF16 value) in place of 3e5 -- the row without that activation plus
+    # 65504 times its column of the weight
+    rest, unit = x.clone(), torch.zeros_like(x)
+    rest[1, 5], unit[1, 5] = 0.0, 1.0
+    yr, yu = (torch.zeros(2, N, dtype=torch.float32, device="cuda") for _ in range(2))
+    old(rest.data_ptr(), rest.stride(0), yr.data_ptr(), yr.stride(0), 2, hy.EPI_F32)
+    old(unit.data_ptr(), unit.stride(0), yu.data_ptr(), yu.stride(0), 2, hy.EPI_F32)
+    want = yr[1] + 65504.0 * yu[1]
+    assert ((y1[1] - want).abs().max() / want.abs().max()).item() < 1e-5
+    assert ((y0[1] - want).abs().max() / want.abs().max()).item() > 0.1
+
+
+@pytest.mark.parametrize("I,K", [(12288, 4096), (1024, 1024), (2048, 5120), (512, 8192)])
+def test_rows_f16_gu(I, K):
+    """The decode gate | up projection of an FP8 weight straight into the MLP activation (frt_hy_rows_f16_gu): the
+    rows GEMM at one tile per block followed by frt_hy_silu_mul(_scaled), bit for bit; with the norm in front
+    (frt_hy_rows_f16_gu_norm): frt_hy_rmsnorm_strided first."""
+    from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+    g = torch.Generator(device="cuda").manual_seed(I + K)
+    pw = hy.pack_fp8_rows((torch.randn(2 * I, K, device="cuda", generator=g) * 0.02).to(torch.bfloat16))
+    opt = hy.LinearOptions(kb=1, rows_gu=True)
+    lin, ref = hybrid_sm90.Linear([pw], 16, None, opt=opt), hy.RowsGemm(pw, opt)
+    pqs = (torch.rand(I, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
+    x = _fp16_rows(8, K, I)
+    sh = torch.cuda.current_stream().cuda_stream
+    was, hy.TPB = hy.TPB, 1
+    try:
+        for R in (1, 2, 4, 5, 8):
+            assert lin.rows_gu_ok(R)
+            for q in (None, pqs):
+                gu = torch.zeros(R, 2 * I, dtype=torch.bfloat16, device="cuda")
+                ref(x.data_ptr(), x.stride(0), gu.data_ptr(), gu.stride(0), R, hy.EPI_BF16)
+                a0, a1 = (torch.zeros(R, I, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+                if q is None:
+                    hy.call("frt_hy_silu_mul", gu.data_ptr(), gu.stride(0), a0.data_ptr(), I, R, I, sh, 0)
+                else:
+                    hy.call("frt_hy_silu_mul_scaled", gu.data_ptr(), gu.stride(0), q.data_ptr(), a0.data_ptr(), I, R, I,
+                            sh, 0)
+                lin.rows_gu(x, R, q, a1)
+                assert torch.equal(a0.view(torch.int16), a1.view(torch.int16)), (R, q is not None)
+        assert not lin.rows_gu_ok(9)
+        if K <= 5120:
+            nw = (torch.rand(K, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
+            h = (torch.randn(4, K, device="cuda", generator=g) * 3).to(torch.bfloat16)
+            for R in (1, 3, 4):
+                xn = torch.zeros(R, K, dtype=torch.bfloat16, device="cuda")
+                hy.call("frt_hy_rmsnorm_strided", h.data_ptr(), K, nw.data_ptr(), xn.data_ptr(), K, R, K, 1e-6, 1.0,
+                        sh, 0)
+                a0, a1 = (torch.zeros(R, I, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+                lin.rows_gu(xn, R, pqs, a0)
+                lin.rows_gu(h, R, pqs, a1, norm=(nw, 1e-6, 1.0))
+                assert torch.equal(a0.view(torch.int16), a1.view(torch.int16)), R
+    finally:
+        hy.TPB = was

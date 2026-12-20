@@ -39,6 +39,9 @@ LONG_DEFAULT = os.environ.get("FRT_SM90_LONG", "fp8")
 if LONG_DEFAULT not in LONG_MODES:
     raise ValueError(f"FRT_SM90_LONG={LONG_DEFAULT!r}: one of {LONG_MODES}")
 _FP8_LONG = False     # the "fp8" mode is on (underneath it hybrid_sm80 runs "s8" for the other weights)
+# rows of 16 or fewer over FP8 weights through the FP16 tensor-core format (csrc/hybrid_sm90/rows_f16.cu: one
+# instruction per two codes instead of seven); 0: the library's rows GEMM (the codes dequantized to BF16)
+ROWS_F16 = int(os.environ.get("FRT_SM90_ROWS_F16", "1"))
 # programmatic dependent launch (SM 9.0 has it): a kernel's static prologue runs under its predecessor's tail
 PDL = int(os.environ.get("FRT_SM90_PDL", "1"))
 # ... also on the long rows (prefill); 0 (default): there the kernels are launched plainly (measured slower with it)
@@ -111,6 +114,14 @@ def _bind_sm90(lib):
     lib.frt_hy_gemm90_plan.restype = I
     lib.frt_hy_e4m3_quant_rows.argtypes = [P, I, I, I, P, I, P, P]
     lib.frt_hy_e4m3_quant_rows.restype = I
+    lib.frt_hy_rows_f16.argtypes = [P, P]
+    lib.frt_hy_rows_f16.restype = I
+    lib.frt_hy_rows_f16_norm.argtypes = [P, P, ctypes.c_float, ctypes.c_float, P]
+    lib.frt_hy_rows_f16_norm.restype = I
+    lib.frt_hy_rows_f16_gu.argtypes = [P, P, P, I, I, I, I, P, P, I, P, I]
+    lib.frt_hy_rows_f16_gu.restype = I
+    lib.frt_hy_rows_f16_gu_norm.argtypes = [P, P, P, I, I, I, I, P, P, I, P, ctypes.c_float, ctypes.c_float, P, I]
+    lib.frt_hy_rows_f16_gu_norm.restype = I
 
 
 def long_mode() -> str:
@@ -215,9 +226,79 @@ def gemm_s8(pw: "hy.PackedWeight", d: "s80.S8Scratch", y: torch.Tensor, R: int, 
         raise RuntimeError(f"frt_hy_gemm90_s8 failed ({rc})")
 
 
+class RowsGemm(hy.RowsGemm):
+    """hy.RowsGemm of an FP8 weight through the FP16 tensor-core format (frt_hy_rows_f16, frt_hy_rows_f16_norm): the
+    library kernels with the codes converted to FP16 in one instruction per two. The activations are converted to
+    FP16 as well: exact for magnitudes in [2^-17, 65504] (then the outputs are the library kernels' bit for bit),
+    rounded below, saturated above."""
+
+    def call_norm(self, x: int, ldx: int, y: int, ldy: int, R: int, norm, epilogue=hy.EPI_BF16, stream=None, pdl=1):
+        a = self._args(x, ldx, y, ldy, R, epilogue, pdl)
+        nw, eps, offset = norm
+        rc = hy.lib().frt_hy_rows_f16_norm(ctypes.byref(a), nw.data_ptr(), ctypes.c_float(eps),
+                                           ctypes.c_float(offset), hy.stream_handle(stream))
+        if rc:
+            raise RuntimeError(f"frt_hy_rows_f16_norm failed ({rc})")
+
+    def __call__(self, x: int, ldx: int, y: int, ldy: int, R: int, epilogue=hy.EPI_BF16, stream=None, pdl=1):
+        a = self._args(x, ldx, y, ldy, R, epilogue, pdl)
+        w = self.w
+        a.kb = hy.KB if self.opt.kb is None else self.opt.kb
+        ws, cnt = hy.rows_workspace(w.data.device)
+        a.ws, a.ws_floats, a.cnt = ws.data_ptr(), ws.numel(), cnt.data_ptr()
+        nx = self.next
+        if nx is not None and hy.PREFETCH_MB > 0:
+            nd = min(nx.data.numel() * nx.data.element_size(), int(hy.PREFETCH_MB * (1 << 20)))
+            a.pf, a.pf_bytes = nx.data.data_ptr(), nd
+            if nx.sf is not None:
+                a.pf2, a.pf2_bytes = nx.sf.data_ptr(), min(nx.sf.numel(), nd // 8 + 4096)
+        rc = hy.lib().frt_hy_rows_f16(ctypes.byref(a), hy.stream_handle(stream))
+        if rc:
+            raise RuntimeError(f"frt_hy_rows_f16 failed ({rc})")
+
+
 class Linear(s80.Linear):
     """hybrid_sm80.Linear with its long rows on the SM90 GEMM: the same operands, modes ("s8" / "bf16",
-    hybrid_sm80.set_long_rows) and values; and the "fp8" mode (set_long_rows here)."""
+    hybrid_sm80.set_long_rows) and values; and the "fp8" mode (set_long_rows here). Rows of 16 or fewer over an FP8
+    weight go through the FP16 tensor-core format (RowsGemm above; ROWS_F16)."""
+
+    def __init__(self, packed: list, max_rows: int = 16, scratch=None, device="cuda", opt=None):
+        super().__init__(packed, max_rows, scratch, device=device, opt=opt)
+        if ROWS_F16:
+            self.parts = [RowsGemm(g.w, g.opt) if g.w.fmt == hy.FP8 else g for g in self.parts]
+
+    def _gu_f16(self, R: int) -> bool:
+        """The FP16 gate | up kernel takes this call: one FP8 weight [gate | up] with row scales, R <= 8."""
+        if not (ROWS_F16 and self.opt.rows_gu) or len(self.parts) != 1 or R > 8:
+            return False
+        pw = self.parts[0].w
+        return (pw.fmt == hy.FP8 and pw.row_scale is not None and pw.dense_rows is None and pw.N % 16 == 0
+                and pw.K % 128 == 0 and pw.K >= 1024)
+
+    def rows_gu_ok(self, R: int) -> bool:
+        return self._gu_f16(R) or super().rows_gu_ok(R)
+
+    def rows_gu(self, x: torch.Tensor, R: int, pqs, act: torch.Tensor, stream=None, norm=None):
+        """hy.Linear.rows_gu; an FP8 gate | up weight runs frt_hy_rows_f16_gu / frt_hy_rows_f16_gu_norm (norm: R <= 4,
+        K <= 5120 -- else the norm kernel first)."""
+        if not self._gu_f16(R):
+            return super().rows_gu(x, R, pqs, act, stream, norm)
+        pw = self.parts[0].w
+        st = hy.stream_handle(stream)
+        lib = hy.lib()
+        I, rs = pw.N // 2, s80.scale_vector(pw)
+        pq = pqs.data_ptr() if pqs is not None else None
+        pdl = 1 if hy.PDL else 0
+        if norm is not None:
+            nw, eps, offset = norm
+            rc = lib.frt_hy_rows_f16_gu_norm(pw.data.data_ptr(), rs.data_ptr(), x.data_ptr(), x.stride(0), R, I, pw.K,
+                                             pq, act.data_ptr(), act.stride(0), nw.data_ptr(), ctypes.c_float(eps),
+                                             ctypes.c_float(offset), st, pdl)
+        else:
+            rc = lib.frt_hy_rows_f16_gu(pw.data.data_ptr(), rs.data_ptr(), x.data_ptr(), x.stride(0), R, I, pw.K, pq,
+                                        act.data_ptr(), act.stride(0), st, pdl)
+        if rc:
+            raise RuntimeError(f"frt_hy_rows_f16_gu failed ({rc})")
 
     def _long(self, pw, x, y, R, epi, s, **kw):
         if (not s80.GEMM or kw.get("quantized") or kw.get("acc_only") or x is None or epi == hy.EPI_F32
