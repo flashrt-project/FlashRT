@@ -56,6 +56,11 @@ def set_long_rows(mode: str | None):
         raise RuntimeError(f"long rows: weights of this process were prepared for {LONG!r}")
     LONG = mode
 
+def long_mode() -> str:
+    """The long-row mode of this process."""
+    return LONG
+
+
 # entries whose kernels convert to FP8 / FP4 (activation quantization for the block-scaled GEMMs)
 QUANT_ENTRIES = (
     "frt_hy_lt_quant", "frt_hy_lt_quant_static", "frt_hy_silu_mul_quant_static", "frt_hy_quant_mx8",
