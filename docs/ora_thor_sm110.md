@@ -42,11 +42,26 @@ the queue filled on Thor, and the floor of a full-precision step is above that b
 Closed loop (lockstep clock, the `abc-sim` preset's own; the client pauses before a request while the junction is above
 64 C, which the station waits out, so the episode is the one the clock defines):
 
-| Task, seed | Official | FlashRT |
+Six tasks of the ABC Crank suite have their simulator assets on the board; each ran on both servers with the same
+seeds, the native one behind the FlashRT Nexus fleet example (`examples/ora_robot/serve.py`), both at the official
+context capacity of 16384 tokens:
+
+| Task, seeds | Official | FlashRT |
 |---|---|---|
-| `count_one_into_opaque_box` 0 / 1 / 2 | success / success / success | success / success / success |
-| `put_plastic_bottles_in_bin` 0 | backend error: text graph needs 16879 K/V tokens (capacity 16384) | success (15 reasoning turns) |
-| Action request p50 (client) | 416 ms | 165 ms (exact FP8 build: 208-233 ms) |
+| `count_one_into_opaque_box` 0-2 | 3 / 3 | 3 / 3 |
+| `count_two_into_opaque_box` 0-2 | 3 / 3 | 3 / 3 |
+| `put_plastic_bottles_in_bin` 0-2 | 1 / 3 (seeds 0, 2: context full) | 2 / 3 (seed 2: context full) |
+| `throw_plastic_bottles_in_bin` 0-2 | 3 / 3 | 3 / 3 |
+| `ball_tray_balancing` 0-2 | 0 / 3 | 0 / 3 |
+| `sort_lego_blocks` 0 | 0 / 1 (context full) | 0 / 1 (context full) |
+| **All** | **10 / 16** | **11 / 16** |
+| Action request p50 (client) | 417-462 ms | 164-185 ms |
+
+"Context full": the policy keeps every reasoning turn's text for the episode (`preserve_thinking`) and the official
+runtime ends the episode with an error once the kept text and the next turn exceed its fixed K/V capacity (no
+eviction of reasoning); the native program keeps the same rule and capacity (seed 0 of `put_plastic_bottles_in_bin`
+on the official server: 14 reasoning turns, then 16861 tokens needed at chunk 210; seed 2 on the native one: 15, at
+chunk 201). The mug and in-hand transfer tasks of the RTX tables lack their assets on this board.
 
 Sustained closed loop with the simulator on the same board reaches the 72 C stop of the runs' thermal guard in about
 two minutes with either server: realtime runs are short timing probes, success is measured on the lockstep clock.
