@@ -2174,6 +2174,33 @@ else()
   message(STATUS "Hybrid SM120 decoder library: DISABLED (set FLASHRT_ENABLE_HYBRID_SM120=ON on sm_120)")
 endif()
 
+# Jetson AGX Thor (sm_110a) build of the hybrid decoder library: the csrc/hybrid_sm120 sources (one C ABI) plus
+# csrc/hybrid_sm110 (Thor-only kernels), as libflashrt_hybrid_sm110.so for flash_rt.hardware.thor.hybrid_sm110
+# (Ora on Thor). The rows FP4 GEMM is built but refuses non-SM12 devices.
+option(FLASHRT_ENABLE_HYBRID_SM110 "Build the Thor hybrid decoder library (libflashrt_hybrid_sm110)" OFF)
+if(FLASHRT_ENABLE_HYBRID_SM110 AND NOT GPU_ARCH STREQUAL "110")
+  message(FATAL_ERROR "FLASHRT_ENABLE_HYBRID_SM110 requires GPU_ARCH=110")
+endif()
+if(FLASHRT_ENABLE_HYBRID_SM110)
+  file(GLOB _HYBRID_SM120_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/hybrid_sm120/*.cu)
+  file(GLOB _HYBRID_SM110_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/hybrid_sm110/*.cu)
+  add_library(flashrt_hybrid_sm110 SHARED ${_HYBRID_SM120_SRCS} ${_HYBRID_SM110_SRCS})
+  set_target_properties(flashrt_hybrid_sm110 PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  # csrc/hybrid_sm110/gu_swiglu_fp4.cu builds on CUTLASS's SM100 block-scaled GEMM
+  target_include_directories(flashrt_hybrid_sm110 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CUTLASS_INCLUDE}
+                             ${CUTLASS_DIR}/tools/util/include)
+  target_compile_options(flashrt_hybrid_sm110 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3 -lineinfo
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flashrt_hybrid_sm110 PRIVATE CUDA::cudart CUDA::cublasLt)
+  install(TARGETS flashrt_hybrid_sm110 LIBRARY DESTINATION flash_rt)
+  message(STATUS "Hybrid SM110 decoder library: ENABLED (libflashrt_hybrid_sm110.so)")
+endif()
+
 if(FLASHRT_BUILD_QWEN3_VL)
   # SM120 (RTX 5090): NVFP4/FP8 ViT helpers. SM89 (Ada): native FP8 block-128
   # GEMM/GEMV + fused act/norm-quant + QK norm-rope kernels for the official

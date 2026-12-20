@@ -317,6 +317,7 @@ def _flash_attn_fwd(
     num_threads: int = 384,
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
+    q_stage: Optional[int] = None,
     _arch: Optional[int] = None,
     score_mod: Optional[Callable] = None,
     mask_mod: Optional[Callable] = None,
@@ -533,7 +534,10 @@ def _flash_attn_fwd(
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
-    if arch // 10 == 10:
+    if q_stage is not None:   # caller's choice (e.g. 2 on SM 11.0, where the default is 1)
+        assert q_stage in (1, 2), "q_stage must be 1 or 2"
+        q_stage = q_stage if seqlen_q_packgqa > tile_m else 1
+    elif arch // 10 == 10:
         q_stage = 2 if seqlen_q_packgqa > tile_m else 1
     else:
         q_stage = 1

@@ -199,12 +199,13 @@ def _guard_ref(scores, ids, temp, top_k, tokens, prev, repeat_slot, triggered, s
     return torch.where(active, ids.index_select(0, rep).reshape(()), cand)
 
 
-def test_topk_sample_guard():
-    N, Hz, K = 4096, 5, 25
+@pytest.mark.parametrize("N,trials", [(4096, 600), (8000, 200)])   # 16 / 32 elements per thread
+def test_topk_sample_guard(N, trials):
+    Hz, K = 5, 25
     ids = torch.arange(1000, 1000 + N, dtype=I64, device="cuda")
     rng = torch.Generator().manual_seed(0)
     bad = active_n = 0
-    for t in range(600):
+    for t in range(trials):
         scale = [0.5, 2.0, 8.0, 30.0][t % 4]
         scores = torch.randn(1, N, generator=rng) * scale
         if t % 3 == 0:            # exact ties among the top entries (incl. the k-th value, +-0)
@@ -241,7 +242,7 @@ def test_topk_sample_guard():
         bad += not ok
         active_n += int(bool(trA))
     assert bad == 0
-    assert active_n > 100
+    assert active_n > trials // 6
 
 
 def test_route_guard():

@@ -18,7 +18,6 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -374,16 +373,20 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   LT_OK(cublasLtMatmulPreferenceCreate(&pref));
   LT_OK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &L.ws_bytes,
                                              sizeof L.ws_bytes));
-  cublasLtMatmulHeuristicResult_t res[8];
+  cublasLtMatmulHeuristicResult_t res[16];
   int n = 0;
-  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 8, res, &n);
+  const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 16, res, &n);
   cublasLtMatmulPreferenceDestroy(pref);
   if (st != CUBLAS_STATUS_SUCCESS || n < 1) return nullptr;
   int pick = 0;
   // narrow outputs (N <= 4096) over many rows: 128 x 128 tiles make ~1.5 waves on 170 SMs;
   // the first split-K candidate (FP32 partial sums, deterministic reduction) is 7-13% faster there (959 rows:
   // NVFP4 4096 x 12288 101.3 -> 88.2 us, FP8 4096 x 4096 64.4 -> 60.0; vision fc2 1152 x 4352 at 3192 rows 70.0 -> 58.9)
-  if (a.split_k && a.N <= 4096 && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower split)
+  // split_k 2 (Thor, whose heuristic offers no split-K algorithm for these shapes): the second result instead, a
+  // narrower-tile kernel (920 rows: NVFP4 4096 x 12288 265.8 -> 226.9 us, FP8 4096 x 4096 141.3 -> 114.9; vision fc2
+  // at 3192 rows 138.9 -> 116.0)
+  if (a.split_k == 2 && a.N <= 4096 && a.K >= 4096 && a.M >= 256 && n > 1) pick = 1;
+  if (a.split_k == 1 && a.N <= 4096 && a.K >= 4096 && a.M >= 256) {   // (short K, e.g. the vision qkv, is slower)
     for (int i = 0; i < n; ++i) {
       int sk = 1;
       size_t w;

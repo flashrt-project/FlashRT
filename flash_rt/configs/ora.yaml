@@ -1,0 +1,40 @@
+# FlashRT — Ora (Amazon FAR) model configuration. Metadata only: the frontend reads the checkpoint's config.json.
+name: ora
+checkpoint: Amazon-FAR/Ora-NVFP4          # mixed NVFP4 (MLP) / FP8 (projections) policy
+drafter: Amazon-FAR/Ora-DFlash2-NVFP4     # DFlash 2 text drafter (optional)
+
+# Decoder: Qwen3.5 family, gated DeltaNet + gated attention (every 4th layer)
+hidden_size: 4096
+num_layers: 32
+gdn_layers: 24
+attention_layers: 8
+num_heads: 16
+num_kv_heads: 4
+head_dim: 256
+partial_rotary_factor: 0.25
+intermediate_size: 12288
+vocab_size: 252175
+gdn:
+  key_heads: 16
+  value_heads: 32
+  head_dim: 128
+  conv_kernel: 4
+
+# Vision (Qwen3-VL family ViT, 2D RoPE, 2x2 merger)
+vision:
+  depth: 27
+  hidden_size: 1152
+  num_heads: 16
+  intermediate_size: 4304
+  patch_size: 16
+  temporal_patch_size: 2
+  spatial_merge_size: 2
+  out_hidden_size: 4096
+
+# Robot interface
+num_views: 3                 # top, left wrist, right wrist
+camera_shape: [450, 600]     # official ABC / playground cameras (any shape: smart_resize to multiples of 32)
+state_dim: 20
+action_tokens: 5             # FSQ codes per chunk (codebook 4096)
+action_chunk: [5, 20]        # decoded steps x dims
+action_sampling: {top_k: 25, temperature: 0.05, adaptive: true, repeat_guard: true}

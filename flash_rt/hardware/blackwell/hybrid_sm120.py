@@ -256,6 +256,9 @@ class PackedWeight:
         # per-row segment come from a BF16 product instead, the segment's other rows are zero (two-term encodings
         # whose BF16 source is exact and small)
         self.dense_rows = None
+        # optional PackedWeight the rows GEMM (<= 16 rows) streams instead of this one (e.g. an NVFP4 image of an FP8
+        # weight: fewer bytes per decode pass, other values); the long-row paths keep this weight
+        self.rows_copy = None
 
     @property
     def seg_end(self) -> list:
@@ -407,6 +410,22 @@ def pack_nvfp4(w: torch.Tensor) -> PackedWeight:
     return PackedWeight(NVFP4, _flat(packed), to_blocked(sf.view(torch.uint8)), N, K, [(N, gs)])
 
 
+def nvfp4_rows_copy(pw: PackedWeight, rows_chunk: int = 4096) -> PackedWeight:
+    """NVFP4 image of a per-row-scaled FP8 weight (code * row_scale, dequantized in FP32) for the rows path
+    (PackedWeight.rows_copy): pack_nvfp4's encoding (one global scale, E4M3 scales per 16, E2M1 rounded to nearest).
+    Value-changing: the decode products move by the FP4 rounding of the weight."""
+    if pw.fmt != FP8 or pw.row_scale is None or pw.dense_rows is not None:
+        raise ValueError("nvfp4_rows_copy: a plain per-row-scaled FP8 weight")
+    N, K = pw.N, pw.K
+    q = pw.data.view(torch.float8_e4m3fn).view(N, K)
+    w = torch.empty(N, K, dtype=torch.float32, device=pw.data.device)
+    for r0 in range(0, N, rows_chunk):
+        w[r0:r0 + rows_chunk] = q[r0:r0 + rows_chunk].float() * pw.row_scale[r0:r0 + rows_chunk, None]
+    out = pack_nvfp4(w)
+    del w
+    return out
+
+
 def fp8_two_term(w: torch.Tensor):
     """BF16 [N, K] -> (hi, lo) E4M3 [N, K] and per-row scales: w ~= hi * s_hi + lo * s_lo, error ~ BF16 rounding."""
     wf = w.float()
@@ -466,8 +485,9 @@ class LinearOptions:
     # long rows, per-row-scaled weights, BF16 epilogue: BF16 product scaled in place (one more BF16 rounding than the
     # FP32 product + frt_hy_rowscale_out)
     rowscale_bf16: bool = False
-    # cuBLASLt: narrow outputs over many rows take the first split-K algorithm (frt_hy_lt_gemm_args.split_k)
-    lt_split_k: bool = False
+    # cuBLASLt: narrow outputs over many rows take the first split-K algorithm (1) or the heuristic's second result
+    # (2: Thor, see frt_hy_lt_gemm_args.split_k); 0: the first result
+    lt_split_k: int = 0
     rows_gu: bool = False       # decode gate|up + SiLU in one kernel (rows_gu.cu; bitwise the rows GEMM + SiLU)
     # one decode row: its input RMSNorm inside the projection kernel (rows_gemm_n.cu: bitwise the rows GEMM with K in
     # one block)
@@ -478,6 +498,8 @@ class LinearOptions:
     # rows GEMMs of at most this many rows launch with programmatic dependent launch: their weight streaming starts
     # under the previous kernel's tail (decode rows; at 16 rows the early blocks cost more). 0: GEMM_PDL decides
     gemm_pdl_rows: int = 0
+    # rows calls of at most this many rows stream a weight's rows_copy when it has one (PackedWeight.rows_copy)
+    rows_copy_max_rows: int = 16
 
 
 KB = int(os.environ.get("FRT_HY_KB", "0"))   # rows GEMM: K split across blocks (1: off; 0: by shape)
@@ -493,6 +515,34 @@ def rows_workspace(device=None):
         _ROWS_WS[key] = (torch.empty(1 << 20, dtype=torch.float32, device=dev),
                          torch.zeros(1 << 16, dtype=torch.int32, device=dev))
     return _ROWS_WS[key]
+
+
+_ROWS_COPY_ON = [True]   # process-wide: rows calls may stream PackedWeight.rows_copy (rows_copy_scope)
+
+
+def _use_copy(w: PackedWeight, R: int, opt: "LinearOptions") -> bool:
+    return w.rows_copy is not None and _ROWS_COPY_ON[0] and R <= opt.rows_copy_max_rows
+
+
+def set_rows_copy(on: bool):
+    """Whether rows calls stream the weights' rows_copy images (default on); read when a call is issued, so a graph
+    keeps what was set while it was captured."""
+    _ROWS_COPY_ON[0] = bool(on)
+
+
+class rows_copy_scope:
+    """with rows_copy_scope(on): ... -- set_rows_copy(on) for the block, the previous setting restored after."""
+
+    def __init__(self, on: bool):
+        self.on = bool(on)
+
+    def __enter__(self):
+        self.prev = _ROWS_COPY_ON[0]
+        _ROWS_COPY_ON[0] = self.on
+
+    def __exit__(self, *exc):
+        _ROWS_COPY_ON[0] = self.prev
+        return False
 
 
 class RowsGemm:
@@ -521,9 +571,15 @@ class RowsGemm:
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm_norm failed ({rc})")
 
+    def _w(self, R: int) -> PackedWeight:
+        # the weight an R-row call streams: rows_copy up to opt.rows_copy_max_rows rows (while rows copies are on,
+        # see rows_copy_scope), else the weight
+        w = self.w
+        return w.rows_copy if _use_copy(w, R, self.opt) else w
+
     def _args(self, x, ldx, y, ldy, R, epilogue, pdl):
         a = RowsGemmArgs()
-        w = self.w
+        w = self._w(R)
         a.format, a.w = w.fmt, w.data.data_ptr()
         a.sf = w.sf.data_ptr() if w.sf is not None else None
         a.x, a.ldx, a.N, a.K, a.R = x, ldx, w.N, w.K, R
@@ -542,6 +598,8 @@ class RowsGemm:
         ws, cnt = rows_workspace(w.data.device)
         a.ws, a.ws_floats, a.cnt = ws.data_ptr(), ws.numel(), cnt.data_ptr()
         nx = self.next
+        if nx is not None and _use_copy(nx, R, self.opt):
+            nx = nx.rows_copy
         if nx is not None and PREFETCH_MB > 0:
             nd = min(nx.data.numel() * nx.data.element_size(), int(PREFETCH_MB * (1 << 20)))
             a.pf, a.pf_bytes = nx.data.data_ptr(), nd
@@ -606,6 +664,7 @@ class Linear:
             for p in packed:
                 make_units(p)
         self.parts = [RowsGemm(p, opt) for p in packed]
+        self.defer_rowscale = False   # long rows, per-row-scaled BF16 output: leave the scale to the readers
         self.N = sum(p.N for p in packed)
         self.K = packed[0].K
         self.scratch = scratch
@@ -748,9 +807,11 @@ class Linear:
             return NVFP4, pw.act_scale, pw.seg_scale
         return None
 
-    def long_prequant(self, y: torch.Tensor, R: int, epi: int, stream=None):
-        """R > 16 rows whose operand (operand()) is already in the scratch."""
-        self._long(self.parts[0].w, None, y, R, epi, stream or torch.cuda.current_stream(), quantized=True)
+    def long_prequant(self, y: torch.Tensor, R: int, epi: int, stream=None, operand=None):
+        """R > 16 rows whose operand (operand()) is already in the scratch, or in `operand` (device pointers of the
+        quantized activations, their block scales and the per-segment multipliers, laid out as the scratch's)."""
+        self._long(self.parts[0].w, None, y, R, epi, stream or torch.cuda.current_stream(), quantized=True,
+                   operand=operand)
 
     def long_acc(self, x: torch.Tensor, R: int, stream=None):
         """R > 16 rows of a one-segment per-row-scaled weight into the FP32 scratch product (no row scales):
@@ -763,7 +824,7 @@ class Linear:
         return self.scratch.acc[: R * pw.N].view(R, pw.N), pw.row_scale
 
     def _long(self, pw: PackedWeight, x: torch.Tensor, y: torch.Tensor, R: int, epi: int, s, quantized=False,
-              acc_only=False):
+              acc_only=False, operand=None):
         d = self.scratch
         if d is None:
             raise RuntimeError("Linear: rows > 16 need a PrefillScratch")
@@ -793,6 +854,9 @@ class Linear:
                      d.xsf.data_ptr(), d.xscale.data_ptr(), seg, d.alpha.data_ptr(), s.cuda_stream, 1)
             xp, ldx, xsf = d.xq.data_ptr(), pw.K, d.xsf.data_ptr()
             alpha_of = lambda i, sc: d.alpha.data_ptr() + 4 * i
+            if operand is not None:
+                xp, xsf, al = operand
+                alpha_of = lambda i, sc: al + 4 * i
         start = 0
         for i, (end, sc) in enumerate(pw.segments):
             n = end - start
@@ -823,8 +887,9 @@ class Linear:
                 a.y, a.ldy = y.data_ptr() + start * el, y.stride(0)
                 a.out_f32, a.accumulate = 0, 0
                 _lt(a, s)
-                call("frt_hy_rowscale_bf16", y.data_ptr() + start * el, y.stride(0), R, n,
-                     pw.row_scale.data_ptr() + 4 * start, s.cuda_stream, 1)
+                if not self.defer_rowscale:   # else the output's readers form bf16(y * rs) on load (a target's choice)
+                    call("frt_hy_rowscale_bf16", y.data_ptr() + start * el, y.stride(0), R, n,
+                         pw.row_scale.data_ptr() + 4 * start, s.cuda_stream, 1)
             elif sc is None:   # per-row scales: FP32 product, then scale rows into y
                 if n * R > d.acc.numel():
                     raise ValueError("long-row path: per-row segment exceeds the FP32 scratch")
