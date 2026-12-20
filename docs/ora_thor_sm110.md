@@ -5,7 +5,9 @@ robot arms. This path runs the whole policy on FlashRT kernels on one Jetson AGX
 Qwen3.5-family hybrid decoder (24 gated DeltaNet + 8 gated attention layers, hidden 4096), the action sampler and FSQ
 decoder, and text with the DFlash 2 drafter. It is the RTX SM120 program ([`ora_rtx_sm120.md`](ora_rtx_sm120.md))
 with Thor's hardware parts; behind the official streaming server the model is served by the
-[FlashRT Nexus](https://github.com/LiangSu8899/FlashRT-Nexus) example `examples/ora_robot` (`--hardware thor`).
+[FlashRT Nexus](https://github.com/LiangSu8899/FlashRT-Nexus) example `examples/ora_robot` (its `ora_model` picks
+`OraThor` on an SM 11.0 card). Episode sessions (several episodes on one model, reasoning in units, shared action
+turns; [`ora_rtx_sm120.md`](ora_rtx_sm120.md)) are the RTX program's and hold on Thor bit for bit.
 
 ## Results
 
@@ -114,6 +116,9 @@ python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafte
   --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
 ```
 
+The same script serves several robots from the one model (`--robots N`, Nexus `docs/fleet_serving.md`). On Thor a
+single episode's request already takes longer than the station's lookahead, so one board serves one robot.
+
 ### Supported configurations
 
 | Hardware | Checkpoints | Status |
@@ -187,4 +192,5 @@ pytest tests/test_hybrid_sm110_kernels.py tests/test_hybrid_sm110_gdn.py tests/t
        tests/test_hybrid_sm110_gu_swiglu.py tests/test_hybrid_sm110_res_rowscale.py tests/test_hybrid_sm110_vit.py \
        tests/test_hybrid_sm110_bias_rope.py tests/test_hybrid_sm110_bf16_bias.py tests/test_ora_thor_image.py
 FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_thor_model.py
+FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_thor_sessions.py  # sessions
 ```
