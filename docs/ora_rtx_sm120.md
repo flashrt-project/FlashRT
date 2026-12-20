@@ -147,8 +147,11 @@ equals `act()` bit for bit. Action tokens of one session take 16.5 ms on an RTX 
 together 18.8 / 20.7 / 22.9 ms.
 
 Scheduling several robots on these units (deadlines, reasoning one round at a time, shared action turns) is
-FlashRT Nexus' stage scheduler: `docs/robot_fleet.md` and `examples/ora_robot` there. Three robots on one RTX PRO
-6000 keep their chunks on time (12 late chunks per episode of 119; the Ora SGLang and TensorRT-LLM servers 118-119).
+FlashRT Nexus' stage scheduler: `docs/robot_fleet.md` and `examples/ora_robot` there. On one RTX PRO 6000 with the
+reference station in real time, two robots get their action chunks in 56 ms (median; 5 of 119 chunks per episode
+late, as with one robot) and three in 81 ms (10 late); the Ora SGLang and TensorRT-LLM servers take 190 / 173 ms
+with two robots and 245 / 273 ms with three, with 110-119 chunks late. Four episodes on the model take 16.9 GiB
+(one: 14.7 GiB).
 
 ### Supported configurations
 
