@@ -43,7 +43,8 @@ class OraRtxSm80(OraRtx):
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
-                 embed_on_host: bool = True, device="cuda", long_rows: str | None = None):
+                 embed_on_host: bool = True, device="cuda", long_rows: str | None = None,
+                 max_turn_rows: int | None = None):
         """long_rows: "s8" (default; env FRT_SM80_LONG) or "bf16" -- the operands of the prefill GEMMs. One mode per
         process."""
         self.hw.bind(device)
@@ -51,13 +52,14 @@ class OraRtxSm80(OraRtx):
         self.long_rows = self.hw.long_mode()
         super().__init__(policy_dir, drafter_dir, max_seq=max_seq, camera_shapes=camera_shapes,
                          action_temperature=action_temperature, action_top_k=action_top_k,
-                         max_text_tokens=max_text_tokens, embed_on_host=embed_on_host, device=device)
+                         max_text_tokens=max_text_tokens, embed_on_host=embed_on_host, device=device,
+                         max_turn_rows=max_turn_rows)
         if self.drafter is not None:   # the drafter's long-row (context) weights
             for lin in _linears(self.drafter):
                 self.hw.prepare_long(lin)
 
     def _make_decoder(self, w, max_seq: int, device):
-        return HybridDecoderRtxSm80(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device,
+        return HybridDecoderRtxSm80(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
                                     opt=self.opt)
 
     def _make_vision(self, policy_dir, device):

@@ -36,7 +36,7 @@ class OraRtxSm90(OraRtxSm80):
     backend = hybrid_sm90.BACKEND
 
     def _make_decoder(self, w, max_seq: int, device):
-        return HybridDecoderRtxSm90(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device,
+        return HybridDecoderRtxSm90(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
                                     opt=self.opt)
 
     def _make_vision(self, policy_dir, device):
