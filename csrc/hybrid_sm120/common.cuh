@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Shared device helpers of the hybrid-decoder SM120 kernels (library flashrt_hybrid_sm120).
+// Shared device helpers of the hybrid-decoder kernels (libraries flashrt_hybrid_sm120 and, from the same sources,
+// flashrt_hybrid_sm80).
 //
 // Numerics: BF16 storage between operations, FP32 inside them. Quantized weights are dequantized exactly
 // to BF16 in registers (E2M1 x E4M3 and E4M3 values are exactly representable), so a product is the weight-only
@@ -51,22 +52,40 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
   return d;
 }
 
+// Instructions by target (device code). Programmatic dependent launch exists from SM 9.0, the FP8 conversions from
+// SM 8.9, the FP4 conversions from SM 10.0. Below, the PDL helpers are empty (a kernel then starts after its
+// predecessor completed, which is all the contract needs) and a conversion the target lacks traps: the entries that
+// quantize activations are not called there (flash_rt/hardware/rtx/hybrid_sm80.py refuses them by name).
+#define FRT_HY_HAS_PDL (__CUDA_ARCH__ >= 900)
+#define FRT_HY_HAS_E4M3 (__CUDA_ARCH__ >= 890)
+#define FRT_HY_HAS_E2M1 (__CUDA_ARCH__ >= 1000)
+
 // Programmatic dependent launch. Contract for every kernel launched with PDL: each block calls pdl_wait()
 // unconditionally, and before it reads only static data (weights, constants) and writes nothing global.
 // pdl_wait() first releases the next kernel of the stream, so its static prologue (weight loads) overlaps this
 // kernel's whole run; correctness is transitive: a grid completes only after its wait returned, i.e. after its
 // predecessor completed.
 __device__ __forceinline__ void pdl_wait() {
+#if FRT_HY_HAS_PDL
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 }
 // For a kernel whose successor is a library kernel (cuBLASLt): those read some inputs (the device alpha) before
 // their own wait, so the successor is released only at this kernel's completion.
-__device__ __forceinline__ void pdl_wait_only() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait_only() {
+#if FRT_HY_HAS_PDL
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
 
 // FP32 -> E2M1 x 8 (round to nearest, saturating), element 0 in the low nibble of byte 0.
 __device__ __forceinline__ uint32_t cvt_e2m1x8(const float* v) {
   uint32_t out;
+#if !FRT_HY_HAS_E2M1
+  __trap();
+  out = 0;
+#else
   asm volatile(
       "{\n.reg .b8 b0, b1, b2, b3;\n"
       "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
@@ -76,13 +95,19 @@ __device__ __forceinline__ uint32_t cvt_e2m1x8(const float* v) {
       "mov.b32 %0, {b0, b1, b2, b3};\n}"
       : "=r"(out)
       : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+#endif
   return out;
 }
 
 // FP32 -> E4M3 byte (round to nearest, saturating).
 __device__ __forceinline__ uint8_t cvt_e4m3(float f) {
   uint16_t r;
+#if !FRT_HY_HAS_E4M3
+  __trap();
+  r = 0;
+#else
   asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.f), "f"(f));
+#endif
   return (uint8_t)(r & 0xFF);
 }
 

@@ -97,6 +97,15 @@ def select_index(scores: torch.Tensor, temp: torch.Tensor, top_k: int) -> torch.
 
 
 class OraRtx:
+    # the hardware parts: a program for another target subclasses OraRtx and makes its own (models/ora/pipeline_thor.py)
+    options = staticmethod(ora_options)
+
+    def _make_decoder(self, w, max_seq: int, device):
+        return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device, opt=self.opt)
+
+    def _make_vision(self, policy_dir, device):
+        return VisionTowerRtx(policy_dir, self.prep.grids, device)
+
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
                  embed_on_host: bool = True, device="cuda"):
@@ -115,9 +124,8 @@ class OraRtx:
             w.embed = w.embed.cpu().pin_memory()
             torch.cuda.empty_cache()
         self.w = w
-        self.opt = ora_options()
-        self.dec = HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device,
-                                    opt=self.opt)
+        self.opt = self.options()
+        self.dec = self._make_decoder(w, max_seq, device)
         self.g = w.geo
         H = self.g.hidden
         # cameras -> patches -> vision tower (shared input buffer)
@@ -125,7 +133,7 @@ class OraRtx:
             raise ValueError(f"{len(L.CAMERAS)} cameras expected")
         self.prep = CameraPrep(camera_shapes, L.patch, L.merge, L.tpatch, device)
         self.mgrids = tuple(self.prep.merged_grids)
-        self.vision = VisionTowerRtx(policy_dir, self.prep.grids, device)
+        self.vision = self._make_vision(policy_dir, device)
         self.vision.inp = self.prep.patches
         # restricted heads: rows [<think>, actions..., done] of lm_head (BF16), padded to 16 rows; FP32 scores
         from flash_rt.models.qwen3_5.reference_torch import Checkpoint

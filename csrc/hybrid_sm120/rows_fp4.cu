@@ -33,6 +33,9 @@ __device__ __forceinline__ uint4 ldg_nc(const void* p) {
 
 __device__ __forceinline__ void mma_fp4(float c[4], const uint4& a, uint32_t b0, uint32_t b1, uint32_t sfa,
                                         uint32_t sfb, int tidb) {
+#if defined(__CUDA_ARCH__) && !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM121_ALL)
+  __trap();  // the warp-level block-scaled MMA exists on sm_120a / sm_121a only (frt_hy_rows_fp4 refuses elsewhere)
+#else
   switch (tidb) {
 #define FRT_MMA_FP4(T)                                                                                       \
   case T:                                                                                                    \
@@ -46,6 +49,7 @@ __device__ __forceinline__ void mma_fp4(float c[4], const uint4& a, uint32_t b0,
     FRT_MMA_FP4(0) FRT_MMA_FP4(1) FRT_MMA_FP4(2) FRT_MMA_FP4(3)
 #undef FRT_MMA_FP4
   }
+#endif
 }
 
 struct Fp4Rows {
@@ -206,6 +210,10 @@ __global__ void __launch_bounds__(kW * 32) rows_fp4_kernel(const __grid_constant
 
 __device__ __forceinline__ uint32_t e2m1x8(const float* v) {
   uint32_t out;
+#if !FRT_HY_HAS_E2M1
+  __trap();
+  out = 0;
+#else
   asm volatile(
       "{\n.reg .b8 b0, b1, b2, b3;\n"
       "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
@@ -215,12 +223,18 @@ __device__ __forceinline__ uint32_t e2m1x8(const float* v) {
       "mov.b32 %0, {b0, b1, b2, b3};\n}"
       : "=r"(out)
       : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+#endif
   return out;
 }
 
 __device__ __forceinline__ uint8_t e4m3_of(float f) {
   uint16_t r;
+#if !FRT_HY_HAS_E4M3
+  __trap();
+  r = 0;
+#else
   asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.f), "f"(f));
+#endif
   return (uint8_t)(r & 0xFF);
 }
 
@@ -484,7 +498,14 @@ extern "C" int frt_hy_silu_quant_rows_fp4_static(const void* gu, int ldg, const 
                         xgs));
 }
 
+static bool fp4_mma_device() {  // SM 12.x: the only targets with the warp-level block-scaled MMA
+  static const int major = [] { int d = 0, m = 0; cudaGetDevice(&d);
+    cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d); return m; }();
+  return major == 12;
+}
+
 extern "C" int frt_hy_rows_fp4(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
+  if (!fp4_mma_device()) return 2;
   if (a->R < 1 || a->R > 16 || a->N % 16 || a->K % 64) return 1;
   Fp4Rows p{(const uint8_t*)a->units, (const uint8_t*)a->units_sf, (const uint8_t*)a->xq, (const uint8_t*)a->xsf,
             a->xgs, a->R, a->N, a->K, a->y, a->ldy, a->epilogue, {}, {}, (const float*)a->row_scale};

@@ -307,8 +307,21 @@ Lt& lt() {
   return s;
 }
 
+// Block-scaled GEMMs (NVFP4, MXFP8) came with cuBLAS 12.9; an older library plans BF16 problems only
+// (frt_hy_lt_gemm returns 27 for the other formats).
+#if CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 9)
+#define FRT_LT_BLOCK_SCALED 1
+#else
+#define FRT_LT_BLOCK_SCALED 0
+#endif
+
 cudaDataType_t dtype_of(int fmt) {
+#if FRT_LT_BLOCK_SCALED
   return fmt == FRT_HY_NVFP4 ? CUDA_R_4F_E2M1 : fmt == FRT_HY_FP8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+#else
+  (void)fmt;
+  return CUDA_R_16BF;
+#endif
 }
 
 #define LT_OK(x)                     \
@@ -321,7 +334,7 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   Lt& L = lt();
   char key[160];
   snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
-           a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0, a.split_k ? 1 : 0);
+           a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0, a.split_k);
   auto it = L.plans.find(key);
   if (it != L.plans.end()) return &it->second;
   Plan p;
@@ -340,6 +353,7 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     const void* dummy = L.ws;
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy, sizeof dummy));
   }
+#if FRT_LT_BLOCK_SCALED
   if (a.format != FRT_HY_BF16) {
     const cublasLtMatmulMatrixScale_t sm =
         a.format == FRT_HY_NVFP4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
@@ -350,6 +364,7 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy, sizeof dummy));
     LT_OK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy, sizeof dummy));
   }
+#endif
   const cudaDataType_t t = dtype_of(a.format);
   const int ldb = a.format == FRT_HY_BF16 ? a.ldx : a.K;
   LT_OK(cublasLtMatrixLayoutCreate(&p.la, t, a.K, a.N, a.K));
@@ -377,6 +392,27 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     }
   }
   p.algo = res[pick < n ? pick : 0].algo;
+  // split_k < 0: never split K -- one FP32 accumulator per output. On SM 8.0 the heuristic's first results for BF16
+  // narrow outputs over a long K (N 4096, K 12288), and all of them at a few rows, split K and add partial sums
+  // rounded to the output type (40% of the BF16 outputs then differ from the single-accumulator product). The first
+  // result is taken with its split count set to 1 (checked by the library), else the next one.
+  if (a.split_k < 0) {
+    bool found = false;
+    for (int i = 0; i < n && !found; ++i) {
+      cublasLtMatmulAlgo_t algo = res[i].algo;
+      const int one = 1, none = CUBLASLT_REDUCTION_SCHEME_NONE;
+      cublasLtMatmulHeuristicResult_t chk;
+      if (cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &one, sizeof one) ||
+          cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &none, sizeof none))
+        continue;
+      if (cublasLtMatmulAlgoCheck(L.h, p.op, p.la, p.lb, p.lc, p.lc, &algo, &chk) != CUBLAS_STATUS_SUCCESS ||
+          chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > L.ws_bytes)
+        continue;
+      p.algo = algo;
+      found = true;
+    }
+    if (!found) return nullptr;
+  }
   return &(L.plans[key] = p);
 }
 
@@ -450,17 +486,20 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
     if (cudaMemcpy(L.consts, c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess) return 21;
   }
   if (a->bias && a->out_f32) return 25;
+  if (!FRT_LT_BLOCK_SCALED && a->format != FRT_HY_BF16) return 27;
   Plan* p = plan_for(*a);
   if (!p) return 22;
   if (a->bias &&
       cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &a->bias, sizeof a->bias))
     return 23;
+#if FRT_LT_BLOCK_SCALED
   if (a->format != FRT_HY_BF16) {
     if (!a->w_sf || !a->x_sf) return 24;
     if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a->w_sf, sizeof a->w_sf) ||
         cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a->x_sf, sizeof a->x_sf))
       return 23;
   }
+#endif
   if (a->bias && cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &a->bias, sizeof a->bias))
     return 23;
   static const float host_beta[2] = {0.f, 1.f};
