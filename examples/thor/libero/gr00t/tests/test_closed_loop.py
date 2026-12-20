@@ -11,6 +11,7 @@ import numpy as np
 
 from groot_compare.closed_loop import (
     ACTION_KEYS, _batch_sim_observation, array_fingerprint, case_seed,
+    evaluation_identity, load_partial_report,
     make_fixed_state_env, noise_record_id, run_episode, task_camera_keys,
 )
 from groot_compare.common import shared_noise
@@ -164,6 +165,47 @@ class ClosedLoopTests(unittest.TestCase):
         self.assertEqual(len(base._env.actions), 5)
         self.assertTrue(all(np.array_equal(a, np.zeros(7)) for a in base._env.actions))
         self.assertEqual(base.settled_state_fingerprint, array_fingerprint(np.array([22.0])))
+
+
+class ResumeTests(unittest.TestCase):
+    def test_resume_requires_matching_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for name in ("config.json", "processor_config.json", "model.safetensors", "task.pt", "states.pt"):
+                (out / name).write_bytes(b"A")
+
+            def report():
+                return dict(
+                    evaluation_identity(out, out / "task.pt", out / "states.pt"),
+                    backend="torch", task_id=0, target=50, seed=42, cameras=["image", "wrist_image"],
+                    denoise_steps=4, execute_actions=8, settling_steps=5, max_steps=720,
+                    render_backend="egl", prompt="pick", completed=False, episodes=[],
+                )
+
+            previous = report()
+            previous["episodes"].append({"state_index": 0})
+            (out / "actions-state0.npz").touch()
+            path = out / "results.json"
+            path.write_text(json.dumps(previous))
+            self.assertEqual(load_partial_report(out, report()), previous)
+            for filename, key in [
+                ("config.json", "checkpoint_identity"),
+                ("model.safetensors", "weight_sha256"),
+                ("task.pt", "calibration_sha256"),
+                ("states.pt", "test_state_file_sha256"),
+            ]:
+                with self.subTest(filename=filename):
+                    (out / filename).write_bytes(b"B")
+                    with self.assertRaisesRegex(ValueError, key):
+                        load_partial_report(out, report())
+                    (out / filename).write_bytes(b"A")
+            with self.assertRaisesRegex(ValueError, "render_backend"):
+                load_partial_report(out, dict(report(), render_backend="osmesa"))
+            self.assertEqual(json.loads(path.read_text()), previous)
+            del previous["checkpoint_identity"]
+            path.write_text(json.dumps(previous))
+            with self.assertRaisesRegex(ValueError, "checkpoint_identity"):
+                load_partial_report(out, report())
 
 
 if __name__ == "__main__":

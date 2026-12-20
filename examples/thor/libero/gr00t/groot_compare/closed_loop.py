@@ -18,6 +18,49 @@ EXECUTION_HORIZON = 8
 SETTLING_STEPS = 5
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def evaluation_identity(checkpoint, capture, test_states):
+    """Bind a run to file contents, including same-size weight replacements."""
+    from .backends.flashrt import _checkpoint_identity
+
+    identity = _checkpoint_identity(checkpoint)
+    return {
+        "checkpoint_identity": identity,
+        "weight_sha256": {
+            name: _file_sha256(Path(checkpoint) / name) for name in identity["weight_file_sizes"]
+        },
+        "calibration_sha256": _file_sha256(capture),
+        "test_state_file_sha256": _file_sha256(test_states),
+    }
+
+
+def load_partial_report(out: Path, current: dict) -> dict:
+    """Validate before updating history or writing to the existing output directory."""
+    previous = json.loads((out / "results.json").read_text())
+    if previous.get("completed") is not False:
+        raise ValueError("Cannot resume a completed or invalid report")
+    for key in (
+        "backend", "task_id", "target", "seed", "cameras", "denoise_steps",
+        "execute_actions", "settling_steps", "max_steps", "render_backend", "prompt",
+        "checkpoint_identity", "weight_sha256", "calibration_sha256", "test_state_file_sha256",
+    ):
+        if key not in previous or previous[key] != current[key]:
+            raise ValueError(f"Cannot resume: missing or mismatched {key}")
+    indices = [e["state_index"] for e in previous["episodes"]]
+    if len(indices) != len(set(indices)) or any(not 0 <= i < current["target"] for i in indices):
+        raise ValueError("Cannot resume: duplicate or invalid state index")
+    if any(not (out / f"actions-state{i}.npz").is_file() for i in indices):
+        raise ValueError("Cannot resume: missing episode actions")
+    return previous
+
+
 def _observation_arrays(observation: dict) -> dict[str, np.ndarray]:
     if set(observation) != {"video", "state", "language"}:
         raise ValueError("Observation must contain video, state and language groups")

@@ -33,6 +33,8 @@ from gr00t.eval.sim.LIBERO.libero_env import LiberoEnv
 from groot_compare.backends.flashrt import FlashRTBackend, capture_calibration
 from groot_compare.backends.jal import TorchBackend
 from groot_compare.closed_loop import (
+    evaluation_identity,
+    load_partial_report,
     make_sim_policy,
     make_fixed_state_env,
     run_episode,
@@ -195,11 +197,16 @@ else:
     assert 0 <= task_id < 10
     out = ROOT / stage / f"task{task_id}"
     out.mkdir(parents=True, exist_ok=True)
+    task = suite.get_task(task_id)
+    p, states = states_for(task)
+    cap = CALIBRATION / f"task{task_id}.pt"
     report = {
+        **evaluation_identity(CHECKPOINT, cap, p),
+        "prompt": task.language,
         "backend": stage,
         "task_id": task_id,
         "completed": False,
-        "target": 50,
+        "target": EPISODES,
         "seed": SEED,
         "cameras": ["image", "wrist_image"],
         "denoise_steps": 4,
@@ -214,39 +221,18 @@ else:
         "episodes": [],
     }
     if (out / "results.json").exists():
-        previous = json.loads((out / "results.json").read_text())
-        assert (
-            not previous["completed"]
-            and previous["backend"] == stage
-            and previous["task_id"] == task_id
-        )
-        for k in [
-            "seed",
-            "cameras",
-            "denoise_steps",
-            "execute_actions",
-            "settling_steps",
-            "max_steps",
-        ]:
-            assert previous[k] == report[k]
-        indices = [e["state_index"] for e in previous["episodes"]]
-        assert len(indices) == len(set(indices)) and all(0 <= i < 50 for i in indices)
-        assert all((out / f"actions-state{i}.npz").exists() for i in indices)
-        report = previous
+        report = load_partial_report(out, report)
         report.setdefault("resume_history", []).append(
             {"previous_error": report.pop("error", None), "time": time.time()}
         )
+    check_space()
+    calibration = torch.load(cap, map_location="cpu", weights_only=False)
+    if calibration["metadata"]["checkpoint_identity"] != report["checkpoint_identity"]:
+        raise ValueError("Calibration capture belongs to a different checkpoint/configuration")
     existing_states = {e["state_index"] for e in report["episodes"]}
     write(out / "results.json", report)
     backend = None
     try:
-        check_space()
-        task = suite.get_task(task_id)
-        p, states = states_for(task)
-        report["prompt"] = task.language
-        report["test_state_file_sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
-        cap = CALIBRATION / f"task{task_id}.pt"
-        calibration = torch.load(cap, map_location="cpu", weights_only=False)
         if stage == "torch":
             backend = TorchBackend(
                 checkpoint=CHECKPOINT, source_dir=args.source_dir, cpu_threads=2
