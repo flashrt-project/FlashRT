@@ -388,9 +388,11 @@ class HostPi05Mixin:
         """Every sample's activation maxima, each on the pipeline its prompt
         selects, with dynamic scales."""
         per_sample: list[dict] = []
-        if getattr(self, "_graph_torch_stream", None) is None:
-            self._graph_torch_stream = torch.cuda.Stream()
-        stream_int = self._graph_torch_stream.cuda_stream
+        # The first pass lazily allocates scale buffers. CudaBuffer.device_zeros
+        # submits their memset on the default stream, after the sync below.
+        # Accumulate on that same stream so a late clear cannot erase a maximum.
+        measurement = torch.cuda.default_stream()
+        stream_int = measurement.cuda_stream
         for sample in samples:
             self.set_prompt_tokens(sample["prompt_tokens"])
             pipe = self.pipeline
@@ -398,7 +400,7 @@ class HostPi05Mixin:
             for buf in pipe.fp8_act_scales.values():
                 buf.zero_()
             torch.cuda.synchronize()    # the prompt upload and the zeroing ran on the default stream
-            with torch.cuda.stream(self._graph_torch_stream):
+            with torch.cuda.stream(measurement):
                 self._fill_img_buf({"image_tensors": sample["image_tensors"]})
                 self._copy_tensor_to_pipeline_buf_stream(self._img_buf, pipe.input_images_buf, stream_int)
                 self._private_noise()

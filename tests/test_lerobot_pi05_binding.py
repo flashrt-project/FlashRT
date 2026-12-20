@@ -713,3 +713,27 @@ def test_a_refused_calibration_leaves_the_previous_one_in_place():
     assert fe.calibrated and fe.calibration_state()["scales"] == good["scales"]
     del fe
     _release()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA streams")
+def test_cold_measurement_orders_lazy_scale_zeroing_before_accumulation():
+    from flash_rt.hosts.lerobot._pi05_frontend import HostPi05Mixin
+
+    def run_pipeline(*, stream):
+        # Lazy CudaBuffer.device_zeros uses the default stream during this pass.
+        assert stream == torch.cuda.current_stream().cuda_stream == torch.cuda.default_stream().cuda_stream
+
+    def noop(*args):
+        pass
+
+    pipe = types.SimpleNamespace(fp8_act_scales={}, input_images_buf=None, input_noise_buf=None,
+                                 run_pipeline=run_pipeline)
+    replay = torch.cuda.Stream()
+    host = types.SimpleNamespace(pipeline=pipe, _graph_torch_stream=replay, set_prompt_tokens=noop,
+                                 _fill_img_buf=noop, _copy_tensor_to_pipeline_buf_stream=noop,
+                                 _private_noise=noop, _img_buf=None, _noise_buf=None,
+                                 _cudart=types.SimpleNamespace(cudaStreamSynchronize=noop))
+    with torch.cuda.stream(replay):
+        HostPi05Mixin._measure_samples(host, [{"prompt_tokens": [], "image_tensors": []}])
+        assert torch.cuda.current_stream() == replay
+    assert host._graph_torch_stream is replay
