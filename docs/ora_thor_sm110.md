@@ -208,4 +208,5 @@ pytest tests/test_hybrid_sm110_kernels.py tests/test_hybrid_sm110_gdn.py tests/t
        tests/test_hybrid_sm110_bias_rope.py tests/test_hybrid_sm110_bf16_bias.py tests/test_ora_thor_image.py
 FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_thor_model.py
 FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_thor_sessions.py  # sessions
+FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_rtx_cameras.py   # other cameras
 ```

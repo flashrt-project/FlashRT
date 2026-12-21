@@ -101,12 +101,13 @@ class OraThor(OraRtx):
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
-                 embed_on_host: bool = True, device="cuda"):
+                 embed_on_host: bool = True, device="cuda", max_turn_rows: int | None = None):
         hybrid_sm110.bind(device)
         self._camera_shapes = tuple(tuple(s) for s in camera_shapes)
         super().__init__(policy_dir, drafter_dir, max_seq=max_seq, camera_shapes=camera_shapes,
                          action_temperature=action_temperature, action_top_k=action_top_k,
-                         max_text_tokens=max_text_tokens, embed_on_host=embed_on_host, device=device)
+                         max_text_tokens=max_text_tokens, embed_on_host=embed_on_host, device=device,
+                         max_turn_rows=max_turn_rows)
         self._fp4_action_only = bool(DECODE_FP4) and DECODE_FP4_SCOPE == "action"
         if self._fp4_action_only:
             hy.set_rows_copy(False)   # on only inside the action program (_action_slots)
@@ -136,11 +137,11 @@ class OraThor(OraRtx):
         spec = make_ora_attention_spec(
             vision_groups=image_groups(grids), vision_heads=heads, vision_head_dim=vcfg["hidden_size"] // heads,
             vision_layers=vcfg["depth"], heads=g.heads, kv_heads=g.kv_heads, head_dim=g.head_dim,
-            attn_layers=len(g.attn_layers), max_rows=1024, max_seq=max_seq, vision_fa4=VISION_FA4,
+            attn_layers=len(g.attn_layers), max_rows=self.turn_rows_max, max_seq=max_seq, vision_fa4=VISION_FA4,
             prefill_fa4=PREFILL_FA4)
         self.attn = ThorAttnBackendOra(spec)
-        return HybridDecoderThor(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device, opt=self.opt,
-                                 attn=self.attn)
+        return HybridDecoderThor(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
+                                 opt=self.opt, attn=self.attn)
 
     def _vision(self):
         self.patches.run()

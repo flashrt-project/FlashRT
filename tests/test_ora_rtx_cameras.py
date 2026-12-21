@@ -1,6 +1,6 @@
-"""Ora with cameras other than three 450 x 600, on the program of the card (SM 12.0, SM 9.0, SM 8.0): the prefill
-buffers follow the cameras (OraRtx.turn_rows_for, max_turn_rows). FRT_TEST_ORA_POLICY and FRT_TEST_ORA_DRAFTER as
-test_ora_rtx_model.py."""
+"""Ora with cameras other than three 450 x 600, on the program of the card (SM 12.0, SM 11.0, SM 9.0, SM 8.0): the
+prefill buffers follow the cameras (OraRtx.turn_rows_for, max_turn_rows). FRT_TEST_ORA_POLICY and FRT_TEST_ORA_DRAFTER
+as test_ora_rtx_model.py."""
 import os
 
 import numpy as np
@@ -11,8 +11,8 @@ POLICY = os.environ.get("FRT_TEST_ORA_POLICY", "")
 DRAFTER = os.environ.get("FRT_TEST_ORA_DRAFTER", "")
 CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 pytestmark = pytest.mark.skipif(
-    not (POLICY and DRAFTER and CAP in ((12, 0), (9, 0), (8, 0))),
-    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 9.0 or SM 8.0 GPU")
+    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (9, 0), (8, 0))),
+    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0, SM 9.0 or SM 8.0 GPU")
 
 
 def _program():
@@ -20,6 +20,8 @@ def _program():
         from flash_rt.models.ora.pipeline_rtx_sm90 import OraRtxSm90 as Program
     elif CAP == (8, 0):
         from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80 as Program
+    elif CAP == (11, 0):
+        from flash_rt.models.ora.pipeline_thor import OraThor as Program
     else:
         from flash_rt.models.ora.program_rtx import OraRtx as Program
     return Program
