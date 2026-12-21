@@ -28,6 +28,16 @@ from flash_rt.frontends.torch.pi05_rtx import (  # noqa: F401  (the names the mo
 from flash_rt.models.pi05._lifecycle import serialized
 
 
+def check_token_ids(ids, table) -> None:
+    """Refuse prompt ids outside the embedding table while they are host integers: the device looks rows up by
+    address, so an id outside the table would read whatever lies there (another tokenizer's ids, a checkpoint of
+    another vocabulary)."""
+    vocab = int(table.shape[0])
+    low, high = min(ids), max(ids)
+    if low < 0 or high >= vocab:
+        raise ValueError(f"prompt token ids must be in [0, {vocab}), the embedding table's rows; got {low} to {high}")
+
+
 class HostPi05Mixin:
     """What a host adds to a pi0.5 RTX frontend; mixed in front of the native class."""
 
@@ -137,6 +147,7 @@ class HostPi05Mixin:
             raise ValueError(
                 f"{len(ids)} prompt tokens exceed the state-prompt capacity "
                 f"{PI05_STATE_PROMPT_MAX_LEN}")
+        check_token_ids(ids, self.embedding_weight)
         self._last_prompt_call = ("tokens", tuple(ids), bool(per_frame))
         if self._set_prompt_tokens_on_device(ids, per_frame):
             return

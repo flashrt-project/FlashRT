@@ -47,6 +47,7 @@ from collections import OrderedDict
 import numpy as np
 import torch
 
+from flash_rt.hosts.lerobot._pi05_frontend import check_token_ids
 from flash_rt.models.pi05.pipeline_rtx import (
     ACTION_DIM, BF16_NP, DEC_D, DEC_H, DEC_HD, DEC_L, DEC_NH, DEC_NKV,
     ENC_D, ENC_H, ENC_HD, ENC_L, ENC_NH, ENC_NKV,
@@ -506,6 +507,8 @@ class Pi05Fp8Batch(Pi05Loops):
         lengths = [len(ids) for ids in prompt_tokens]
         if min(lengths) < 1 or max(lengths) > T:
             raise ValueError(f"a prompt takes 1 to {T} tokens, got lengths {lengths}")
+        for t in prompt_tokens:
+            check_token_ids(t, self.fe.embedding_weight)
         valid = np.asarray(lengths, dtype=np.int32) + U
         if prefix_rows is None:
             R = min(self.P, int(-(-int(valid.max()) // 8) * 8))   # image rows, text slots up to the longest prompt

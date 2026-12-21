@@ -114,6 +114,26 @@ def test_a_build_without_the_entry_points_names_them():
     assert "pi05_iso_qkv_split_rope_slab" not in missing
 
 
+def test_ids_outside_the_embedding_table_are_refused_before_the_batch_is_staged(monkeypatch):
+    from flash_rt.hosts.lerobot._pi05_batch import Pi05Fp8Batch
+
+    class Staging(Exception):
+        pass
+
+    def staged():
+        raise Staging
+
+    monkeypatch.setattr(torch.cuda, "current_stream", staged)            # the first thing the staging does
+    batch = types.SimpleNamespace(B=4, V=2, H=50, U=512, T=48, P=560,
+                                  fe=types.SimpleNamespace(embedding_weight=torch.zeros(10, 4)))
+    images, noise = torch.zeros(2, 2, 224, 224, 3), torch.zeros(2, 50, 32)
+    with pytest.raises(Staging):                                         # the bounds themselves go through
+        Pi05Fp8Batch.run(batch, images, [[0, 9], [9]], noise)
+    for prompts in ([[2, 3], [-1]], [[2, 10], [3]]):
+        with pytest.raises(ValueError, match="embedding table"):
+            Pi05Fp8Batch.run(batch, images, prompts, noise)
+
+
 # ── the pass (GPU, checkpoint) ────────────────────────────────────────
 
 def _views(seed):

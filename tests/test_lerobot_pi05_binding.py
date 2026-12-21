@@ -211,6 +211,23 @@ def test_inputs_are_the_policys_views_and_the_ids_under_each_mask():
     assert ids == [[2, 10, 11], [2, 12, 13, 14]]
 
 
+def test_ids_outside_the_embedding_table_are_refused_before_anything_changes():
+    import threading
+
+    from flash_rt.hosts.lerobot._pi05_frontend import HostPi05Mixin
+    taken = []
+    frontend = types.SimpleNamespace(
+        _lifecycle_lock=threading.RLock(), _reload_failed=False, _rl_config=None, _state_prompt_mode="fixed",
+        embedding_weight=torch.zeros(10, 4), _last_prompt_call=None,
+        _set_prompt_tokens_on_device=lambda ids, per_frame: taken.append(ids) or True)
+    HostPi05Mixin.set_prompt_tokens(frontend, [0, 9])
+    assert taken == [[0, 9]] and frontend._last_prompt_call == ("tokens", (0, 9), True)
+    for ids in ([-1, 3], [3, 10]):
+        with pytest.raises(ValueError, match="embedding table"):
+            HostPi05Mixin.set_prompt_tokens(frontend, ids)
+    assert taken == [[0, 9]] and frontend._last_prompt_call == ("tokens", (0, 9), True)
+
+
 def test_a_masked_camera_is_refused():
     policy = _Policy()
     policy._preprocess_images = lambda batch: (_views(1), [torch.ones(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool)])
