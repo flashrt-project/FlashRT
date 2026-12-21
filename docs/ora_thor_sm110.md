@@ -16,10 +16,10 @@ FP8, and `Amazon-FAR/Ora-DFlash2-NVFP4`), the official ABC Crank station and cli
 the Ora TensorRT-LLM streaming server with its SM110 patches (cuBLASLt NVFP4, an SM110 quantizer, SDPA vision
 attention: the TRT-LLM context FMHA has no SM110 kernel).
 
-| Per request (client, realtime clock, 60 chunks of `count_one_into_opaque_box`, seed 0) | Official | FlashRT | FlashRT, exact FP8 build |
+| Per request (client, realtime clock, 60 chunks of `count_one_into_opaque_box`, seed 0; FlashRT behind the Nexus example) | Official | FlashRT | FlashRT, exact FP8 build |
 |---|---|---|---|
-| Action request p50 / p95 / p99 | 420 / 423 / 978 ms | **163 / 174 / 442 ms** | 217 / 220 / 540 ms |
-| First request of the episode (opening reasoning) | 1497 ms | 837 ms | 894 ms |
+| Action request p50 / p95 / p99 | 420 / 423 / 978 ms | **164 / 174 / 429 ms** | 217 / 220 / 540 ms |
+| First request of the episode (opening reasoning) | 1497 ms | 827 ms | 894 ms |
 | Wall time for the 60 chunks (300 actions = 10 s at 30 Hz) | 28 s | 13 s | 15 s |
 | Chunks that arrived late (the queue ran dry) | 60 / 60 | 59 / 60 | 59 / 60 |
 
