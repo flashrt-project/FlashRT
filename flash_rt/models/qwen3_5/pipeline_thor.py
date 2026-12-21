@@ -221,4 +221,3 @@ class HybridDecoderThor(HybridDecoderRtx):
 
     def _prefill_attn(self, j, R, T, sh):
         self.attn.run("prefill", j, R, kv_seq=T, stream=sh)
-
