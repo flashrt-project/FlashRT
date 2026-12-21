@@ -5,6 +5,7 @@ the weight packing helpers and the scratch classes.
 """
 from __future__ import annotations
 
+import contextvars
 import ctypes
 import os
 from dataclasses import dataclass
@@ -517,31 +518,42 @@ def rows_workspace(device=None):
     return _ROWS_WS[key]
 
 
-_ROWS_COPY_ON = [True]   # process-wide: rows calls may stream PackedWeight.rows_copy (rows_copy_scope)
+_ROWS_COPY_ON = [True]   # process default: rows calls may stream PackedWeight.rows_copy (set_rows_copy)
+_ROWS_COPY_SCOPE = contextvars.ContextVar("frt_hy_rows_copy_scope", default=None)   # rows_copy_scope's setting
+
+
+def rows_copy_on() -> bool:
+    """Whether rows calls issued here stream the weights' rows_copy images: the innermost rows_copy_scope of this
+    thread (context), else the process default (set_rows_copy)."""
+    on = _ROWS_COPY_SCOPE.get()
+    return _ROWS_COPY_ON[0] if on is None else on
 
 
 def _use_copy(w: PackedWeight, R: int, opt: "LinearOptions") -> bool:
-    return w.rows_copy is not None and _ROWS_COPY_ON[0] and R <= opt.rows_copy_max_rows
+    return w.rows_copy is not None and rows_copy_on() and R <= opt.rows_copy_max_rows
 
 
 def set_rows_copy(on: bool):
-    """Whether rows calls stream the weights' rows_copy images (default on); read when a call is issued, so a graph
-    keeps what was set while it was captured."""
+    """The process default of whether rows calls stream the weights' rows_copy images (on; rows_copy_scope overrides
+    it in its own thread); read when a call is issued, so a graph keeps what held while it was captured."""
     _ROWS_COPY_ON[0] = bool(on)
 
 
 class rows_copy_scope:
-    """with rows_copy_scope(on): ... -- set_rows_copy(on) for the block, the previous setting restored after."""
+    """with rows_copy_scope(on): ... -- the rows calls this thread (context) issues in the block stream the images or
+    not; the previous setting holds again after the block, also on an exception. The setting is the thread's own: a
+    scope in another thread, entered or left meanwhile, neither sees nor undoes it."""
 
     def __init__(self, on: bool):
         self.on = bool(on)
+        self._tokens = []
 
     def __enter__(self):
-        self.prev = _ROWS_COPY_ON[0]
-        _ROWS_COPY_ON[0] = self.on
+        self._tokens.append(_ROWS_COPY_SCOPE.set(self.on))
+        return self
 
     def __exit__(self, *exc):
-        _ROWS_COPY_ON[0] = self.prev
+        _ROWS_COPY_SCOPE.reset(self._tokens.pop())
         return False
 
 
