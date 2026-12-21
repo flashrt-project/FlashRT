@@ -154,6 +154,33 @@ Chat turns are turns of the same sequence, preserved like reasoning turns. The t
 turn's buffer with the cameras (about a hundred tokens at the default size, more with `max_turn_rows`); a message
 of text alone has the whole buffer.
 
+### Uploaded media, other cameras, authored turns, a turn's own action top-k
+
+```python
+tokens = m.vision_embed(patches, [(gh, gw), ...])            # vision tokens of media of any size
+m.observe_prefix(ids, pos3, segments, [(row, tokens)], forced=None)   # a turn the host prepared; then think_spec(...)
+m.observe(frames_of_other_sizes, state, other_cameras=True)  # an episode with its own cameras
+m.observe(frames, state); m.append_assistant(token_ids)      # an assistant turn written by someone else
+m.act(top_k=5)                                               # this action turn at another top-k than the model's
+```
+
+A chat with an uploaded image or video is lowered by the checkpoint's own adapter on the host (how a video is
+sampled, the turn's tokens and M-RoPE positions, which rows leave attention after their step: FlashRT-Nexus
+`examples/ora_robot/media.py` calls Ora's functions for it). The program takes the result: `observe_prefix` appends
+the rows in chunks of the prefill buffer, so a turn may be longer than one; a segment that is not kept leaves
+attention once appended (a video's earlier temporal patches, as in training) while the DeltaNet state keeps every
+row; kept rows go into the drafter context. `vision_embed` is the tower for media of any size
+(`models/ora/vision_any.py`): the camera tower's arithmetic as plain PyTorch on its BF16 weights (shared, no second
+copy), on every card. Against the camera tower on its BF16 kernel path it differs by rounding order only (1.4 %
+relative after the 27 blocks, cosine 0.99996).
+
+Frames of other sizes than the program's cameras take the same general path when `other_cameras=True` (their own
+preprocessing, `vision_embed`, the model's route as in `observe()`); a robot turn appended in several chunks is kept
+whole on a text route and evicted whole on an action route. Three 360 x 480 cameras on an RTX 5090: 52 ms per action
+request behind the server (the program's own cameras: 47 to 59 ms). `append_assistant` appends an authored
+assistant turn after its observation without decoding. `act(top_k=)` runs the action slots eagerly at that top-k;
+the captured graph keeps the model's.
+
 ### Several episodes on one model
 
 ```python
@@ -246,7 +273,7 @@ Environment variables that change Ora's paths (defaults: the measured faster for
 pytest tests/test_hybrid_sm120_*.py tests/test_hybrid_text_sample.py   # kernels against PyTorch / FP64 references
 FRT_TEST_ORA_POLICY=<Ora-NVFP4> pytest tests/test_ora_layout_turns.py  # CPU: the turns against the chat template
 FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_rtx_model.py \
-  tests/test_ora_rtx_sessions.py tests/test_ora_rtx_text_chat.py
+  tests/test_ora_rtx_sessions.py tests/test_ora_rtx_text_chat.py tests/test_ora_rtx_media.py
 ```
 
 The model tests draw their own pictures: speculative text equals serial greedy decoding under the verify numerics;
@@ -260,4 +287,8 @@ SM 8.0): the sampler's round at temperature 0 is the certified greedy round; tex
 generator state, eager and from the graph; chat replies are text, never hold task-done and are preserved, on an
 observation, as text alone and without reasoning; sessions with sampled text and chat turns equal their solo runs.
 The sampling kernel's tests compare every decision with a NumPy reference at vocabulary scale and check that the
-token's distribution is the target's whatever the draft.
+token's distribution is the target's whatever the draft. The media tests: `vision_embed` against the camera tower;
+a chat turn given as a prepared prefix gives the text `observe()` gives, also in several segments, with a segment
+that leaves attention and with more rows than a prefill chunk; a robot turn as a prefix takes the route and the
+action of `observe()`; frames of other cameras (a reasoning turn kept whole, an action turn evicted whole); an
+authored assistant turn; an action turn at other top-k values with the graph captured.
