@@ -117,7 +117,8 @@ class OraRtx:
         """Rows the prefill buffers hold for these cameras: a turn is the cameras' image tokens, the state and the
         turn's fixed text (119 rows), and in an episode's first turn the task prompt. 1024 rows hold three 450 x 600
         cameras (798 image tokens) with a prompt of about a hundred tokens; larger cameras get what they need with the
-        same room for the prompt, in steps of 64."""
+        same room for the prompt, in steps of 64. A turn with more rows (a longer prompt, a long chat message) is
+        appended in chunks of this size."""
         image = 0
         for h, w in camera_shapes:
             hh, ww = smart_resize(h, w, L.patch * L.merge)
@@ -768,9 +769,6 @@ class OraRtx:
                      "direct" if reply == "direct" else None)
         ids = L.turn_ids(tpl, state)
         R = len(ids)
-        if R > d.Rm:
-            raise ValueError(f"turn of {R} rows exceeds the prefill buffer ({d.Rm}): a shorter prompt, or "
-                             f"max_turn_rows={-(-R // 64) * 64} when the program is constructed")
         self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
         ev[0].record()
         if cams and not reuse_vision:
@@ -785,6 +783,17 @@ class OraRtx:
             else:
                 self._vision()
         ev[1].record()
+        if R > d.Rm:
+            # more rows than the prefill buffer holds (a long task prompt or chat message): the turn is appended in
+            # chunks (observe_prefix) with the tower's tokens; a larger max_turn_rows keeps such turns in one chunk
+            ev[1].synchronize()
+            tm["vision_ms"] = ev[0].elapsed_time(ev[1])
+            tok, media, o = self.vision.result, [], 0
+            for row, n in tpl.image_rows:
+                media.append((row, tok[o:o + n]))
+                o += n
+            forced = None if reply is None else (L.think if reply == "think" else int(tpl.forced))
+            return self.observe_prefix(ids, tpl.pos3, None, media, forced=forced, timing=tm, route=reply is None)
         # rows: token embeddings (text rows only: the image rows come from the tower)
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
         self._embed(R, L.image_pad)

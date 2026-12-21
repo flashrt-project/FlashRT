@@ -150,9 +150,9 @@ draw without it; its settings and uniforms are device values, so one captured ro
 setting. The sampler reads the full text head where the greedy round reads the certified copy: a verify round takes
 6.85 ms instead of 6.20 ms on an RTX 5090. The whole vocabulary at a temperature (`top_k` 0) is not sampled.
 
-Chat turns are turns of the same sequence, preserved like reasoning turns. The text of a message has to fit the
-turn's buffer with the cameras (about a hundred tokens at the default size, more with `max_turn_rows`); a message
-of text alone has the whole buffer.
+Chat turns are turns of the same sequence, preserved like reasoning turns. A turn whose rows fit the prefill
+buffer (the cameras with about a hundred tokens of text at the default size, more with `max_turn_rows`) is one
+chunk; a longer task prompt or chat message is appended in chunks of the buffer.
 
 ### Uploaded media, other cameras, authored turns, a turn's own action top-k
 
