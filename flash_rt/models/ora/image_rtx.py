@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
 
 _A = -0.5
@@ -93,6 +94,24 @@ class CameraPrep:
         self.frames = [torch.zeros(c.H, c.W, 3, dtype=torch.uint8, device=dev) for c in self.cams]
         self.rows = [c.gh * c.gw for c in self.cams]
         self.patches = torch.zeros(sum(self.rows), 3 * tpatch * patch * patch, dtype=torch.bfloat16, device=dev)
+
+    def check(self, images) -> list:
+        """The frames of one observation, checked before any is written: one per camera, in order, each HWC uint8 of
+        its camera's (height, width), a tensor or an array numpy can view. The tower reads every camera's buffer, so a
+        missing frame would leave that camera's previous frame in place, and a frame of another shape could be
+        broadcast into its buffer: ValueError instead. Returns the frames (array-likes as numpy arrays)."""
+        images = list(images)
+        if len(images) != len(self.frames):
+            raise ValueError(f"{len(self.frames)} camera frames expected, got {len(images)}")
+        out = []
+        for i, (im, buf) in enumerate(zip(images, self.frames)):
+            a = im if torch.is_tensor(im) else np.asarray(im)
+            uint8 = a.dtype == (torch.uint8 if torch.is_tensor(a) else np.uint8)
+            if not uint8 or tuple(a.shape) != tuple(buf.shape):
+                raise ValueError(f"camera frame {i}: HWC uint8 of shape {tuple(buf.shape)} expected, got {a.dtype} "
+                                 f"{tuple(a.shape)}")
+            out.append(a)
+        return out
 
     @property
     def grids(self) -> list:

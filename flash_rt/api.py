@@ -366,7 +366,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                fuse=None,
                compile_mode=None,
                fuse_image_embeds=None,
-               use_backbone_graph=None):
+               use_backbone_graph=None,
+               draft_checkpoint=None):
     """Load a FlashRT model.
 
     Args:
@@ -377,6 +378,9 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         use_backbone_graph: GR00T N1.7 on RDNA only. Optional backbone
             graph control, independent of infer(use_dit_graph=...). None keeps
             the frontend default.
+        draft_checkpoint: Ora only. The DFlash 2 drafter directory paired with
+            the policy (text turns are verified by the policy, so the drafter
+            changes speed, not the text). None: greedy text turns.
         checkpoint: path to checkpoint directory.
             - torch: safetensors directory
             - jax: Orbax checkpoint directory
@@ -650,13 +654,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                       "motus", "wan22_ti2v_5b", "cosmos3_video",
                       "cosmos3_edge", "nexn2", "qwen36_moe", "spark_x25",
                       "flint", "inkling2", "hyvla", "xvla", "ltx25", "dm05", "qwen3_4b", "lawam",
-                      "molmoact2", "vla_jepa"):
+                      "molmoact2", "vla_jepa", "ora"):
         raise ValueError(
             f"Unknown config: {config}. "
             f"Supported: pi05, groot, groot_n15, groot_n17, pi0, pi0fast, lingbot_vla_v2, motus, "
             f"wan22_ti2v_5b, cosmos3_video, cosmos3_edge, nexn2, "
             f"qwen36_moe, spark_x25, flint, inkling2, hyvla, xvla, ltx25, dm05, qwen3_4b, "
-            f"lawam, molmoact2, vla_jepa")
+            f"lawam, molmoact2, vla_jepa, ora")
     if framework not in ("torch", "jax", "jetson_pi"):
         raise ValueError(
             f"Unknown framework: {framework}. Supported: torch, jax, jetson_pi")
@@ -847,6 +851,20 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     if (fuse_image_embeds is not None or use_backbone_graph is not None) and arch not in (
             "amd_rdna3", "amd_rdna35", "amd_rdna4"):
         raise ValueError("fuse_image_embeds/use_backbone_graph only support GR00T N1.7 on RDNA")
+
+    if config == "ora":
+        # Ora (docs/ora_thor_sm110.md): 3 cameras + 20-d state per step, the native program owns its numerics
+        # (mixed NVFP4 / FP8 checkpoint as exported, no FP8 calibration) and its graphs.
+        if (framework, arch) != ("torch", "thor"):
+            raise ValueError("config='ora' through load_model supports framework='torch', hardware='thor'; on RTX "
+                             "SM120 construct flash_rt.models.ora.program_rtx.OraRtx (docs/ora_rtx_sm120.md)")
+        if use_fp4 or use_fp16 or use_fa4 or use_fp4_decoder:
+            raise ValueError("Ora runs its checkpoint's own mixed NVFP4 / FP8 tier; leave the precision flags unset")
+        pipe_cls = resolve_pipeline_class(config, framework, arch)
+        kw = dict(num_views=num_views, draft_checkpoint=draft_checkpoint)
+        if device is not None:
+            kw["device"] = device
+        return VLAModel(pipe_cls(checkpoint, **kw), framework)
 
     if config == "lawam" and (framework, arch) != ("torch", "rtx_sm120"):
         raise ValueError("LaWAM supports framework='torch', hardware='rtx_sm120' only")

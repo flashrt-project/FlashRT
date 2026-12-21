@@ -25,7 +25,7 @@
 namespace frt_hybrid {
 namespace {
 
-constexpr int kT = 256, kMaxK = 32, kMaxPer = 32;   // N <= 8192
+constexpr int kT = 256, kMaxK = 32, kMaxPerAll = 32;   // N <= 8192
 
 struct SampleArgs {
   const float* scores;
@@ -123,6 +123,7 @@ __device__ __forceinline__ int draw(float val, int idx, float gs, int g, float t
   return temp == 0.f ? g : sel;
 }
 
+template <int kMaxPer>   // elements per thread: 16 (N <= 4096) or 32 (N <= 8192)
 __global__ void __launch_bounds__(kT) topk_sample_guard_kernel(const __grid_constant__ SampleArgs a) {
   __shared__ float wv[kT / 32];
   __shared__ int wi[kT / 32];
@@ -178,14 +179,60 @@ __global__ void __launch_bounds__(kT) topk_sample_guard_kernel(const __grid_cons
   __shared__ int gi[2];
   block_best(std::false_type{}, 0u, &gv[0], &gi[0]);
   block_best(std::false_type{}, gi[0] % kT == tid ? 1u << (gi[0] / kT) : 0u, &gv[1], &gi[1]);
-  // top k + 1 in topk's order (radix key, then index)
-  uint32_t gone = 0;
-  for (int r = 0; r <= a.k; ++r) {
-    block_best(std::true_type{}, gone, &lv[r], &li[r]);
-    const int win = li[r];
-    if (win % kT == tid) gone |= 1u << (win / kT);
+  // top k + 1 in topk's order (radix key, then index): each warp takes the top k + 1 of its elements by warp argmax
+  // rounds (no block barrier), then warp 0 takes the block's top k + 1 from the warps' candidates. (key, index) is a
+  // strict total order, so this is the list of k + 1 block argmax rounds (8 x (k + 1) instead of k + 1 barriers:
+  // 100 -> ~10 us on Thor). A candidate is (key << 32 | ~index): larger = better; 0 = no element.
+  __shared__ unsigned long long wtop[kT / 32][kMaxK + 1];
+  {
+    unsigned long long cv[kMaxPer];
+#pragma unroll
+    for (int j = 0; j < kMaxPer; ++j) {
+      const int i = tid + kT * j;
+      cv[j] = (j < per && i < a.N) ? ((unsigned long long)radix_key(v[j]) << 32) | (0xffffffffu - (uint32_t)i) : 0ull;
+    }
+    for (int r = 0; r <= a.k; ++r) {
+      unsigned long long b = 0;
+#pragma unroll
+      for (int j = 0; j < kMaxPer; ++j) b = cv[j] > b ? cv[j] : b;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const unsigned long long ob = __shfl_xor_sync(0xffffffffu, b, o);
+        b = ob > b ? ob : b;
+      }
+#pragma unroll
+      for (int j = 0; j < kMaxPer; ++j) cv[j] = cv[j] == b ? 0ull : cv[j];   // its owner drops the winner
+      if (lane == 0) wtop[warp][r] = b;
+    }
   }
+  __syncthreads();
   if (warp != 0) return;
+  {
+    constexpr int kPer = (kT / 32 * (kMaxK + 1) + 31) / 32;
+    const int nc = kT / 32 * (a.k + 1);
+    unsigned long long cv[kPer];
+#pragma unroll
+    for (int m = 0; m < kPer; ++m) {
+      const int c = lane + 32 * m;
+      cv[m] = c < nc ? wtop[c / (a.k + 1)][c % (a.k + 1)] : 0ull;
+    }
+    for (int r = 0; r <= a.k; ++r) {
+      unsigned long long b = 0;
+#pragma unroll
+      for (int m = 0; m < kPer; ++m) b = cv[m] > b ? cv[m] : b;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const unsigned long long ob = __shfl_xor_sync(0xffffffffu, b, o);
+        b = ob > b ? ob : b;
+      }
+#pragma unroll
+      for (int m = 0; m < kPer; ++m) cv[m] = cv[m] == b ? 0ull : cv[m];
+      if (lane == 0) li[r] = (int)(0xffffffffu - (uint32_t)(b & 0xffffffffu));
+    }
+    __syncwarp();
+    for (int i = lane; i <= a.k; i += 32) lv[i] = a.scores[li[i]];   // the values (k + 1 <= 33: two passes at k = 32)
+    __syncwarp();
+  }
   const int k = a.k;
   const float temp = *a.temp;
   // first draw over the top k
@@ -290,9 +337,10 @@ extern "C" int frt_hy_topk_sample_guard(const float* scores, int N, int k, const
                                         const float* q2, const int64_t* ids, int64_t* tokens, const int64_t* prev,
                                         const int64_t* repeat_slot, bool* triggered, int slot, int* next_id,
                                         cudaStream_t s, int pdl) {
-  if (k < 2 || k > kMaxK || k >= N || N > kT * kMaxPer || slot < 0) return 1;
+  if (k < 2 || k > kMaxK || k >= N || N > kT * kMaxPerAll || slot < 0) return 1;
   SampleArgs a{scores, N, k, temp, q1, q2, ids, tokens, prev, repeat_slot, triggered, slot, next_id};
-  return rc_of(launch_k(topk_sample_guard_kernel, dim3(1), dim3(kT), 0, s, pdl, a));
+  if (N <= kT * 16) return rc_of(launch_k(topk_sample_guard_kernel<16>, dim3(1), dim3(kT), 0, s, pdl, a));
+  return rc_of(launch_k(topk_sample_guard_kernel<32>, dim3(1), dim3(kT), 0, s, pdl, a));
 }
 
 extern "C" int frt_hy_route_guard(const float* scores, int n_route, const int64_t* route_ids, int n_action,

@@ -122,6 +122,8 @@ typedef struct {
   int gelu;                // with bias: y = gelu_tanh(alpha * acc + bias) (cuBLASLt GELU_BIAS)
   int split_k;             // 1: narrow outputs over many rows (N <= 4096, K >= 4096, M >= 256) take the heuristic's
                            // first split-K algorithm (deterministic reduction); 0: its first algorithm
+                           // 2: the same shapes take the heuristic's second result (Thor: no split-K
+                           // algorithm offered; the second is the faster narrow-tile kernel there)
 } frt_hy_lt_gemm_args;
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s);
 // Activation quantization for frt_hy_lt_gemm (NVFP4: per-tensor global + E4M3 per 16; FP8: MXFP8, UE8M0 per 32);

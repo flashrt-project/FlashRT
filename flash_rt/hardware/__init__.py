@@ -351,6 +351,10 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
         ("flash_rt.frontends.torch.qwen3_4b_rtx", "Qwen3_4BTorchFrontendRtx"),
     ("qwen3_4b", "torch", "rtx_sm89"):
         ("flash_rt.frontends.torch.qwen3_4b_rtx", "Qwen3_4BTorchFrontendRtxSm89"),
+    # Ora (Amazon FAR 9B hybrid VLA: Qwen3.5-family decoder + ViT + FSQ actions, DFlash 2 text). Compute in
+    # flash_rt/models/ora/pipeline_thor.py; see docs/ora_thor_sm110.md.
+    ("ora", "torch", "thor"):
+        ("flash_rt.frontends.torch.ora_thor", "OraTorchFrontendThor"),
     ("qwen3_4b", "torch", "thor"):
         ("flash_rt.frontends.torch.qwen3_4b_thor", "Qwen3_4BTorchFrontendThor"),
 
