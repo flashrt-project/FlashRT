@@ -278,10 +278,11 @@ def model_inputs(policy, batch):
     for mask in image_masks:
         if not bool(mask.all()):
             raise Unsupported("a masked camera view")
-    tokens = batch[OBS_LANGUAGE_TOKENS]
-    masks = batch[OBS_LANGUAGE_ATTENTION_MASK].bool()
     views = torch.stack([image.permute(0, 2, 3, 1) for image in images], dim=1)
-    token_ids = [tokens[b][masks[b]].tolist() for b in range(tokens.shape[0])]
+    # The ids pick each row's pipeline on the host: one transfer for the whole batch.
+    tokens = batch[OBS_LANGUAGE_TOKENS]
+    ids, masks = torch.stack((tokens.long(), batch[OBS_LANGUAGE_ATTENTION_MASK].to(tokens.device).long())).cpu()
+    token_ids = [row[keep.bool()].tolist() for row, keep in zip(ids, masks)]
     return views, token_ids
 
 

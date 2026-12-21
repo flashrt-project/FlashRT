@@ -46,7 +46,6 @@ from collections import OrderedDict
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from flash_rt.models.pi05.pipeline_rtx import (
     ACTION_DIM, BF16_NP, DEC_D, DEC_H, DEC_HD, DEC_L, DEC_NH, DEC_NKV,
@@ -62,7 +61,7 @@ VIS_EPS = 1e-5
 
 # Entry points of the build this pass needs beyond the single pass's.
 KERNELS = ("ada_rms_norm_style_periodic", "ada_rms_norm_style_fp8_periodic", "gate_residual_ada_norm_fp8_periodic",
-           "pi05_iso_qkv_split_rope_slab")
+           "pi05_iso_qkv_split_rope_slab", "embedding_lookup_merge_bf16", "embedding_lookup_bf16")
 FA2_ENTRIES = ("fwd_bf16", "fwd_bf16_seqused", "fwd_bf16_seqused_splitkv")
 
 
@@ -128,6 +127,9 @@ class Pi05Fp8Batch(Pi05Loops):
         if missing:
             raise RuntimeError("the batched FP8 pass is not in this build: missing " + ", ".join(missing)
                                + " (FLASHRT_ENABLE_PERIODIC_STYLE_NORMS and FLASHRT_ENABLE_PI05_FUSED_BF16)")
+        table = frontend.embedding_weight      # read by the graph's embedding kernel: in place across reloads
+        if not (table.is_cuda and table.dtype == torch.bfloat16 and table.is_contiguous()):
+            raise ValueError("the FP8 batch embeds the prompts from a contiguous BF16 embedding table on the device")
         # the frontend owns this batch; the batch reads the frontend's weights and calibration through a weak
         # reference, so the two make no reference cycle
         self.fe = weakref.proxy(frontend)
@@ -163,6 +165,8 @@ class Pi05Fp8Batch(Pi05Loops):
             "kcache": torch.zeros(ENC_L, B * self.slab, ENC_NKV * ENC_HD, dtype=bf, device=dev),
             "vcache": torch.zeros(ENC_L, B * self.slab, ENC_NKV * ENC_HD, dtype=bf, device=dev),
             "text": e(B, text_tokens, ENC_D), "ids": torch.zeros(B, text_tokens, dtype=torch.long, device=dev),
+            # every text slot is a text row (the embedding kernel's -1: no image row in its place)
+            "text_rows": torch.full((B * text_tokens,), -1, dtype=i32, device=dev),
             # action expert
             "noise_in": e(rh, ACTION_DIM), "state": e(rh, ACTION_DIM), "dact": e(rh, ACTION_DIM),
             "dx": e(rh, DEC_D), "dxn": e(rh, DEC_D), "dgate": e(rh, DEC_D),
@@ -300,11 +304,23 @@ class Pi05Fp8Batch(Pi05Loops):
         self._nb, self._R = nb, R
         self._p = {k: v.data_ptr() for k, v in self.buf.items()}
         rv = nb * self.U
+        self._stage(stream)
         self._vision_begin(stream)
         self._vision_layers(rv, True, stream)
         self._prefix_begin(stream)
         self._encoder_layers(nb * R, True, stream)
         self.transformer_decoder(stream)
+
+    def _stage(self, stream: int) -> None:
+        """What the pass derives from a call's staged ids and positions, in the graph: the text rows as the single
+        pass embeds a prompt (``Pi05Pipeline.set_language_tokens``' kernel) and each row's rotary row."""
+        fvk, b, nb, R = self.fvk, self._p, self._nb, self._R
+        table = self.fe.embedding_weight
+        fvk.embedding_lookup_merge_bf16(b["ids"], b["text_rows"], table.data_ptr(), table.data_ptr(), b["text"],
+                                        nb * self.T, ENC_D, float(table.shape[1] ** 0.5), stream)
+        rope, width = self.rope_table.data_ptr(), self.rope_table.shape[1]
+        fvk.embedding_lookup_bf16(self.index["prefix"].data_ptr(), rope, b["erope"], nb * R, width, stream)
+        fvk.embedding_lookup_bf16(self.index["dec"].data_ptr(), rope, b["drope"], nb * self.H, width, stream)
 
     # SigLIP: patches, the patch embedding, layer 0's norm; the layers
     def _vision_begin(self, stream: int) -> None:
@@ -536,12 +552,6 @@ class Pi05Fp8Batch(Pi05Loops):
             self._staged.record()
             buf["images"][:n * V].copy_(image_tensors.reshape(n * V, IMG_HW, IMG_HW, 3).to(dtype=torch.bfloat16))
             buf["noise_in"][:rh].copy_(noise.reshape(rh, ACTION_DIM).to(dtype=torch.bfloat16))
-            # the text rows as the single pass embeds a prompt (set_prompt_tokens)
-            weight = self.fe.embedding_weight
-            text = F.embedding(buf["ids"][:n], weight)
-            buf["text"][:n].copy_(text * float(text.shape[-1] ** 0.5))
-            torch.index_select(self.rope_table, 0, self.index["prefix"][:n * R], out=buf["erope"][:n * R])
-            torch.index_select(self.rope_table, 0, self.index["dec"][:rh], out=buf["drope"][:rh])
             graph = self.graphs.get((n, R))
             if graph is None:
                 self._run(self.stream.cuda_stream, n, R)   # eager once: the kernels' lazy state exists before capture

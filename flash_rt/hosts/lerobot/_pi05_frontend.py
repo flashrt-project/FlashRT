@@ -21,6 +21,7 @@ from flash_rt.frontends.torch.pi05_rtx import (  # noqa: F401  (the names the mo
     IMG_HW,
     PI05_STATE_PROMPT_MAX_LEN,
     Pi05CFGBatchedPipeline,
+    Pi05Pipeline,
     Pi05TorchFrontendRtx,
     bf16,
 )
@@ -137,6 +138,8 @@ class HostPi05Mixin:
                 f"{len(ids)} prompt tokens exceed the state-prompt capacity "
                 f"{PI05_STATE_PROMPT_MAX_LEN}")
         self._last_prompt_call = ("tokens", tuple(ids), bool(per_frame))
+        if self._set_prompt_tokens_on_device(ids, per_frame):
+            return
 
         weight = self.embedding_weight
         if weight.device.type != "cuda":
@@ -160,6 +163,33 @@ class HostPi05Mixin:
             # A pipeline built for a new prompt length takes the calibration
             # every other pipeline of this frontend has, not one of its own.
             self._apply_calibration_state()
+
+    def _set_prompt_tokens_on_device(self, ids, per_frame: bool) -> bool:
+        """The ids embedded on the replay stream of the pipeline they select, as the native ``set_prompt`` embeds
+        a state prompt (``_set_prompt_on_device``, ``Pi05Pipeline.set_language_tokens``): only the ids leave host
+        memory, and nothing waits for the device. False when that pipeline is not built and captured yet; the host
+        path builds it."""
+        if self._pipeline_cls is not Pi05Pipeline or not self.use_cuda_graph:
+            return False
+        table = self.embedding_weight
+        if not isinstance(table, torch.Tensor) or table.device.type != "cuda" or table.dtype != bf16:
+            return False
+        n = len(ids)
+        fixed = self._state_prompt_mode == "fixed" and per_frame
+        pipe = self._fixed_pipeline if fixed else self._prompt_pipeline_cache.get(n)
+        if type(pipe) is not Pi05Pipeline or getattr(pipe, "_graph", None) is None:
+            return False
+        if fixed:
+            self._set_prompt_fixed(n)
+        else:
+            self._set_prompt_per_length(True if per_frame else None, n)
+        if self.pipeline is not pipe:
+            return False    # the prompt capacity grew, which drops the captured pipelines
+        self._last_prompt_len = n
+        self.attn_backend.set_fixed_shape(bool(pipe._fixed_shape))
+        pipe.set_language_tokens(np.asarray(ids, dtype=np.int64), table.data_ptr(), float(table.shape[1] ** 0.5))
+        self._frame_count = 0
+        return True
 
     def effective_precision(self) -> dict:
         """The precision this frontend computes in, after every option and

@@ -28,7 +28,8 @@ The GPU tests (CUDA and the pi05_libero PyTorch checkpoint; set
 ``PI05_LIBERO_PYTORCH_CHECKPOINT``) check that the frontend's new entries
 compute what the existing ones compute, bit for bit: ids against text, the
 host's views against uint8 frames, the device-only result against
-``infer``, and in-memory weights convert to the model the file converts to;
+``infer``, ids on a captured pipeline embedded on the device against the
+host path, and in-memory weights convert to the model the file converts to;
 and that a calibration is an artifact: written by one frontend, loaded by
 another with the same scales, refused for another tier, and taken by every
 per-length pipeline.
@@ -569,6 +570,30 @@ def test_host_views_and_the_device_result_compute_what_uint8_frames_and_infer_co
     by_frames = fe._noise_out.clone()
     by_views = fe.infer_normalized({"image_tensors": _host_views(frame)}, noise=noise.cuda())
     assert torch.equal(by_frames, by_views)
+
+
+@requires_gpu_ckpt
+def test_a_captured_pipeline_takes_the_next_prompt_ids_on_the_device(frontend_bf16, monkeypatch):
+    fe = frontend_bf16
+    first, second = (sample["prompt_tokens"] for sample in _calibration_samples(2))
+    frame = _frame(5)
+    noise = torch.randn((50, 32), generator=torch.Generator().manual_seed(6))
+    fe.set_prompt_tokens(first)
+    if not fe.calibrated:
+        fe.calibrate(frame)
+    with monkeypatch.context() as m:           # the host path: rows embedded, copied out and uploaded
+        m.setattr(fe, "_set_prompt_tokens_on_device", lambda ids, per_frame: False)
+        fe.set_prompt_tokens(second)
+        by_host = fe.infer(frame, noise=noise)["actions"]
+    fe.set_prompt_tokens(first)
+
+    def uploaded(*args, **kwargs):
+        raise AssertionError("the prompt went through host memory")
+
+    monkeypatch.setattr(fe.pipeline, "set_language_embeds", uploaded)
+    fe.set_prompt_tokens(second)
+    by_device = fe.infer(frame, noise=noise)["actions"]
+    assert np.array_equal(by_host, by_device)
 
 
 def _release():
