@@ -107,6 +107,7 @@ two minutes with either server: realtime runs are short timing probes, success i
 git clone --branch v4.4.2 --depth 1 https://github.com/NVIDIA/cutlass third_party/cutlass   # the fused-epilogue GEMMs
 cmake -S . -B build-h110 -G Ninja -DGPU_ARCH=110 -DFLASHRT_SLIM_BUILD=ON -DFLASHRT_ENABLE_HYBRID_SM110=ON
 cmake --build build-h110 --target flashrt_hybrid_sm110          # -> flash_rt/libflashrt_hybrid_sm110.so
+# or without CMake (the same sources and flags): csrc/hybrid_sm110/build.sh
 pip install -e ".[torch,thor-fa4]"                              # FA4 runtime: nvidia-cutlass-dsl 4.5.1, quack 0.4.1
 ```
 

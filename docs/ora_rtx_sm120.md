@@ -75,6 +75,14 @@ Server step (three 450 x 600 cameras, ~2 K tokens of context):
 - **Same semantics.** Cameras, resolution, chunk length, sampling (top-25, adaptive temperature, progressive repeat
   guard), text stops, eviction and the task checks are the official ones; the official server, station and
   evaluator run unchanged.
+- **Text at a temperature is the target's own distribution.** With a text temperature the verify round keeps each
+  draft with the target's top-k probability of it and otherwise draws from the rest, which is speculative sampling
+  for a deterministic draft: accepted tokens and the next token are distributed as samples of the target alone
+  (the rule of the official `greedy_draft_accept`; checked on the kernel with every kind of draft). At temperature
+  0 the same round gives the certified greedy round's text.
+- **The protocol's other turns are the template's.** A turn without the state text, an operator's chat message on
+  an observation or as text alone, and a reply without reasoning are rendered token for token as the checkpoint's
+  chat template renders them (`tests/test_ora_layout_turns.py`, on the CPU).
 - **Exact where the arithmetic is the same.** The certified text head, the fused sampler and route guard, the
   decode fusions and the verify-round kernels give the outputs of the paths they replace bit for bit (tokens, FP32
   scores, recurrent / conv / KV state, generator state). Speculative text equals greedy decoding under the verify
@@ -121,6 +129,31 @@ turn = m.act() if m.L.is_action(route) else m.think_spec()
 `capsule()` / `restore()` snapshot and restore the episode at a turn boundary. A turn that would not fit in
 `max_seq` (default 16384 rows) raises `token_limit`, as the official runtime does.
 
+### Text at a temperature, operator chat, proprioception off
+
+```python
+m.set_text_sampling(0.1, 10)                      # later text turns: top-10 samples at T = 0.1 (0: greedy)
+turn = m.think_spec(temperature=0.6, top_k=10)    # or per turn (think / think_begin take the same)
+
+route = m.observe(frames, None)                   # a robot turn without the state text (proprioception off)
+
+m.observe(frames, state, text="What is on the table?", reply="think")     # an operator's message on an observation:
+reply = m.think_spec(keep_done=False)                                     # the text route is forced; no task-done
+m.observe(None, None, text="and the other arm?", reply="think")           # a follow-up of text alone (no cameras)
+m.observe(frames, state, text="One word: ready?", reply="direct")         # a reply without reasoning
+```
+
+A text temperature makes every text token a sample of the `top_k` (1 to 64) BF16-rounded scores, drawn from the
+device generator (a session's own stream when it has one; a capsule restores it). `frt_hy_text_sample` does a verify
+block in two kernels: the masked top k of each row, then per row the draft kept with the target's probability or a
+draw without it; its settings and uniforms are device values, so one captured round (`"spec_s"`) serves every
+setting. The sampler reads the full text head where the greedy round reads the certified copy: a verify round takes
+6.85 ms instead of 6.20 ms on an RTX 5090. The whole vocabulary at a temperature (`top_k` 0) is not sampled.
+
+Chat turns are turns of the same sequence, preserved like reasoning turns. The text of a message has to fit the
+turn's buffer with the cameras (about a hundred tokens at the default size, more with `max_turn_rows`); a message
+of text alone has the whole buffer.
+
 ### Several episodes on one model
 
 ```python
@@ -147,7 +180,8 @@ equals `act()` bit for bit. Action tokens of one session take 16.5 ms on an RTX 
 together 18.8 / 20.7 / 22.9 ms.
 
 The action temperature belongs to its session (`set_action_sampling` changes the active session's; it is parked
-and loaded with it). The action top-k is the model's: every session's sampling buffers are sized for it and the
+and loaded with it; a new base restarts the adaptive temperature at it, as the official backend does). A text
+turn's sampling options are part of its progress and travel with the session. The action top-k is the model's: every session's sampling buffers are sized for it and the
 shared action turns are built for it, so it is fixed from the first `new_session()` on (set it before, or with
 `action_top_k=` at construction).
 
@@ -184,7 +218,7 @@ Numerics by path:
 | Prefill (> 16 rows) | MLP W4A4 (calibrated scales), FP8 projections W8A8 (MXFP8 activations) |
 | DeltaNet prefill | Chunked WY form on tensor cores, q / k in BF16 (as the official multi-row path), FP32 state |
 | Vision | MXFP8 W8A8 GEMMs; attention with FP16 P.V per 64-key tile |
-| Text | Greedy over BF16-rounded logits; the certified head returns exactly the BF16 head's argmax while reading an int8 copy plus the few rows its error bound cannot exclude |
+| Text | Greedy over BF16-rounded logits; the certified head returns exactly the BF16 head's argmax while reading an int8 copy plus the few rows its error bound cannot exclude. At a temperature: top-k samples of the same scores from the full head, speculative sampling against the drafts |
 
 Where the remaining time goes (floors from the bytes each stage must read and the tensor-core rate under the
 575 W cap): action turn 14.3 ms vs ~11.8 (4 passes over 5.0 GB of weights), prefill 22.9 vs ~18.5, vision 9.7 vs
@@ -209,9 +243,10 @@ Environment variables that change Ora's paths (defaults: the measured faster for
 ## Tests
 
 ```bash
-pytest tests/test_hybrid_sm120_*.py                # kernels against PyTorch / FP64 references
+pytest tests/test_hybrid_sm120_*.py tests/test_hybrid_text_sample.py   # kernels against PyTorch / FP64 references
+FRT_TEST_ORA_POLICY=<Ora-NVFP4> pytest tests/test_ora_layout_turns.py  # CPU: the turns against the chat template
 FRT_TEST_ORA_POLICY=<Ora-NVFP4> FRT_TEST_ORA_DRAFTER=<Ora-DFlash2-NVFP4> pytest tests/test_ora_rtx_model.py \
-  tests/test_ora_rtx_sessions.py
+  tests/test_ora_rtx_sessions.py tests/test_ora_rtx_text_chat.py
 ```
 
 The model tests draw their own pictures: speculative text equals serial greedy decoding under the verify numerics;
@@ -220,4 +255,9 @@ near `max_seq` stop with `token_limit` and never write past it. The session test
 unit in random orders, and share their action turns, and compare with each session's solo run bit for bit (tokens,
 actions, every verify round's drafts, the whole state after every unit); they also check that leaving any one item
 out of the session state is detected; the temperature stays with its session and the top-k cannot change once
-sessions exist, with and without the action graphs.
+sessions exist, with and without the action graphs. The text and chat tests (the program of the card, SM 12.0 to
+SM 8.0): the sampler's round at temperature 0 is the certified greedy round; text at a temperature follows the
+generator state, eager and from the graph; chat replies are text, never hold task-done and are preserved, on an
+observation, as text alone and without reasoning; sessions with sampled text and chat turns equal their solo runs.
+The sampling kernel's tests compare every decision with a NumPy reference at vocabulary scale and check that the
+token's distribution is the target's whatever the draft.
