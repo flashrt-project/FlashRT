@@ -183,6 +183,13 @@ void frt_hy_set_rows_xp(int on);
 int frt_hy_topk_sample_guard(const float* scores, int N, int k, const float* temp, const float* q1, const float* q2,
                              const int64_t* ids, int64_t* tokens, const int64_t* prev, const int64_t* repeat_slot,
                              bool* triggered, int slot, int* next_id, cudaStream_t s, int pdl);
+// text tokens of a verify block at a temperature (text_sample.cu): per row the masked top-k of bf16(scores), then the
+// draft kept with the target's probability or a draw without it; cfg = [top_k, keep id], T and u on the device
+int frt_hy_text_sample_max_k(void);
+long long frt_hy_text_sample_scratch(int R, int V);
+int frt_hy_text_sample(const float* logits, int ld, int R, int V, int limit, const int* cfg, const float* temp,
+                       const long long* drafts, int n_drafts, const float* u, float* cand_v, int* cand_i,
+                       long long* out, cudaStream_t s, int pdl);
 // greedy route token over route scores + the repeat guard of slot 0 (temperature 0)
 int frt_hy_route_guard(const float* scores, int n_route, const int64_t* route_ids, int n_action, const int64_t* ids,
                        int64_t action0, const int64_t* prev, const int64_t* repeat_slot, bool* triggered,

@@ -8,8 +8,13 @@ of FP32 scores restricted to [<think>, 4096 action ids, <|robot_task_done|>].
   temperature, with the progressive repeat guard), appended as 4 single rows + one 3-row tail
   [token 4, <|im_end|>, \\n]; then the turn is evicted from attention (K/V length and positions return to the
   preserved prefix). The DeltaNet state is never rolled back: it absorbs every row, as the official runtime does.
-* text route: greedy text (ids < 248077 or task-done, BF16-rounded logits) until <|im_end|>, then \\n; the turn is
-  preserved.
+* text route: text (ids < 248077 or task-done, BF16-rounded logits) until <|im_end|>, then \\n; the turn is
+  preserved. Greedy by default; at a text temperature each token is a top-k sample (set_text_sampling, or a turn's
+  own options), and with the drafter the verify round is speculative sampling against its drafts.
+
+The protocol's other turns run on the same program: an observation without the state text (proprioception off),
+and an operator's chat (observe(text=..., reply=...): the text route is forced, with or without reasoning, with the
+cameras or as text alone; task-done is not a chat token).
 
 Device counters: decoder ``kv_len`` (K/V rows, = preserved + transient) and ``pos`` (rotary position of the next
 text row). Host mirrors: ``preserved_len`` / ``preserved_end``.
@@ -195,6 +200,10 @@ class OraRtx:
         self.host_chunk = torch.zeros(L.horizon, 20, dtype=F32, pin_memory=True)
         self.host_trig = torch.zeros((), dtype=torch.bool, pin_memory=True)
         self.max_text = max_text_tokens
+        # text sampling: greedy unless set_text_sampling / a turn's options say otherwise; the device side of
+        # frt_hy_text_sample is made on first use (_text_sampler)
+        self.text_T, self.text_k = 0.0, 1
+        self._text = None
         # text head mask (ids >= text_vocab except done)
         self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
         self.text_mask[L.text_vocab:] = True
@@ -300,6 +309,67 @@ class OraRtx:
     def sampling_state(self) -> tuple:
         """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""
         return float(self.temp.item()), int(self.repeat_slot.item())
+
+    # ------------------------------------------------------------------------------------------ text sampling
+    TEXT_ROWS = 16      # rows of one frt_hy_text_sample call (a verify block)
+
+    def set_text_sampling(self, temperature: float, top_k: int | None = None):
+        """Text sampling of later text turns that do not name their own (think / think_begin / think_spec):
+        temperature 0 is the greedy text; above 0 every token is a sample of the top_k BF16-rounded scores at that
+        temperature (the official text sampler), drawn from the device generator (a session's own stream when it has
+        one). With the drafter a verify round keeps each draft with the target's probability of it and otherwise
+        draws without it: the text is distributed as the target's own samples."""
+        self.text_T, self.text_k = self._text_options(temperature, top_k)
+
+    def _text_options(self, temperature, top_k) -> tuple:
+        T = self.text_T if temperature is None else float(temperature)
+        k = self.text_k if top_k is None else int(top_k)
+        if not T >= 0:
+            raise ValueError(f"text temperature {temperature!r}")
+        kmax = hy.lib().frt_hy_text_sample_max_k()
+        if T > 0 and not 1 <= k <= kmax:
+            raise ValueError(f"text top-k at a temperature is 1..{kmax} (got {k})")
+        return T, k
+
+    def _text_mode(self, temperature, top_k, keep_done: bool):
+        """None: the greedy text with task-done allowed (the certified head / masked argmax). Else (T, k, kept id)
+        for frt_hy_text_sample: a temperature, or a chat reply (task-done masked: kept id -1)."""
+        T, k = self._text_options(temperature, top_k)
+        if T == 0 or k == 1:
+            T, k = 0.0, 1
+        if T == 0 and keep_done:
+            return None
+        return (T, k, int(self.L.done) if keep_done else -1)
+
+    def _text_sampler(self) -> dict:
+        if self._text is None:
+            R = self.TEXT_ROWS
+            n = hy.lib().frt_hy_text_sample_scratch(R, self.g.vocab)
+            z = lambda shape, dt: torch.zeros(shape, dtype=dt, device=self.dev)
+            self._text = dict(cv=z(n, F32), ci=z(n, I32), cfg=z(2, I32), temp=z((), F32), u=z(2 * R, F32),
+                              out=z(R, I64), set=None)
+        return self._text
+
+    def _text_set(self, mode: tuple):
+        """The settings of the next frt_hy_text_sample launch (device values, stream ordered) and, at a temperature,
+        its uniforms from the device generator."""
+        t = self._text_sampler()
+        if t["set"] != mode:
+            T, k, keep = mode
+            t["temp"].fill_(T)
+            t["cfg"].copy_(torch.tensor([k, keep], dtype=I32))
+            t["set"] = mode
+        if mode[0] > 0:
+            t["u"].uniform_()
+
+    def _text_tokens(self, R: int, drafts=None) -> torch.Tensor:
+        """frt_hy_text_sample on the first R rows of dec.logits: the token after each (drafts: the R - 1 drafts of a
+        verify block; None: rows without a draft)."""
+        t, lg = self._text, self.dec.logits
+        hy.call("frt_hy_text_sample", _p(lg), lg.stride(0), R, self.g.vocab, self.L.text_vocab, _p(t["cfg"]),
+                _p(t["temp"]), _p(drafts) if drafts is not None else 0, R - 1 if drafts is not None else 0,
+                _p(t["u"]), _p(t["cv"]), _p(t["ci"]), _p(t["out"]), torch.cuda.current_stream().cuda_stream, 1)
+        return t["out"]
 
     def finish_done(self):
         """The route was task-done: the turn stays in the context, the episode is over."""
@@ -606,12 +676,13 @@ class OraRtx:
 
     def capture_all(self):
         """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), and the
-        DFlash 2 verify round. Device state is restored after each capture."""
+        DFlash 2 verify round (greedy, and with the text sampler). Device state is restored after each capture."""
         torch.cuda.synchronize()
         self.capture_vision()
         self.capture_action()
         if self.drafter is not None:
             self.capture_spec()
+            self.capture_spec(sample=True)
         torch.cuda.synchronize()
 
     def _snapshot(self):
@@ -627,18 +698,30 @@ class OraRtx:
 
     # ------------------------------------------------------------------------------------------ turn
     @torch.no_grad()
-    def observe(self, images, state: np.ndarray, prompt: str | None = None, timing: dict | None = None,
-                reuse_vision: bool = False):
+    def observe(self, images, state: np.ndarray | None, prompt: str | None = None, timing: dict | None = None,
+                reuse_vision: bool = False, text: str | None = None, reply: str | None = None):
         """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
         camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
         frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
+        state None: the turn has no state text (proprioception off).
+
+        Operator chat: text follows the prompt in the user message; images None (with state None) is a turn of the
+        text alone. reply "think": the text route is forced (the reply reasons first); "direct": the assistant turn
+        opens with the template's empty reasoning block, whose last token is the route. reply None is a robot turn:
+        the model's route, the opening turn reasoning first.
         Returns the route token id (host int)."""
-        if not reuse_vision:
+        cams = images is not None
+        if not cams and (state is not None or text is None or reuse_vision):
+            raise ValueError("a turn without cameras is operator text alone")
+        if reply not in (None, "think", "direct"):
+            raise ValueError(f"reply {reply!r}")
+        if cams and not reuse_vision:
             images = self.prep.check(images)
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
         d, L = self.dec, self.L
-        tpl = L.turn(self.mgrids, prompt if self.opening else None)
+        tpl = L.turn(self.mgrids if cams else (), prompt if self.opening else None, state is not None, text,
+                     "direct" if reply == "direct" else None)
         ids = L.turn_ids(tpl, state)
         R = len(ids)
         if R > d.Rm:
@@ -646,7 +729,7 @@ class OraRtx:
                              f"max_turn_rows={-(-R // 64) * 64} when the program is constructed")
         self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
         ev[0].record()
-        if not reuse_vision:
+        if cams and not reuse_vision:
             for i, im in enumerate(images):
                 if torch.is_tensor(im):
                     self.prep.frames[i].copy_(im, non_blocking=True)
@@ -706,7 +789,10 @@ class OraRtx:
         tm["prefill_ms"] = ev[1].elapsed_time(ev[2])
         tm["route_ms"] = ev[2].elapsed_time(ev[3])
         t = int(self.host_tok[0])
-        if self.opening and t != L.done:
+        if reply is not None:                       # operator chat: the text route, whatever the scores say
+            t = L.think if reply == "think" else int(tpl.forced)
+            self.route_tok.fill_(t)
+        elif self.opening and t != L.done:
             t = L.think
             self.route_tok.fill_(t)
         self.opening = False
@@ -752,10 +838,14 @@ class OraRtx:
         return TurnResult("action", toks, actions, tm, repeated)
 
     @torch.no_grad()
-    def think(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
-        """After a text route (<think>): greedy text until <|im_end|> (then \\n); the turn is preserved."""
+    def think(self, on_tokens=None, timing: dict | None = None, temperature: float | None = None,
+              top_k: int | None = None, keep_done: bool = True) -> TurnResult:
+        """After a text route (<think>): text until <|im_end|> (then \\n); the turn is preserved. temperature /
+        top_k: this turn's text sampling (None: set_text_sampling's). keep_done False: task-done is not a token of
+        this turn (an operator chat reply)."""
         tm = timing if timing is not None else {}
         d, L = self.dec, self.L
+        mode = self._text_mode(temperature, top_k, keep_done)
         t0 = time.perf_counter()
         out = [int(self.route_tok)]
         cur = out[0]
@@ -767,8 +857,12 @@ class OraRtx:
             n += 1
             self._final_norm_row(0)
             d.head(d.hn, d.logits, 1, hy.EPI_F32)
-            lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
-            nxt = int(lg.argmax())
+            if mode is None:
+                lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+                nxt = int(lg.argmax())
+            else:
+                self._text_set(mode)
+                nxt = int(self._text_tokens(1)[0])
             out.append(nxt)
             if on_tokens:
                 on_tokens([nxt])
@@ -796,8 +890,10 @@ class OraRtx:
         lg = self.dec.logits[:R, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
         return lg.argmax(-1)
 
-    def _spec_cycle(self):
-        """One verify round (device only): anchor + 15 drafts in PEEK mode, exact greedy acceptance, Ora stops."""
+    def _spec_cycle(self, sample: bool = False):
+        """One verify round (device only): anchor + 15 drafts in PEEK mode, exact greedy acceptance, Ora stops.
+        sample: the target's token after each row comes from frt_hy_text_sample (its settings and uniforms are
+        device values: _text_set) instead of the greedy argmax, which makes the same acceptance speculative sampling."""
         d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
         im_end, nl, done = L.im_end, L.newline, L.done
         drafts = D.drafts
@@ -810,7 +906,10 @@ class OraRtx:
             d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
         self._embed(B)
         d.run(d.rows(B, hy.PEEK))
-        if self.cert is not None:                                         # [B]: target token after row i
+        if sample:                                                        # [B]: target token after row i
+            d.run(d.head_rows(B, argmax=False))
+            am = self._text_tokens(B, drafts)
+        elif self.cert is not None:
             d.run(d.head_norm(B))
             am = self.cert(d.hn, B)
         else:
@@ -858,22 +957,27 @@ class OraRtx:
         self.spec_host.copy_(self.spec_stat, non_blocking=True)
         D.draft()
 
-    def capture_spec(self):
-        """Capture the verify round (state restored afterwards)."""
+    def capture_spec(self, sample: bool = False):
+        """Capture the verify round (state restored afterwards). sample: the round with the text sampler (graph
+        "spec_s": text at a temperature, chat replies)."""
         D = self.drafter
+        cycle = self._spec_cycle
+        if sample:
+            self._text_sampler()
+            cycle = lambda: self._spec_cycle(True)
         snap = self._snapshot() + [t.clone() for t in (D.anchor, D.anchor_pos, D.drafts)]
         s = torch.cuda.Stream(device=self.dev)
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
-            self._spec_cycle()
+            cycle()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
-                self._spec_cycle()
+                cycle()
         torch.cuda.current_stream().wait_stream(s)
         self._restore(snap[:9])
         for dst, src in zip((D.anchor, D.anchor_pos, D.drafts), snap[9:]):
             dst.copy_(src)
-        self.graphs["spec"] = g
+        self.graphs["spec_s" if sample else "spec"] = g
 
     def _ingest(self, rows: int, first_pos: int):
         """Drafter context of the last appended rows (their target features are in taps_buf[:rows])."""
@@ -881,11 +985,14 @@ class OraRtx:
         self.drafter.context(self.feats, rows, self.old_len)
 
     @torch.no_grad()
-    def think_begin(self):
+    def think_begin(self, temperature: float | None = None, top_k: int | None = None, keep_done: bool = True):
         """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
-        activated: the turn's rows are still in dec.taps_buf): they go into the drafter context, first drafts."""
+        activated: the turn's rows are still in dec.taps_buf): they go into the drafter context, first drafts.
+        temperature / top_k: this turn's text sampling (None: set_text_sampling's). keep_done False: task-done is
+        not a token of this turn (an operator chat reply)."""
         if not self._taps_fresh:
             raise RuntimeError("think_begin() must follow this session's observe()")
+        mode = self._text_mode(temperature, top_k, keep_done)
         d, D = self.dec, self.drafter
         t0 = time.perf_counter()
         self._own_drafter()
@@ -894,7 +1001,7 @@ class OraRtx:
         D.anchor_pos.copy_(d.kv_len.to(I64))
         D.draft()
         # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation)
-        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0)
+        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0, mode=mode)
 
     @torch.no_grad()
     def think_round(self) -> list:
@@ -902,10 +1009,16 @@ class OraRtx:
         th, L, B = self._think, self.L, self.spec_B
         self._own_drafter()
         self._room(th["n"], B)           # a round writes its B rows at the cache's end (the kept ones stay)
-        if "spec" in self.graphs:
-            self.graphs["spec"].replay()
-        else:
+        mode = th.get("mode")
+        if mode is not None:             # the turn's sampler settings and this round's uniforms
+            self._text_set(mode)
+        key = "spec" if mode is None else "spec_s"
+        if key in self.graphs:
+            self.graphs[key].replay()
+        elif mode is None:
             self._spec_cycle()
+        else:
+            self._spec_cycle(True)
         torch.cuda.current_stream().synchronize()
         th["cycles"] += 1
         h = self.spec_host.tolist()
@@ -951,9 +1064,10 @@ class OraRtx:
         return TurnResult("done" if finish == 3 else "text", out, timing=tm)
 
     @torch.no_grad()
-    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+    def think_spec(self, on_tokens=None, timing: dict | None = None, temperature: float | None = None,
+                   top_k: int | None = None, keep_done: bool = True) -> TurnResult:
         """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
-        self.think_begin()
+        self.think_begin(temperature, top_k, keep_done)
         while not self.think_done():
             new = self.think_round()
             if on_tokens:
