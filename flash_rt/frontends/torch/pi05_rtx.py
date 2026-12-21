@@ -2278,6 +2278,9 @@ class Pi05TorchFrontendRtx:
             buf.zero_()
         for buf in getattr(self.pipeline, "int8_act_scales", {}).values():
             buf.zero_()
+        # Cleared on the legacy default stream; the measurement that follows
+        # runs on the calibration stream and must not overtake the clear.
+        self._cudart.cudaStreamSynchronize(ctypes.c_void_p(0))
 
     def _record_infer_graph_if_enabled(self, stream_int: int) -> None:
         """Apply capture hooks and record graphs when graph mode is enabled."""
