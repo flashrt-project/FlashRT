@@ -294,17 +294,20 @@ class OraRtx:
 
     def set_action_sampling(self, temperature: float, top_k: int | None):
         """Base action temperature / top-k of later action turns. The temperature belongs to the active session
-        (parked and loaded with it). Top-k is the model's: part of the captured action graph, and with sessions the
-        size of every session's sampling buffers, so it cannot change once either exists."""
+        (parked and loaded with it); a base that differs from the current one restarts the adaptive temperature at
+        it (the official backend's rule), the same base leaves it where the repeat guard put it. Top-k is the
+        model's: part of the captured action graph, and with sessions the size of every session's sampling
+        buffers, so it cannot change once either exists."""
         if top_k is not None and top_k != self.k_action:
             if "action" in self.graphs:
-                raise ValueError("action top-k changes need a new action graph")
+                raise ValueError(f"action top-k is fixed at {self.k_action} once the action graph is captured "
+                                 f"(got {top_k})")
             if self.session_k is not None:
-                raise ValueError(f"action top-k is fixed at {self.session_k} once sessions exist")
+                raise ValueError(f"action top-k is fixed at {self.session_k} once sessions exist (got {top_k})")
             self.k_action = top_k
-        if temperature != self.t_base:
+        if temperature != self.t_base:               # a new base: the adaptive temperature starts from it again
             self.t_base = float(temperature)
-            self.temp.clamp_(min=self.t_base)
+            self.temp.fill_(self.t_base)
 
     def sampling_state(self) -> tuple:
         """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""

@@ -146,6 +146,23 @@ def test_text_options_are_checked(model):
     m.set_text_sampling(0.0, 1)
 
 
+def test_a_new_base_action_temperature_restarts_the_adaptive_one(model):
+    m = model
+    m.reset()
+    base = m.t_base
+    try:
+        m.temp.fill_(0.45)                                    # where the repeat guard may have left it
+        m.set_action_sampling(base, None)                     # the same base: untouched
+        assert round(float(m.temp.item()), 6) == 0.45
+        m.set_action_sampling(0.2, None)                      # a lower base: from it again (not max(0.45, 0.2))
+        assert (m.t_base, round(float(m.temp.item()), 6)) == (0.2, 0.2)
+        m.set_action_sampling(0.6, None)
+        assert round(float(m.temp.item()), 6) == 0.6
+    finally:
+        m.set_action_sampling(base, None)
+        m.reset()
+
+
 def test_turn_without_the_state_text(model):
     m = model
     _opening(m)
