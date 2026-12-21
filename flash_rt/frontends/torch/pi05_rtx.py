@@ -144,7 +144,13 @@ class _LayerList(list):
 
 
 def _stack(layers: list):
-    return torch.stack(layers) if len(layers) else None
+    """The group's layers stacked; the per-layer tensors are released here,
+    so the conversion holds one copy of a group, not two, until it returns."""
+    if not len(layers):
+        return None
+    stacked = torch.stack(layers)
+    layers.clear()
+    return stacked
 
 
 # The action expert's checkpoint parameters: the expert's layers and final
@@ -811,7 +817,8 @@ class Pi05TorchFrontendRtx:
         self.use_fp8 = bool(use_fp8)
         self.use_cuda_graph = bool(use_cuda_graph)
         self.hardware = _resolve_effective_hardware(hardware)
-        self.fp8_layout = select_fp8_layout(hardware, fp8_layout)
+        from flash_rt import flash_rt_kernels as _fvk     # the loaded cuBLASLt decides SM120's layout
+        self.fp8_layout = select_fp8_layout(hardware, fp8_layout, kernels=_fvk)
 
         self.latency_records: list[float] = []
         self.calibrated = False
@@ -1176,7 +1183,16 @@ class Pi05TorchFrontendRtx:
         weights, and keeps in tensors of its own. Called by
         :meth:`reload_weights` while it mutates, inside its guard: an
         exception here leaves the frontend refusing to run, as a failed
-        reload of the primary weights does. The base pipeline derives none."""
+        reload of the primary weights does. The base pipeline's own copy is
+        the position embedding repeated over the views (and, in a batched
+        pipeline, over its samples), taken at construction and read by every
+        captured graph."""
+        for pipe in self._live_pipelines():
+            if hasattr(pipe, "_build_pos_embed_expanded"):
+                pipe._build_pos_embed_expanded()
+            if hasattr(pipe, "_fill_pos_embed_b2"):
+                pipe._fill_pos_embed_b2()
+        torch.cuda.synchronize()
 
     @reload_guard
     def reload_weights(self, source) -> float:
@@ -2262,6 +2278,9 @@ class Pi05TorchFrontendRtx:
             buf.zero_()
         for buf in getattr(self.pipeline, "int8_act_scales", {}).values():
             buf.zero_()
+        # Cleared on the legacy default stream; the measurement that follows
+        # runs on the calibration stream and must not overtake the clear.
+        self._cudart.cudaStreamSynchronize(ctypes.c_void_p(0))
 
     def _record_infer_graph_if_enabled(self, stream_int: int) -> None:
         """Apply capture hooks and record graphs when graph mode is enabled."""

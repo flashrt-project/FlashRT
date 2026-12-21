@@ -16,6 +16,19 @@ __device__ __forceinline__ __nv_bfloat16 f2b(float v) {
     return r;
 }
 
+// A CTA's activation and scale tile: MT 16-row tiles of KC (padded rows).
+// Past the 48 KiB a kernel may declare statically (KC = 2048 at three
+// tiles: 56256 bytes; CUDA 12 ptxas refuses it) the tile is dynamic shared
+// memory, at the same strides.
+template <int KC, int MT>
+constexpr int tile_bytes() {
+    return 16 * MT * ((KC / 2 + 16) + (KC / 16 + 4));
+}
+template <int KC, int MT>
+constexpr int dynamic_tile_bytes() {
+    return tile_bytes<KC, MT>() > 48 * 1024 ? tile_bytes<KC, MT>() : 0;
+}
+
 // One CTA: BN weight rows x KC of K for MT 16-row tiles (blockIdx.z picks the row group).
 template <int BN, int KC, int NW, int MT, bool ABF16, bool PDL, bool FGATE = false>
 __global__ void __launch_bounds__(NW * 32)
@@ -33,8 +46,18 @@ gemm_kernel(const void* __restrict__ A_, const uint8_t* __restrict__ SFA, const 
     constexpr int SSTR = SB + 4;
     static_assert(NT % NW == 0, "n8 tiles must split across warps");
     static_assert(KC % 128 == 0, "K chunk must be a multiple of 128");
-    __shared__ __align__(16) uint8_t sA[ROWS * ASTR];
-    __shared__ __align__(16) uint8_t sS[ROWS * SSTR];
+    uint8_t* sA;
+    uint8_t* sS;
+    if constexpr (dynamic_tile_bytes<KC, MT>() != 0) {
+        extern __shared__ __align__(16) uint8_t tile[];
+        sA = tile;
+        sS = tile + ROWS * ASTR;
+    } else {
+        __shared__ __align__(16) uint8_t activations[ROWS * ASTR];
+        __shared__ __align__(16) uint8_t scales[ROWS * SSTR];
+        sA = activations;
+        sS = scales;
+    }
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t0 = lane & 3, t1 = lane >> 2;
     const int n0 = blockIdx.x * BN;
@@ -276,14 +299,25 @@ constexpr Cfg kCfgs[] = {
 };
 constexpr int kNumCfgs = sizeof(kCfgs) / sizeof(kCfgs[0]);
 
+// A gemm_kernel launch with its tile's dynamic shared memory, where it has any.
+template <int KC, int MT, typename... Args>
+int launch_tile(const void* fn, dim3 grid, dim3 block, cudaStream_t stream, bool pdl, Args... args) {
+    constexpr int bytes = dynamic_tile_bytes<KC, MT>();
+    if constexpr (bytes != 0) {
+        const cudaError_t status = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (status != cudaSuccess) return static_cast<int>(status);
+    }
+    return launch_ex_smem(fn, grid, block, static_cast<size_t>(bytes), stream, pdl, args...);
+}
+
 template <int BN, int KC, int NW, int MT, bool ABF16>
 int launch_mt(const void* A, const uint8_t* SFA, const float* a_gs, const uint8_t* W, const uint8_t* SFB,
               float* partials, int M, int N, int K, bool pdl, cudaStream_t stream) {
     const dim3 grid(N / BN, K / KC, (M + 16 * MT - 1) / (16 * MT));
     const void* fn = pdl ? (const void*)gemm_kernel<BN, KC, NW, MT, ABF16, true>
                          : (const void*)gemm_kernel<BN, KC, NW, MT, ABF16, false>;
-    return launch_ex(fn, grid, dim3(NW * 32), stream, pdl, A, SFA, a_gs, W, SFB, partials, M, N, K,
-                     SkinnyFusedEpilogue{});
+    return launch_tile<KC, MT>(fn, grid, dim3(NW * 32), stream, pdl, A, SFA, a_gs, W, SFB, partials, M, N, K,
+                               SkinnyFusedEpilogue{});
 }
 
 template <int BN, int KC, int NW, bool ABF16>
@@ -340,9 +374,9 @@ int launch_mt_fused(const void* A, const float* a_gs, const uint8_t* W, const ui
                     float* partials, const SkinnyFusedEpilogue* fg, int M, int N, int K,
                     cudaStream_t stream) {
     const dim3 grid(N / BN, K / KC, (M + 16 * MT - 1) / (16 * MT));
-    return launch_ex((const void*)gemm_kernel<BN, KC, NW, MT, true, false, true>, grid,
-                     dim3(NW * 32), stream, false, A, static_cast<const uint8_t*>(nullptr), a_gs, W, SFB,
-                     partials, M, N, K, *fg);
+    return launch_tile<KC, MT>((const void*)gemm_kernel<BN, KC, NW, MT, true, false, true>, grid,
+                               dim3(NW * 32), stream, false, A, static_cast<const uint8_t*>(nullptr), a_gs, W,
+                               SFB, partials, M, N, K, *fg);
 }
 
 template <int BN, int KC, int NW>

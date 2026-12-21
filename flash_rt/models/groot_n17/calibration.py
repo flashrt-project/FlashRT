@@ -134,6 +134,12 @@ def _dequant_fp8(
     return w_fp8.float() * float(w_scale)
 
 
+def _kn(fe, w_fp8: torch.Tensor) -> torch.Tensor:
+    """A frontend's FP8 backbone weight as [K, N] (a frontend on the "nk"
+    layout keeps it [N, K])."""
+    return w_fp8.t() if getattr(fe, "_fp8_backbone_nk", False) else w_fp8
+
+
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
@@ -165,13 +171,13 @@ def calibrate_vit(
     for li in range(24):
         norm1_w = fe._vit_ln1_w[li].float(); norm1_b = fe._vit_ln1_b[li].float()
         norm2_w = fe._vit_ln2_w[li].float(); norm2_b = fe._vit_ln2_b[li].float()
-        qkv_w = _dequant_fp8(fe._vit_qkv_w[li], fe._vit_alpha[li * 4 + 0], shadow=shadow, key=("vit", li, "qkv"))
+        qkv_w = _dequant_fp8(_kn(fe, fe._vit_qkv_w[li]), fe._vit_alpha[li * 4 + 0], shadow=shadow, key=("vit", li, "qkv"))
         qkv_b = fe._vit_qkv_b[li].float()
-        o_w = _dequant_fp8(fe._vit_o_w[li], fe._vit_alpha[li * 4 + 1], shadow=shadow, key=("vit", li, "o"))
+        o_w = _dequant_fp8(_kn(fe, fe._vit_o_w[li]), fe._vit_alpha[li * 4 + 1], shadow=shadow, key=("vit", li, "o"))
         o_b = fe._vit_o_b[li].float()
-        fc1_w = _dequant_fp8(fe._vit_fc1_w[li], fe._vit_alpha[li * 4 + 2], shadow=shadow, key=("vit", li, "fc1"))
+        fc1_w = _dequant_fp8(_kn(fe, fe._vit_fc1_w[li]), fe._vit_alpha[li * 4 + 2], shadow=shadow, key=("vit", li, "fc1"))
         fc1_b = fe._vit_fc1_b[li].float()
-        fc2_w = _dequant_fp8(fe._vit_fc2_w[li], fe._vit_alpha[li * 4 + 3], shadow=shadow, key=("vit", li, "fc2"))
+        fc2_w = _dequant_fp8(_kn(fe, fe._vit_fc2_w[li]), fe._vit_alpha[li * 4 + 3], shadow=shadow, key=("vit", li, "fc2"))
         fc2_b = fe._vit_fc2_b[li].float()
 
         xn = F.layer_norm(h, (D,), norm1_w, norm1_b, eps=1e-6)
@@ -218,9 +224,9 @@ def calibrate_deepstack(fe, vit_taps: dict[int, torch.Tensor]) -> dict:
         x = vit_taps[layer].view(-1, 4096)   # spatial 4:1 merge → (256, 4096)
         norm_w = getattr(fe, f"_dsm{j}_norm_w").float()
         norm_b = getattr(fe, f"_dsm{j}_norm_b").float()
-        fc1_w = _dequant_fp8(getattr(fe, f"_dsm{j}_fc1_w"), fe._dsm_alpha[j * 2 + 0], shadow=shadow, key=("dsm", j, "fc1"))
+        fc1_w = _dequant_fp8(_kn(fe, getattr(fe, f"_dsm{j}_fc1_w")), fe._dsm_alpha[j * 2 + 0], shadow=shadow, key=("dsm", j, "fc1"))
         fc1_b = getattr(fe, f"_dsm{j}_fc1_b").float()
-        fc2_w = _dequant_fp8(getattr(fe, f"_dsm{j}_fc2_w"), fe._dsm_alpha[j * 2 + 1], shadow=shadow, key=("dsm", j, "fc2"))
+        fc2_w = _dequant_fp8(_kn(fe, getattr(fe, f"_dsm{j}_fc2_w")), fe._dsm_alpha[j * 2 + 1], shadow=shadow, key=("dsm", j, "fc2"))
         fc2_b = getattr(fe, f"_dsm{j}_fc2_b").float()
 
         xn = F.layer_norm(x, (4096,), norm_w, norm_b, eps=1e-6)
@@ -262,11 +268,11 @@ def calibrate_llm(
         # qkv weight is fused [D, NHQ*HD + 2*NHKV*HD]; but we have separate q/k/v
         # in the spec? Actually the spec has Cat(q,k,v) → fused. So _llm_qkv_w is fused.
         # _llm_qkv_w shape after Cat(dim=0)+T()+Quant() is (D, qkv_out_dim).
-        qkv_w = _dequant_fp8(fe._llm_qkv_w[li], fe._llm_alpha[li * 5 + 0], shadow=shadow, key=("llm", li, "qkv"))  # (D, 4096)
-        o_w = _dequant_fp8(fe._llm_o_w[li], fe._llm_alpha[li * 5 + 1], shadow=shadow, key=("llm", li, "o"))
-        gate_w = _dequant_fp8(fe._llm_gate_w[li], fe._llm_alpha[li * 5 + 2], shadow=shadow, key=("llm", li, "gate"))
-        up_w = _dequant_fp8(fe._llm_up_w[li], fe._llm_alpha[li * 5 + 3], shadow=shadow, key=("llm", li, "up"))
-        down_w = _dequant_fp8(fe._llm_down_w[li], fe._llm_alpha[li * 5 + 4], shadow=shadow, key=("llm", li, "down"))
+        qkv_w = _dequant_fp8(_kn(fe, fe._llm_qkv_w[li]), fe._llm_alpha[li * 5 + 0], shadow=shadow, key=("llm", li, "qkv"))  # (D, 4096)
+        o_w = _dequant_fp8(_kn(fe, fe._llm_o_w[li]), fe._llm_alpha[li * 5 + 1], shadow=shadow, key=("llm", li, "o"))
+        gate_w = _dequant_fp8(_kn(fe, fe._llm_gate_w[li]), fe._llm_alpha[li * 5 + 2], shadow=shadow, key=("llm", li, "gate"))
+        up_w = _dequant_fp8(_kn(fe, fe._llm_up_w[li]), fe._llm_alpha[li * 5 + 3], shadow=shadow, key=("llm", li, "up"))
+        down_w = _dequant_fp8(_kn(fe, fe._llm_down_w[li]), fe._llm_alpha[li * 5 + 4], shadow=shadow, key=("llm", li, "down"))
 
         xn = _rms_norm(h, in_ln, eps=1e-6)
         out["llm_act_qkv"].append(_amax(xn))
@@ -325,12 +331,12 @@ def calibrate_vlsa(fe, llm_final: torch.Tensor) -> dict:
     for li in range(4):
         n1w = fe._vlsa_norm1_w[li].float(); n1b = fe._vlsa_norm1_b[li].float()
         n3w = fe._vlsa_norm3_w[li].float(); n3b = fe._vlsa_norm3_b[li].float()
-        q_w = _dequant_fp8(fe._vlsa_q_w[li], fe._vlsa_alpha[li * 6 + 0], shadow=shadow, key=("vlsa", li, "q"))
-        k_w = _dequant_fp8(fe._vlsa_k_w[li], fe._vlsa_alpha[li * 6 + 1], shadow=shadow, key=("vlsa", li, "k"))
-        v_w = _dequant_fp8(fe._vlsa_v_w[li], fe._vlsa_alpha[li * 6 + 2], shadow=shadow, key=("vlsa", li, "v"))
-        o_w = _dequant_fp8(fe._vlsa_o_w[li], fe._vlsa_alpha[li * 6 + 3], shadow=shadow, key=("vlsa", li, "o"))
-        fc1_w = _dequant_fp8(fe._vlsa_fc1_w[li], fe._vlsa_alpha[li * 6 + 4], shadow=shadow, key=("vlsa", li, "fc1"))
-        fc2_w = _dequant_fp8(fe._vlsa_fc2_w[li], fe._vlsa_alpha[li * 6 + 5], shadow=shadow, key=("vlsa", li, "fc2"))
+        q_w = _dequant_fp8(_kn(fe, fe._vlsa_q_w[li]), fe._vlsa_alpha[li * 6 + 0], shadow=shadow, key=("vlsa", li, "q"))
+        k_w = _dequant_fp8(_kn(fe, fe._vlsa_k_w[li]), fe._vlsa_alpha[li * 6 + 1], shadow=shadow, key=("vlsa", li, "k"))
+        v_w = _dequant_fp8(_kn(fe, fe._vlsa_v_w[li]), fe._vlsa_alpha[li * 6 + 2], shadow=shadow, key=("vlsa", li, "v"))
+        o_w = _dequant_fp8(_kn(fe, fe._vlsa_o_w[li]), fe._vlsa_alpha[li * 6 + 3], shadow=shadow, key=("vlsa", li, "o"))
+        fc1_w = _dequant_fp8(_kn(fe, fe._vlsa_fc1_w[li]), fe._vlsa_alpha[li * 6 + 4], shadow=shadow, key=("vlsa", li, "fc1"))
+        fc2_w = _dequant_fp8(_kn(fe, fe._vlsa_fc2_w[li]), fe._vlsa_alpha[li * 6 + 5], shadow=shadow, key=("vlsa", li, "fc2"))
         q_b = fe._vlsa_q_b[li].float(); k_b = fe._vlsa_k_b[li].float()
         v_b = fe._vlsa_v_b[li].float(); o_b = fe._vlsa_o_b[li].float()
         fc1_b = fe._vlsa_fc1_b[li].float(); fc2_b = fe._vlsa_fc2_b[li].float()

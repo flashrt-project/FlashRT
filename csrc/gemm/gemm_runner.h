@@ -251,6 +251,19 @@ public:
                            float* act_descale, float* w_descale,
                            cudaStream_t stream = 0);
 
+    // fp8_nt_dev with an FP16 output: D_fp16 = A_fp8(M,K) @ B_fp8(N,K)^T,
+    // device scale pointers. The weight is stored (N,K): the operand order
+    // cuBLASLt has FP8 kernels for on every GPU and library version (cuBLAS
+    // 12 on sm_120 has none for a (K,N) weight; fp8_descale_fp16 takes one).
+    void fp8_nt_dev_fp16(void* A, void* B, void* D,
+                         int M, int N, int K,
+                         float* d_scale_a, float* d_scale_b,
+                         cudaStream_t stream = 0);
+    // Whether the loaded cuBLASLt has FP8 kernels for a (K,N) weight on the
+    // current device (fp8_nn_dev, fp8_descale_fp16), asked of its heuristic
+    // at one shape (128 x 4096 x 4096): cuBLAS 12 has none on sm_120.
+    static bool fp8_kn_available();
+
 #ifdef ENABLE_NVFP4
     // NVFP4 block-scaled: D_bf16 = A_fp4(M,K) @ B_fp4(K,N) with per-16-block UE4M3 scales
     void fp4_nn_dev(void* A_fp4, void* SFA, void* B_fp4, void* SFB,
@@ -333,6 +346,8 @@ private:
 
     // Setup descriptors for a given GEMM type and shape, store in cache
     CachedGemm& get_or_create_cached(GemmType type, int M, int N, int K);
+    // fp8_nt_dev_fp16's cache entry
+    CachedGemm& nt_fp16_cached(int M, int N, int K);
     // Autotune helper: benchmark algorithms and pick the best
     void autotune_cached(CachedGemm& entry, void* A, void* B, void* D,
                          float alpha, float beta, int num_algos,

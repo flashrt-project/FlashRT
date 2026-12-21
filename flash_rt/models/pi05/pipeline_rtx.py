@@ -45,7 +45,7 @@ import os
 import numpy as np
 import ml_dtypes
 
-from flash_rt.core.cuda_buffer import CudaBuffer
+from flash_rt.core.cuda_buffer import CudaBuffer, _cudart
 from flash_rt.core.cuda_graph import CUDAGraph
 
 logger = logging.getLogger(__name__)
@@ -115,6 +115,18 @@ FP8 = np.uint8
 FP32 = np.float32
 INT8 = np.int8
 INT32 = np.int32
+
+
+def _cleared_scale_buf(count: int) -> CudaBuffer:
+    """A device buffer of ``count`` FP32 zeros whose clearing has landed.
+
+    ``CudaBuffer.device_zeros`` clears on the legacy default stream. A scale
+    buffer is first asked for in the middle of a pass on another stream,
+    which then writes it; the clear must not land after that write.
+    """
+    buf = CudaBuffer.device_zeros(count, FP32)
+    _cudart.cudaStreamSynchronize(ctypes.c_void_p(0))
+    return buf
 
 
 class Pi05Loops:
@@ -799,7 +811,7 @@ class Pi05Pipeline(Pi05Loops):
         """Get (lazy-allocate) the per-layer FP8 activation scale buffer."""
         buf = self.fp8_act_scales.get(name)
         if buf is None:
-            buf = CudaBuffer.device_zeros(1, FP32)
+            buf = _cleared_scale_buf(1)
             self.fp8_act_scales[name] = buf
         return buf
 
@@ -844,7 +856,7 @@ class Pi05Pipeline(Pi05Loops):
         """Get (lazy-allocate) the per-row INT8 activation scale buffer."""
         buf = self.int8_act_scales.get(name)
         if buf is None:
-            buf = CudaBuffer.device_zeros(rows, FP32)
+            buf = _cleared_scale_buf(rows)
             self.int8_act_scales[name] = buf
         elif (buf.nbytes // np.dtype(FP32).itemsize) < rows:
             raise ValueError(
@@ -872,7 +884,7 @@ class Pi05Pipeline(Pi05Loops):
         """Lazy-allocate per-site vision static INT8 scale buffer (1 float)."""
         buf = self.vis_int8_static_scales.get(name)
         if buf is None:
-            buf = CudaBuffer.device_zeros(1, FP32)
+            buf = _cleared_scale_buf(1)
             self.vis_int8_static_scales[name] = buf
         return buf
 
