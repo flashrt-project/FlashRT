@@ -5,6 +5,10 @@ An Ora robot turn (official streaming protocol, ``ora/inference/streaming/trt_ba
 rendered by the checkpoint's chat template with a bare ``<|im_start|>assistant\\n`` generation prompt (no ``<think>``).
 Each ``<|image_pad|>`` expands to one pad per merged vision token. The steady-state turn is 917 tokens.
 
+The same message carries the protocol's other turns: the state is left out when proprioception is off, an operator's
+chat text follows the prompt (after a newline) or stands alone in a turn without cameras, and a reply without
+reasoning opens the assistant turn with the template's empty reasoning block, whose last token is the forced route.
+
 Positions are M-RoPE (T, H, W): text rows carry the same value on all three axes; the pads of an image with merged
 grid h x w starting at position S get (S, S + i, S + j) for pad i * w + j, and the cursor then jumps to S + max(h, w).
 Positions are relative to the turn and the caller adds the preserved prefix end.
@@ -27,7 +31,8 @@ class TurnTemplate:
     pos3: np.ndarray         # int64 [R, 3] relative M-RoPE positions
     span: int                # positions used by the turn (cursor after it)
     image_rows: list         # per camera: (first pad row, pad count)
-    state_digit_rows: np.ndarray   # int64 [20, 3]: rows of the state digits (hundreds, tens, ones)
+    state_digit_rows: np.ndarray | None   # int64 [20, 3]: rows of the state digits (hundreds, tens, ones)
+    forced: int | None = None      # a reply without reasoning: the route token (the empty reasoning block's last)
 
 
 class OraLayout:
@@ -100,28 +105,49 @@ class OraLayout:
             raise ValueError(f"image {height}x{width} is not a multiple of {f}")
         return height // f, width // f
 
-    def turn(self, grids: tuple, prompt: str | None = None) -> TurnTemplate:
-        """Template of an observation turn for merged grids ((h, w) per camera) and an optional prompt."""
-        key = (tuple(grids), prompt)
+    def turn(self, grids: tuple, prompt: str | None = None, state: bool = True, text: str | None = None,
+             reply: str | None = None) -> TurnTemplate:
+        """Template of a turn for merged grids ((h, w) per camera; () for a turn without cameras) and an optional
+        prompt. state: the state text is part of it. text: operator chat text. reply: None (the bare generation
+        prompt: the route is the first generated token) or "direct" (the empty reasoning block opens the reply)."""
+        key = (tuple(grids), prompt, state, text, reply)
         t = self._templates.get(key)
         if t is None:
-            t = self._templates[key] = self._render(tuple(grids), prompt)
+            t = self._render(*key)
+            if text is None:                      # chat text varies freely: only the robot turns are kept
+                self._templates[key] = t
         return t
 
-    def _render(self, grids: tuple, prompt: str | None) -> TurnTemplate:
-        if len(grids) != len(self.CAMERAS):
+    def _render(self, grids: tuple, prompt: str | None, state: bool = True, text: str | None = None,
+                reply: str | None = None) -> TurnTemplate:
+        if grids and len(grids) != len(self.CAMERAS):
             raise ValueError(f"expected {len(self.CAMERAS)} cameras, got {len(grids)}")
+        if state and not grids:
+            raise ValueError("the state belongs to a turn with cameras")
+        if reply not in (None, "direct"):
+            raise ValueError(f"reply {reply!r}")
         # one string as the chat template renders it (content concatenated, trimmed), tokenized as a whole
         img = "<|vision_start|><|image_pad|><|vision_end|>"
-        state = "State: " + " ".join(["000"] * 20) + ";"
-        content = "".join(f"{c}: {img}" for c in self.CAMERAS) + state + (prompt or "")
-        text = IM_START + "user\n" + content.strip() + IM_END + "\n" + IM_START + "assistant\n"
-        ids = self.tok.encode(text, add_special_tokens=False).ids
+        content = "".join(f"{c}: {img}" for c in self.CAMERAS) if grids else ""
+        if state:
+            content += "State: " + " ".join(["000"] * 20) + ";"
+        content += prompt or ""
+        if text is not None:
+            content += "\n" + text if prompt else text
+        rendered = IM_START + "user\n" + content.strip() + IM_END + "\n" + IM_START + "assistant\n"
+        if reply == "direct":
+            rendered += "<think>\n\n</think>\n\n"
+        ids = self.tok.encode(rendered, add_special_tokens=False).ids
+        forced = None
+        if reply == "direct":
+            forced, ids = ids[-1], ids[:-1]
         out, pos, image_rows = [], [], []
         cur = 0
         cam = 0
         for t in ids:
             if t == self.image_pad:
+                if cam >= len(grids):
+                    raise ValueError("the turn's text holds an image token")
                 h, w = grids[cam]
                 image_rows.append((len(out), h * w))
                 for i in range(h):
@@ -134,20 +160,25 @@ class OraLayout:
                 out.append(t)
                 pos.append((cur, cur, cur))
                 cur += 1
+        if cam != len(grids):
+            raise ValueError("the turn's text holds an image token")
         out = np.asarray(out, dtype=np.int64)
-        # state digits: the 60 digit tokens after "State" ":" (each bin is " " d d d)
-        s0 = int(np.flatnonzero(out == self._one("State"))[-1])
-        rows = s0 + 2 + np.arange(20)[:, None] * 4 + 1 + np.arange(3)[None, :]
-        if not (np.all(out[rows] == self.digit0) and np.all(out[s0 + 2 + np.arange(20) * 4] == self.space)
-                and out[s0 + 1] == self._one(":") and out[s0 + 2 + 80] == self.semicolon):
-            raise ValueError("unexpected tokenization of the state text")
+        rows = None
+        if state:
+            # state digits: the 60 digit tokens after "State" ":" (each bin is " " d d d), right after the last image
+            s0 = image_rows[-1][0] + image_rows[-1][1] + 1
+            rows = s0 + 2 + np.arange(20)[:, None] * 4 + 1 + np.arange(3)[None, :]
+            if not (out[s0] == self._one("State") and np.all(out[rows] == self.digit0)
+                    and np.all(out[s0 + 2 + np.arange(20) * 4] == self.space) and out[s0 + 1] == self._one(":")):
+                raise ValueError("unexpected tokenization of the state text")
         return TurnTemplate(ids=out, pos3=np.asarray(pos, dtype=np.int64), span=cur, image_rows=image_rows,
-                            state_digit_rows=rows)
+                            state_digit_rows=rows, forced=forced)
 
-    def turn_ids(self, tpl: TurnTemplate, state: np.ndarray) -> np.ndarray:
-        """Token ids of a turn with the measured state filled in."""
+    def turn_ids(self, tpl: TurnTemplate, state: np.ndarray | None) -> np.ndarray:
+        """Token ids of a turn with the measured state filled in (a template without the state text: as they are)."""
         ids = tpl.ids.copy()
-        ids[tpl.state_digit_rows] = self.state_digit_ids(self.state_bins(state))
+        if tpl.state_digit_rows is not None:
+            ids[tpl.state_digit_rows] = self.state_digit_ids(self.state_bins(state))
         return ids
 
     # ------------------------------------------------------------------------------------------ actions

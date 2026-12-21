@@ -217,3 +217,8 @@ On an H100 and on an H200: `tests/test_hybrid_sm90_kernels.py` (the hybrid libra
 sm_90a build, and the SM90 kernels: 399 pass, 31 need FP4 instructions), `tests/test_ora_rtx_sm90_model.py` (9) and
 `tests/test_ora_rtx_sm90_sessions.py` (19), the last two with either checkpoint pair
 (`FRT_TEST_ORA_POLICY`, `FRT_TEST_ORA_DRAFTER`).
+
+Text at a temperature, operator chat and turns without the state are the shared program's
+([`ora_rtx_sm120.md`](ora_rtx_sm120.md)); on an H200 with either pair: `tests/test_hybrid_text_sample.py` (18),
+`tests/test_ora_layout_turns.py` (13, CPU) and `tests/test_ora_rtx_text_chat.py` (10). A verify round with the text
+sampler takes 6.44 ms against the certified greedy round's 6.22 ms (FP8 pair).

@@ -87,9 +87,29 @@ def test_wide_cameras_take_their_turns(model):
     assert np.isfinite(np.asarray(out[0][1])).all()
 
 
-def test_a_turn_past_the_buffer_names_the_option(model):
+def test_a_turn_past_the_buffer_is_appended_in_chunks(model):
+    """A task prompt of some 400 words: more rows than the prefill buffer holds. The turn is served (in chunks),
+    kept whole by its reasoning turn; a later chat message of that length too."""
     m = model
     m.reset()
-    with pytest.raises(ValueError, match="max_turn_rows="):
-        m.observe(_frames(1), _state(), prompt=" ".join(["carefully"] * 400))
+    torch.manual_seed(0)
+    long = PROMPT + ". " + " ".join(f"Rule {i}: keep the {c} cup away from the edge of the table."
+                                    for i, c in enumerate(("red", "blue", "green", "white", "black", "grey") * 6))
+    assert m.observe(_frames(1), _state(), prompt=long) == m.L.think
+    rows = m.turn_rows
+    assert rows > m.dec.Rm and m.preserved_len == 0
+    r = m.think_spec()
+    assert r.route == "text" and m.preserved_len == rows + len(r.tokens)
+    kept = m.preserved_len
+    assert m.observe(_frames(1), _state(1), text="Which rule matters most? " + long, reply="think") == m.L.think
+    reply = m.think_spec(keep_done=False)
+    assert reply.route == "text" and m.preserved_len > kept + m.dec.Rm
+    acted = False
+    for k in range(6):
+        if m.L.is_action(m.observe(_frames(1), _state(2 + k))):
+            assert np.isfinite(m.act().actions).all()
+            acted = True
+            break
+        m.think_spec()
+    assert acted
     m.reset()

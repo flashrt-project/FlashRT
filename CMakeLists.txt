@@ -2153,6 +2153,7 @@ if(FLASHRT_ENABLE_HYBRID_SM120)
     csrc/hybrid_sm120/rows_gu.cu
     csrc/hybrid_sm120/rows_ops.cu
     csrc/hybrid_sm120/spec.cu
+    csrc/hybrid_sm120/text_sample.cu
     csrc/hybrid_sm120/topk_sample.cu
     csrc/hybrid_sm120/vision.cu
     csrc/hybrid_sm120/vit_attn72.cu

@@ -162,3 +162,8 @@ On an A800: `tests/test_hybrid_sm80_kernels.py` (the hybrid library's kernel tes
 SM80 kernels: 346 pass, 31 need FP8 / FP4 instructions), `tests/test_ora_rtx_sm80_model.py` (8) and
 `tests/test_ora_rtx_sm80_sessions.py` (19), the last two in both long-row modes. `tests/test_hybrid_backend_binding.py`
 (no GPU): binding the other architecture's library is refused in both directions and changes nothing.
+
+Text at a temperature, operator chat and turns without the state are the shared program's
+([`ora_rtx_sm120.md`](ora_rtx_sm120.md)); on an A100: `tests/test_hybrid_text_sample.py` (18),
+`tests/test_ora_layout_turns.py` (13, CPU) and `tests/test_ora_rtx_text_chat.py` (10). A verify round with the text
+sampler takes 13.59 ms against the certified greedy round's 12.96 ms.

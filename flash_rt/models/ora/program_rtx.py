@@ -8,8 +8,15 @@ of FP32 scores restricted to [<think>, 4096 action ids, <|robot_task_done|>].
   temperature, with the progressive repeat guard), appended as 4 single rows + one 3-row tail
   [token 4, <|im_end|>, \\n]; then the turn is evicted from attention (K/V length and positions return to the
   preserved prefix). The DeltaNet state is never rolled back: it absorbs every row, as the official runtime does.
-* text route: greedy text (ids < 248077 or task-done, BF16-rounded logits) until <|im_end|>, then \\n; the turn is
-  preserved.
+* text route: text (ids < 248077 or task-done, BF16-rounded logits) until <|im_end|>, then \\n; the turn is
+  preserved. Greedy by default; at a text temperature each token is a top-k sample (set_text_sampling, or a turn's
+  own options), and with the drafter the verify round is speculative sampling against its drafts.
+
+The protocol's other turns run on the same program: an observation without the state text (proprioception off),
+and an operator's chat (observe(text=..., reply=...): the text route is forced, with or without reasoning, with the
+cameras or as text alone; task-done is not a chat token). A chat with uploaded media is a prefix prepared by the host
+(observe_prefix: token ids, positions, vision tokens of any size from vision_embed, K / V lifetimes per segment); an
+assistant turn written by someone else is appended as if generated (append_assistant).
 
 Device counters: decoder ``kv_len`` (K/V rows, = preserved + transient) and ``pos`` (rotary position of the next
 text row). Host mirrors: ``preserved_len`` / ``preserved_end``.
@@ -110,7 +117,8 @@ class OraRtx:
         """Rows the prefill buffers hold for these cameras: a turn is the cameras' image tokens, the state and the
         turn's fixed text (119 rows), and in an episode's first turn the task prompt. 1024 rows hold three 450 x 600
         cameras (798 image tokens) with a prompt of about a hundred tokens; larger cameras get what they need with the
-        same room for the prompt, in steps of 64."""
+        same room for the prompt, in steps of 64. A turn with more rows (a longer prompt, a long chat message) is
+        appended in chunks of this size."""
         image = 0
         for h, w in camera_shapes:
             hh, ww = smart_resize(h, w, L.patch * L.merge)
@@ -195,6 +203,11 @@ class OraRtx:
         self.host_chunk = torch.zeros(L.horizon, 20, dtype=F32, pin_memory=True)
         self.host_trig = torch.zeros((), dtype=torch.bool, pin_memory=True)
         self.max_text = max_text_tokens
+        # text sampling: greedy unless set_text_sampling / a turn's options say otherwise; the device side of
+        # frt_hy_text_sample is made on first use (_text_sampler)
+        self.text_T, self.text_k = 0.0, 1
+        self._text = None
+        self._vision_any = None            # the tower for uploaded media of any size (vision_embed), made on first use
         # text head mask (ids >= text_vocab except done)
         self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
         self.text_mask[L.text_vocab:] = True
@@ -285,21 +298,85 @@ class OraRtx:
 
     def set_action_sampling(self, temperature: float, top_k: int | None):
         """Base action temperature / top-k of later action turns. The temperature belongs to the active session
-        (parked and loaded with it). Top-k is the model's: part of the captured action graph, and with sessions the
-        size of every session's sampling buffers, so it cannot change once either exists."""
+        (parked and loaded with it); a base that differs from the current one restarts the adaptive temperature at
+        it (the official backend's rule), the same base leaves it where the repeat guard put it. Top-k is the
+        model's: part of the captured action graph, and with sessions the size of every session's sampling
+        buffers, so it cannot change once either exists."""
         if top_k is not None and top_k != self.k_action:
             if "action" in self.graphs:
-                raise ValueError("action top-k changes need a new action graph")
+                raise ValueError(f"action top-k is fixed at {self.k_action} once the action graph is captured "
+                                 f"(got {top_k})")
             if self.session_k is not None:
-                raise ValueError(f"action top-k is fixed at {self.session_k} once sessions exist")
+                raise ValueError(f"action top-k is fixed at {self.session_k} once sessions exist (got {top_k})")
             self.k_action = top_k
-        if temperature != self.t_base:
+        if temperature != self.t_base:               # a new base: the adaptive temperature starts from it again
             self.t_base = float(temperature)
-            self.temp.clamp_(min=self.t_base)
+            self.temp.fill_(self.t_base)
 
     def sampling_state(self) -> tuple:
         """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""
         return float(self.temp.item()), int(self.repeat_slot.item())
+
+    # ------------------------------------------------------------------------------------------ text sampling
+    TEXT_ROWS = 16      # rows of one frt_hy_text_sample call (a verify block)
+
+    def set_text_sampling(self, temperature: float, top_k: int | None = None):
+        """Text sampling of later text turns that do not name their own (think / think_begin / think_spec):
+        temperature 0 is the greedy text; above 0 every token is a sample of the top_k BF16-rounded scores at that
+        temperature (the official text sampler), drawn from the device generator (a session's own stream when it has
+        one). With the drafter a verify round keeps each draft with the target's probability of it and otherwise
+        draws without it: the text is distributed as the target's own samples."""
+        self.text_T, self.text_k = self._text_options(temperature, top_k)
+
+    def _text_options(self, temperature, top_k) -> tuple:
+        T = self.text_T if temperature is None else float(temperature)
+        k = self.text_k if top_k is None else int(top_k)
+        if not T >= 0:
+            raise ValueError(f"text temperature {temperature!r}")
+        kmax = hy.lib().frt_hy_text_sample_max_k()
+        if T > 0 and not 1 <= k <= kmax:
+            raise ValueError(f"text top-k at a temperature is 1..{kmax} (got {k})")
+        return T, k
+
+    def _text_mode(self, temperature, top_k, keep_done: bool):
+        """None: the greedy text with task-done allowed (the certified head / masked argmax). Else (T, k, kept id)
+        for frt_hy_text_sample: a temperature, or a chat reply (task-done masked: kept id -1)."""
+        T, k = self._text_options(temperature, top_k)
+        if T == 0 or k == 1:
+            T, k = 0.0, 1
+        if T == 0 and keep_done:
+            return None
+        return (T, k, int(self.L.done) if keep_done else -1)
+
+    def _text_sampler(self) -> dict:
+        if self._text is None:
+            R = self.TEXT_ROWS
+            n = hy.lib().frt_hy_text_sample_scratch(R, self.g.vocab)
+            z = lambda shape, dt: torch.zeros(shape, dtype=dt, device=self.dev)
+            self._text = dict(cv=z(n, F32), ci=z(n, I32), cfg=z(2, I32), temp=z((), F32), u=z(2 * R, F32),
+                              out=z(R, I64), set=None)
+        return self._text
+
+    def _text_set(self, mode: tuple):
+        """The settings of the next frt_hy_text_sample launch (device values, stream ordered) and, at a temperature,
+        its uniforms from the device generator."""
+        t = self._text_sampler()
+        if t["set"] != mode:
+            T, k, keep = mode
+            t["temp"].fill_(T)
+            t["cfg"].copy_(torch.tensor([k, keep], dtype=I32))
+            t["set"] = mode
+        if mode[0] > 0:
+            t["u"].uniform_()
+
+    def _text_tokens(self, R: int, drafts=None) -> torch.Tensor:
+        """frt_hy_text_sample on the first R rows of dec.logits: the token after each (drafts: the R - 1 drafts of a
+        verify block; None: rows without a draft)."""
+        t, lg = self._text, self.dec.logits
+        hy.call("frt_hy_text_sample", _p(lg), lg.stride(0), R, self.g.vocab, self.L.text_vocab, _p(t["cfg"]),
+                _p(t["temp"]), _p(drafts) if drafts is not None else 0, R - 1 if drafts is not None else 0,
+                _p(t["u"]), _p(t["cv"]), _p(t["ci"]), _p(t["out"]), torch.cuda.current_stream().cuda_stream, 1)
+        return t["out"]
 
     def finish_done(self):
         """The route was task-done: the turn stays in the context, the episode is over."""
@@ -440,9 +517,13 @@ class OraRtx:
         per slot (sample, guard's sample) come from torch in that order, all before the first slot (nothing else
         draws in between), so the generator stream and every value are those of select_index + _guard."""
         d, H, k = self.dec, self.L.horizon, self.k_action
-        q = getattr(self, "sample_q", None)
-        if q is None or q.shape[-1] != k:
-            q = self.sample_q = torch.empty(2 * (H - 1), 1, k, dtype=F32, device=self.dev)
+        # the draws' buffer of this top-k, kept for good: a captured action graph holds its address, so a turn at
+        # another top-k (act(top_k=)) must not free it
+        qs = self.__dict__.setdefault("_sample_qs", {})
+        q = qs.get(k)
+        if q is None:
+            q = qs[k] = torch.empty(2 * (H - 1), 1, k, dtype=F32, device=self.dev)
+        self.sample_q = q
         for i in range(2 * (H - 1)):
             q[i].exponential_(1)
         sh = torch.cuda.current_stream().cuda_stream
@@ -606,12 +687,13 @@ class OraRtx:
 
     def capture_all(self):
         """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), and the
-        DFlash 2 verify round. Device state is restored after each capture."""
+        DFlash 2 verify round (greedy, and with the text sampler). Device state is restored after each capture."""
         torch.cuda.synchronize()
         self.capture_vision()
         self.capture_action()
         if self.drafter is not None:
             self.capture_spec()
+            self.capture_spec(sample=True)
         torch.cuda.synchronize()
 
     def _snapshot(self):
@@ -625,57 +707,10 @@ class OraRtx:
                              self.triggered, self.tokens), snap):
             dst.copy_(src)
 
-    # ------------------------------------------------------------------------------------------ turn
-    @torch.no_grad()
-    def observe(self, images, state: np.ndarray, prompt: str | None = None, timing: dict | None = None,
-                reuse_vision: bool = False):
-        """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
-        camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
-        frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
-        Returns the route token id (host int)."""
-        if not reuse_vision:
-            images = self.prep.check(images)
-        tm = timing if timing is not None else {}
-        ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+    def _route_token(self):
+        """The route token of the turn just appended (its last row's output is row 0 of dec.h): FP32 restricted
+        scores, greedy, with the repeat guard of slot 0; into self.route_tok / self.tokens[0] (device only)."""
         d, L = self.dec, self.L
-        tpl = L.turn(self.mgrids, prompt if self.opening else None)
-        ids = L.turn_ids(tpl, state)
-        R = len(ids)
-        if R > d.Rm:
-            raise ValueError(f"turn of {R} rows exceeds the prefill buffer ({d.Rm}): a shorter prompt, or "
-                             f"max_turn_rows={-(-R // 64) * 64} when the program is constructed")
-        self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
-        ev[0].record()
-        if not reuse_vision:
-            for i, im in enumerate(images):
-                if torch.is_tensor(im):
-                    self.prep.frames[i].copy_(im, non_blocking=True)
-                else:
-                    self.frames_host[i].numpy()[...] = im
-                    self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
-            if "vision" in self.graphs:
-                self.graphs["vision"].replay()
-            else:
-                self._vision()
-        ev[1].record()
-        # rows: token embeddings (text rows only: the image rows come from the tower)
-        d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
-        self._embed(R, L.image_pad)
-        tok = self.vision.result
-        o = 0
-        for row, n in tpl.image_rows:
-            d.h[row:row + n].copy_(tok[o:o + n])
-            o += n
-        d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
-        self._set_len(self.preserved_len)
-        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
-        d.kv_len.add_(R)
-        d.host_len += R
-        self.turn_rows = R
-        self.decode_start = self.preserved_end + tpl.span
-        d.pos.fill_(self.decode_start)
-        ev[2].record()
-        # route: FP32 restricted scores, greedy; opening turn forced to <think> unless task-done
         if FUSED_SAMPLER and self.route_head.norm_ok(1):
             # final norm inside the head kernel; argmax + slot-0 guard in one kernel. The guard's draw runs at
             # temperature 0 (its value is the argmax), but torch.multinomial still draws Exp(1) over the n_action
@@ -699,6 +734,86 @@ class OraRtx:
             is_action = (tok_route >= L.action0) & (tok_route < L.action0 + L.n_action)
             self.route_tok.copy_(torch.where(is_action, guarded, tok_route))
             self.tokens[0] = self.route_tok
+
+    # ------------------------------------------------------------------------------------------ turn
+    @torch.no_grad()
+    def observe(self, images, state: np.ndarray | None, prompt: str | None = None, timing: dict | None = None,
+                reuse_vision: bool = False, text: str | None = None, reply: str | None = None,
+                other_cameras: bool = False):
+        """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
+        camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
+        frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
+        state None: the turn has no state text (proprioception off).
+        other_cameras: frames of other sizes than the program's cameras are served (an episode that declares its
+        own cameras; the caller has checked them against that declaration) on the general path: preprocessing for
+        their size, vision_embed, the turn appended in chunks (observe_prefix). Without it they are refused.
+
+        Operator chat: text follows the prompt in the user message; images None (with state None) is a turn of the
+        text alone. reply "think": the text route is forced (the reply reasons first); "direct": the assistant turn
+        opens with the template's empty reasoning block, whose last token is the route. reply None is a robot turn:
+        the model's route, the opening turn reasoning first.
+        Returns the route token id (host int)."""
+        cams = images is not None
+        if not cams and (state is not None or text is None or reuse_vision):
+            raise ValueError("a turn without cameras is operator text alone")
+        if reply not in (None, "think", "direct"):
+            raise ValueError(f"reply {reply!r}")
+        if cams and other_cameras and self._other_cameras(images):
+            return self._observe_other(images, state, prompt, timing, text, reply)
+        if cams and not reuse_vision:
+            images = self.prep.check(images)
+        tm = timing if timing is not None else {}
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+        d, L = self.dec, self.L
+        tpl = L.turn(self.mgrids if cams else (), prompt if self.opening else None, state is not None, text,
+                     "direct" if reply == "direct" else None)
+        ids = L.turn_ids(tpl, state)
+        R = len(ids)
+        self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
+        ev[0].record()
+        if cams and not reuse_vision:
+            for i, im in enumerate(images):
+                if torch.is_tensor(im):
+                    self.prep.frames[i].copy_(im, non_blocking=True)
+                else:
+                    self.frames_host[i].numpy()[...] = im
+                    self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
+            if "vision" in self.graphs:
+                self.graphs["vision"].replay()
+            else:
+                self._vision()
+        ev[1].record()
+        if R > d.Rm:
+            # more rows than the prefill buffer holds (a long task prompt or chat message): the turn is appended in
+            # chunks (observe_prefix) with the tower's tokens; a larger max_turn_rows keeps such turns in one chunk
+            ev[1].synchronize()
+            tm["vision_ms"] = ev[0].elapsed_time(ev[1])
+            tok, media, o = self.vision.result, [], 0
+            for row, n in tpl.image_rows:
+                media.append((row, tok[o:o + n]))
+                o += n
+            forced = None if reply is None else (L.think if reply == "think" else int(tpl.forced))
+            return self.observe_prefix(ids, tpl.pos3, None, media, forced=forced, timing=tm, route=reply is None)
+        # rows: token embeddings (text rows only: the image rows come from the tower)
+        d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
+        self._embed(R, L.image_pad)
+        tok = self.vision.result
+        o = 0
+        for row, n in tpl.image_rows:
+            d.h[row:row + n].copy_(tok[o:o + n])
+            o += n
+        d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
+        self._set_len(self.preserved_len)
+        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
+        d.kv_len.add_(R)
+        d.host_len += R
+        self.turn_rows = R
+        self._turn_taps = None
+        self.decode_start = self.preserved_end + tpl.span
+        d.pos.fill_(self.decode_start)
+        ev[2].record()
+        # route: FP32 restricted scores, greedy; opening turn forced to <think> unless task-done
+        self._route_token()
         ev[3].record()
         self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
         torch.cuda.current_stream().synchronize()
@@ -706,7 +821,10 @@ class OraRtx:
         tm["prefill_ms"] = ev[1].elapsed_time(ev[2])
         tm["route_ms"] = ev[2].elapsed_time(ev[3])
         t = int(self.host_tok[0])
-        if self.opening and t != L.done:
+        if reply is not None:                       # operator chat: the text route, whatever the scores say
+            t = L.think if reply == "think" else int(tpl.forced)
+            self.route_tok.fill_(t)
+        elif self.opening and t != L.done:
             t = L.think
             self.route_tok.fill_(t)
         self.opening = False
@@ -714,12 +832,23 @@ class OraRtx:
         return t
 
     @torch.no_grad()
-    def act(self, timing: dict | None = None) -> TurnResult:
-        """After an action route: the remaining slots, FSQ decode, eviction."""
+    def act(self, timing: dict | None = None, top_k: int | None = None) -> TurnResult:
+        """After an action route: the remaining slots, FSQ decode, eviction. top_k: this turn's action top-k when it
+        is not the model's (0: the whole action vocabulary): the slots then run eagerly instead of from the captured
+        graph, which holds the model's top-k."""
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         ev[0].record()
-        if "action" in self.graphs:
+        k = self.k_action if top_k is None else int(top_k)
+        if k < 0:
+            raise ValueError(f"action top-k {top_k!r}")
+        if k != self.k_action:
+            keep, self.k_action = self.k_action, k
+            try:
+                self._action_slots()
+            finally:
+                self.k_action = keep
+        elif "action" in self.graphs:
             self.graphs["action"].replay()
         else:
             self._action_slots()
@@ -751,11 +880,197 @@ class OraRtx:
         self._finish(preserve=False)
         return TurnResult("action", toks, actions, tm, repeated)
 
+    # ------------------------------------------------------------------------------------------ uploaded media
+    def vision_embed(self, patches: torch.Tensor, grids) -> torch.Tensor:
+        """Vision tokens of media of any size (an uploaded image, a video's temporal patches): patches
+        [sum gh * gw, 3 * tp * p * p] normalized as the processor's pixel_values, patch grids (gh, gw) per image ->
+        [sum gh * gw / merge^2, hidden] BF16 (models/ora/vision_any.py: the tower in PyTorch on its BF16 weights)."""
+        if self._vision_any is None:
+            from flash_rt.models.ora.vision_any import VisionAny
+            self._vision_any = VisionAny(self.dir, self.vision, self.dev)
+        return self._vision_any.encode(patches, grids)
+
+    def _prefix_room(self, segs):
+        """The cache rows a turn of these segments needs, checked as a whole before its first row is written
+        (observe()'s rule: the turn and an action turn's rows). Kept segments accumulate; a segment that leaves
+        attention needs its rows only while it is appended, on top of what is kept by then."""
+        kv = peak = self.preserved_len
+        for b, e, kept in segs:
+            peak = max(peak, kv + (e - b))
+            if kept:
+                kv += e - b
+        self._room(self.preserved_len, peak - self.preserved_len + 2 * self.L.horizon)
+
+    def _other_cameras(self, images) -> bool:
+        """The frames are one per camera, HWC uint8, but not all of the program's camera sizes."""
+        cams = self.prep.cams
+        try:
+            shapes = [tuple(int(x) for x in im.shape) for im in images]
+        except (AttributeError, TypeError):
+            return False
+        return (len(shapes) == len(cams) and all(len(sh) == 3 and sh[2] == 3 for sh in shapes)
+                and any(sh[:2] != (c.H, c.W) for sh, c in zip(shapes, cams)))
+
+    def _observe_other(self, images, state, prompt, timing, text, reply) -> int:
+        """observe() for frames of other sizes: their own preprocessing (CameraPrep for the sizes, kept for the
+        last few), the general vision tower, the turn's layout for their grids, appended in chunks."""
+        tm = timing if timing is not None else {}
+        L = self.L
+        shapes = tuple((int(im.shape[0]), int(im.shape[1])) for im in images)
+        preps = self.__dict__.setdefault("_preps", {})
+        prep = preps.get(shapes)
+        if prep is None:
+            if len(preps) >= 4:
+                preps.clear()
+            prep = preps[shapes] = CameraPrep(shapes, L.patch, L.merge, L.tpatch, self.dev)
+        frames = prep.check(images)
+        tpl = L.turn(tuple(prep.merged_grids), prompt if self.opening else None, state is not None, text,
+                     "direct" if reply == "direct" else None)
+        ids = L.turn_ids(tpl, state)
+        self._prefix_room([(0, len(ids), True)])     # token_limit before the frames are read or anything is written
+        t0 = time.perf_counter()
+        for i, im in enumerate(frames):
+            prep.frames[i].copy_(im if torch.is_tensor(im) else torch.from_numpy(np.ascontiguousarray(im)))
+        prep.run()
+        tokens = self.vision_embed(prep.patches, prep.grids)
+        torch.cuda.current_stream().synchronize()
+        tm["vision_ms"] = (time.perf_counter() - t0) * 1e3
+        media, o = [], 0
+        for row, n in tpl.image_rows:
+            media.append((row, tokens[o:o + n]))
+            o += n
+        forced = None if reply is None else (L.think if reply == "think" else tpl.forced)
+        tok = self.observe_prefix(ids, tpl.pos3, None, media, forced=forced, timing=tm, route=reply is None)
+        tm.setdefault("route_ms", 0.0)
+        return tok
+
     @torch.no_grad()
-    def think(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
-        """After a text route (<think>): greedy text until <|im_end|> (then \\n); the turn is preserved."""
+    def observe_prefix(self, ids, pos3, segments=None, media=(), forced: int | None = None,
+                       timing: dict | None = None, route: bool = False) -> int:
+        """Append a turn prepared by the host and force the text route: a chat with uploaded media, or without an
+        observation. ids [n]: the turn's tokens through the open assistant header. pos3 [n, 3]: their M-RoPE
+        positions relative to the turn's start. media: [(first row, tokens [k, hidden])]: the vision tokens of the
+        image / video pad rows (vision_embed). segments [(begin, stop, kept)]: consecutive K / V lifetimes covering
+        the n rows; a segment that is not kept leaves attention once it is appended (a video's earlier temporal
+        patches, as in training), the DeltaNet state keeps every row; the last one is kept. forced: the route token
+        (default <think>; a reply without reasoning: the last token of the empty reasoning block). route: a robot
+        turn: the model selects the route as observe() does (the opening turn reasons first) instead of a forced one.
+        Rows are appended in chunks of the prefill buffer; kept ones go into the drafter context. The room for the
+        whole turn (and an action turn's rows) is checked before the first row: token_limit leaves the episode as it
+        was. Returns the route."""
         tm = timing if timing is not None else {}
         d, L = self.dec, self.L
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        n = len(ids)
+        pos3 = np.asarray(pos3, dtype=np.int64)
+        if pos3.shape != (n, 3) or n < 1:
+            raise ValueError(f"positions {pos3.shape} for {n} tokens")
+        if route and segments is not None:
+            raise ValueError("a robot turn is one segment: kept as a whole on a text route, evicted on an action")
+        segs = [(0, n, True)] if segments is None else [(int(b), int(e), bool(k)) for b, e, k in segments]
+        if segs[0][0] != 0 or segs[-1][1] != n or not segs[-1][2] or any(
+                a[1] != b[0] or a[0] >= a[1] for a, b in zip(segs, segs[1:] + [(n, n + 1, True)])):
+            raise ValueError("segments must cover the rows in order and end with a kept one")
+        media = sorted((int(r), t) for r, t in media)
+        if any(r < 0 or r + t.shape[0] > n or t.shape[1] != self.g.hidden for r, t in media):
+            raise ValueError("media rows outside the turn")
+        self._prefix_room(segs)                  # token_limit before anything is written
+        t0 = time.perf_counter()
+        base = self.preserved_end
+        kv = self.preserved_len
+        self._set_len(kv)
+        if self.drafter is not None and not route:
+            self._own_drafter()
+        rows_last, held = 0, []
+        for b, e, kept in segs:
+            for c0 in range(b, e, d.Rm):
+                c1 = min(c0 + d.Rm, e)
+                R, last = c1 - c0, c1 == n
+                d.ids[:R].copy_(torch.from_numpy(ids[c0:c1].astype(np.int32)), non_blocking=True)
+                self._embed(R)
+                for r, t in media:                                       # the media rows of this chunk
+                    lo, hi = max(r, c0), min(r + t.shape[0], c1)
+                    if lo < hi:
+                        d.h[lo - c0:hi - c0].copy_(t[lo - r:hi - r])
+                d.pos3[:R].copy_(torch.from_numpy((pos3[c0:c1] + base).astype(np.int32)), non_blocking=True)
+                d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=route and last))
+                d.kv_len.add_(R)
+                if route:                 # a robot turn: nothing is kept before its route is known, and its
+                    if self.drafter is not None and c1 - c0 < n:   # chunks' features wait for a text route
+                        held.append((self.feats[:R].clone(), R, kv))
+                elif kept and not last:
+                    if self.drafter is not None:
+                        self._ingest(R, kv)
+                    self.preserved_len = kv + R
+                kv += R
+                d.host_len = kv
+                rows_last = R
+            if not kept:                                                 # the segment leaves attention
+                kv = self.preserved_len
+                self._set_len(kv)
+        # the rows still to go into the drafter context (think_begin): a chat's last chunk, a robot turn's whole
+        self.turn_rows = n if route else rows_last
+        self._turn_taps = held or None
+        self.decode_start = base + int(pos3.max()) + 1
+        d.pos.fill_(self.decode_start)
+        if route:
+            self._route_token()                  # (the last chunk's last row is row 0: last_row_out)
+            self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            tok = int(self.host_tok[0])
+            if self.opening and tok != L.done:
+                tok = L.think
+                self.route_tok.fill_(tok)
+        else:
+            tok = L.think if forced is None else int(forced)
+            self.route_tok.fill_(tok)
+        self.opening = False
+        self._taps_fresh = True
+        torch.cuda.current_stream().synchronize()
+        tm["prefill_ms"] = (time.perf_counter() - t0) * 1e3
+        tm.setdefault("vision_ms", 0.0)
+        tm.setdefault("route_ms", 0.0)
+        return tok
+
+    @torch.no_grad()
+    def append_assistant(self, tokens) -> None:
+        """Right after observe(): the assistant turn written by someone else, appended as if it had been generated
+        (tokens: the route token <think>, the text, <|im_end|>, \\n). Nothing is decoded; the turn is preserved and
+        goes into the drafter context."""
+        d, L = self.dec, self.L
+        toks = [int(t) for t in tokens]
+        if len(toks) < 3 or toks[-2:] != [L.im_end, L.newline]:
+            raise ValueError("an assistant turn ends with <|im_end|> and a newline")
+        if not self._taps_fresh:
+            raise RuntimeError("append_assistant() must follow this session's observe()")
+        self._room(d.host_len, len(toks))        # token_limit before the first of its rows
+        if self.drafter is not None:
+            self._own_drafter()
+            self._ingest_turn()                                             # this turn's observation rows
+        self.route_tok.fill_(toks[0])
+        n = d.host_len
+        for c0 in range(0, len(toks), d.Rm):
+            chunk = toks[c0:c0 + d.Rm]
+            R = len(chunk)
+            n0 = int(d.kv_len.item())
+            d.ids[:R].copy_(torch.tensor(chunk, dtype=I32, device=self.dev))
+            self._append_rows(R)
+            if self.drafter is not None:
+                self._ingest(R, n0)
+            n += R
+        torch.cuda.current_stream().synchronize()
+        self._taps_fresh = False
+        self._finish(preserve=True)
+
+    @torch.no_grad()
+    def think(self, on_tokens=None, timing: dict | None = None, temperature: float | None = None,
+              top_k: int | None = None, keep_done: bool = True) -> TurnResult:
+        """After a text route (<think>): text until <|im_end|> (then \\n); the turn is preserved. temperature /
+        top_k: this turn's text sampling (None: set_text_sampling's). keep_done False: task-done is not a token of
+        this turn (an operator chat reply)."""
+        tm = timing if timing is not None else {}
+        d, L = self.dec, self.L
+        mode = self._text_mode(temperature, top_k, keep_done)
         t0 = time.perf_counter()
         out = [int(self.route_tok)]
         cur = out[0]
@@ -767,8 +1082,12 @@ class OraRtx:
             n += 1
             self._final_norm_row(0)
             d.head(d.hn, d.logits, 1, hy.EPI_F32)
-            lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
-            nxt = int(lg.argmax())
+            if mode is None:
+                lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+                nxt = int(lg.argmax())
+            else:
+                self._text_set(mode)
+                nxt = int(self._text_tokens(1)[0])
             out.append(nxt)
             if on_tokens:
                 on_tokens([nxt])
@@ -796,8 +1115,10 @@ class OraRtx:
         lg = self.dec.logits[:R, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
         return lg.argmax(-1)
 
-    def _spec_cycle(self):
-        """One verify round (device only): anchor + 15 drafts in PEEK mode, exact greedy acceptance, Ora stops."""
+    def _spec_cycle(self, sample: bool = False):
+        """One verify round (device only): anchor + 15 drafts in PEEK mode, exact greedy acceptance, Ora stops.
+        sample: the target's token after each row comes from frt_hy_text_sample (its settings and uniforms are
+        device values: _text_set) instead of the greedy argmax, which makes the same acceptance speculative sampling."""
         d, L, D, B = self.dec, self.L, self.drafter, self.spec_B
         im_end, nl, done = L.im_end, L.newline, L.done
         drafts = D.drafts
@@ -810,7 +1131,10 @@ class OraRtx:
             d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
         self._embed(B)
         d.run(d.rows(B, hy.PEEK))
-        if self.cert is not None:                                         # [B]: target token after row i
+        if sample:                                                        # [B]: target token after row i
+            d.run(d.head_rows(B, argmax=False))
+            am = self._text_tokens(B, drafts)
+        elif self.cert is not None:
             d.run(d.head_norm(B))
             am = self.cert(d.hn, B)
         else:
@@ -858,43 +1182,62 @@ class OraRtx:
         self.spec_host.copy_(self.spec_stat, non_blocking=True)
         D.draft()
 
-    def capture_spec(self):
-        """Capture the verify round (state restored afterwards)."""
+    def capture_spec(self, sample: bool = False):
+        """Capture the verify round (state restored afterwards). sample: the round with the text sampler (graph
+        "spec_s": text at a temperature, chat replies)."""
         D = self.drafter
+        cycle = self._spec_cycle
+        if sample:
+            self._text_sampler()
+            cycle = lambda: self._spec_cycle(True)
         snap = self._snapshot() + [t.clone() for t in (D.anchor, D.anchor_pos, D.drafts)]
         s = torch.cuda.Stream(device=self.dev)
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
-            self._spec_cycle()
+            cycle()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
-                self._spec_cycle()
+                cycle()
         torch.cuda.current_stream().wait_stream(s)
         self._restore(snap[:9])
         for dst, src in zip((D.anchor, D.anchor_pos, D.drafts), snap[9:]):
             dst.copy_(src)
-        self.graphs["spec"] = g
+        self.graphs["spec_s" if sample else "spec"] = g
 
     def _ingest(self, rows: int, first_pos: int):
         """Drafter context of the last appended rows (their target features are in taps_buf[:rows])."""
         self.old_len.fill_(first_pos)
         self.drafter.context(self.feats, rows, self.old_len)
 
+    def _ingest_turn(self):
+        """The rows of the turn observe() just appended, into the drafter context: one chunk straight from the tap
+        buffer, a turn appended in several chunks from the features held for it (observe_prefix)."""
+        held = getattr(self, "_turn_taps", None)
+        if not held:
+            return self._ingest(self.turn_rows, self.preserved_len)
+        for feats, rows, first in held:
+            self.feats[:rows].copy_(feats)
+            self._ingest(rows, first)
+        self._turn_taps = None
+
     @torch.no_grad()
-    def think_begin(self):
+    def think_begin(self, temperature: float | None = None, top_k: int | None = None, keep_done: bool = True):
         """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
-        activated: the turn's rows are still in dec.taps_buf): they go into the drafter context, first drafts."""
+        activated: the turn's rows are still in dec.taps_buf): they go into the drafter context, first drafts.
+        temperature / top_k: this turn's text sampling (None: set_text_sampling's). keep_done False: task-done is
+        not a token of this turn (an operator chat reply)."""
         if not self._taps_fresh:
             raise RuntimeError("think_begin() must follow this session's observe()")
+        mode = self._text_mode(temperature, top_k, keep_done)
         d, D = self.dec, self.drafter
         t0 = time.perf_counter()
         self._own_drafter()
-        self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
+        self._ingest_turn()                                             # this turn's observation rows
         D.anchor.copy_(self.route_tok.view(1))
         D.anchor_pos.copy_(d.kv_len.to(I64))
         D.draft()
         # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation)
-        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0)
+        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0, mode=mode)
 
     @torch.no_grad()
     def think_round(self) -> list:
@@ -902,10 +1245,16 @@ class OraRtx:
         th, L, B = self._think, self.L, self.spec_B
         self._own_drafter()
         self._room(th["n"], B)           # a round writes its B rows at the cache's end (the kept ones stay)
-        if "spec" in self.graphs:
-            self.graphs["spec"].replay()
-        else:
+        mode = th.get("mode")
+        if mode is not None:             # the turn's sampler settings and this round's uniforms
+            self._text_set(mode)
+        key = "spec" if mode is None else "spec_s"
+        if key in self.graphs:
+            self.graphs[key].replay()
+        elif mode is None:
             self._spec_cycle()
+        else:
+            self._spec_cycle(True)
         torch.cuda.current_stream().synchronize()
         th["cycles"] += 1
         h = self.spec_host.tolist()
@@ -951,9 +1300,10 @@ class OraRtx:
         return TurnResult("done" if finish == 3 else "text", out, timing=tm)
 
     @torch.no_grad()
-    def think_spec(self, on_tokens=None, timing: dict | None = None) -> TurnResult:
+    def think_spec(self, on_tokens=None, timing: dict | None = None, temperature: float | None = None,
+                   top_k: int | None = None, keep_done: bool = True) -> TurnResult:
         """Text turn with DFlash 2: the prompt rows of this turn go into the drafter context, then verify rounds."""
-        self.think_begin()
+        self.think_begin(temperature, top_k, keep_done)
         while not self.think_done():
             new = self.think_round()
             if on_tokens:
