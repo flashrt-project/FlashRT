@@ -26,13 +26,13 @@ def provider(monkeypatch):
     calls = []
 
     def get_kernel(repo, *, version, trust_remote_code):
-        assert version == 3 and trust_remote_code is True
+        assert version == 4 and trust_remote_code is True
         calls.append(repo)
         role, = [key for key, name in _native._PACKAGES.items() if repo == "flashrt/" + name]
         part = ModuleType(role)
         part.__file__ = role + ".so"
         setattr(part, role, object())
-        return SimpleNamespace(_COMPONENT=(_native._SOURCE, 3, role), _load_component=lambda: part)
+        return SimpleNamespace(_COMPONENT=(_native._SOURCE, 4, role), _load_component=lambda: part)
 
     monkeypatch.setitem(sys.modules, "kernels", SimpleNamespace(get_kernel=get_kernel))
     return calls
@@ -93,7 +93,7 @@ def test_unsupported_device(monkeypatch, provider):
     assert not provider
 
 
-@pytest.mark.parametrize("source,version", [(_native._SOURCE, 1), (_native._SOURCE, 2), ("old", 3)])
+@pytest.mark.parametrize("source,version", [(_native._SOURCE, 1), (_native._SOURCE, 2), (_native._SOURCE, 3), ("old", 4)])
 def test_reject_stale_component(monkeypatch, provider, source, version):
     stale = SimpleNamespace(_COMPONENT=(source, version, "core"))
     monkeypatch.setattr(sys.modules["kernels"], "get_kernel", lambda *a, **kw: stale)
