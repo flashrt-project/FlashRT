@@ -16,8 +16,8 @@ from types import ModuleType
 
 from flash_rt import _extensions
 
-_SOURCE = "9584e6de17791ab9d07569646246c1ddb35d1a47"
-_VERSION = 2
+_SOURCE = "c09c7dd5a8a39d22fa7b9fa8626343aa5c5f8a35"
+_VERSION = 3
 _PACKAGES = {
     "core": "flashrt-core-sm120",
     "fa2": "flashrt-fa2-sm120",
