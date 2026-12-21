@@ -199,9 +199,10 @@ def _guard_ref(scores, ids, temp, top_k, tokens, prev, repeat_slot, triggered, s
     return torch.where(active, ids.index_select(0, rep).reshape(()), cand)
 
 
+@pytest.mark.parametrize("K", [25, 31, 32])   # 32 (kMaxK): the guard's masked list reads the (k + 1)-th candidate
 @pytest.mark.parametrize("N,trials", [(4096, 600), (8000, 200)])   # 16 / 32 elements per thread
-def test_topk_sample_guard(N, trials):
-    Hz, K = 5, 25
+def test_topk_sample_guard(N, trials, K):
+    Hz = 5
     ids = torch.arange(1000, 1000 + N, dtype=I64, device="cuda")
     rng = torch.Generator().manual_seed(0)
     bad = active_n = 0

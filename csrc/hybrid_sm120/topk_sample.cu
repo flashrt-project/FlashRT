@@ -230,7 +230,7 @@ __global__ void __launch_bounds__(kT) topk_sample_guard_kernel(const __grid_cons
       if (lane == 0) li[r] = (int)(0xffffffffu - (uint32_t)(b & 0xffffffffu));
     }
     __syncwarp();
-    if (lane <= a.k) lv[lane] = a.scores[li[lane]];   // the values in one round trip (k + 1 <= 32)
+    for (int i = lane; i <= a.k; i += 32) lv[i] = a.scores[li[i]];   // the values (k + 1 <= 33: two passes at k = 32)
     __syncwarp();
   }
   const int k = a.k;
