@@ -144,6 +144,54 @@ public:
     };
     MatchReport bf16_nn_match(int M, int N, int K, int ldb, int ldd, int select_rows);
 
+    // fp16_nn, bf16_nn, fp8_nt_dev, fp8_descale_fp16, fp8_nt_dev_fp16 and fp8_nn_dev on M rows with the
+    // algorithm the plain entry runs for `select_rows` rows of the same
+    // operands: the one this runner has cached for that shape (the
+    // library's first-ranked, or the autotuned one where the shape was
+    // autotuned here), read at the first call. The algorithm fixes how an
+    // output's terms are summed (the split of the inner dimension, the
+    // instruction order), so a pass that stacks several samples' rows can
+    // compute each row as the plain entry does on one sample's rows.
+    // Throws when that algorithm cannot run M rows.
+    void fp16_nn_at(void* A, void* B, void* D, int M, int N, int K, int select_rows,
+                    cudaStream_t stream = 0);
+    void bf16_nn_at(void* A, void* B, void* D, int M, int N, int K, int select_rows,
+                    cudaStream_t stream = 0);
+    void fp8_nt_dev_at(void* A, void* B, void* D, int M, int N, int K,
+                       float* d_scale_a, float* d_scale_b, int select_rows,
+                       cudaStream_t stream = 0);
+    void fp8_descale_fp16_at(void* A, void* B, void* D, int M, int N, int K,
+                             float* act_descale, float* w_descale, int select_rows,
+                             cudaStream_t stream = 0);
+    void fp8_nt_dev_fp16_at(void* A, void* B, void* D, int M, int N, int K,
+                            float* d_scale_a, float* d_scale_b, int select_rows,
+                            cudaStream_t stream = 0);
+    void fp8_nn_dev_at(void* A, void* B, void* D, int M, int N, int K,
+                       float* d_scale_a, float* d_scale_b, int select_rows,
+                       cudaStream_t stream = 0);
+    // The kinds of the *_at entries, and the configuration of the algorithm
+    // an entry selects (it runs that one or, once matched, another with its
+    // output bits; at_match reports which).
+    enum AtKind { AT_FP16_NN = 0, AT_BF16_NN = 1, AT_FP8_NT_DEV = 2, AT_FP8_DESCALE_FP16 = 3,
+                  AT_FP8_NT_DEV_FP16 = 4, AT_FP8_NN_DEV = 5 };
+    AlgoConfig at_config(int kind, int M, int N, int K, int select_rows);
+    // Whether that algorithm runs M rows (an algorithm the library picks for
+    // a row or two may not).
+    bool at_runs(int kind, int M, int N, int K, int select_rows);
+    // An *_at entry runs the fastest algorithm that gives the selected
+    // algorithm's output bits on M rows, as bf16_nn_match finds it (the
+    // library's algorithms for M and for select_rows rows and every tile,
+    // stage count and swizzle of the selected algorithm's family, with its
+    // split of the inner dimension; kept when equal bit for bit on two
+    // inputs of the call's shape, one uniform in [-1, 1) and one of random
+    // sign and binary exponent in [-7, 3], whose sums an accumulator does not
+    // keep exactly, on FP8 with scales of no special value: uniform FP8
+    // values alone sum exactly, and algorithms that accumulate otherwise
+    // agree there). The match is made at the entry's first
+    // call outside stream capture, or here ahead; until then, and where the
+    // match fails (no memory for its inputs), the selected algorithm runs.
+    MatchReport at_match(int kind, int M, int N, int K, int select_rows);
+
     // BF16 GEMM with a fused FP32 bias epilogue (PyTorch addmm equivalent).
     void bf16_nn_bias_f32(void* A, void* B, void* D, void* bias,
                           int M, int N, int K, cudaStream_t stream = 0);
@@ -343,11 +391,23 @@ private:
     // bf16_nn_matched: the same key -> the algorithm run, and what the match found
     std::map<std::array<int, 6>, cublasLtMatmulAlgo_t> matched_algo_;
     std::map<std::array<int, 6>, MatchReport> matched_report_;
+    // *_at: (kind, M, N, K, select_rows) -> the plain entry's descriptors
+    // for M rows (owned by gemm_cache_) with its algorithm for select_rows
+    std::map<std::array<int, 5>, CachedGemm> at_cache_;
+    CachedGemm& get_or_create_at(int kind, int M, int N, int K, int select_rows);
+    std::map<std::array<int, 5>, cublasLtMatmulAlgo_t> at_matched_;
+    std::map<std::array<int, 5>, MatchReport> at_report_;
+    // the algorithm an *_at call runs (matching first where it can)
+    const cublasLtMatmulAlgo_t& at_algo(int kind, int M, int N, int K, int select_rows, cudaStream_t stream);
+    // the plain entry's cache entry of a kind; fp8_descale_fp16's is made as
+    // that entry makes it
+    CachedGemm& plain_cached(int kind, int M, int N, int K);
+    CachedGemm& descale_fp16_cached(int M, int N, int K);
+    // fp8_nt_dev_fp16's cache entry
+    CachedGemm& nt_fp16_cached(int M, int N, int K);
 
     // Setup descriptors for a given GEMM type and shape, store in cache
     CachedGemm& get_or_create_cached(GemmType type, int M, int N, int K);
-    // fp8_nt_dev_fp16's cache entry
-    CachedGemm& nt_fp16_cached(int M, int N, int K);
     // Autotune helper: benchmark algorithms and pick the best
     void autotune_cached(CachedGemm& entry, void* A, void* B, void* D,
                          float alpha, float beta, int num_algos,

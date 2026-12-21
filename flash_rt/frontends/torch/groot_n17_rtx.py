@@ -28,6 +28,7 @@ class GrootN17TorchFrontendRtx(GrootN17TorchFrontendThor):
         embodiment_tag: str = "oxe_droid_relative_eef_relative_joint",
         device: str = "cuda:0",
         load_strided_fmha: bool = False,
+        weights=None,
     ):
         super().__init__(
             checkpoint_path,
@@ -35,6 +36,7 @@ class GrootN17TorchFrontendRtx(GrootN17TorchFrontendThor):
             embodiment_tag=embodiment_tag,
             device=device,
             load_strided_fmha=load_strided_fmha,
+            weights=weights,
         )
 
     def infer(

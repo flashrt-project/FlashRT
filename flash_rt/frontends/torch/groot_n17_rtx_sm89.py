@@ -114,6 +114,8 @@ class _GrootN17FP8BackboneMixin:
         self._rtx_fp8_runtime = runtime
 
     def _load_calibration_cache(self) -> "dict | None":
+        if getattr(self, "_weights_mapping", None) is not None:
+            return None                     # the cache is keyed by the checkpoint's files, not by these weights
         import json
         from flash_rt.core.quant.calibrator import _checkpoint_hash, CACHE_DIR
 

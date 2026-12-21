@@ -61,11 +61,13 @@ class Fp8WeightsNK:
     A pipeline written for ``[K, N]`` weights calls ``fp8_descale_fp16``; here
     that call runs ``fp8_nt_dev_fp16`` with the same arguments (activation,
     weight, output, M, N, K, activation scale, weight scale, stream), the
-    weight pointer being the ``[N, K]`` tensor. The other ``[K, N]`` FP8
-    entries (``fp8_nn_*``) have no twin here and are refused; everything else
-    is the runner's."""
+    weight pointer being the ``[N, K]`` tensor, and likewise the row-count
+    entries (``fp8_descale_fp16_at`` and the ``at_*`` queries by kind). The
+    other ``[K, N]`` FP8 entries (``fp8_nn_*``) have no twin here and are
+    refused; everything else is the runner's."""
 
-    _TWINS = {"fp8_descale_fp16": "fp8_nt_dev_fp16"}
+    _TWINS = {"fp8_descale_fp16": "fp8_nt_dev_fp16", "fp8_descale_fp16_at": "fp8_nt_dev_fp16_at"}
+    _KINDS = {"fp8_descale_fp16": "fp8_nt_dev_fp16"}
 
     def __init__(self, runner):
         self.runner = runner
@@ -76,6 +78,20 @@ class Fp8WeightsNK:
         if name.startswith(("fp8_nn", "autotune_fp8_nn")):
             raise AttributeError(f"{name} takes FP8 weights stored [K, N]; this runner's are [N, K]")
         return getattr(self.runner, self._TWINS.get(name, name))
+
+    def _kind(self, kind):
+        if kind.startswith("fp8_nn"):
+            raise ValueError(f"the at_* kind {kind!r} takes FP8 weights stored [K, N]; this runner's are [N, K]")
+        return self._KINDS.get(kind, kind)
+
+    def at_config(self, kind, *args):
+        return self.runner.at_config(self._kind(kind), *args)
+
+    def at_runs(self, kind, *args):
+        return self.runner.at_runs(self._kind(kind), *args)
+
+    def at_match(self, kind, *args):
+        return self.runner.at_match(self._kind(kind), *args)
 
 
 def fp8_runner(runner, layout: str):

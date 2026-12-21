@@ -35,12 +35,16 @@ class GrootN17TorchFrontendRtxFP16(GrootN17TorchFrontendRtx):
         from flash_rt.executors.weight_loader import WeightLoader
         from flash_rt.frontends.torch._groot_n17_thor_spec import WEIGHT_SPEC
 
-        shards = sorted(
-            glob.glob(os.path.join(self.checkpoint_path, "model-*.safetensors")))
-        if not shards:
-            raise FileNotFoundError(
-                f"no model-*.safetensors shards in {self.checkpoint_path}")
-        source = MultiSafetensorsSource(shards, device=self.device)
+        if getattr(self, "_weights_mapping", None) is not None:
+            from flash_rt.frontends.torch.groot_n17_thor import _DeviceDictSource
+            source = _DeviceDictSource(self._weights_mapping, self.device)
+        else:
+            shards = sorted(
+                glob.glob(os.path.join(self.checkpoint_path, "model-*.safetensors")))
+            if not shards:
+                raise FileNotFoundError(
+                    f"no model-*.safetensors shards in {self.checkpoint_path}")
+            source = MultiSafetensorsSource(shards, device=self.device)
         WeightLoader(source=source, target=self, spec=WEIGHT_SPEC).run()
 
         # DiT weights are loaded FP8 per spec; dequant to FP16 (the bf16 path

@@ -359,6 +359,55 @@ DEFINE_FA2_ENTRY(fvk_attention_fa2_fwd_fp16, cutlass::half_t, false, false)
 DEFINE_FA2_STUB(fvk_attention_fa2_fwd_fp16,  "fp16")
 #endif
 
+// fp16 counterpart of fvk_attention_fa2_fwd_bf16_seqused (below): the K/V
+// length of batch entry b is seqused_k[b], read from device memory, so one
+// captured graph serves rows of different valid lengths; one split, no
+// reduction scratch. The kernels are fwd_fp16's (seqused_k is a runtime
+// parameter of the same instantiations). The lengths also go in as
+// non-cumulative cu_seqlens_k: FA2 picks its unmasked full-block kernel when
+// seqlen_q and seqlen_k divide into whole blocks and no cu_seqlens is set,
+// and that kernel would read the keys past seqused_k[b] in the last block;
+// the K/V offsets stay b * batch_stride.
+#ifdef FA2_HAS_FP16
+extern "C" void fvk_attention_fa2_fwd_fp16_seqused(
+    const void* q_ptr, const void* k_ptr, const void* v_ptr,
+    void* o_ptr, void* softmax_lse_ptr, const void* seqused_k_ptr,
+    int batch, int seqlen_q, int seqlen_k,
+    int num_heads_q, int num_heads_kv, int head_dim,
+    int q_batch_stride, int q_row_stride, int q_head_stride,
+    int k_batch_stride, int k_row_stride, int k_head_stride,
+    int v_batch_stride, int v_row_stride, int v_head_stride,
+    int o_batch_stride, int o_row_stride, int o_head_stride,
+    float softmax_scale, int num_sms, cudaStream_t stream)
+{
+    FLASH_NAMESPACE::Flash_fwd_params params;
+    fill_params(params, false, q_ptr, k_ptr, v_ptr, o_ptr, softmax_lse_ptr,
+                batch, seqlen_q, seqlen_k, num_heads_q, num_heads_kv, head_dim,
+                q_batch_stride, q_row_stride, q_head_stride,
+                k_batch_stride, k_row_stride, k_head_stride,
+                v_batch_stride, v_row_stride, v_head_stride,
+                o_batch_stride, o_row_stride, o_head_stride, softmax_scale);
+    params.seqused_k = reinterpret_cast<int*>(const_cast<void*>(seqused_k_ptr));
+    params.cu_seqlens_k = params.seqused_k;
+    params.is_seqlens_k_cumulative = false;
+    params.num_splits = 1;
+    params.softmax_lseaccum_ptr = nullptr;
+    params.oaccum_ptr = nullptr;
+    dispatch_hdim<cutlass::half_t>(head_dim, 1, params, stream);
+}
+#else
+extern "C" void fvk_attention_fa2_fwd_fp16_seqused(
+    const void*, const void*, const void*, void*, void*, const void*,
+    int, int, int, int, int, int, int, int, int, int, int, int,
+    int, int, int, int, int, int, float, int, cudaStream_t)
+{
+    fprintf(stderr,
+        "fvk_attention_fa2: fp16 entry was not compiled. "
+        "Rebuild with -DFA2_DTYPES=\"fp16;bf16\" to enable it.\n");
+    std::abort();
+}
+#endif
+
 #ifdef FA2_HAS_BF16
 DEFINE_FA2_ENTRY(fvk_attention_fa2_fwd_bf16, cutlass::bfloat16_t, true, false)
 

@@ -20,15 +20,16 @@ from flash_rt.frontends.torch.groot_n17_rtx_fp8 import (  # noqa: E402
 
 @pytest.mark.parametrize("cls", [GrootN17TorchFrontendRtxFP8, GrootN17TorchFrontendRtxFP8FP16DiT,
                                  GrootN17TorchFrontendRtxFP4])
-def test_the_base_parameters_and_the_layout_option(cls):
+def test_the_base_parameters_and_the_options(cls):
     base = inspect.signature(GrootN17TorchFrontendRtx).parameters
     got = inspect.signature(cls).parameters
     assert list(got)[:len(base)] == list(base)
     for name, p in base.items():
         assert (got[name].kind, got[name].default) == (p.kind, p.default), name
     extra = {name: p for name, p in got.items() if name not in base}
-    assert set(extra) == {"fp8_layout"}
-    assert extra["fp8_layout"].kind is inspect.Parameter.KEYWORD_ONLY and extra["fp8_layout"].default is None
+    assert set(extra) == {"fp8_layout", "image_embeds_from_pixels"}
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in extra.values())
+    assert extra["fp8_layout"].default is None and extra["image_embeds_from_pixels"].default is False
 
 
 def test_a_subclass_with_its_own_constructor_keeps_its_signature():

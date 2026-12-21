@@ -715,8 +715,17 @@ class Pi05TorchFrontendRtx:
                  decoder_precision: Optional[str] = None,
                  smoothquant_stats_path: Optional[Union[str, pathlib.Path]] = None,
                  smoothquant_alpha: float = 0.25,
-                 smoothquant_preprocessing_id: Optional[str] = None):
-        checkpoint_dir = pathlib.Path(checkpoint_dir)
+                 smoothquant_preprocessing_id: Optional[str] = None,
+                 weights=None,
+                 decoder_wide_rows: bool = False):
+        # ``weights``: a mapping of safetensors-style names to tensors (a
+        # model already in memory) converted instead of
+        # ``checkpoint_dir/model.safetensors``; ``checkpoint_dir`` then only
+        # locates the norm stats.
+        if checkpoint_dir is None and weights is None:
+            raise ValueError("pass checkpoint_dir or weights")
+        checkpoint_dir = (pathlib.Path(checkpoint_dir)
+                          if checkpoint_dir is not None else None)
         # Stochastic sampler: pipelines take a per-step noise scale and
         # per-step noise (infer(..., sde_sigma=, step_noise=)); with no
         # sigma the sampler is the ODE one bit for bit. Construction-time
@@ -740,6 +749,9 @@ class Pi05TorchFrontendRtx:
         # variable FLASHRT_PI05_DECODER_KERNEL overrides the default.
         self._lifecycle_lock = threading.RLock()
         self._reload_failed = False
+        # A skinny decoder chunk of 17 to 64 rows on the wide kernels (opt-in:
+        # other kernels than the one-tile family, other bits).
+        self._decoder_wide_rows = bool(decoder_wide_rows)
         self._decoder_kernel = (decoder_kernel
                                 or os.environ.get("FLASHRT_PI05_DECODER_KERNEL", "cublaslt"))
         # Decoder GEMM precision: "fp8" (per-tensor, calibrated) or "nvfp4"
@@ -874,12 +886,19 @@ class Pi05TorchFrontendRtx:
         self._load_norm_stats(checkpoint_dir)
 
         # ── Load + convert safetensors ──
-        safetensors_path = checkpoint_dir / "model.safetensors"
-        if not safetensors_path.exists():
-            raise FileNotFoundError(
-                f"safetensors not found at {safetensors_path} — "
-                "Pi05TorchFrontendRtx expects a HuggingFace-style PyTorch checkpoint")
-        self._checkpoint_path = str(safetensors_path)
+        if weights is not None:
+            if smoothquant_stats_path is not None:
+                raise ValueError("SmoothQuant identifies the checkpoint by its file; "
+                                 "pass checkpoint_dir instead of weights")
+            safetensors_path = weights
+            self._checkpoint_path = None
+        else:
+            safetensors_path = checkpoint_dir / "model.safetensors"
+            if not safetensors_path.exists():
+                raise FileNotFoundError(
+                    f"safetensors not found at {safetensors_path} — "
+                    "Pi05TorchFrontendRtx expects a HuggingFace-style PyTorch checkpoint")
+            self._checkpoint_path = str(safetensors_path)
         if smoothquant_stats_path is not None:
             identity = self._smoothquant_identity(smoothquant_preprocessing_id)
             encoder_activation_max = load_activation_max(
@@ -1064,6 +1083,8 @@ class Pi05TorchFrontendRtx:
             norm_stats=self.norm_stats, preprocessing_id=preprocessing_id)
 
     def _load_norm_stats(self, checkpoint_dir: pathlib.Path) -> None:
+        if checkpoint_dir is None:
+            raise ValueError("the norm stats are read beside checkpoint_dir; pass it with in-memory weights")
         from flash_rt.core.utils.norm_stats import (
             load_norm_stats, pi05_candidates,
         )
@@ -1653,6 +1674,8 @@ class Pi05TorchFrontendRtx:
             },
             "fp8_layout": self.fp8_layout,
             "hardware": self.hardware,
+            # (a subclass with a constructor of its own, the JAX frontend, may not set it)
+            "decoder_wide_rows": getattr(self, "_decoder_wide_rows", False),
 
             # Precomputed decoder styles (numpy bf16 as uint16 view)
             "precomputed": self._precomputed_styles,

@@ -292,6 +292,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
                  prefix_precision: Optional[str] = None,
                  sde: bool = False,
                  decoder_precision: Optional[str] = None,
+                 weights=None,
+                 decoder_wide_rows: bool = False,
                  arithmetic: str = "deploy",
                  isomorphic_prefix_rows: Optional[int] = None):
         if self.HARDWARE is None:
@@ -307,6 +309,9 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
         use_passes = decoder_passes_selected(decoder_kernel)
         self.arithmetic = arithmetic
         self._isomorphic = arithmetic == "train_isomorphic"
+        if self._isomorphic and weights is not None:
+            raise ValueError("arithmetic='train_isomorphic' computes its FP32 parameters from the "
+                             "checkpoint file; pass checkpoint_dir instead of weights")
         # train-isomorphic: the prefix rows a sample has in the trainer whose arithmetic the mode computes (its image
         # rows and its text token slots: FlashRT-Train's prefix_len()), where a target picks the prefix GEMMs'
         # algorithms at the trainer's row counts (ISOMORPHIC_GEMM_SAMPLES); None: the prompt's own rows.
@@ -354,7 +359,9 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             decoder_kernel=decoder_kernel,
             prefix_precision=prefix_precision,
             sde=sde and not self._isomorphic,
-            decoder_precision=decoder_precision)
+            decoder_precision=decoder_precision,
+            weights=weights,
+            decoder_wide_rows=decoder_wide_rows)
 
         # Device-side frame staging buffers, made on first use (_fill_img_buf).
         self._frame_table: Optional[torch.Tensor] = None

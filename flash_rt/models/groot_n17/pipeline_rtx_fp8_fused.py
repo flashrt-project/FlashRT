@@ -106,9 +106,13 @@ def deepstack_merger_forward(gemm, fvk, bufs, weights, dims, scales_dev, j, x_pt
 
 
 def qwen3vl_llm_forward(gemm, fvk, fa2, bufs, weights, dims, scales_dev, *, stream: int = 0,
-                        num_sms: int = 0) -> int:
+                        num_sms: int = 0, batch: int = 1) -> int:
     """16 truncated Qwen3-VL LLM layers (RMSNorm, fused QKV, q/k norm + M-RoPE,
     causal GQA FA2, SwiGLU, DeepStack injection after layers 0..2).
+
+    ``batch`` sequences of ``S`` rows each, one after another in every buffer
+    (the row-wise steps run over all ``batch * S`` rows, the attention per
+    sequence); the tables and DeepStack buffers hold ``batch * S`` rows.
 
     bufs:    h (fp16 S×D), xn_fp8, qkv (fp16 S×(NHQ+2NHKV)HD), Q/K/V/O (bf16
              attention operands), lse (fp32), optional lse_accum / o_accum
@@ -122,6 +126,8 @@ def qwen3vl_llm_forward(gemm, fvk, fa2, bufs, weights, dims, scales_dev, *, stre
     which the caller folds into the following norm.
     """
     S, D, NHQ, NHKV, HD, FF = (int(dims[k]) for k in ("S", "D", "NHQ", "NHKV", "HD", "FF"))
+    B = int(batch)
+    R = B * S           # rows
     NQKV = (NHQ + 2 * NHKV) * HD
     h, xn8, qkv = int(bufs["h"]), int(bufs["xn_fp8"]), int(bufs["qkv"])
     Q, K, V, O, lse = (int(bufs[k]) for k in ("Q", "K", "V", "O", "lse"))
@@ -135,34 +141,34 @@ def qwen3vl_llm_forward(gemm, fvk, fa2, bufs, weights, dims, scales_dev, *, stre
         a_qkv, a_o = int(scales_dev["act_qkv"][li]), int(scales_dev["act_o"][li])
         a_gu, a_dn = int(scales_dev["act_gateup"][li]), int(scales_dev["act_down"][li])
         _ck(fvk.fp8_residual_norm_quant(h, pend, 0, pend2, 0, int(weights["in_ln_w"][li]), 0, 1, 1e-6,
-                                        xn8, a_qkv, 0, S, D, st), "llm in_ln")
-        gemm.fp8_descale_fp16(xn8, int(weights["qkv_w"][li]), qkv, S, NQKV, D, a_qkv,
+                                        xn8, a_qkv, 0, R, D, st), "llm in_ln")
+        gemm.fp8_descale_fp16(xn8, int(weights["qkv_w"][li]), qkv, R, NQKV, D, a_qkv,
                               int(weights["qkv_ws"][li]), st)
         _ck(fvk.fp8_qkv_split(qkv, qkv + 2 * NHQ * HD, qkv + 2 * (NHQ + NHKV) * HD, NQKV, 0, 0, 0,
                               1.0, 1.0, int(weights["q_norm_w"][li]), int(weights["k_norm_w"][li]), 1e-6,
-                              cos, sin, Q, K, V, True, S, NHQ, NHKV, HD, st), "llm qkv")
+                              cos, sin, Q, K, V, True, R, NHQ, NHKV, HD, st), "llm qkv")
         fa2.fwd_bf16_causal(
             Q=Q, K=K, V=V, O=O, softmax_lse=lse, softmax_lse_accum=lse_acc, o_accum=o_acc,
-            batch=1, seqlen_q=S, seqlen_k=S, num_heads_q=NHQ, num_heads_kv=NHKV, head_dim=HD,
+            batch=B, seqlen_q=S, seqlen_k=S, num_heads_q=NHQ, num_heads_kv=NHKV, head_dim=HD,
             q_strides=(S * NHQ * HD, NHQ * HD, HD), k_strides=(S * NHKV * HD, NHKV * HD, HD),
             v_strides=(S * NHKV * HD, NHKV * HD, HD), o_strides=(S * NHQ * HD, NHQ * HD, HD),
             softmax_scale=1.0 / (HD ** 0.5), num_sms=num_sms, stream=st)
-        fvk.quantize_fp8_static(O, xn8, a_o, S * NHQ * HD, st)
-        gemm.fp8_descale_fp16(xn8, int(weights["o_w"][li]), o_out, S, D, NHQ * HD, a_o,
+        fvk.quantize_fp8_static(O, xn8, a_o, R * NHQ * HD, st)
+        gemm.fp8_descale_fp16(xn8, int(weights["o_w"][li]), o_out, R, D, NHQ * HD, a_o,
                               int(weights["o_ws"][li]), st)
         _ck(fvk.fp8_residual_norm_quant(h, o_out, 0, 0, 0, int(weights["post_ln_w"][li]), 0, 1, 1e-6,
-                                        xn8, a_gu, 0, S, D, st), "llm post_ln")
-        gemm.fp8_descale_fp16(xn8, int(weights["gate_w"][li]), gate, S, FF, D, a_gu,
+                                        xn8, a_gu, 0, R, D, st), "llm post_ln")
+        gemm.fp8_descale_fp16(xn8, int(weights["gate_w"][li]), gate, R, FF, D, a_gu,
                               int(weights["gate_ws"][li]), st)
-        gemm.fp8_descale_fp16(xn8, int(weights["up_w"][li]), up, S, FF, D, a_gu,
+        gemm.fp8_descale_fp16(xn8, int(weights["up_w"][li]), up, R, FF, D, a_gu,
                               int(weights["up_ws"][li]), st)
-        fvk.silu_mul_split_fp8_fp16(gate, up, gu8, S * FF, a_dn, st)
-        gemm.fp8_descale_fp16(gu8, int(weights["down_w"][li]), o_out, S, D, FF, a_dn,
+        fvk.silu_mul_split_fp8_fp16(gate, up, gu8, R * FF, a_dn, st)
+        gemm.fp8_descale_fp16(gu8, int(weights["down_w"][li]), o_out, R, D, FF, a_dn,
                               int(weights["down_ws"][li]), st)
         pend = o_out
         pend2 = int(inject[li]) if li < len(inject) else 0
     if pend2:
-        residual(fvk, h, 0, 0, S, D, st, delta2=pend2)
+        residual(fvk, h, 0, 0, R, D, st, delta2=pend2)
     return pend
 
 
