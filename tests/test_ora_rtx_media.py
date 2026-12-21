@@ -1,0 +1,236 @@
+"""Ora turns prepared by the host, on the program of the card (SM 12.0, SM 11.0, SM 9.0, SM 8.0) with the real
+checkpoint: FRT_TEST_ORA_POLICY and FRT_TEST_ORA_DRAFTER as test_ora_rtx_model.py.
+
+- vision_embed (the tower for media of any size) against the camera tower on the cameras' own patches, and on other
+  sizes and several images of one size (a video's temporal patches);
+- observe_prefix: a chat turn given as token ids, positions and vision tokens gives the text observe() gives; the
+  same rows in several kept segments; a segment that leaves attention; rows beyond one prefill chunk;
+- append_assistant: an assistant turn written by someone else stays in the context like a generated one;
+- act(top_k=): an action turn at another top-k than the model's.
+"""
+import os
+
+import numpy as np
+import pytest
+import torch
+
+POLICY = os.environ.get("FRT_TEST_ORA_POLICY", "")
+DRAFTER = os.environ.get("FRT_TEST_ORA_DRAFTER", "")
+CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+pytestmark = pytest.mark.skipif(
+    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (9, 0), (8, 0))),
+    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0, SM 9.0 or SM 8.0 GPU")
+
+PROMPT = "turn the mug right side up"
+TEXT = "What is on the table?"
+
+
+def _program():
+    if CAP == (9, 0):
+        from flash_rt.models.ora.pipeline_rtx_sm90 import OraRtxSm90 as Program
+    elif CAP == (8, 0):
+        from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80 as Program
+    elif CAP == (11, 0):
+        from flash_rt.models.ora.pipeline_thor import OraThor as Program
+    else:
+        from flash_rt.models.ora.program_rtx import OraRtx as Program
+    return Program
+
+
+@pytest.fixture(scope="module")
+def model():
+    return _program()(POLICY, DRAFTER, max_seq=16384, camera_shapes=((450, 600),) * 3)
+
+
+def _frames(seed=0):
+    rng = np.random.default_rng(seed)
+    return [np.kron(rng.integers(0, 256, (15, 20, 3), dtype=np.uint8), np.ones((30, 30, 1), np.uint8))
+            for _ in range(3)]
+
+
+def _state(k=0):
+    s = np.zeros(20, np.float32)
+    s[[3, 7, 13, 17]] = 1.0
+    return s + 0.01 * k
+
+
+def _opening(m, seed=0):
+    m.reset()
+    torch.manual_seed(seed)
+    m.observe(_frames(), _state(), prompt=PROMPT)
+    return m.think_spec()
+
+
+def _chat_parts(m, text=TEXT):
+    """The chat turn on the last encoded frames as observe_prefix takes it: ids, positions, the cameras' tokens."""
+    L = m.L
+    tpl = L.turn(m.mgrids, None, True, text)
+    ids = L.turn_ids(tpl, _state(1))
+    tok, media, o = m.vision.result.clone(), [], 0
+    for row, n in tpl.image_rows:
+        media.append((row, tok[o:o + n]))
+        o += n
+    return tpl, ids, media
+
+
+def test_vision_embed_is_the_camera_tower(model):
+    m = model
+    _opening(m)                                             # the camera tower ran on these frames
+    ref = m.vision.result.float()
+    got = m.vision_embed(m.prep.patches, m.prep.grids).float()
+    assert got.shape == ref.shape
+    cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1)
+    rel = ((got - ref).norm() / ref.norm()).item()
+    # the camera tower runs quantized GEMMs on most cards: the same tokens up to that
+    assert cos.min().item() > 0.8 and cos.mean().item() > 0.99, (cos.min().item(), cos.mean().item(), rel)
+    if CAP == (12, 0):                                      # against the camera tower on its BF16 path
+        from flash_rt.models.ora import vision_rtx
+        keep = vision_rtx.FP8, vision_rtx.ATTN72
+        vision_rtx.FP8 = vision_rtx.ATTN72 = 0
+        try:
+            t = vision_rtx.VisionTowerRtx(POLICY, m.prep.grids, "cuda")
+            t.inp.copy_(m.prep.patches)
+            exact = t.forward().float()
+        finally:
+            vision_rtx.FP8, vision_rtx.ATTN72 = keep
+        # the same arithmetic with other rounding points (kernels there, PyTorch here): 1.4 % after the 27 blocks
+        assert ((got - exact).norm() / exact.norm()).item() < 0.03
+        assert torch.nn.functional.cosine_similarity(got, exact, dim=-1).min().item() > 0.998
+        del t
+    # other sizes, and several images of one size in one call equal to one at a time
+    g = torch.Generator(device="cuda").manual_seed(0)
+    C = m.prep.patches.shape[1]
+    a = torch.randn(8 * 12, C, generator=g, device="cuda").to(torch.bfloat16)
+    b = torch.randn(3 * 4 * 6, C, generator=g, device="cuda").to(torch.bfloat16)
+    one = m.vision_embed(a, [(8, 12)])
+    assert one.shape == (24, m.g.hidden) and torch.isfinite(one.float()).all()
+    both = m.vision_embed(torch.cat([a, b]), [(8, 12), (4, 6), (4, 6), (4, 6)])
+    assert torch.equal(both[:24], one)
+    each = torch.cat([m.vision_embed(b[i * 24:(i + 1) * 24], [(4, 6)]) for i in range(3)])
+    # (batched GEMMs and attention round in another order than one image at a time)
+    assert ((both[24:].float() - each.float()).norm() / each.float().norm()).item() < 0.05
+    with pytest.raises(ValueError):
+        m.vision_embed(a, [(8, 11)])
+
+
+def test_prefix_is_the_chat_turn(model):
+    m, L = model, model.L
+    _opening(m)
+    cap = m.capsule()
+    m.observe(_frames(), _state(1), text=TEXT, reply="think", reuse_vision=True)
+    rows = m.turn_rows
+    ref = m.think_spec(keep_done=False)
+    kept = m.preserved_len
+    tpl, ids, media = _chat_parts(m)
+    assert len(ids) == rows
+    m.restore(cap)
+    assert m.observe_prefix(ids, tpl.pos3, None, media) == L.think
+    got = m.think_spec(keep_done=False)
+    assert got.tokens == ref.tokens and m.preserved_len == kept
+    # the same rows as three kept segments (other chunk boundaries): the same context size, a text reply
+    m.restore(cap)
+    n = len(ids)
+    m.observe_prefix(ids, tpl.pos3, [(0, 300, True), (300, 301, True), (301, n, True)], media)
+    again = m.think_spec(keep_done=False)
+    assert again.route == "text" and m.preserved_len == kept - len(ref.tokens) + len(again.tokens)
+    # the first camera leaves attention after its rows: it is not in the kept context
+    m.restore(cap)
+    first = tpl.image_rows[0][0] + tpl.image_rows[0][1] + 1
+    before = m.preserved_len
+    m.observe_prefix(ids, tpl.pos3, [(0, first, False), (first, n, True)], media)
+    r = m.think_spec(keep_done=False)
+    assert r.route == "text" and m.preserved_len == before + (n - first) + len(r.tokens)
+    # a reply without reasoning: the forced route is the caller's
+    m.restore(cap)
+    direct = L.tok.encode("<think>\n\n</think>\n\n", add_special_tokens=False).ids
+    tpl2 = L.turn(m.mgrids, None, True, TEXT, "direct")
+    assert m.observe_prefix(L.turn_ids(tpl2, _state(1)), tpl2.pos3, None, media, forced=tpl2.forced) == direct[-1]
+    assert m.think_spec(keep_done=False).route == "text"
+
+
+def test_prefix_longer_than_a_prefill_chunk(model):
+    m, L = model, model.L
+    _opening(m)
+    before = m.preserved_len
+    # an uploaded image of 40 x 44 merged tokens (1760 rows) between text: more rows than the prefill buffer holds
+    gh, gw = 80, 88
+    g = torch.Generator(device="cuda").manual_seed(1)
+    patches = torch.randn(gh * gw, m.prep.patches.shape[1], generator=g, device="cuda").to(torch.bfloat16)
+    tokens = m.vision_embed(patches, [(gh, gw)])
+    k = tokens.shape[0]
+    assert k == 1760 > m.dec.Rm
+    enc = lambda t: L.tok.encode(t, add_special_tokens=False).ids
+    head = enc("<|im_start|>user\n<|vision_start|>")
+    tail = enc("<|vision_end|>Describe this picture.<|im_end|>\n<|im_start|>assistant\n")
+    ids = head + [L.image_pad] * k + tail
+    pos, cur = [], 0
+    for _ in head:
+        pos.append((cur, cur, cur)); cur += 1
+    for i in range(gh // 2):
+        for j in range(gw // 2):
+            pos.append((cur, cur + i, cur + j))
+    cur += max(gh // 2, gw // 2)
+    for _ in tail:
+        pos.append((cur, cur, cur)); cur += 1
+    m.observe_prefix(ids, np.asarray(pos), None, [(len(head), tokens)])
+    assert int(m.dec.pos.item()) == m.preserved_end + cur
+    r = m.think_spec(keep_done=False)
+    assert r.route == "text" and m.preserved_len == before + len(ids) + len(r.tokens)
+    with pytest.raises(ValueError):
+        m.observe_prefix(ids, np.asarray(pos), [(0, 10, True), (11, len(ids), True)], [])
+
+
+def test_append_assistant(model):
+    m, L = model, model.L
+    ref = _opening(m)                                       # a generated reasoning turn
+    kept, pos = m.preserved_len, m.preserved_end
+    m.reset()
+    torch.manual_seed(0)
+    m.observe(_frames(), _state(), prompt=PROMPT)
+    m.append_assistant(ref.tokens)                          # the same turn, written from outside
+    assert (m.preserved_len, m.preserved_end) == (kept, pos)
+    acted = False
+    for k in range(6):                                      # the episode goes on
+        r = m.observe(_frames(), _state(1 + k))
+        if L.is_action(r):
+            res = m.act()
+            assert np.isfinite(res.actions).all()
+            acted = True
+            break
+        m.think_spec()
+    assert acted
+    m.observe(_frames(), _state(9))
+    with pytest.raises(ValueError):
+        m.append_assistant([L.think, 40])
+    m._finish(preserve=False)
+    with pytest.raises(RuntimeError):
+        m.observe(_frames(), _state(9)); m._taps_fresh = False; m.append_assistant(ref.tokens)
+
+
+def test_action_top_k_of_a_turn(model):
+    m, L = model, model.L
+    _opening(m)
+    for k in range(6):
+        r = m.observe(_frames(), _state(1 + k))
+        if L.is_action(r):
+            break
+        m.think_spec()
+    assert L.is_action(r)
+    cap = m.capsule()
+    out = {}
+    for top_k in (None, m.k_action, 5, 1, 0, 40):           # the model's, others (fused sampler and torch's), all
+        runs = []
+        for _ in range(2):
+            m.restore(cap)
+            torch.manual_seed(3)
+            res = m.act(top_k=top_k)
+            assert res.actions.shape == (L.horizon, 20) and np.isfinite(res.actions).all()
+            assert all(L.is_action(t) for t in res.tokens)
+            runs.append(res.tokens)
+        assert runs[0] == runs[1]
+        out[top_k] = runs[0]
+    assert out[None] == out[m.k_action]
+    assert m.k_action == 25
+    with pytest.raises(ValueError):
+        m.restore(cap); m.act(top_k=-1)
+    m._finish(preserve=False)
