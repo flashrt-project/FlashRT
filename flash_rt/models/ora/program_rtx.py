@@ -27,7 +27,7 @@ import torch
 
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.ora.fsq import FsqDecoder
-from flash_rt.models.ora.image_rtx import CameraPrep
+from flash_rt.models.ora.image_rtx import CameraPrep, smart_resize
 from flash_rt.models.ora.layout import OraLayout
 from flash_rt.models.ora.vision_rtx import VisionTowerRtx
 from flash_rt.models.qwen3_5.pipeline_rtx import DecoderOptions, HybridDecoderRtx
@@ -102,14 +102,28 @@ class OraRtx:
     backend = "sm120"       # the hybrid library its kernels are bound to (one architecture per process: hy.claim)
 
     def _make_decoder(self, w, max_seq: int, device):
-        return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=1024, taps=self.taps, device=device, opt=self.opt)
+        return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
+                                opt=self.opt)
+
+    @staticmethod
+    def turn_rows_for(L, camera_shapes) -> int:
+        """Rows the prefill buffers hold for these cameras: a turn is the cameras' image tokens, the state and the
+        turn's fixed text (119 rows), and in an episode's first turn the task prompt. 1024 rows hold three 450 x 600
+        cameras (798 image tokens) with a prompt of about a hundred tokens; larger cameras get what they need with the
+        same room for the prompt, in steps of 64."""
+        image = 0
+        for h, w in camera_shapes:
+            hh, ww = smart_resize(h, w, L.patch * L.merge)
+            image += (hh // L.patch) * (ww // L.patch) // L.merge ** 2
+        return max(1024, -(-(image + 224) // 64) * 64)
 
     def _make_vision(self, policy_dir, device):
         return VisionTowerRtx(policy_dir, self.prep.grids, device)
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
-                 embed_on_host: bool = True, device="cuda"):
+                 embed_on_host: bool = True, device="cuda", max_turn_rows: int | None = None):
+        """max_turn_rows: rows one turn may hold (cameras, state, prompt); default turn_rows_for(camera_shapes)."""
         t0 = time.perf_counter()
         hy.claim(self.backend)
         self.dir = Path(policy_dir)
@@ -127,12 +141,13 @@ class OraRtx:
             torch.cuda.empty_cache()
         self.w = w
         self.opt = self.options()
+        if len(camera_shapes) != len(L.CAMERAS):
+            raise ValueError(f"{len(L.CAMERAS)} cameras expected")
+        self.turn_rows_max = int(max_turn_rows) if max_turn_rows else self.turn_rows_for(L, camera_shapes)
         self.dec = self._make_decoder(w, max_seq, device)
         self.g = w.geo
         H = self.g.hidden
         # cameras -> patches -> vision tower (shared input buffer)
-        if len(camera_shapes) != len(L.CAMERAS):
-            raise ValueError(f"{len(L.CAMERAS)} cameras expected")
         self.prep = CameraPrep(camera_shapes, L.patch, L.merge, L.tpatch, device)
         self.mgrids = tuple(self.prep.merged_grids)
         self.vision = self._make_vision(policy_dir, device)
@@ -624,7 +639,8 @@ class OraRtx:
         ids = L.turn_ids(tpl, state)
         R = len(ids)
         if R > d.Rm:
-            raise ValueError(f"turn of {R} rows exceeds the prefill buffer ({d.Rm})")
+            raise ValueError(f"turn of {R} rows exceeds the prefill buffer ({d.Rm}): a shorter prompt, or "
+                             f"max_turn_rows={-(-R // 64) * 64} when the program is constructed")
         self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
         ev[0].record()
         if not reuse_vision:
