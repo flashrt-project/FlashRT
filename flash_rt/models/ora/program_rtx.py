@@ -890,6 +890,17 @@ class OraRtx:
             self._vision_any = VisionAny(self.dir, self.vision, self.dev)
         return self._vision_any.encode(patches, grids)
 
+    def _prefix_room(self, segs):
+        """The cache rows a turn of these segments needs, checked as a whole before its first row is written
+        (observe()'s rule: the turn and an action turn's rows). Kept segments accumulate; a segment that leaves
+        attention needs its rows only while it is appended, on top of what is kept by then."""
+        kv = peak = self.preserved_len
+        for b, e, kept in segs:
+            peak = max(peak, kv + (e - b))
+            if kept:
+                kv += e - b
+        self._room(self.preserved_len, peak - self.preserved_len + 2 * self.L.horizon)
+
     def _other_cameras(self, images) -> bool:
         """The frames are one per camera, HWC uint8, but not all of the program's camera sizes."""
         cams = self.prep.cams
@@ -912,16 +923,18 @@ class OraRtx:
             if len(preps) >= 4:
                 preps.clear()
             prep = preps[shapes] = CameraPrep(shapes, L.patch, L.merge, L.tpatch, self.dev)
+        frames = prep.check(images)
+        tpl = L.turn(tuple(prep.merged_grids), prompt if self.opening else None, state is not None, text,
+                     "direct" if reply == "direct" else None)
+        ids = L.turn_ids(tpl, state)
+        self._prefix_room([(0, len(ids), True)])     # token_limit before the frames are read or anything is written
         t0 = time.perf_counter()
-        for i, im in enumerate(prep.check(images)):
+        for i, im in enumerate(frames):
             prep.frames[i].copy_(im if torch.is_tensor(im) else torch.from_numpy(np.ascontiguousarray(im)))
         prep.run()
         tokens = self.vision_embed(prep.patches, prep.grids)
         torch.cuda.current_stream().synchronize()
         tm["vision_ms"] = (time.perf_counter() - t0) * 1e3
-        tpl = L.turn(tuple(prep.merged_grids), prompt if self.opening else None, state is not None, text,
-                     "direct" if reply == "direct" else None)
-        ids = L.turn_ids(tpl, state)
         media, o = [], 0
         for row, n in tpl.image_rows:
             media.append((row, tokens[o:o + n]))
@@ -942,7 +955,9 @@ class OraRtx:
         patches, as in training), the DeltaNet state keeps every row; the last one is kept. forced: the route token
         (default <think>; a reply without reasoning: the last token of the empty reasoning block). route: a robot
         turn: the model selects the route as observe() does (the opening turn reasons first) instead of a forced one.
-        Rows are appended in chunks of the prefill buffer; kept ones go into the drafter context. Returns the route."""
+        Rows are appended in chunks of the prefill buffer; kept ones go into the drafter context. The room for the
+        whole turn (and an action turn's rows) is checked before the first row: token_limit leaves the episode as it
+        was. Returns the route."""
         tm = timing if timing is not None else {}
         d, L = self.dec, self.L
         ids = np.asarray(ids, dtype=np.int64).reshape(-1)
@@ -959,6 +974,7 @@ class OraRtx:
         media = sorted((int(r), t) for r, t in media)
         if any(r < 0 or r + t.shape[0] > n or t.shape[1] != self.g.hidden for r, t in media):
             raise ValueError("media rows outside the turn")
+        self._prefix_room(segs)                  # token_limit before anything is written
         t0 = time.perf_counter()
         base = self.preserved_end
         kv = self.preserved_len
@@ -970,7 +986,6 @@ class OraRtx:
             for c0 in range(b, e, d.Rm):
                 c1 = min(c0 + d.Rm, e)
                 R, last = c1 - c0, c1 == n
-                self._room(kv, R)
                 d.ids[:R].copy_(torch.from_numpy(ids[c0:c1].astype(np.int32)), non_blocking=True)
                 self._embed(R)
                 for r, t in media:                                       # the media rows of this chunk
@@ -1028,6 +1043,7 @@ class OraRtx:
             raise ValueError("an assistant turn ends with <|im_end|> and a newline")
         if not self._taps_fresh:
             raise RuntimeError("append_assistant() must follow this session's observe()")
+        self._room(d.host_len, len(toks))        # token_limit before the first of its rows
         if self.drafter is not None:
             self._own_drafter()
             self._ingest_turn()                                             # this turn's observation rows
@@ -1036,7 +1052,6 @@ class OraRtx:
         for c0 in range(0, len(toks), d.Rm):
             chunk = toks[c0:c0 + d.Rm]
             R = len(chunk)
-            self._room(n, R)
             n0 = int(d.kv_len.item())
             d.ids[:R].copy_(torch.tensor(chunk, dtype=I32, device=self.dev))
             self._append_rows(R)

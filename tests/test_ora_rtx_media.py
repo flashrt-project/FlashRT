@@ -313,3 +313,70 @@ def test_frames_of_other_cameras(model):
     assert m.think_spec(keep_done=False).route == "text"
     with pytest.raises(ValueError):
         m.observe(wide[:2], _state(), other_cameras=True)                        # still one frame per camera
+
+
+def _episode(m):
+    """The episode state a refused turn must leave alone: counters, host bookkeeping, the recurrent / conv state."""
+    d = m.dec
+    s = lambda t: int(t.contiguous().view(-1).view(torch.int16).to(torch.int64).sum())
+    return (int(d.kv_len.item()), int(d.pos.item()), d.host_len, m.preserved_len, m.preserved_end, m.opening,
+            s(d.rec_state.to(torch.bfloat16)), s(d.conv_state.to(torch.bfloat16)))
+
+
+def test_prepared_turns_stop_at_capacity_before_writing(model):
+    """Near the end of the K / V cache: a turn that does not fit with an action turn's rows ends with token_limit
+    and leaves the episode as it was; with exactly that room it is served and its action turn fits."""
+    m, L = model, model.L
+    _opening(m)
+    full, need = m.dec.max_seq, 2 * L.horizon
+    wide = [np.zeros((h, w, 3), np.uint8) for h, w in ((360, 480),) * 3]
+    try:
+        # a robot turn as a prepared prefix
+        tpl = L.turn(m.mgrids, None)
+        ids = L.turn_ids(tpl, _state(1))
+        tok, media, o = m.vision.result.clone(), [], 0
+        for row, k in tpl.image_rows:
+            media.append((row, tok[o:o + k]))
+            o += k
+        n, before = len(ids), _episode(m)
+        m.dec.max_seq = m.preserved_len + n + need - 1
+        with pytest.raises(RuntimeError, match="token_limit"):
+            m.observe_prefix(ids, tpl.pos3, None, media, route=True)
+        assert _episode(m) == before
+        # a later segment that does not fit: refused before the first segment is written
+        with pytest.raises(RuntimeError, match="token_limit"):
+            m.observe_prefix(ids, tpl.pos3, [(0, 300, True), (300, n, True)], media)
+        assert _episode(m) == before
+        m.dec.max_seq += 1                                   # exactly the turn and an action turn's rows
+        route = m.observe_prefix(ids, tpl.pos3, None, media, route=True)
+        if L.is_action(route):
+            m.act()
+            assert int(m.dec.kv_len.item()) == m.preserved_len == before[3]
+        else:
+            m._finish(preserve=False)
+        # frames of other cameras: refused before the frames are read
+        other = L.turn(((11, 15),) * 3, None)
+        before = _episode(m)
+        m.dec.max_seq = m.preserved_len + len(other.ids) + need - 1
+        with pytest.raises(RuntimeError, match="token_limit"):
+            m.observe(wide, _state(2), other_cameras=True)
+        assert _episode(m) == before
+        m.dec.max_seq += 1
+        route = m.observe(wide, _state(2), other_cameras=True)
+        (m.act if L.is_action(route) else lambda: m._finish(preserve=False))()
+        # an authored assistant turn: all of its rows, before the first one
+        m.dec.max_seq = full
+        m.observe(_frames(), _state(3))
+        text = L.tok.encode("I will look at the table first.", add_special_tokens=False).ids
+        authored = [L.think] + text + [L.im_end, L.newline]
+        after_observe = _episode(m)
+        m.dec.max_seq = m.dec.host_len + len(authored) - 1
+        with pytest.raises(RuntimeError, match="token_limit"):
+            m.append_assistant(authored)
+        assert _episode(m) == after_observe
+        m.dec.max_seq += 1
+        m.append_assistant(authored)
+        assert int(m.dec.kv_len.item()) == m.dec.max_seq == m.preserved_len
+    finally:
+        m.dec.max_seq = full
+        m.reset()
