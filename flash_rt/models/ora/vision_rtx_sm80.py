@@ -28,6 +28,8 @@ ATTN72 = int(os.environ.get("FRT_SM80_VISION_ATTN72", "0"))
 
 
 class VisionTowerRtxSm80(VisionTowerRtx):
+    gemm = staticmethod(hybrid_sm80.gemm_bf16)   # the BF16 linear (weights, x, y, rows, N, K, stream=, bias=, epilogue=)
+
     def prepare_fp8(self):
         """No MXFP8 copies on this target: ``forward`` takes the BF16 path of every block."""
         self.fp8 = None
@@ -58,7 +60,7 @@ class VisionTowerRtxSm80(VisionTowerRtx):
         Ip = gb["Ip"]
         s = torch.cuda.current_stream()
         sh = s.cuda_stream
-        lin = hybrid_sm80.gemm_bf16
+        lin = self.gemm
         x, y, qkv, a, m = gb["x"], gb["y"], gb["qkv"], gb["a"], gb["m"]
         lin(self.patch_w, self.inp, x, N, H, self.patch_w.shape[1], stream=s, bias=self.patch_b)
         x.add_(self.pos)

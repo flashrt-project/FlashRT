@@ -42,13 +42,15 @@ def check_options(opt: DecoderOptions):
 
 class HybridDecoderRtxSm80(HybridDecoderRtx):
     linear_cls = hybrid_sm80.Linear   # long rows on the SM80 GEMM
+    hw = hybrid_sm80                  # the binding module
+    check = staticmethod(check_options)
 
     def __init__(self, w: DecoderWeights, max_seq: int, prefill_chunk: int = 1024, taps=(), device="cuda",
                  opt: DecoderOptions | None = None):
         if opt is None:
             raise ValueError("HybridDecoderRtxSm80 needs the model's SM 8.0 options")
-        check_options(opt)
-        hybrid_sm80.bind(device)
+        self.check(opt)
+        self.hw.bind(device)
         if opt.linear.rows_gu:   # the decode gate|up kernel reads the block scales in the units layout
             for L in w.layers:
                 for pw in L.gu:
@@ -59,7 +61,7 @@ class HybridDecoderRtxSm80(HybridDecoderRtx):
             raise ValueError("the long-row attention kernel covers heads == 4 kv_heads, head_dim 256")
         for d in self.gemms:   # the long-row images, now rather than inside the first prefill
             for lin in d.values():
-                hybrid_sm80.prepare_long(lin)
+                self.hw.prepare_long(lin)
 
     def _prefill_attn(self, j, R, T, sh):
         """Long-row attention on the SM80 kernel (32 query rows per block: half the K / V copies and per-tile work

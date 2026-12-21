@@ -2098,6 +2098,35 @@ if(FLASHRT_ENABLE_HYBRID_SM80)
   message(STATUS "Hybrid SM80 decoder library: ENABLED (libflashrt_hybrid_sm80)")
 endif()
 
+# ── Hybrid decoder library, SM90 build (H100 / H200) ──
+# The csrc/hybrid_sm120 and csrc/hybrid_sm80 sources plus csrc/hybrid_sm90 (SM90-only kernels: warpgroup MMA and TMA)
+# compiled for sm_90a as libflashrt_hybrid_sm90.so, bound by flash_rt/hardware/rtx/hybrid_sm90.py (Ora on SM90,
+# docs/ora_rtx_sm90.md). SM 9.0 has the FP8 tensor-core format and programmatic dependent launch but no FP4 format
+# and no block-scaled GEMMs: the kernels that need FP4 conversions are built as traps and never launched there.
+option(FLASHRT_ENABLE_HYBRID_SM90 "Build the SM90 hybrid decoder library (libflashrt_hybrid_sm90)" OFF)
+if(FLASHRT_ENABLE_HYBRID_SM90 AND NOT GPU_ARCH STREQUAL "90")
+  message(FATAL_ERROR "FLASHRT_ENABLE_HYBRID_SM90 requires GPU_ARCH=90")
+endif()
+if(FLASHRT_ENABLE_HYBRID_SM90)
+  file(GLOB _HYBRID_SM90_SHARED_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/hybrid_sm120/*.cu
+       ${CMAKE_CURRENT_SOURCE_DIR}/csrc/hybrid_sm80/*.cu)
+  file(GLOB _HYBRID_SM90_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/hybrid_sm90/*.cu)
+  add_library(flashrt_hybrid_sm90 SHARED ${_HYBRID_SM90_SHARED_SRCS} ${_HYBRID_SM90_SRCS})
+  set_target_properties(flashrt_hybrid_sm90 PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flashrt_hybrid_sm90 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
+  target_compile_options(flashrt_hybrid_sm90 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3 -lineinfo
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flashrt_hybrid_sm90 PRIVATE CUDA::cudart CUDA::cublasLt)
+  install(TARGETS flashrt_hybrid_sm90 LIBRARY DESTINATION flash_rt)
+  message(STATUS "Hybrid SM90 decoder library: ENABLED (libflashrt_hybrid_sm90)")
+endif()
+
 # ── Hybrid (gated DeltaNet + attention) decoder library, SM120 ──
 # libflashrt_hybrid_sm120.so: a C ABI (csrc/hybrid_sm120/hybrid_sm120.h) bound through ctypes by
 # flash_rt/hardware/blackwell/hybrid_sm120.py; the Fast-RUA and Ora frontends run on it (docs/fast_rua_rtx_sm120.md,
