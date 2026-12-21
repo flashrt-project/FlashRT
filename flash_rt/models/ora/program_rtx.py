@@ -630,8 +630,11 @@ class OraRtx:
     def observe(self, images, state: np.ndarray, prompt: str | None = None, timing: dict | None = None,
                 reuse_vision: bool = False):
         """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
-        camera. reuse_vision: the frames are byte-equal to the last encoded ones (the tower output is reused).
+        camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
+        frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
         Returns the route token id (host int)."""
+        if not reuse_vision:
+            images = self.prep.check(images)
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
         d, L = self.dec, self.L

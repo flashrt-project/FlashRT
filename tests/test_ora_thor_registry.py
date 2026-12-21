@@ -22,3 +22,16 @@ def test_frontend_takes_three_cameras():
     from flash_rt.frontends.torch.ora_thor import OraTorchFrontendThor
     with pytest.raises(ValueError, match="num_views=3"):
         OraTorchFrontendThor("/nonexistent", num_views=2)
+
+
+
+def test_frontend_picks_one_frame_per_camera_key():
+    """The frontend takes obs["images"] or the three camera keys (the program checks the frames: CameraPrep.check)."""
+    import numpy as np
+    from flash_rt.frontends.torch.ora_thor import CAMERA_KEYS, OraTorchFrontendThor
+    frames = [np.zeros((450, 600, 3), np.uint8) + k for k in range(3)]
+    keyed = dict(zip(CAMERA_KEYS, frames))
+    for obs in ({"images": frames}, keyed, {**keyed, "images": frames}):
+        assert [int(a[0, 0, 0]) for a in OraTorchFrontendThor._frames(obs)] == [0, 1, 2]
+    with pytest.raises(ValueError, match="wrist_image_right missing"):
+        OraTorchFrontendThor._frames({k: keyed[k] for k in CAMERA_KEYS[:2]})

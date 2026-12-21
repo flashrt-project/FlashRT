@@ -21,6 +21,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+CAMERA_KEYS = ("image", "wrist_image", "wrist_image_right")   # top, left wrist, right wrist
+
 
 class OraTorchFrontendThor:
     def __init__(self, checkpoint, num_views: int = 3, draft_checkpoint=None, camera_shapes=((450, 600),) * 3,
@@ -55,20 +57,16 @@ class OraTorchFrontendThor:
 
     @staticmethod
     def _frames(obs) -> list:
+        """obs["images"] (one frame per camera, in order) or the three camera keys, array-likes as contiguous arrays;
+        the program checks them against its cameras (CameraPrep.check)."""
         if "images" in obs:
             ims = list(obs["images"])
         else:
-            ims = [obs[k] for k in ("image", "wrist_image", "wrist_image_right")]
-        out = []
-        for im in ims:
-            if torch.is_tensor(im):
-                out.append(im)
-            else:
-                a = np.asarray(im)
-                if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3:
-                    raise ValueError("Ora frames: HWC uint8 RGB")
-                out.append(np.ascontiguousarray(a))
-        return out
+            missing = [k for k in CAMERA_KEYS if k not in obs]
+            if missing:
+                raise ValueError(f"Ora frames: {', '.join(missing)} missing (or obs['images'], one frame per camera)")
+            ims = [obs[k] for k in CAMERA_KEYS]
+        return [im if torch.is_tensor(im) else np.ascontiguousarray(np.asarray(im)) for im in ims]
 
     @torch.no_grad()
     def infer(self, obs) -> dict:

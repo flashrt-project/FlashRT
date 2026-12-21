@@ -202,7 +202,7 @@ The RTX program's `FRT_ORA_*` options apply as well (see [`ora_rtx_sm120.md`](or
 ## Tests
 
 ```bash
-pytest tests/test_ora_thor_registry.py                          # CPU: registration and load_model routing
+pytest tests/test_ora_thor_registry.py tests/test_ora_rtx_frames.py   # CPU: registration, routing, the frames check
 pytest tests/test_hybrid_sm110_kernels.py tests/test_hybrid_sm110_gdn.py tests/test_hybrid_sm110_rowscale.py \
        tests/test_hybrid_sm110_gu_swiglu.py tests/test_hybrid_sm110_res_rowscale.py tests/test_hybrid_sm110_vit.py \
        tests/test_hybrid_sm110_bias_rope.py tests/test_hybrid_sm110_bf16_bias.py tests/test_ora_thor_image.py

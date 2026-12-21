@@ -68,5 +68,7 @@ def test_load_model_predict():
     assert out is None or (out.shape == (5, 20) and np.isfinite(out).all())
     r = fe.infer({"images": _frames(4), "state": _state(5)})
     assert r["route"] in ("action", "done")
+    with pytest.raises(ValueError, match="3 camera frames expected, got 2"):   # not with the last right wrist frame
+        vla.predict(_frames(4)[:2], prompt=PROMPT, state=_state(6))
     del vla, fe
     torch.cuda.empty_cache()
