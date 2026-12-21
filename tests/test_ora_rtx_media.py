@@ -233,4 +233,83 @@ def test_action_top_k_of_a_turn(model):
     assert m.k_action == 25
     with pytest.raises(ValueError):
         m.restore(cap); m.act(top_k=-1)
+    # with the action graph captured: a turn at another top-k leaves the graph's own buffers alone, and the graph
+    # gives the model's turn before and after it
+    m.restore(cap)
+    m.capture_action()
+    try:
+        held = m._sample_qs[m.k_action]
+        runs = []
+        for top_k in (None, 5, None, 7, None):
+            m.restore(cap)
+            torch.manual_seed(3)
+            runs.append((top_k, m.act(top_k=top_k).tokens))
+            junk = [torch.empty(8, 1, n, device="cuda").normal_() for n in (5, 7, 25, 25)]   # (reuse freed memory)
+            del junk
+        assert m._sample_qs[m.k_action] is held
+        assert [t for k, t in runs if k is None] == [out[None]] * 3
+        assert dict(runs)[5] == out[5]
+    finally:
+        m.graphs.pop("action", None)
+        m.graphs.pop("tail", None)
     m._finish(preserve=False)
+
+
+def test_prefix_takes_the_models_route(model):
+    """A robot turn given as a prefix with the camera tower's own tokens: the route and the action of observe()."""
+    m, L = model, model.L
+    _opening(m)
+    for k in range(8):
+        cap = m.capsule()
+        torch.manual_seed(11)
+        r = m.observe(_frames(), _state(1 + k))
+        if L.is_action(r):
+            ref = m.act()
+            break
+        m.think_spec()
+    assert L.is_action(r)
+    m.restore(cap)
+    torch.manual_seed(11)
+    tpl = L.turn(m.mgrids, None)
+    tok, media, o = m.vision.result.clone(), [], 0
+    for row, n in tpl.image_rows:
+        media.append((row, tok[o:o + n]))
+        o += n
+    assert m.observe_prefix(L.turn_ids(tpl, _state(1 + k)), tpl.pos3, None, media, route=True) == r
+    got = m.act()
+    assert got.tokens == ref.tokens and np.array_equal(got.actions, ref.actions)
+
+
+def test_frames_of_other_cameras(model):
+    """An episode whose cameras are not the program's: the general path serves it (more rows than a chunk holds)."""
+    m, L = model, model.L
+    rng = np.random.default_rng(5)
+    wide = [np.kron(rng.integers(0, 256, (h // 30, w // 32, 3), dtype=np.uint8), np.ones((30, 32, 1), np.uint8))[:h, :w]
+            for h, w in ((540, 960), (360, 640), (360, 640))]
+    m.reset()
+    torch.manual_seed(0)
+    tm = {}
+    with pytest.raises(ValueError):
+        m.observe(wide, _state(), prompt=PROMPT)                                 # not without being asked to
+    assert m.observe(wide, _state(), prompt=PROMPT, timing=tm, other_cameras=True) == L.think   # the opening turn
+    assert {"vision_ms", "prefill_ms", "route_ms"} <= set(tm)
+    assert m.preserved_len == 0 and m.turn_rows > 1069 > m.dec.Rm                # nothing kept before the route
+    turn = m.turn_rows
+    r = m.think_spec()
+    assert r.route == "text" and m.preserved_len == turn + len(r.tokens)         # a reasoning turn: kept whole
+    acted = False
+    for k in range(8):
+        kept = m.preserved_len
+        route = m.observe(wide, _state(1 + k), reuse_vision=True, other_cameras=True)   # (reuse: the fast path's)
+        if L.is_action(route):
+            res = m.act()
+            assert res.actions.shape == (L.horizon, 20) and np.isfinite(res.actions).all()
+            assert m.preserved_len == kept and int(m.dec.kv_len.item()) == kept  # an action turn: evicted whole
+            acted = True
+            break
+        m.think_spec()
+    assert acted
+    assert m.observe(wide, _state(9), text="What do you see?", reply="think", other_cameras=True) == L.think
+    assert m.think_spec(keep_done=False).route == "text"
+    with pytest.raises(ValueError):
+        m.observe(wide[:2], _state(), other_cameras=True)                        # still one frame per camera

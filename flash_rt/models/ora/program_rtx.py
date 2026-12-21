@@ -516,9 +516,13 @@ class OraRtx:
         per slot (sample, guard's sample) come from torch in that order, all before the first slot (nothing else
         draws in between), so the generator stream and every value are those of select_index + _guard."""
         d, H, k = self.dec, self.L.horizon, self.k_action
-        q = getattr(self, "sample_q", None)
-        if q is None or q.shape[-1] != k:
-            q = self.sample_q = torch.empty(2 * (H - 1), 1, k, dtype=F32, device=self.dev)
+        # the draws' buffer of this top-k, kept for good: a captured action graph holds its address, so a turn at
+        # another top-k (act(top_k=)) must not free it
+        qs = self.__dict__.setdefault("_sample_qs", {})
+        q = qs.get(k)
+        if q is None:
+            q = qs[k] = torch.empty(2 * (H - 1), 1, k, dtype=F32, device=self.dev)
+        self.sample_q = q
         for i in range(2 * (H - 1)):
             q[i].exponential_(1)
         sh = torch.cuda.current_stream().cuda_stream
@@ -702,14 +706,46 @@ class OraRtx:
                              self.triggered, self.tokens), snap):
             dst.copy_(src)
 
+    def _route_token(self):
+        """The route token of the turn just appended (its last row's output is row 0 of dec.h): FP32 restricted
+        scores, greedy, with the repeat guard of slot 0; into self.route_tok / self.tokens[0] (device only)."""
+        d, L = self.dec, self.L
+        if FUSED_SAMPLER and self.route_head.norm_ok(1):
+            # final norm inside the head kernel; argmax + slot-0 guard in one kernel. The guard's draw runs at
+            # temperature 0 (its value is the argmax), but torch.multinomial still draws Exp(1) over the n_action
+            # probabilities: the same draw keeps the generator where select_index leaves it.
+            self.route_head.call_norm(d.h, self.route_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
+            if getattr(self, "route_q", None) is None:
+                self.route_q = torch.empty(1, L.n_action, dtype=F32, device=self.dev)
+            self.route_q.exponential_(1)
+            hy.call("frt_hy_route_guard", _p(self.route_scores), self.n_route, _p(self.route_ids_dev), L.n_action,
+                    _p(self.action_ids), int(L.action0), _p(self.prev), _p(self.repeat_slot), _p(self.triggered),
+                    _p(self.route_tok), _p(self.tokens), torch.cuda.current_stream().cuda_stream, 1)
+        else:
+            self._final_norm_row(0)                        # last_row_out: the turn's last row is row 0
+            self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
+            sc = self.route_scores[:, : self.n_route]
+            r = sc.argmax(-1).reshape(1)
+            tok_route = self.route_ids_dev.index_select(0, r).reshape(())
+            self.triggered.zero_()
+            guarded = self._guard(sc[:, 1:1 + L.n_action], 0, tok_route, torch.zeros((), dtype=F32, device=self.dev),
+                                  0)
+            is_action = (tok_route >= L.action0) & (tok_route < L.action0 + L.n_action)
+            self.route_tok.copy_(torch.where(is_action, guarded, tok_route))
+            self.tokens[0] = self.route_tok
+
     # ------------------------------------------------------------------------------------------ turn
     @torch.no_grad()
     def observe(self, images, state: np.ndarray | None, prompt: str | None = None, timing: dict | None = None,
-                reuse_vision: bool = False, text: str | None = None, reply: str | None = None):
+                reuse_vision: bool = False, text: str | None = None, reply: str | None = None,
+                other_cameras: bool = False):
         """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
         camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
         frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
         state None: the turn has no state text (proprioception off).
+        other_cameras: frames of other sizes than the program's cameras are served (an episode that declares its
+        own cameras; the caller has checked them against that declaration) on the general path: preprocessing for
+        their size, vision_embed, the turn appended in chunks (observe_prefix). Without it they are refused.
 
         Operator chat: text follows the prompt in the user message; images None (with state None) is a turn of the
         text alone. reply "think": the text route is forced (the reply reasons first); "direct": the assistant turn
@@ -721,6 +757,8 @@ class OraRtx:
             raise ValueError("a turn without cameras is operator text alone")
         if reply not in (None, "think", "direct"):
             raise ValueError(f"reply {reply!r}")
+        if cams and other_cameras and self._other_cameras(images):
+            return self._observe_other(images, state, prompt, timing, text, reply)
         if cams and not reuse_vision:
             images = self.prep.check(images)
         tm = timing if timing is not None else {}
@@ -761,33 +799,12 @@ class OraRtx:
         d.kv_len.add_(R)
         d.host_len += R
         self.turn_rows = R
+        self._turn_taps = None
         self.decode_start = self.preserved_end + tpl.span
         d.pos.fill_(self.decode_start)
         ev[2].record()
         # route: FP32 restricted scores, greedy; opening turn forced to <think> unless task-done
-        if FUSED_SAMPLER and self.route_head.norm_ok(1):
-            # final norm inside the head kernel; argmax + slot-0 guard in one kernel. The guard's draw runs at
-            # temperature 0 (its value is the argmax), but torch.multinomial still draws Exp(1) over the n_action
-            # probabilities: the same draw keeps the generator where select_index leaves it.
-            self.route_head.call_norm(d.h, self.route_scores, 1, (self.w.final_norm, self.g.eps, 1.0), hy.EPI_F32)
-            if getattr(self, "route_q", None) is None:
-                self.route_q = torch.empty(1, L.n_action, dtype=F32, device=self.dev)
-            self.route_q.exponential_(1)
-            hy.call("frt_hy_route_guard", _p(self.route_scores), self.n_route, _p(self.route_ids_dev), L.n_action,
-                    _p(self.action_ids), int(L.action0), _p(self.prev), _p(self.repeat_slot), _p(self.triggered),
-                    _p(self.route_tok), _p(self.tokens), torch.cuda.current_stream().cuda_stream, 1)
-        else:
-            self._final_norm_row(0)                        # last_row_out: the turn's last row is row 0
-            self.route_head(d.hn, self.route_scores, 1, hy.EPI_F32)
-            sc = self.route_scores[:, : self.n_route]
-            r = sc.argmax(-1).reshape(1)
-            tok_route = self.route_ids_dev.index_select(0, r).reshape(())
-            self.triggered.zero_()
-            guarded = self._guard(sc[:, 1:1 + L.n_action], 0, tok_route, torch.zeros((), dtype=F32, device=self.dev),
-                                  0)
-            is_action = (tok_route >= L.action0) & (tok_route < L.action0 + L.n_action)
-            self.route_tok.copy_(torch.where(is_action, guarded, tok_route))
-            self.tokens[0] = self.route_tok
+        self._route_token()
         ev[3].record()
         self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
         torch.cuda.current_stream().synchronize()
@@ -864,16 +881,58 @@ class OraRtx:
             self._vision_any = VisionAny(self.dir, self.vision, self.dev)
         return self._vision_any.encode(patches, grids)
 
+    def _other_cameras(self, images) -> bool:
+        """The frames are one per camera, HWC uint8, but not all of the program's camera sizes."""
+        cams = self.prep.cams
+        try:
+            shapes = [tuple(int(x) for x in im.shape) for im in images]
+        except (AttributeError, TypeError):
+            return False
+        return (len(shapes) == len(cams) and all(len(sh) == 3 and sh[2] == 3 for sh in shapes)
+                and any(sh[:2] != (c.H, c.W) for sh, c in zip(shapes, cams)))
+
+    def _observe_other(self, images, state, prompt, timing, text, reply) -> int:
+        """observe() for frames of other sizes: their own preprocessing (CameraPrep for the sizes, kept for the
+        last few), the general vision tower, the turn's layout for their grids, appended in chunks."""
+        tm = timing if timing is not None else {}
+        L = self.L
+        shapes = tuple((int(im.shape[0]), int(im.shape[1])) for im in images)
+        preps = self.__dict__.setdefault("_preps", {})
+        prep = preps.get(shapes)
+        if prep is None:
+            if len(preps) >= 4:
+                preps.clear()
+            prep = preps[shapes] = CameraPrep(shapes, L.patch, L.merge, L.tpatch, self.dev)
+        t0 = time.perf_counter()
+        for i, im in enumerate(prep.check(images)):
+            prep.frames[i].copy_(im if torch.is_tensor(im) else torch.from_numpy(np.ascontiguousarray(im)))
+        prep.run()
+        tokens = self.vision_embed(prep.patches, prep.grids)
+        torch.cuda.current_stream().synchronize()
+        tm["vision_ms"] = (time.perf_counter() - t0) * 1e3
+        tpl = L.turn(tuple(prep.merged_grids), prompt if self.opening else None, state is not None, text,
+                     "direct" if reply == "direct" else None)
+        ids = L.turn_ids(tpl, state)
+        media, o = [], 0
+        for row, n in tpl.image_rows:
+            media.append((row, tokens[o:o + n]))
+            o += n
+        forced = None if reply is None else (L.think if reply == "think" else tpl.forced)
+        tok = self.observe_prefix(ids, tpl.pos3, None, media, forced=forced, timing=tm, route=reply is None)
+        tm.setdefault("route_ms", 0.0)
+        return tok
+
     @torch.no_grad()
     def observe_prefix(self, ids, pos3, segments=None, media=(), forced: int | None = None,
-                       timing: dict | None = None) -> int:
+                       timing: dict | None = None, route: bool = False) -> int:
         """Append a turn prepared by the host and force the text route: a chat with uploaded media, or without an
         observation. ids [n]: the turn's tokens through the open assistant header. pos3 [n, 3]: their M-RoPE
         positions relative to the turn's start. media: [(first row, tokens [k, hidden])]: the vision tokens of the
         image / video pad rows (vision_embed). segments [(begin, stop, kept)]: consecutive K / V lifetimes covering
         the n rows; a segment that is not kept leaves attention once it is appended (a video's earlier temporal
         patches, as in training), the DeltaNet state keeps every row; the last one is kept. forced: the route token
-        (default <think>; a reply without reasoning: the last token of the empty reasoning block).
+        (default <think>; a reply without reasoning: the last token of the empty reasoning block). route: a robot
+        turn: the model selects the route as observe() does (the opening turn reasons first) instead of a forced one.
         Rows are appended in chunks of the prefill buffer; kept ones go into the drafter context. Returns the route."""
         tm = timing if timing is not None else {}
         d, L = self.dec, self.L
@@ -882,6 +941,8 @@ class OraRtx:
         pos3 = np.asarray(pos3, dtype=np.int64)
         if pos3.shape != (n, 3) or n < 1:
             raise ValueError(f"positions {pos3.shape} for {n} tokens")
+        if route and segments is not None:
+            raise ValueError("a robot turn is one segment: kept as a whole on a text route, evicted on an action")
         segs = [(0, n, True)] if segments is None else [(int(b), int(e), bool(k)) for b, e, k in segments]
         if segs[0][0] != 0 or segs[-1][1] != n or not segs[-1][2] or any(
                 a[1] != b[0] or a[0] >= a[1] for a, b in zip(segs, segs[1:] + [(n, n + 1, True)])):
@@ -893,9 +954,9 @@ class OraRtx:
         base = self.preserved_end
         kv = self.preserved_len
         self._set_len(kv)
-        if self.drafter is not None:
+        if self.drafter is not None and not route:
             self._own_drafter()
-        rows_last = 0
+        rows_last, held = 0, []
         for b, e, kept in segs:
             for c0 in range(b, e, d.Rm):
                 c1 = min(c0 + d.Rm, e)
@@ -908,9 +969,12 @@ class OraRtx:
                     if lo < hi:
                         d.h[lo - c0:hi - c0].copy_(t[lo - r:hi - r])
                 d.pos3[:R].copy_(torch.from_numpy((pos3[c0:c1] + base).astype(np.int32)), non_blocking=True)
-                d.run(d.rows(R, hy.COMMIT, pos3=True))
+                d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=route and last))
                 d.kv_len.add_(R)
-                if kept and not last:
+                if route:                 # a robot turn: nothing is kept before its route is known, and its
+                    if self.drafter is not None and c1 - c0 < n:   # chunks' features wait for a text route
+                        held.append((self.feats[:R].clone(), R, kv))
+                elif kept and not last:
                     if self.drafter is not None:
                         self._ingest(R, kv)
                     self.preserved_len = kv + R
@@ -920,11 +984,22 @@ class OraRtx:
             if not kept:                                                 # the segment leaves attention
                 kv = self.preserved_len
                 self._set_len(kv)
-        self.turn_rows = rows_last               # the rows still to go into the drafter context (think_begin)
+        # the rows still to go into the drafter context (think_begin): a chat's last chunk, a robot turn's whole
+        self.turn_rows = n if route else rows_last
+        self._turn_taps = held or None
         self.decode_start = base + int(pos3.max()) + 1
         d.pos.fill_(self.decode_start)
-        tok = L.think if forced is None else int(forced)
-        self.route_tok.fill_(tok)
+        if route:
+            self._route_token()                  # (the last chunk's last row is row 0: last_row_out)
+            self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            tok = int(self.host_tok[0])
+            if self.opening and tok != L.done:
+                tok = L.think
+                self.route_tok.fill_(tok)
+        else:
+            tok = L.think if forced is None else int(forced)
+            self.route_tok.fill_(tok)
         self.opening = False
         self._taps_fresh = True
         torch.cuda.current_stream().synchronize()
@@ -946,7 +1021,7 @@ class OraRtx:
             raise RuntimeError("append_assistant() must follow this session's observe()")
         if self.drafter is not None:
             self._own_drafter()
-            self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
+            self._ingest_turn()                                             # this turn's observation rows
         self.route_tok.fill_(toks[0])
         n = d.host_len
         for c0 in range(0, len(toks), d.Rm):
@@ -1110,6 +1185,17 @@ class OraRtx:
         self.old_len.fill_(first_pos)
         self.drafter.context(self.feats, rows, self.old_len)
 
+    def _ingest_turn(self):
+        """The rows of the turn observe() just appended, into the drafter context: one chunk straight from the tap
+        buffer, a turn appended in several chunks from the features held for it (observe_prefix)."""
+        held = getattr(self, "_turn_taps", None)
+        if not held:
+            return self._ingest(self.turn_rows, self.preserved_len)
+        for feats, rows, first in held:
+            self.feats[:rows].copy_(feats)
+            self._ingest(rows, first)
+        self._turn_taps = None
+
     @torch.no_grad()
     def think_begin(self, temperature: float | None = None, top_k: int | None = None, keep_done: bool = True):
         """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
@@ -1122,7 +1208,7 @@ class OraRtx:
         d, D = self.dec, self.drafter
         t0 = time.perf_counter()
         self._own_drafter()
-        self._ingest(self.turn_rows, self.preserved_len)               # this turn's observation rows
+        self._ingest_turn()                                             # this turn's observation rows
         D.anchor.copy_(self.route_tok.view(1))
         D.anchor_pos.copy_(d.kv_len.to(I64))
         D.draft()
