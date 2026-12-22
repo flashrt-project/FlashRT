@@ -1152,6 +1152,34 @@ else()
   message(STATUS "GR00T N1.7 and Pi0.5 fused kernels for SM89: DISABLED")
 endif()
 
+# ── Fused FP8 prefill row kernels ──
+# Residual + norm + FP8 quantize, bias + GELU + FP8 quantize and the QKV split
+# with bias / norm / RoPE, one launch each, around per-tensor FP8 GEMMs on an
+# FP16 residual stream (csrc/kernels/fp8_prefill_fp16.cuh). No
+# architecture-specific instruction. SM120/SM121 builds always carry them (in
+# nvfp4_skinny_sm120_obj); elsewhere they are off by default, and the GR00T
+# N1.7 RTX FP8 backbone runs its unfused sequence without them.
+option(FLASHRT_ENABLE_FP8_PREFILL "Build the fused FP8 prefill row kernels" OFF)
+if(FLASHRT_ENABLE_FP8_PREFILL AND NOT (GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121"))
+  message(STATUS "Fused FP8 prefill row kernels: ENABLED (sm_${GPU_ARCH})")
+  add_library(fp8_prefill_obj OBJECT
+    csrc/kernels/fp8_prefill_fp16.cu)
+  set_target_properties(fp8_prefill_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(fp8_prefill_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+  )
+  target_compile_options(fp8_prefill_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+endif()
+
 # ── SM120a NVFP4 development probes ──
 # These are tuning/proof kernels, not runtime dependencies. Keep them behind an
 # explicit developer option so the public pybind module does not grow research
@@ -3148,6 +3176,11 @@ if(FLASHRT_ENABLE_VLA_JEPA)
     $<TARGET_OBJECTS:vla_jepa_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_HAVE_VLA_JEPA=1)
+endif()
+
+if(TARGET fp8_prefill_obj)
+  target_sources(flash_rt_kernels PRIVATE $<TARGET_OBJECTS:fp8_prefill_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_FP8_PREFILL=1)
 endif()
 
 # SM120a CUTLASS NVFP4 W4A16 GEMM (Qwen3.6 NVFP4 ckpt path).
