@@ -346,7 +346,9 @@ def make_units(pw: PackedWeight, w_linear_sf: torch.Tensor | None = None):
     pw.units_sf = torch.empty(pw.N * pw.K // 16, dtype=torch.uint8, device=pw.data.device)
     rc = lib().frt_hy_repack_fp4(pw.data.data_ptr(), sf.contiguous().data_ptr(), pw.units.data_ptr(),
                                  pw.units_sf.data_ptr(), pw.N, pw.K, torch.cuda.current_stream().cuda_stream)
-    if rc:
+    if rc == 3:   # a shape the bound target's rows FP4 kernel does not take: the weight stays on the weight-only rows GEMM
+        pw.units = pw.units_sf = None
+    elif rc:
         raise RuntimeError(f"frt_hy_repack_fp4 failed ({rc})")
     return pw
 

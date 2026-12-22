@@ -98,6 +98,9 @@ def image_groups(grids) -> list:
 class OraThor(OraRtx):
     options = staticmethod(ora_thor_options)
     backend = hybrid_sm110.BACKEND   # the sm_110a hybrid library, bound in __init__ before anything else
+    vision_fa4 = VISION_FA4          # FA4 forward options of the two attention sites (a subclass: its card's)
+    prefill_fa4 = PREFILL_FA4
+    decoder_cls = HybridDecoderThor
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
@@ -137,11 +140,11 @@ class OraThor(OraRtx):
         spec = make_ora_attention_spec(
             vision_groups=image_groups(grids), vision_heads=heads, vision_head_dim=vcfg["hidden_size"] // heads,
             vision_layers=vcfg["depth"], heads=g.heads, kv_heads=g.kv_heads, head_dim=g.head_dim,
-            attn_layers=len(g.attn_layers), max_rows=self.turn_rows_max, max_seq=max_seq, vision_fa4=VISION_FA4,
-            prefill_fa4=PREFILL_FA4)
+            attn_layers=len(g.attn_layers), max_rows=self.turn_rows_max, max_seq=max_seq, vision_fa4=self.vision_fa4,
+            prefill_fa4=self.prefill_fa4)
         self.attn = ThorAttnBackendOra(spec)
-        return HybridDecoderThor(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
-                                 opt=self.opt, attn=self.attn)
+        return self.decoder_cls(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
+                                opt=self.opt, attn=self.attn)
 
     def _vision(self):
         self.patches.run()

@@ -31,11 +31,13 @@ from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 
 
 class HybridDecoderThor(HybridDecoderRtx):
+    ROWS_FP4 = False   # a W4A4 rows GEMM on this target (SM 11.0: none; LinearOptions.fp4_rows must be 0)
+
     def __init__(self, w: DecoderWeights, max_seq: int, prefill_chunk: int = 1024, taps=(), device="cuda",
                  opt: DecoderOptions | None = None, attn=None):
         if opt is None or not opt.prefill_attn:
             raise ValueError("HybridDecoderThor: the long-row attention runs on the Thor backend (prefill_attn=True)")
-        if opt.linear.fp4_rows:
+        if opt.linear.fp4_rows and not self.ROWS_FP4:
             raise ValueError("HybridDecoderThor: no rows FP4 kernel on SM 11.0 (LinearOptions.fp4_rows must be 0)")
         if attn is None:
             raise ValueError("HybridDecoderThor needs the Thor attention backend (attn=ThorAttnBackendOra)")
