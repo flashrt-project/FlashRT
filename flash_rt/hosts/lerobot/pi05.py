@@ -31,6 +31,7 @@ computes with the same scales.
 from __future__ import annotations
 
 from flash_rt.hosts._native import kernels_for
+import logging
 import pathlib
 import sys
 import types
@@ -48,6 +49,8 @@ from flash_rt.hosts.lerobot._attach import (
     write_calibration,
 )
 
+logger = logging.getLogger(__name__)
+
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach",
            "predict_chunk", "read_calibration", "write_calibration"]
 
@@ -58,13 +61,13 @@ ACTION_WIDTH = 32
 IMAGE_SIZE = (224, 224)
 
 # Per hardware: the tiers offered, the default, and whether this binding has
-# been checked against LeRobot on that hardware (unchecked hardware needs
-# allow_unverified=True).
+# been checked against LeRobot on that hardware (it runs with a warning where not).
 HARDWARE = {
     "rtx_sm120": {"tiers": ("fp8", "bf16", "nvfp4"), "default": "fp8", "verified": True},
     "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": False},
     "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": False},
     "rtx_sm80": {"tiers": ("bf16",), "default": "bf16", "verified": False},
+    "thor": {"tiers": ("fp8",), "default": "fp8", "verified": True},
 }
 
 # Each tier as frontend options and as the precision the frontend must report.
@@ -158,14 +161,11 @@ def check_supported(policy) -> None:
         raise Unsupported(f"{len(config.image_features)} camera views; the pipeline takes 1 to 3")
 
 
-def resolve_tier(precision: str | None, hardware: str, *, allow_unverified: bool = False) -> str:
+def resolve_tier(precision: str | None, hardware: str) -> str:
     """The tier to run: ``precision`` or the hardware's default, refused where it is not offered."""
     entry = HARDWARE.get(hardware)
     if entry is None:
         raise Unsupported(f"hardware {hardware!r}; this binding runs on {sorted(HARDWARE)}")
-    if not entry["verified"] and not allow_unverified:
-        raise Unsupported(f"hardware {hardware!r} has not been checked against LeRobot yet; "
-                          "pass allow_unverified=True to run it anyway")
     tier = entry["default"] if precision is None else precision
     if tier not in TIERS:
         raise Unsupported(f"precision {tier!r}; the tiers are {sorted(TIERS)}")
@@ -197,6 +197,27 @@ def _frontend_class(hardware: str):
 BATCHING = ("auto", "rows")
 
 
+def _weights(policy, checkpoint_dir):
+    if checkpoint_dir is not None:
+        return _PipelineNames(pathlib.Path(checkpoint_dir) / "model.safetensors")
+    return _PipelineNames(policy.state_dict())
+
+
+def _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs):
+    """Thor's own pipeline: ten denoising steps, one graph for every prompt length, the rows one after another."""
+    config = policy.config
+    if frontend_kwargs or prompt_mode != "fixed":
+        raise Unsupported(f"frontend options on thor ({sorted(frontend_kwargs) or 'prompt_mode'})")
+    if config.num_inference_steps != 10:
+        raise Unsupported(f"num_inference_steps={config.num_inference_steps} on thor; its pipeline takes 10")
+    from flash_rt.hosts.lerobot._pi05_thor import HostPi05Thor
+
+    frontend = HostPi05Thor(_weights(policy, checkpoint_dir), num_views=len(config.image_features),
+                            chunk_size=config.chunk_size)
+    frontend.lerobot_tier, frontend.lerobot_batching = tier, "rows"
+    return frontend
+
+
 def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_dir=None,
                    hardware=None, allow_unverified=False, batching="auto", **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks, in a named precision tier.
@@ -218,16 +239,19 @@ def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_di
         raise Unsupported(f"batching is one of {BATCHING}, got {batching!r}")
     check_supported(policy)
     hardware = hardware or detect_arch()
-    tier = resolve_tier(precision, hardware, allow_unverified=allow_unverified)
+    tier = resolve_tier(precision, hardware)
+    if not HARDWARE[hardware]["verified"] and not allow_unverified:
+        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
+                       "against LeRobot there yet; compare its actions before running a robot on it "
+                       "(allow_unverified=True silences this)", tier, hardware)
+    if hardware == "thor":
+        return _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs)
     options = _tier_options(tier)
     clash = sorted(set(options) & set(frontend_kwargs))
     if clash:
         raise Unsupported(f"{clash} are set by the precision tier; choose precision= instead")
     config = policy.config
-    if checkpoint_dir is not None:
-        weights = _PipelineNames(pathlib.Path(checkpoint_dir) / "model.safetensors")
-    else:
-        weights = _PipelineNames(policy.state_dict())
+    weights = _weights(policy, checkpoint_dir)
     frontend = _frontend_class(hardware)(
         None,
         num_views=len(config.image_features),

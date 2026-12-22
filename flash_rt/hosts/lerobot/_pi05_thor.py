@@ -1,0 +1,257 @@
+"""The pi0.5 Jetson AGX Thor frontend as a host drives it.
+
+Thor's native frontend is a pipeline of its own (``pi05_thor``), not the RTX one, so what a host adds is here: the
+weights from memory, prompts as token ids, views the policy's processor prepared, a horizon other than the native 10
+rows, the caller's noise, the actions normalised on the device, and the calibration as a value. It subclasses the
+native class and reads its internals; the native frontend does not know about it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import hashlib
+import tempfile
+import threading
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
+from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
+from flash_rt.hosts.lerobot._pi05_frontend import check_token_ids
+
+IMAGE_SHAPE = (224, 224, 3)
+ACTION_WIDTH = 32
+_loading = threading.Lock()
+
+
+class _Handle:
+    """A mapping of tensors read as ``safetensors.safe_open`` reads a file."""
+
+    def __init__(self, weights):
+        self._weights = weights
+
+    def keys(self):
+        return list(self._weights.keys())
+
+    def get_tensor(self, name):
+        return self._weights[name].to("cuda")
+
+
+@contextlib.contextmanager
+def _file_reads_as(path: Path, weights):
+    """While the native loader runs, ``path`` opens as ``weights``; every other file opens as it is."""
+    import safetensors
+
+    with _loading:
+        opened = safetensors.safe_open
+
+        def safe_open(name, *args, **kwargs):
+            return _Handle(weights) if str(name) == str(path) else opened(name, *args, **kwargs)
+
+        safetensors.safe_open = safe_open
+        try:
+            yield
+        finally:
+            safetensors.safe_open = opened
+
+
+class HostPi05Thor(Pi05TorchFrontendThor):
+    """Pi0.5 FP8 on Thor for a host; one observation at a time."""
+
+    CALIBRATION_FORMAT = 1
+    calibration_provisional = False
+
+    def __init__(self, weights, *, num_views: int, chunk_size: int):
+        self._chunk_size = int(chunk_size)
+        self._held = None
+        self._applied = None
+        self._digest = _digest(weights)
+        with tempfile.TemporaryDirectory(prefix="flashrt-") as directory:
+            path = Path(directory) / "model.safetensors"
+            path.touch()                                    # the native constructor looks for the file
+            with _file_reads_as(path, weights):
+                super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0,
+                                 state_prompt_mode="fixed")
+
+    def _load_norm_stats(self, checkpoint_dir) -> None:
+        self.norm_stats = None                              # actions leave normalised
+
+    def _load_weights(self, path) -> None:
+        super()._load_weights(path)
+        if self._chunk_size != self.Sa:
+            self._set_horizon(self._chunk_size)
+
+    def _set_horizon(self, rows: int) -> None:
+        """The buffers the native loader sizes for its own horizon, for ``rows`` action rows."""
+        fp16, u8 = torch.float16, torch.uint8
+        zeros = lambda *shape, dtype=fp16: torch.zeros(*shape, dtype=dtype, device="cuda")     # noqa: E731
+        self.Sa = rows
+        keys = self.Se_max + rows
+        self._Kc, self._Vc = zeros(self.Le, keys, self.HDe), zeros(self.Le, keys, self.HDe)
+        self._enc_logits = zeros(self.Se_max * self.NHe, keys)
+        self._dec_rope = zeros(rows, 256)
+        self._ae_x, self._ae_xn, self._ae_gate = (zeros(rows, self.Da) for _ in range(3))
+        self._ae_qkv = zeros(rows, 2560)
+        self._ae_logits = zeros(rows * 8, keys)
+        self._ae_attn = zeros(rows * 8, 256)
+        self._ae_hid, self._ae_fg = zeros(rows, 2 * self.Ha), zeros(rows, 2 * self.Ha)
+        self._ae_action_f32 = zeros(rows, ACTION_WIDTH, dtype=torch.float32)
+        self._ae_xn_fp8 = zeros(rows * self.Da, dtype=u8)
+        self._ae_hid_fp8 = zeros(rows * self.Ha, dtype=u8)
+        self._ae_ctx_fp8 = zeros(rows * 8 * 256, dtype=u8)
+        self._g_noise = zeros(rows, ACTION_WIDTH)
+
+    def effective_precision(self) -> dict:
+        return {"fp8": True, "int8": False, "prefix": "fp8", "decoder": "fp8", "decoder_kernel": "thor"}
+
+    # ── prompt ──
+
+    def set_prompt_tokens(self, token_ids, *, per_frame: bool = True) -> None:
+        """The prompt as ids a host produced. One graph takes every length up to the state prompt's capacity."""
+        ids = [int(t) for t in token_ids]
+        if not 1 <= len(ids) <= PI05_STATE_PROMPT_MAX_LEN:
+            raise ValueError(f"a prompt takes 1 to {PI05_STATE_PROMPT_MAX_LEN} tokens, got {len(ids)}")
+        check_token_ids(ids, self.embedding_weight)
+        with _generators_kept():
+            self.set_prompt(ids, state=True)                # a state prompt: the fixed-shape graph
+        self._apply()
+
+    # ── calibration ──
+
+    @property
+    def holds_calibration(self) -> bool:
+        return self._held is not None
+
+    def _identity(self) -> dict:
+        return {"model": "pi05", "hardware": "thor", "num_views": self.num_views, "chunk_size": self.Sa,
+                "num_steps": self.steps, "weights": self._digest}
+
+    def calibration_state(self) -> dict:
+        if self._held is None:
+            raise RuntimeError("calibration_state needs a calibrated frontend")
+        if self.calibration_provisional:
+            raise RuntimeError("only blank images have been seen: no calibration on a real observation yet")
+        return {"format": self.CALIBRATION_FORMAT, "identity": self._identity(),
+                "scales": {k: list(v) for k, v in self._held["scales"].items()}, **self._held["how"]}
+
+    def load_calibration_state(self, state: dict) -> None:
+        if int(state.get("format", -1)) != self.CALIBRATION_FORMAT:
+            raise ValueError(f"calibration format {state.get('format')!r}, expected {self.CALIBRATION_FORMAT}")
+        mine, theirs = self._identity(), state.get("identity", {})
+        for key, value in mine.items():
+            if theirs.get(key) != value:
+                raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
+                                 f"this frontend has {key}={value!r}")
+        scales = {k: [float(x) for x in state["scales"][k]] for k in ("encoder", "decoder")}
+        sizes = {"encoder": self._enc_calib_scales.numel(), "decoder": self._ae_calib_scales.numel()}
+        if {k: len(v) for k, v in scales.items()} != sizes:
+            raise ValueError(f"the calibration's scales are not this frontend's ({sizes})")
+        self._held = {"scales": scales, "how": {k: state.get(k) for k in ("method", "samples", "percentile")}}
+        self.calibration_provisional = False
+        if self.graph_captured:
+            self._apply()
+
+    def calibrate_samples(self, samples, *, percentile: float = 99.9) -> None:
+        """Measure on host-prepared samples (``prompt_tokens``, ``image_tensors``), each with its own prompt; a scale
+        is the ``percentile`` of its per-sample values."""
+        from flash_rt.core.calibration import accumulate_amax
+
+        samples = list(samples)
+        if not samples:
+            raise ValueError("calibrate_samples needs at least one sample")
+        if not 0.0 <= percentile <= 100.0:
+            raise ValueError(f"percentile must be in [0, 100], got {percentile}")
+        measured: dict = {"encoder": [], "decoder": []}
+        self._applied = None
+        for sample in samples:
+            check_token_ids(sample["prompt_tokens"], self.embedding_weight)
+            with _generators_kept():
+                torch.manual_seed(0)
+                self.set_prompt([int(t) for t in sample["prompt_tokens"]], state=True)
+                self._see(sample["image_tensors"])
+                self._recalibrate_with_real_data()
+            measured["encoder"].append(self._enc_calib_scales.cpu().numpy())
+            measured["decoder"].append(self._ae_calib_scales.cpu().numpy())
+        one = len(samples) == 1
+        self._held = {
+            "scales": {k: (v[0] if one else accumulate_amax(v, percentile=percentile)).astype(np.float32).tolist()
+                       for k, v in measured.items()},
+            "how": {"method": "single_sample" if one else "percentile", "samples": len(samples),
+                    "percentile": None if one else float(percentile)}}
+        self.calibration_provisional = False
+        self._apply()
+
+    def _calibrate(self, Se) -> None:
+        """The native first prompt measures on blank images, or reads a cache kept by checkpoint file. Neither is
+        wanted here: the graph starts on unit scales, and the held calibration replaces them before any inference."""
+        self._enc_calib_scales = torch.ones(self.Le * 4, dtype=torch.float32, device="cuda")
+        self._ae_calib_scales = torch.ones(self.steps * self.La * 4, dtype=torch.float32, device="cuda")
+        self._enc_alpha_host = self._enc_w_dev.tolist()
+
+    def _apply(self) -> None:
+        """The held scales into the captured graph (its FP8 GEMMs hold them as host constants)."""
+        if self._held is None or self._applied is self._held or not self.graph_captured:
+            return
+        scales = self._held["scales"]
+        self._enc_calib_scales.copy_(torch.tensor(scales["encoder"], dtype=torch.float32))
+        self._ae_calib_scales.copy_(torch.tensor(scales["decoder"], dtype=torch.float32))
+        self._enc_alpha_host = [float(np.float32(a) * np.float32(w))
+                                for a, w in zip(self._enc_calib_scales.tolist(), self._enc_w_dev.tolist())]
+        torch.cuda.synchronize()
+        with _generators_kept():
+            self._capture_enc_ae_graph()
+        self._real_data_calibrated = True
+        self._applied = self._held
+
+    # ── inference ──
+
+    def _see(self, views: torch.Tensor) -> None:
+        """Views in [-1, 1] through the vision tower into the prefix."""
+        shape = (self.num_views, *IMAGE_SHAPE)
+        if tuple(views.shape) != shape:
+            raise ValueError(f"image_tensors must be {shape}, got {tuple(views.shape)}")
+        views = views.to("cuda", torch.float16).contiguous()
+        self._cudart_copy(self._img_buf.ptr, views)
+        torch.cuda.synchronize()
+        self._siglip_graph.replay()
+        torch.cuda.synchronize()
+
+    @staticmethod
+    def _cudart_copy(ptr, tensor) -> None:
+        from flash_rt.core.cuda_buffer import _cudart
+
+        torch.cuda.synchronize()                            # what made the tensor ran on the caller's stream
+        code = _cudart.cudaMemcpy(ptr, ctypes.c_void_p(tensor.data_ptr()), tensor.numel() * tensor.element_size(), 3)
+        if code:
+            raise RuntimeError(f"cudaMemcpy failed ({code})")
+
+    def infer_normalized(self, observation: dict, *, noise) -> torch.Tensor:
+        """The model's actions for one observation, normalised, on the device: ``(chunk_size, 32)``."""
+        if self._held is None:
+            raise RuntimeError("infer_normalized needs a calibration")
+        self._see(observation["image_tensors"])
+        self._g_noise.copy_(noise)
+        torch.cuda.synchronize()
+        self._enc_ae_graph.replay()
+        torch.cuda.synchronize()
+        return self._g_noise.clone()
+
+
+def _generators_kept():
+    """The native code draws from the global generators while it warms up; the host's come back as they were."""
+    return torch.random.fork_rng(devices=[torch.cuda.current_device()])
+
+
+def _digest(weights) -> str:
+    """The weights by name, shape, dtype and the integer sum of their bits."""
+    h = hashlib.sha256()
+    ints = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+    for name in sorted(weights.keys()):
+        t = weights[name]
+        bits = t.detach().contiguous().view(-1).view(ints[t.element_size()])
+        total = sum(int(part.sum(dtype=torch.int64)) for part in bits.split(1 << 26))
+        h.update(f"{name}:{tuple(t.shape)}:{t.dtype}:{total};".encode())
+    return h.hexdigest()

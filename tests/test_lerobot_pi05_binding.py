@@ -344,26 +344,65 @@ def test_an_unknown_batching_is_refused_before_anything_is_built():
 # ── tiers ─────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("hardware, default", [("rtx_sm120", "fp8"), ("rtx_sm89", "fp8"),
-                                                ("rtx_sm90", "bf16"), ("rtx_sm80", "bf16")])
+                                                ("rtx_sm90", "bf16"), ("rtx_sm80", "bf16"), ("thor", "fp8")])
 def test_each_hardware_has_its_default_tier(hardware, default):
-    assert binding.resolve_tier(None, hardware, allow_unverified=True) == default
+    assert binding.resolve_tier(None, hardware) == default
 
 
-def test_unverified_hardware_is_refused_unless_allowed():
-    assert binding.resolve_tier(None, "rtx_sm120") == "fp8"
-    with pytest.raises(binding.Unsupported, match="allow_unverified"):
-        binding.resolve_tier(None, "rtx_sm89")
+def test_unverified_hardware_runs_with_a_warning(monkeypatch, caplog):
+    def reached(hardware):
+        raise LookupError(hardware)
+
+    monkeypatch.setattr(binding, "_frontend_class", reached)
+    monkeypatch.setattr(binding, "_tier_options", lambda tier: {})
+    for options, warned in (({}, True), ({"allow_unverified": True}, False)):
+        caplog.clear()
+        with pytest.raises(LookupError, match="rtx_sm80"):
+            binding.build_frontend(_Policy(), hardware="rtx_sm80", **options)
+        assert ("not been checked" in caplog.text) is warned
+    caplog.clear()
+    with pytest.raises(LookupError, match="rtx_sm120"):
+        binding.build_frontend(_Policy(), hardware="rtx_sm120")
+    assert not caplog.text
+
+
+def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypatch):
+    built = {}
+
+    class Thor:
+        def __init__(self, weights, **options):
+            built.update(options)
+
+    monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor", types.SimpleNamespace(HostPi05Thor=Thor))
+    frontend = binding.build_frontend(_Policy(), hardware="thor", batching="auto")
+    assert built == {"num_views": 2, "chunk_size": 50}
+    assert frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
+    with pytest.raises(binding.Unsupported, match="takes 10"):
+        binding.build_frontend(_Policy(_config(num_inference_steps=5)), hardware="thor")
+    with pytest.raises(binding.Unsupported, match="options on thor"):
+        binding.build_frontend(_Policy(), hardware="thor", prompt_mode="exact")
+
+
+def test_attach_refuses_the_hardware_before_it_downloads_or_builds(monkeypatch):
+    from flash_rt.hosts.lerobot import _attach
+    monkeypatch.setattr(_attach, "detect_arch", lambda: "amd_rdna4")
+    monkeypatch.setattr(_attach, "ensure_native_extensions", lambda model: pytest.fail("asked for extensions"))
+    monkeypatch.setattr(torch.nn.Module, "parameters", lambda self: iter([types.SimpleNamespace(device=torch.device("cuda", 0))]))
+    monkeypatch.setattr(torch.cuda, "device", lambda d: __import__("contextlib").nullcontext())
+    with pytest.raises(binding.Unsupported, match="runs on"):
+        binding.attach(_Policy())
 
 
 @pytest.mark.parametrize("precision, hardware, words", [
     ("int4", "rtx_sm120", "tiers are"),
     ("nvfp4", "rtx_sm89", "offers"),
     ("fp8", "rtx_sm90", "offers"),
-    (None, "thor", "runs on"),
+    ("bf16", "thor", "offers"),
+    (None, "amd_rdna4", "runs on"),
 ])
 def test_a_tier_the_hardware_does_not_offer_is_refused(precision, hardware, words):
     with pytest.raises(binding.Unsupported, match=words):
-        binding.resolve_tier(precision, hardware, allow_unverified=True)
+        binding.resolve_tier(precision, hardware)
 
 
 def test_a_tiers_options_cannot_be_overridden():

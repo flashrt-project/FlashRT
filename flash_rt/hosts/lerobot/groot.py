@@ -44,6 +44,7 @@ the same scales.
 from __future__ import annotations
 
 import gc
+import logging
 import sys
 
 import torch
@@ -57,6 +58,8 @@ from flash_rt.hosts.lerobot._attach import (
     read_calibration,
     write_calibration,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach",
            "predict_chunk", "read_calibration", "write_calibration"]
@@ -163,14 +166,11 @@ def check_supported(policy) -> None:
             raise Unsupported(f"model {name} {facts[name]!r}; the pipeline computes {expected!r}")
 
 
-def resolve_tier(precision: str | None, hardware: str, *, allow_unverified: bool = False) -> str:
+def resolve_tier(precision: str | None, hardware: str) -> str:
     """The tier to run: ``precision`` or the hardware's default, refused where it is not offered."""
     entry = HARDWARE.get(hardware)
     if entry is None:
         raise Unsupported(f"hardware {hardware!r}; this binding runs on {sorted(HARDWARE)}")
-    if not entry["verified"] and not allow_unverified:
-        raise Unsupported(f"hardware {hardware!r} has not been checked against LeRobot yet; "
-                          "pass allow_unverified=True to run it anyway")
     tier = entry["default"] if precision is None else precision
     if tier not in TIERS:
         raise Unsupported(f"precision {tier!r}; the tiers are {sorted(TIERS)}")
@@ -289,7 +289,11 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
 
     check_supported(policy)
     hardware = hardware or detect_arch()
-    tier = resolve_tier(precision, hardware, allow_unverified=allow_unverified)
+    tier = resolve_tier(precision, hardware)
+    if not HARDWARE[hardware]["verified"] and not allow_unverified:
+        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
+                       "against LeRobot there yet; compare its actions before running a robot on it "
+                       "(allow_unverified=True silences this)", tier, hardware)
     module, name = TIERS[tier]
     cls = host_frontend_class(getattr(importlib.import_module(module), name))
     config = policy.config
