@@ -32,6 +32,10 @@ from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 
 class HybridDecoderThor(HybridDecoderRtx):
     ROWS_FP4 = False   # a W4A4 rows GEMM on this target (SM 11.0: none; LinearOptions.fp4_rows must be 0)
+    # the long-row attention reads the cache length on the device (kv_len + R, self.attn_len) instead of taking the
+    # host's count at the launch: the long rows are then a fixed kernel sequence, which a CUDA graph can replay at any
+    # context length (OraRtx captures the observation's rows where this is set)
+    dynamic_prefill = False
 
     def __init__(self, w: DecoderWeights, max_seq: int, prefill_chunk: int = 1024, taps=(), device="cuda",
                  opt: DecoderOptions | None = None, attn=None):
@@ -47,6 +51,7 @@ class HybridDecoderThor(HybridDecoderRtx):
             raise ValueError("the long-row attention path covers heads == 4 kv_heads, head_dim 256")
         self.attn = attn
         attn.bind_prefill(self.q, self.k_cache, self.v_cache, self.mix, self.scale)
+        self.attn_len = torch.zeros(1, dtype=torch.int32, device=self.h.device)
         if opt.gdn_long == "wy":   # the two-kernel WY form (csrc/hybrid_sm110/gdn_wy_fused.cu): same values, no
             from flash_rt.hardware.blackwell import hybrid_sm120 as hy   # S0 / v_new round trip through DRAM
             if hy.lib().frt_hy_gdn_wyf_ws_bytes(self.Rm, g.lin_v_heads) > self.gdn_wy_ws.numel():
@@ -222,4 +227,9 @@ class HybridDecoderThor(HybridDecoderRtx):
             hy.call("frt_hy_attn_gate_rs", o, qg, ldq, rs, out, R_, heads, D, sh, 1)
 
     def _prefill_attn(self, j, R, T, sh):
-        self.attn.run("prefill", j, R, kv_seq=T, stream=sh)
+        if not self.dynamic_prefill:
+            self.attn.run("prefill", j, R, kv_seq=T, stream=sh)
+            return
+        if j == 0:
+            torch.add(self.kv_len, R, out=self.attn_len)      # the rows' keys: the cached ones and their own
+        self.attn.run("prefill", j, R, stream=sh, seqused=self.attn_len)

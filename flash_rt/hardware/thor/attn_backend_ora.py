@@ -92,7 +92,9 @@ class ThorAttnBackendOra:
 
     # ------------------------------------------------------------------------------------------ dispatch
     def run(self, site: str, layer_idx: int, q_seq: int, *, kv_seq: int | None = None, stream: int = 0,
-            state_nk=None) -> int:
+            state_nk=None, seqused=None) -> int:
+        """seqused (prefill): a device int32 [1] holding kv_seq, read by the kernel when it runs instead of a host
+        value fixed at the launch (the call can then be part of a CUDA graph replayed at any context length)."""
         if stream and stream != torch.cuda.current_stream().cuda_stream:
             raise ValueError("FA4 launches on the current torch stream; run() was given another stream")
         if site == "vision":
@@ -103,6 +105,10 @@ class ThorAttnBackendOra:
         if site == "prefill":
             q, kc, vc, o, scale, kw = self._prefill
             R, T = q_seq, kv_seq
+            if seqused is not None:
+                self._fwd(q[:R].unsqueeze(0), kc[layer_idx].unsqueeze(0), vc[layer_idx].unsqueeze(0), seqused_k=seqused,
+                          softmax_scale=scale, causal=True, out=o[:R].unsqueeze(0), **kw)
+                return o.data_ptr()
             if T is None or T < R:
                 raise ValueError("prefill: kv_seq (cached + new rows) must be >= q_seq")
             self._fwd(q[:R].unsqueeze(0), kc[layer_idx, :T].unsqueeze(0), vc[layer_idx, :T].unsqueeze(0),

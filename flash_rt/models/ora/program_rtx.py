@@ -134,6 +134,7 @@ class OraRtx:
         """max_turn_rows: rows one turn may hold (cameras, state, prompt); default turn_rows_for(camera_shapes)."""
         t0 = time.perf_counter()
         hy.claim(self.backend)
+        self._prefill_graphs, self._prefill_g = False, {}
         self.dir = Path(policy_dir)
         self.dev = torch.device(device)
         self.L = L = OraLayout(policy_dir)
@@ -694,7 +695,44 @@ class OraRtx:
         if self.drafter is not None:
             self.capture_spec()
             self.capture_spec(sample=True)
+        self._prefill_graphs = True       # the steady observation's rows: captured when that turn first comes
         torch.cuda.synchronize()
+
+    def _prefill_rows(self, R: int, image_rows):
+        """The kernels of an observation's R rows: embeddings (dec.ids), the tower's tokens into the image rows, the
+        committed rows, the cache length."""
+        d = self.dec
+        self._embed(R, self.L.image_pad)
+        tok, o = self.vision.result, 0
+        for row, n in image_rows:
+            d.h[row:row + n].copy_(tok[o:o + n])
+            o += n
+        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
+        d.kv_len.add_(R)
+
+    def _prefill(self, R: int, image_rows, steady: bool):
+        """_prefill_rows, as a CUDA graph for the steady robot turn (no prompt, no operator text: the same rows every
+        observation) where the decoder's long rows do not depend on host values (dec.dynamic_prefill) and the
+        program's graphs are in use (capture_all): captured at the turn's first occurrence, same values."""
+        key = (R, tuple(image_rows))
+        g = self._prefill_g.get(key)
+        if g is None and steady and self._prefill_graphs and getattr(self.dec, "dynamic_prefill", False):
+            s = torch.cuda.Stream(device=self.dev)
+            s.wait_stream(torch.cuda.current_stream())
+            snap = self._snapshot()
+            with torch.cuda.stream(s):
+                self._prefill_rows(R, image_rows)        # eager once (every kernel loaded), then the same rows again
+                self._restore(snap)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s):
+                    self._prefill_rows(R, image_rows)
+            torch.cuda.current_stream().wait_stream(s)
+            self._restore(snap)
+            self._prefill_g[key] = g
+        if g is not None:
+            g.replay()
+        else:
+            self._prefill_rows(R, image_rows)
 
     def _snapshot(self):
         d = self.dec
@@ -796,16 +834,9 @@ class OraRtx:
             return self.observe_prefix(ids, tpl.pos3, None, media, forced=forced, timing=tm, route=reply is None)
         # rows: token embeddings (text rows only: the image rows come from the tower)
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
-        self._embed(R, L.image_pad)
-        tok = self.vision.result
-        o = 0
-        for row, n in tpl.image_rows:
-            d.h[row:row + n].copy_(tok[o:o + n])
-            o += n
         d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
         self._set_len(self.preserved_len)
-        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
-        d.kv_len.add_(R)
+        self._prefill(R, tpl.image_rows, steady=prompt is None and text is None and reply is None)
         d.host_len += R
         self.turn_rows = R
         self._turn_taps = None
