@@ -31,7 +31,6 @@ computes with the same scales.
 from __future__ import annotations
 
 from flash_rt.hosts._native import kernels_for
-import logging
 import pathlib
 import sys
 import types
@@ -41,12 +40,16 @@ import torch
 from flash_rt.hosts.lerobot import _attach
 from flash_rt.hosts.lerobot._same_bits import same_bits_runner
 from flash_rt.hosts.lerobot._pi05_frontend import host_frontend_class
-from flash_rt.hosts.lerobot._attach import Unsupported, detach, read_calibration, write_calibration
+from flash_rt.hosts.lerobot._attach import (
+    Unsupported,
+    calibrate_on_first_batch,
+    detach,
+    read_calibration,
+    write_calibration,
+)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach",
            "predict_chunk", "read_calibration", "write_calibration"]
-
-logger = logging.getLogger(__name__)
 
 ACTION = "action"
 OBS_LANGUAGE_TOKENS = "observation.language.tokens"
@@ -339,26 +342,15 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
         raise Unsupported(f"noise shaped {tuple(noise.shape)}, expected {shape}")
     noise = noise.to(views.device)
 
-    if not frontend.holds_calibration:
-        save_to = getattr(frontend, "lerobot_calibration_path", None)
-        if frontend.effective_precision().get("fp8"):
-            # the FP8 scales are measured on this batch (the BF16 tier only builds its graph here)
-            flat = views.reshape(rows, views.shape[1], -1)
-            if bool((flat.amax(dim=-1) == flat.amin(dim=-1)).all()):
-                raise Unsupported(
-                    f"the {getattr(frontend, 'lerobot_tier', '?')} tier calibrates on real observations and this "
-                    "first batch has only constant images (a warm-up?); pass calibration=<file> or sample_batch=, "
-                    "or choose precision='bf16'")
-            logger.warning(
-                "FlashRT %s: calibrating on the first batch (%d observation%s); pass calibration=<file> "
-                "or sample_batch= for a calibration that does not depend on which batch came first",
-                getattr(frontend, "lerobot_tier", "?"), rows, "" if rows == 1 else "s")
+    if not frontend.holds_calibration or getattr(frontend, "calibration_provisional", False):
+        # the FP8 scales are measured on this batch (the BF16 tier only builds its graph here)
+        flat = views.reshape(rows, views.shape[1], -1)
+        blank = bool(frontend.effective_precision().get("fp8")
+                     and (flat.amax(dim=-1) == flat.amin(dim=-1)).all())
         if views.is_cuda:
             torch.cuda.current_stream().synchronize()
-        frontend.calibrate_samples([{"image_tensors": views[b], "prompt_tokens": ids}
-                                    for b, ids in enumerate(token_ids)])
-        if save_to is not None:
-            write_calibration(frontend.calibration_state(), save_to)
+        calibrate_on_first_batch(frontend, [{"image_tensors": views[b], "prompt_tokens": ids}
+                                            for b, ids in enumerate(token_ids)], blank=blank)
 
     action_dim = config.output_features[ACTION].shape[0]
     if _batched(frontend, rows):

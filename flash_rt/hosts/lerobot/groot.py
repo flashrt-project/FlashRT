@@ -44,19 +44,22 @@ the same scales.
 from __future__ import annotations
 
 import gc
-import logging
 import sys
 
 import torch
 
 from flash_rt.hosts.lerobot import _attach
 from flash_rt.hosts.lerobot._groot_frontend import host_frontend_class
-from flash_rt.hosts.lerobot._attach import Unsupported, detach, read_calibration, write_calibration
+from flash_rt.hosts.lerobot._attach import (
+    Unsupported,
+    calibrate_on_first_batch,
+    detach,
+    read_calibration,
+    write_calibration,
+)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach",
            "predict_chunk", "read_calibration", "write_calibration"]
-
-logger = logging.getLogger(__name__)
 
 ACTION = "action"
 ACTION_HORIZON = 40
@@ -190,6 +193,7 @@ class Frontends:
         self.tables: dict = {}          # layout key -> its M-RoPE tables and image positions
         self.batches: dict = {}         # image layout -> its batched pass
         self.lerobot_calibration_path = None
+        self.calibration_provisional = False    # measured on blank warm-up images only
         self.lerobot_batching = "auto"
 
     @property
@@ -197,6 +201,8 @@ class Frontends:
         return self.base.holds_calibration
 
     def calibration_state(self) -> dict:
+        if self.calibration_provisional:
+            raise RuntimeError("only blank images have been seen: no calibration on a real observation yet")
         return self.base.calibration_state()
 
     def _drop_layouts(self) -> None:
@@ -207,6 +213,7 @@ class Frontends:
     def load_calibration_state(self, state: dict) -> None:
         self._drop_layouts()
         self.base.load_calibration_state(state)
+        self.calibration_provisional = False
 
     def _rng_kept(self):
         """The frontend seeds its warm-ups and measurements; the caller's
@@ -219,6 +226,7 @@ class Frontends:
         with self._rng_kept():
             self.base.calibrate_samples([s["aux"] for s in samples], percentile=percentile,
                                         num_inference_timesteps=self.steps)
+        self.calibration_provisional = False
 
     def for_row(self, row: dict):
         """The frontend of this row's layout (a fork built the first time the layout appears)."""
@@ -440,18 +448,8 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
         raise Unsupported(f"noise shaped {tuple(noise.shape)}, expected {shape}")
     noise = noise.to(device=device, dtype=torch.float32)
 
-    if not frontends.holds_calibration:
-        if all(_constant_image(r["aux"]["pixel_values"]) for r in rows):
-            raise Unsupported(
-                f"the {frontends.lerobot_tier} tier calibrates on real observations and this first batch has "
-                "only blank images (a warm-up?); pass calibration=<file> or sample_batch=")
-        logger.warning(
-            "FlashRT %s: calibrating on the first batch (%d observation%s); pass calibration=<file> "
-            "or sample_batch= for a calibration that does not depend on which batch came first",
-            frontends.lerobot_tier, len(rows), "" if len(rows) == 1 else "s")
-        frontends.calibrate_samples(rows)
-        if frontends.lerobot_calibration_path is not None:
-            write_calibration(frontends.calibration_state(), frontends.lerobot_calibration_path)
+    if not frontends.holds_calibration or frontends.calibration_provisional:
+        calibrate_on_first_batch(frontends, rows, blank=all(_constant_image(r["aux"]["pixel_values"]) for r in rows))
 
     action_dim = config.output_features[ACTION].shape[0]
     horizon = frontends.horizon
