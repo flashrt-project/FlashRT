@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import gc
 import hashlib
 import tempfile
 import threading
@@ -20,7 +21,7 @@ import torch
 
 from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
-from flash_rt.hosts.lerobot._pi05_frontend import check_token_ids
+from flash_rt.hosts.lerobot._pi05_frontend import CAMERA_VIEWS, check_identity, check_token_ids
 
 IMAGE_SHAPE = (224, 224, 3)
 ACTION_WIDTH = 32
@@ -68,13 +69,29 @@ class HostPi05Thor(Pi05TorchFrontendThor):
         self._chunk_size = int(chunk_size)
         self._held = None
         self._applied = None
-        self._digest = _digest(weights)
+        self._weights, self._digest = weights, _digest(weights)
         with tempfile.TemporaryDirectory(prefix="flashrt-") as directory:
             path = Path(directory) / "model.safetensors"
             path.touch()                                    # the native constructor looks for the file
             with _file_reads_as(path, weights):
                 super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0,
                                  state_prompt_mode="fixed")
+
+    def set_num_views(self, views: int) -> None:
+        """Take ``views`` cameras from here on. The native constructor sizes everything by the count, so the frontend
+        is built again from the same weights; a calibration measured on the other count goes."""
+        if views not in CAMERA_VIEWS:
+            raise ValueError(f"{views} camera views; the pipeline takes 1 to 3")
+        if views == self.num_views:
+            return
+        weights, chunk_size = self._weights, self._chunk_size
+        host = {k: v for k, v in vars(self).items() if k.startswith("lerobot_")}
+        torch.cuda.synchronize()
+        self.__dict__.clear()
+        gc.collect()                                        # the native object refers to itself (runtime owner)
+        torch.cuda.empty_cache()
+        self.__init__(weights, num_views=views, chunk_size=chunk_size)
+        self.__dict__.update(host)
 
     def _load_norm_stats(self, checkpoint_dir) -> None:
         self.norm_stats = None                              # actions leave normalised
@@ -140,11 +157,9 @@ class HostPi05Thor(Pi05TorchFrontendThor):
     def load_calibration_state(self, state: dict) -> None:
         if int(state.get("format", -1)) != self.CALIBRATION_FORMAT:
             raise ValueError(f"calibration format {state.get('format')!r}, expected {self.CALIBRATION_FORMAT}")
-        mine, theirs = self._identity(), state.get("identity", {})
-        for key, value in mine.items():
-            if theirs.get(key) != value:
-                raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
-                                 f"this frontend has {key}={value!r}")
+        theirs = state.get("identity", {})
+        check_identity(theirs, self._identity(), any_views=not self.holds_calibration)
+        self.set_num_views(theirs["num_views"])
         scales = {k: [float(x) for x in state["scales"][k]] for k in ("encoder", "decoder")}
         sizes = {"encoder": self._enc_calib_scales.numel(), "decoder": self._ae_calib_scales.numel()}
         if {k: len(v) for k, v in scales.items()} != sizes:

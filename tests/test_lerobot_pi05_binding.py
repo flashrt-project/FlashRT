@@ -9,7 +9,8 @@ What this file protects:
   * the refusals: every policy option the pipeline does not compute is
     refused by name before anything is built;
   * the inputs: the views come from the policy's own image preparation,
-    the prompt is the ids under each row's mask, a masked camera is refused;
+    the prompt is the ids under each row's mask; an empty camera slot is left
+    out, a view missing otherwise is refused;
   * the rows: a batch runs row by row, each row with its own prompt and
     noise, cut to the action dimension; or, where the frontend offers it
     and batching is "auto", as one batched pass of every row (one row, or
@@ -104,6 +105,7 @@ class _Frontend:
     """Records what the binding asks of the frontend."""
 
     calibrated = True
+    num_views = 2
 
     def __init__(self, holds_calibration=True, fp8=True):
         self.prompts, self.views, self.noises = [], [], []
@@ -111,6 +113,10 @@ class _Frontend:
         self.fp8 = fp8
         self.calls = []
         self.state = {"format": 1, "identity": {}, "scales": {"a": 1.0}, "method": "stand-in"}
+
+    def set_num_views(self, views):
+        self.calls.append(("views", views))
+        self.num_views = views
 
     def calibrate_samples(self, samples, percentile=99.9):
         self.calls.append(("calibrate", [list(s["prompt_tokens"]) for s in samples], percentile))
@@ -163,7 +169,6 @@ def test_view_gives_the_loader_the_nested_siglip_names():
     ({"use_proprioceptive_memory": True}, "proprioceptive memory"),
     ({"rtc_config": object()}, "real-time chunking"),
     ({"n_obs_steps": 2}, "observation step"),
-    ({"empty_cameras": 1}, "empty camera"),
     ({"use_relative_actions": True}, "relative actions"),
     ({"image_resolution": (256, 256)}, "image_resolution"),
     ({"max_action_dim": 24}, "max_action_dim"),
@@ -228,11 +233,50 @@ def test_ids_outside_the_embedding_table_are_refused_before_anything_changes():
     assert taken == [[0, 9]] and frontend._last_prompt_call == ("tokens", (0, 9), True)
 
 
-def test_a_masked_camera_is_refused():
-    policy = _Policy()
-    policy._preprocess_images = lambda batch: (_views(1), [torch.ones(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool)])
-    with pytest.raises(binding.Unsupported, match="masked camera"):
-        binding.model_inputs(policy, {TOKENS: torch.ones(1, 3, dtype=torch.long), MASK: torch.ones(1, 3, dtype=torch.bool)})
+def _given(policy, *views):
+    """``policy`` prepares these (view, mask) pairs, as LeRobot does: the views it has, then a masked blank for each
+    camera it names and does not have."""
+    policy._preprocess_images = lambda batch: ([v for v, _ in views], [m for _, m in views])
+    rows = views[0][0].shape[0]
+    return {TOKENS: torch.ones(rows, 3, dtype=torch.long), MASK: torch.ones(rows, 3, dtype=torch.bool)}
+
+
+ON, OFF = torch.ones(2, dtype=torch.bool), torch.zeros(2, dtype=torch.bool)
+
+
+def test_a_camera_the_robot_does_not_have_is_left_out():
+    names = ["observation.images.a", "observation.images.b", "observation.images.empty_camera_0"]
+    policy = _Policy(_config(empty_cameras=1, image_features=dict.fromkeys(names)))
+    binding.check_supported(policy)
+    assert binding.camera_views(policy.config) == 2
+    a, b = _views(2)
+    blank = -torch.ones_like(a)
+    views, _ = binding.model_inputs(policy, _given(policy, (a, ON), (b, ON), (blank, OFF)))
+    assert views.shape[1] == 2 and torch.equal(views[:, 1], b.permute(0, 2, 3, 1))
+    with pytest.raises(binding.Unsupported, match="some rows"):
+        binding.model_inputs(policy, _given(policy, (a, ON), (b, torch.tensor([True, False])), (blank, OFF)))
+
+
+def test_the_first_observations_say_how_many_cameras_there_are():
+    policy, (a, b) = _Policy(), _views(2)
+    one = _given(policy, (a, ON), (-torch.ones_like(b), OFF))
+    frontend = _Frontend(holds_calibration=False)
+    binding.predict_chunk(frontend, policy, one)
+    assert [c[0] for c in frontend.calls[:2]] == ["views", "calibrate"] and frontend.num_views == 1
+    binding.predict_chunk(frontend, policy, one)
+    assert [c[0] for c in frontend.calls].count("views") == 1
+    with pytest.raises(binding.Unsupported, match="2 camera views in the batch; the pipeline is calibrated on 1"):
+        binding.predict_chunk(frontend, policy, _given(policy, (a, ON), (b, ON)))
+
+
+def test_a_calibration_brings_its_camera_count_to_a_frontend_without_one():
+    from flash_rt.hosts.lerobot._pi05_frontend import check_identity
+    mine = {"weights": "w", "num_views": 3}
+    check_identity({"weights": "w", "num_views": 2}, mine, any_views=True)
+    for theirs, any_views in (({"weights": "w", "num_views": 2}, False), ({"weights": "x", "num_views": 2}, True),
+                              ({"weights": "w"}, True)):
+        with pytest.raises(ValueError, match="calibration was measured with"):
+            check_identity(theirs, mine, any_views=any_views)
 
 
 def test_rows_run_one_by_one_with_their_own_prompt_and_noise():

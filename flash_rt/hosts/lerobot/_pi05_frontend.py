@@ -38,6 +38,18 @@ def check_token_ids(ids, table) -> None:
         raise ValueError(f"prompt token ids must be in [0, {vocab}), the embedding table's rows; got {low} to {high}")
 
 
+CAMERA_VIEWS = (1, 2, 3)
+
+
+def check_identity(theirs: dict, mine: dict, *, any_views: bool) -> None:
+    """A calibration is of one model, tier and set of shapes. ``any_views``: a frontend that has measured nothing yet
+    takes the calibration's camera count for its own."""
+    for key, value in mine.items():
+        if theirs.get(key) != value and not (any_views and key == "num_views" and theirs.get(key) in CAMERA_VIEWS):
+            raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
+                             f"this frontend has {key}={value!r}")
+
+
 class HostPi05Mixin:
     """What a host adds to a pi0.5 RTX frontend; mixed in front of the native class."""
 
@@ -128,6 +140,27 @@ class HostPi05Mixin:
 
     CALIBRATION_FORMAT = 1
     BATCH_ROWS_MAX = 16
+
+    @serialized
+    def set_num_views(self, views: int) -> None:
+        """Take ``views`` cameras from the next prompt on. A pipeline is built for one count: those there are go, and
+        the calibration measured on them."""
+        if views not in CAMERA_VIEWS:
+            raise ValueError(f"{views} camera views; the pipeline takes 1 to 3")
+        if views == self.num_views:
+            return
+        torch.cuda.synchronize()
+        if getattr(self, "_fp8_batch", None) is not None:
+            self._fp8_batch.release()
+            self._fp8_batch = None
+        self.num_views = views
+        self._img_buf = torch.empty(views, IMG_HW, IMG_HW, 3, dtype=bf16, device="cuda")
+        self._uint8_staging = None
+        self._calibration_state, self.calibration_provisional = None, False
+        # the native rebuild of what the prefix length sizes, asked for at the same prompt capacity
+        capacity, self.max_prompt_len = self.max_prompt_len, 0
+        self._ensure_prompt_capacity(capacity)
+
     @serialized
     def set_prompt_tokens(self, token_ids, *, per_frame: bool = True) -> None:
         """Set the prompt from token ids a host already produced.
@@ -269,7 +302,8 @@ class HostPi05Mixin:
 
         The identity must be this frontend's (same model weights, precision,
         views, chunk, steps and prompt mode) or it is refused with the first
-        field that differs. The scales go into the current pipeline, which
+        field that differs; a frontend that holds no calibration takes the
+        state's camera count (:meth:`set_num_views`). The scales go into the current pipeline, which
         is then warmed up, autotuned and captured; with per-length
         pipelines every later pipeline gets the same scales when it is first
         used (:meth:`set_prompt_tokens`). Before any prompt is set the state
@@ -279,12 +313,9 @@ class HostPi05Mixin:
         """
         if int(state.get("format", -1)) != self.CALIBRATION_FORMAT:
             raise ValueError(f"calibration format {state.get('format')!r}, expected {self.CALIBRATION_FORMAT}")
-        mine = self._calibration_identity()
         theirs = state.get("identity", {})
-        for key in mine:
-            if theirs.get(key) != mine[key]:
-                raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
-                                 f"this frontend has {key}={mine[key]!r}")
+        check_identity(theirs, self._calibration_identity(), any_views=not self.holds_calibration)
+        self.set_num_views(theirs["num_views"])
         previous = getattr(self, "_calibration_state", None)
         self._calibration_state = {"scales": dict(state["scales"]),
                                    "how": {k: v for k, v in state.items()
