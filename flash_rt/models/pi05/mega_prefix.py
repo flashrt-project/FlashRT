@@ -14,15 +14,15 @@ import sys
 logger = logging.getLogger(__name__)
 
 _P, _I, _IP = C.c_void_p, C.c_int, C.POINTER(C.c_int)
-_LIBRARY = Path(__file__).resolve().parents[2] / "libflash_rt_pi05_ops7.so"
+_LIBRARY = Path(__file__).resolve().parents[2] / "libflash_rt_pi05_mega_prefix.so"
 _SIGNATURES = {
-    "o7_gemma_gu": [_P] * 9 + [_I] * 3 + [_IP, _P],
-    "o7_gemma_qkv_rope": [_P] * 8 + [_I] * 3 + [_IP, _P],
-    "o7_gemma_rope_vec": [_P] * 5 + [_I, _P],
-    "o7_vis_attn": [_P, _I] + [_P] * 4 + [_I] * 4 + [C.c_float, _I, _I, _IP, _P],
-    "o7_vis_gemm": [_P] * 9 + [_I] * 5 + [_IP, _P],
-    "o7_vis_res": [_P] * 7 + [_I] * 3 + [_IP, _P],
-    "o7_vis_final_ln_fp8_b": [_P] * 5 + [_I, _I, C.c_float, _P, _P],
+    "pi05_mega_gemma_gate_up": [_P] * 9 + [_I] * 3 + [_IP, _P],
+    "pi05_mega_gemma_qkv_rope": [_P] * 8 + [_I] * 3 + [_IP, _P],
+    "pi05_mega_gemma_rope_vec": [_P] * 5 + [_I, _P],
+    "pi05_mega_siglip_attention": [_P, _I] + [_P] * 4 + [_I] * 4 + [C.c_float, _I, _I, _IP, _P],
+    "pi05_mega_siglip_gemm": [_P] * 9 + [_I] * 5 + [_IP, _P],
+    "pi05_mega_siglip_residual": [_P] * 7 + [_I] * 3 + [_IP, _P],
+    "pi05_mega_siglip_final_layernorm_fp8": [_P] * 5 + [_I, _I, C.c_float, _P, _P],
 }
 
 
@@ -105,14 +105,14 @@ class PrefixOperators:
     def gemma_gu(self, pipe, i, m, x4, x4sf, w, sf, h4, h4sf, stream):
         """Write GeGLU output and scales directly in the compact NVFP4 layout."""
         variant = gu_variant(m, self._sms)
-        name = "o7_gemma_gu_w5split" if variant else "o7_gemma_gu_pairs"
+        name = "pi05_mega_gemma_gate_up_split_last_pair" if variant else "pi05_mega_gemma_gate_up_pairs"
         scales = [pipe._ffn_fp4_s(("enc", i, key)) for key in ("gate", "up", "nc")]
-        rc = self._lib.o7_gemma_gu(x4, x4sf, w, sf, h4, h4sf, *scales, m, variant, 0, None, stream)
+        rc = self._lib.pi05_mega_gemma_gate_up(x4, x4sf, w, sf, h4, h4sf, *scales, m, variant, 0, None, stream)
         return self._result(rc, "Ggu", name, m, i)
 
     def gemma_rope_vec(self, i, qkv, rope, q, k, v, rows, stream):
-        rc = self._lib.o7_gemma_rope_vec(qkv, rope, q, k, v, rows, stream)
-        return self._result(rc, "Grv", "o7_gemma_rope_v8", rows, i)
+        rc = self._lib.pi05_mega_gemma_rope_vec(qkv, rope, q, k, v, rows, stream)
+        return self._result(rc, "Grv", "pi05_mega_gemma_rope_v8", rows, i)
 
     def gemma_kv_last(self, pipe, i, rows, act_fp8, act_scale, stream):
         """The final layer needs only K and V unless the prefix is exported."""
@@ -124,32 +124,32 @@ class PrefixOperators:
         w, scale = pipe._weight_fp8(name)
         k, v = pipe._enc_kv_layer_ptrs(i, offset_tokens=0)
         rope = pipe.bufs["encoder_rope_weights"].ptr.value
-        rc = self._lib.o7_gemma_qkv_rope(act_fp8, w, pipe._attn_ptrs["enc_Q"], act_scale, scale,
+        rc = self._lib.pi05_mega_gemma_qkv_rope(act_fp8, w, pipe._attn_ptrs["enc_Q"], act_scale, scale,
                                          rope, k, v, rows, 2048, 2, None, stream)
-        return self._result(rc, "Gkv", "o7_gemma_qkv_rope_kv32", rows, i)
+        return self._result(rc, "Gkv", "pi05_mega_gemma_qkv_rope_kv32", rows, i)
 
     def vis_qkv(self, i, m, x4, x4sf, w, sf, bias, out, alpha, stream):
-        rc = self._lib.o7_vis_gemm(x4, x4sf, w, sf, bias, out, None, alpha, None,
+        rc = self._lib.pi05_mega_siglip_gemm(x4, x4sf, w, sf, bias, out, None, alpha, None,
                                    m, 3456, 1152, 0, 0, None, stream)
-        return self._result(rc, "Vqk", "o7_vis_qkv_t128", m, i)
+        return self._result(rc, "Vqk", "pi05_mega_siglip_qkv_t128", m, i)
 
     def vis_attn(self, i, m, qkv, out, views, stream):
         """Write BF16 for the existing NVFP4 quantizer."""
         if views <= 0 or m % views:
             return self._fallback("Vab", m, "invalid view layout")
-        rc = self._lib.o7_vis_attn(qkv, 3 * 1152, out, None, None, None, views,
+        rc = self._lib.pi05_mega_siglip_attention(qkv, 3 * 1152, out, None, None, None, views,
                                    m // views, 16, 72, 72 ** -0.5, 1, 0, None, stream)
-        return self._result(rc, "Vab", "o7_vis_attn_h1w4_bf16", m, i)
+        return self._result(rc, "Vab", "pi05_mega_siglip_attention_h1w4_bf16", m, i)
 
     def vis_res(self, op, i, m, x4, x4sf, w, sf, bias, x, alpha, k, stream):
-        rc = self._lib.o7_vis_res(x4, x4sf, w, sf, bias, x, alpha, m, k, 0, None, stream)
-        return self._result(rc, op, "o7_vis_res_t64", m, i)
+        rc = self._lib.pi05_mega_siglip_residual(x4, x4sf, w, sf, bias, x, alpha, m, k, 0, None, stream)
+        return self._result(rc, op, "pi05_mega_siglip_residual_t64", m, i)
 
     def vis_up(self, i, mp, x4, x4sf, w, sf, bias, h4, h4sf, alpha, nc, hp, stream):
-        rc = self._lib.o7_vis_gemm(x4, x4sf, w, sf, bias, h4, h4sf, alpha, nc,
+        rc = self._lib.pi05_mega_siglip_gemm(x4, x4sf, w, sf, bias, h4, h4sf, alpha, nc,
                                    mp, hp, 1152, 1, 0, None, stream)
-        return self._result(rc, "Vup", "o7_vis_up_t128", mp, i)
+        return self._result(rc, "Vup", "pi05_mega_siglip_up_t128", mp, i)
 
     def vis_final_ln_fp8(self, x, w, b, out8, rows, eps, scale, stream):
-        rc = self._lib.o7_vis_final_ln_fp8_b(x, w, b, None, out8, rows, 1152, eps, scale, stream)
-        return self._result(rc, "Vfl", "o7_vis_lnf_fp8_b", rows, -1)
+        rc = self._lib.pi05_mega_siglip_final_layernorm_fp8(x, w, b, None, out8, rows, 1152, eps, scale, stream)
+        return self._result(rc, "Vfl", "pi05_mega_siglip_layernorm_fp8", rows, -1)

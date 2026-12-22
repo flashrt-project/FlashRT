@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Vectorized FP8 tile. Include inside namespace pm after defining P_SMEM.
+// Vectorized FP8 tile. Include inside namespace pi05_mega_tiles after defining P_SMEM.
 template <int KIND>
 __device__ __forceinline__ void mma_f8k(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     if (KIND == 0)

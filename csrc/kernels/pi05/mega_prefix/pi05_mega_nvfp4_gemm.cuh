@@ -15,7 +15,7 @@
 
 #include <cfloat>
 
-namespace pm {
+namespace pi05_mega_tiles {
 using namespace flash_rt::nvfp4_skinny;
 
 constexpr int BKB = 64;      // bytes of one row per k-tile (128 e2m1)
@@ -40,7 +40,7 @@ struct Fp4Gemm {
     // and xlast decide the cross-CTA partial exchange through xws (per-thread fragment slots) and the flag xflag.
     int xk0, xk1, xr, xlast; float4* xws; uint32_t* xflag; uint32_t* xerr; uint32_t xlimit;
 };
-constexpr int PM_SK_STRIDE = 9;           // up to 4 k-ranges per output tile
+constexpr int PI05_MEGA_SPLIT_K_STRIDE = 9;           // up to 4 k-ranges per output tile
 
 __device__ __forceinline__ uint32_t s_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void cpa16(uint32_t dst, const void* src, bool valid) {
@@ -70,10 +70,10 @@ struct TileCfg {
     static constexpr int SMEM = STAGES * STAGE;
 };
 
-#if defined(PM_GEMM5)
-#include "pm_gu5.cuh"
+#if defined(PI05_MEGA_FUSED_GEGLU)
+#include "pi05_mega_gemma_geglu.cuh"
 #endif
-#include "pm_ge_vis.cuh"
+#include "pi05_mega_siglip_gelu.cuh"
 // One BM x BN output tile (tm, tn) with 256 threads (8 warps laid out WM x WN). smem: TileCfg<>::SMEM bytes.
 struct NoWait { __device__ __forceinline__ void operator()() const {} };
 struct NoPanel { __device__ __forceinline__ void operator()(int) const {} };
@@ -154,10 +154,10 @@ __device__ __forceinline__ void fp4_gemm_tile(const Fp4Gemm& g, int tm, int tn, 
     };
     // stream-K replay (g.sk): the k-ranges of this tile's units, in K order; partials combine as CUTLASS's deterministic
     // fixup does: W = P0; W = W + P_i (middle units); acc = P_last + W (final split). Without g.sk: one range [0, KT).
-#if defined(PM_SPEC) && PM_SPEC == 1
+#if defined(PI05_MEGA_SPECIALIZATION) && PI05_MEGA_SPECIALIZATION == 1
     const int* ske = nullptr;   // SigLIP does not use stream-K replay.
 #else
-    const int* ske = g.sk ? g.sk + ((m0 >> 7) * g.sk_tn + (n0 >> 7)) * PM_SK_STRIDE : nullptr;
+    const int* ske = g.sk ? g.sk + ((m0 >> 7) * g.sk_tn + (n0 >> 7)) * PI05_MEGA_SPLIT_K_STRIDE : nullptr;
 #endif
     const int ranges = ske ? ske[0] : 1;
     // Carry keeps the K-stage ring live across the original Stream-K ranges.
@@ -295,7 +295,7 @@ __device__ __forceinline__ void fp4_gemm_tile(const Fp4Gemm& g, int tm, int tn, 
     }
   }
 
-#if defined(PM_SPEC) && PM_SPEC == 2
+#if defined(PI05_MEGA_SPECIALIZATION) && PI05_MEGA_SPECIALIZATION == 2
     if constexpr (Carry == 3) {
         // Reference deterministic fixup order: W = P0; W = W + P_mid; acc = P_last + W. Range r waits for range r-1's
         // release (bounded), reads W from L2 (.cg), and either stores the running sum and releases r+1 or finishes here.
@@ -383,12 +383,12 @@ __device__ __forceinline__ void fp4_gemm_tile(const Fp4Gemm& g, int tm, int tn, 
             }
         }
     }
-#if !defined(PM_SPEC) || PM_SPEC != 1   // Gemma GeGLU epilogue
+#if !defined(PI05_MEGA_SPECIALIZATION) || PI05_MEGA_SPECIALIZATION != 1   // Gemma GeGLU epilogue
     else if (g.epi == EPI_GEGLU_FP4) {
-#if defined(PM_GEMM5)
+#if defined(PI05_MEGA_FUSED_GEGLU)
         if constexpr ((BM == 128 || BM == 32) && BN == 128 && WM == 2 && WN == 4) {
             if ((m0 & 127) == 0 && (g.N & 127) == 0) {
-                gu5_epilogue<BM>(g, acc, m0, n0, wm0, wn0, lane, smem);
+                gemma_geglu_epilogue<BM>(g, acc, m0, n0, wm0, wn0, lane, smem);
                 return;
             }
         }
@@ -445,7 +445,7 @@ __device__ __forceinline__ void fp4_gemm_tile(const Fp4Gemm& g, int tm, int tn, 
       }
     }
 #endif
-#if !defined(PM_SPEC) || PM_SPEC != 2   // SigLIP GELU epilogue
+#if !defined(PI05_MEGA_SPECIALIZATION) || PI05_MEGA_SPECIALIZATION != 2   // SigLIP GELU epilogue
     else {   // EPI_BIAS_GELU_FP4: z = GELU_taylor(alpha*acc + bias), 16-column UE4M3 block scales (CUTLASS SM120 visitor)
         if constexpr(BM==128 && BN==128 && WM==2 && WN==4) {
             if(g.M==512 && g.N==4352) {
@@ -503,4 +503,4 @@ __device__ __forceinline__ void fp4_gemm_tile(const Fp4Gemm& g, int tm, int tn, 
 #endif
 }
 
-}  // namespace pm
+}  // namespace pi05_mega_tiles

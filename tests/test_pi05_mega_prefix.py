@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from flash_rt.frontends.torch._pi05_rtx_precision import resolve_precision
-from flash_rt.models.pi05 import prefix_ops7 as ops
+from flash_rt.models.pi05 import mega_prefix as ops
 
 # NGC can ship an unrelated top-level tools package. Load this checkout's benchmark.
 _spec = importlib.util.spec_from_file_location(
@@ -51,6 +51,9 @@ class TestMegaSelection(TestCase):
         for flags, expected in (
                 ([], ("cublaslt", "fp8", "fp8")),
                 (["--kernel-mode", "mega"], ("mega", "nvfp4", "nvfp4")),
+                (["--decoder-kernel", "mega"], ("mega", "nvfp4", "nvfp4")),
+                (["--profile", "nvfp4-full", "--decoder-kernel", "mega"], ("mega", "nvfp4", "nvfp4")),
+                (["--profile", "nvfp4-full", "--decoder-kernel", "skinny"], ("skinny", "nvfp4", "nvfp4")),
                 (["--kernel-mode", "skinny"], ("skinny", "fp8", "fp8")),
                 (["--profile", "nvfp4-full"], ("skinny", "nvfp4", "nvfp4")),
                 (["--profile", "nvfp4-full", "--kernel-mode", "mega"], ("mega", "nvfp4", "nvfp4")),
@@ -60,13 +63,41 @@ class TestMegaSelection(TestCase):
                                        options.get("decoder_precision"), {})
             self.assertEqual(actual, expected, flags)
 
-    def test_retired_option_is_not_an_alias(self):
+    def test_legacy_mega_selects_full_pipeline(self):
+        expected = ("mega", "nvfp4", "nvfp4")
         env = {"FLASHRT_PI05_DECODER_KERNEL": "mega"}
-        self.assertEqual(resolve_precision(None, None, None, env), ("cublaslt", "fp8", "fp8"))
-        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+        with self.assertWarnsRegex(FutureWarning, "NVFP4"):
+            self.assertEqual(resolve_precision(None, None, None, env), expected)
+        with self.assertWarnsRegex(FutureWarning, "NVFP4"):
+            self.assertEqual(resolve_precision(None, None, None, {}, decoder_kernel="mega"), expected)
+        self.assertEqual(resolve_precision(None, "nvfp4", "nvfp4", env), expected)
+
+    def test_explicit_mode_overrides_either_environment_name(self):
+        for key in ("FLASHRT_PI05_KERNEL_MODE", "FLASHRT_PI05_DECODER_KERNEL"):
+            env = {key: "mega"}
+            expected = ("skinny", "fp8", "fp8")
+            self.assertEqual(resolve_precision("skinny", None, None, env), expected)
+            self.assertEqual(resolve_precision(None, None, None, env, decoder_kernel="skinny"), expected)
+
+    def test_conflicting_aliases_fail_at_the_same_precedence(self):
+        env = {"FLASHRT_PI05_KERNEL_MODE": "skinny", "FLASHRT_PI05_DECODER_KERNEL": "mega"}
+        with self.assertRaisesRegex(ValueError, "FLASHRT_PI05_DECODER_KERNEL"):
+            resolve_precision(None, None, None, env)
+        with self.assertRaisesRegex(ValueError, "decoder_kernel"):
+            resolve_precision("skinny", None, None, {}, decoder_kernel="mega")
+        self.assertEqual(resolve_precision("mega", None, None, {}, decoder_kernel="MEGA"),
+                         ("mega", "nvfp4", "nvfp4"))
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             bench.parse_args(["--checkpoint", "ckpt", "--observations", "fixture.npz", "--output", "result.json",
-                              "--decoder-kernel", "mega"])
-        self.assertEqual(error.exception.code, 2)
+                              "--decoder-kernel", "mega", "--kernel-mode", "skinny"])
+
+    def test_legacy_incompatible_precision_has_migration_hint(self):
+        for tier in ("PREFIX", "DECODER"):
+            env = {"FLASHRT_PI05_DECODER_KERNEL": "mega", f"FLASHRT_PI05_{tier}_PRECISION": "fp8"}
+            with self.assertRaisesRegex(ValueError, "nvfp4-full.*skinny"):
+                resolve_precision(None, None, None, env)
+        with self.assertRaisesRegex(ValueError, "skinny"):
+            resolve_precision(None, None, "nvfp4", {"FLASHRT_PI05_DECODER_KERNEL": "cublaslt"})
 
     def test_benchmark_rejects_incompatible_profile(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
@@ -96,18 +127,18 @@ class TestPrefixOperators(TestCase):
 
     def test_missing_library_or_launcher(self):
         incomplete = mock.Mock()
-        del incomplete.o7_vis_res
+        del incomplete.pi05_mega_siglip_residual
         with mock.patch.object(ops.sys, "platform", "linux"), mock.patch.object(
                 ops, "_device_info", return_value=((12, 0), 170)):
             with mock.patch.object(ops.C, "CDLL", side_effect=[OSError("missing"), incomplete]):
-                for reason in ("missing", "o7_vis_res"):
+                for reason in ("missing", "pi05_mega_siglip_residual"):
                     with self.assertLogs(ops.logger, level="WARNING") as logs:
                         self.assertIsNone(ops.PrefixOperators.create(None))
                     self.assertIn(reason, logs.output[0])
 
     def test_fallback_is_local_and_launch_errors_raise(self):
         lib = mock.Mock()
-        lib.o7_gemma_rope_vec.side_effect = [-1, -1, 9, 0]
+        lib.pi05_mega_gemma_rope_vec.side_effect = [-1, -1, 9, 0]
         a = ops.PrefixOperators(lib, 170)
         b = ops.PrefixOperators(lib, 188)
         args = (0, 1, 2, 3, 4, 5, 525, 0)
@@ -125,7 +156,7 @@ class TestPrefixOperators(TestCase):
 
     def test_kv_uses_model_owned_weights(self):
         lib = mock.Mock()
-        lib.o7_gemma_qkv_rope.return_value = 0
+        lib.pi05_mega_gemma_qkv_rope.return_value = 0
         prefix = ops.PrefixOperators(lib, 170)
         name = "encoder_attn_qkv_w_17"
         for layout, suffix in (("kn", "__nk"), ("nk", "")):
@@ -134,7 +165,7 @@ class TestPrefixOperators(TestCase):
                                    _attn_ptrs={"enc_Q": 20}, _enc_kv_layer_ptrs=lambda *a, **k: (21, 22),
                                    bufs={"encoder_rope_weights": SimpleNamespace(ptr=SimpleNamespace(value=23))})
             self.assertTrue(prefix.gemma_kv_last(pipe, 17, 525, 10, 11, 0))
-            lib.o7_gemma_qkv_rope.assert_called_with(10, 123, 20, 11, 456, 23, 21, 22, 525, 2048, 2, None, 0)
+            lib.pi05_mega_gemma_qkv_rope.assert_called_with(10, 123, 20, 11, 456, 23, 21, 22, 525, 2048, 2, None, 0)
 
     def test_sm120_rope_matches_reference_bytes(self):
         if not ops._LIBRARY.is_file():

@@ -16,8 +16,11 @@ def parse_args(argv=None):
     parser.add_argument("--output", required=True)
     parser.add_argument("--profile", choices=("default", "skinny", "nvfp4", "nvfp4-full"), default="default",
                         help="nvfp4: NVFP4 prefix tier; nvfp4-full: NVFP4 prefix + decoder (use_fp4=True)")
-    parser.add_argument("--kernel-mode", choices=("skinny", "mega"),
-                        help="Select the Pi0.5 kernel mode. Mega selects the nvfp4-full profile.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--kernel-mode", choices=("skinny", "mega"),
+                      help="Select the Pi0.5 kernel mode. Mega selects the nvfp4-full profile.")
+    mode.add_argument("--decoder-kernel", dest="kernel_mode", choices=("skinny", "mega"),
+                      help="Legacy alias for --kernel-mode.")
     parser.add_argument("--prompt", default="pick up the black bowl and place it on the plate")
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iterations", type=int, default=200)
@@ -137,8 +140,8 @@ def main():
                 raise RuntimeError(f"No specialized prefix for encoder length {pipe.encoder_seq_len}")
             info = pipe._mega_prefix.info()
             kernels = {call["kernel"] for call in info["calls"]}
-            for stage in ("vis", "gemma"):
-                if not any(name.startswith(f"o7_{stage}_") for name in kernels):
+            for stage in ("siglip", "gemma"):
+                if not any(name.startswith(f"pi05_mega_{stage}_") for name in kernels):
                     raise RuntimeError(f"Missing {stage} kernels for encoder length {pipe.encoder_seq_len}")
             prefixes[pipe.encoder_seq_len] = info
         if not captures:

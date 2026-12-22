@@ -2,7 +2,7 @@
 // Full 128 x 128 x K=2048 GeGLU tiles. Immediate shared offsets in a four-stage
 // ring keep the shared operand addresses invariant across steady-state cycles.
 #pragma once
-__device__ __forceinline__ void gu12_full(const Fp4Gemm& g, int tm, int tn, uint8_t* smem) {
+__device__ __forceinline__ void gemma_gate_up_tile(const Fp4Gemm& g, int tm, int tn, uint8_t* smem) {
     constexpr unsigned ST=18432;
     static_assert(4*ST<=P_SMEM);
     const int tid=threadIdx.x, lane=tid&31, warp=tid>>5;
@@ -91,5 +91,5 @@ __device__ __forceinline__ void gu12_full(const Fp4Gemm& g, int tm, int tn, uint
     __syncthreads();
     Fp4Gemm full=g;
     full.M=m0+128;
-    gu5_epilogue<128>(full,acc,m0,n0,wm,wn,lane,smem);
+    gemma_geglu_epilogue<128>(full,acc,m0,n0,wm,wn,lane,smem);
 }

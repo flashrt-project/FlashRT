@@ -6,7 +6,7 @@
 // softmax_scale * log2(e) and rounded to BF16 in shared memory, 64-key K / transposed-V chunks, m16n8k16 BF16 MMAs over
 // the zero-padded 80-wide head, the same online-softmax update order, 1 / l and the BF16 rounding of the output.
 //
-//   o7_vis_attn_h1w4_bf16   the original grid (one head, 64 query rows, 4 warps per CTA) and BF16 output, specialized to
+//   pi05_mega_siglip_attention_h1w4_bf16   the original grid (one head, 64 query rows, 4 warps per CTA) and BF16 output, specialized to
 //       SigLIP: no bias or RoPE paths (the QKV GEMM epilogue applies the bias) and Q / K / V addressed from one fused QKV
 //       row with the 1152-wide output row fixed at compile time.
 #include <cuda_runtime.h>
@@ -15,7 +15,7 @@
 #include <cstring>
 #include "nvfp4_skinny_common.cuh"
 
-namespace o7v {
+namespace pi05_mega_attention {
 using namespace flash_rt::nvfp4_skinny;
 constexpr int kChunk = 64, HD = 72, HDP = 80, KS = HDP / 16, NT = HD / 8, H2 = HD / 2, VW = 4, UK = H2 / VW;
 constexpr int UNITS = kChunk * UK, KST = HDP + 8, OUT_COLS = 1152;
@@ -295,20 +295,20 @@ __device__ __forceinline__ void vis_attn_h2(const __nv_bfloat16* __restrict__ qk
     }
 }
 
-#define O7_VATTN(NAME, WPH, MODE, HEADS)                                                                                    \
+#define PI05_MEGA_SIGLIP_ATTENTION(NAME, WPH, MODE, HEADS)                                                                                    \
     extern "C" __global__ void __launch_bounds__(HEADS * WPH * 32) NAME(const __nv_bfloat16* qkv, int ld, __nv_bfloat16* out, \
                                                                         uint8_t* out4, uint8_t* out_sf, const float* gs,     \
                                                                         int S, float sl2) {                                   \
         vis_attn_h2<WPH, MODE, HEADS>(qkv, ld, out, out4, out_sf, gs, S, sl2);                                                \
     }
-O7_VATTN(o7_vis_attn_h1w4_bf16, 4, 0, 1)
-#undef O7_VATTN
-}  // namespace o7v
+PI05_MEGA_SIGLIP_ATTENTION(pi05_mega_siglip_attention_h1w4_bf16, 4, 0, 1)
+#undef PI05_MEGA_SIGLIP_ATTENTION
+}  // namespace pi05_mega_attention
 
 extern "C" {
 // One head and four warps per CTA. QKV has shape [views*S, 3456] after bias.
 // The launcher accepts variant 1 with BF16 output for the existing NVFP4 quantizer.
-int o7_vis_attn(const void* qkv, int ld, void* out, void* out4, void* out_sf, const float* gs, int views, int S, int heads,
+int pi05_mega_siglip_attention(const void* qkv, int ld, void* out, void* out4, void* out_sf, const float* gs, int views, int S, int heads,
                 int hd, float scale, int variant, int fp4, int* grid_out, cudaStream_t s) {
     if (hd != 72 || heads != 16 || ld != 3 * 1152 || views < 1 || S < 1 ||
         (variant != 1 && variant != 2 && variant != 4 && variant != 5)) return -1;
@@ -322,14 +322,14 @@ int o7_vis_attn(const void* qkv, int ld, void* out, void* out4, void* out_sf, co
     auto* o = static_cast<__nv_bfloat16*>(out);
     auto* o4 = static_cast<uint8_t*>(out4);
     auto* sf = static_cast<uint8_t*>(out_sf);
-    if (variant == 1) o7v::o7_vis_attn_h1w4_bf16<<<grid, 128, 0, s>>>(q, ld, o, o4, sf, gs, S, sl2);
+    if (variant == 1) pi05_mega_attention::pi05_mega_siglip_attention_h1w4_bf16<<<grid, 128, 0, s>>>(q, ld, o, o4, sf, gs, S, sl2);
     return static_cast<int>(cudaGetLastError());
 }
 
-int o7_vattn_kernel_info(const char* name, int* out7) {
+int pi05_mega_siglip_attention_kernel_info(const char* name, int* out7) {
     const void* f = nullptr;
     int threads = 256;
-    if (!f && !std::strcmp(name, "o7_vis_attn_h1w4_bf16")) { f = reinterpret_cast<const void*>(o7v::o7_vis_attn_h1w4_bf16); threads = 128; }
+    if (!f && !std::strcmp(name, "pi05_mega_siglip_attention_h1w4_bf16")) { f = reinterpret_cast<const void*>(pi05_mega_attention::pi05_mega_siglip_attention_h1w4_bf16); threads = 128; }
     if (!f) return -1;
     cudaFuncAttributes at{};
     cudaError_t e = cudaFuncGetAttributes(&at, f);

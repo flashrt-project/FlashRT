@@ -25,6 +25,14 @@ The Torch RTX frontend selects both NVFP4 tiers with this one option.
 argument is omitted. An explicit FP8 tier conflicts with `mega` and raises
 before the checkpoint is loaded.
 
+The previous names `decoder_kernel`, `FLASHRT_PI05_DECODER_KERNEL` and
+`--decoder-kernel` remain aliases for the Torch RTX argument, environment
+variable and benchmark flag. Explicit arguments take precedence over the
+environment. Use just one spelling per setting. Legacy `mega` requests with
+no prefix precision now warn because the prefix also runs in NVFP4.
+To keep an FP8 prefix and an NVFP4 decoder, use `kernel_mode="skinny"`
+with `prefix_precision="fp8"` and `decoder_precision="nvfp4"`.
+
 For the reference NVFP4 path, set `kernel_mode="skinny"` with both precision
 arguments set to `"nvfp4"`. Omitting the mode and precisions retains the usual
 frontend defaults. Select a mode before loading weights and capturing graphs.
@@ -137,7 +145,7 @@ and `FLASH_RT_PALIGEMMA_TOKENIZER` to the SentencePiece model. From the
 repository root, after building the extensions, run
 
 ```bash
-python -m pytest -q -rs tests/test_pi05_mega_decoder.py tests/test_pi05_prefix_ops7.py \
+python -m pytest -q -rs tests/test_pi05_mega_decoder.py tests/test_pi05_mega_prefix.py \
   tests/test_pi05_mega_prefix_inference.py
 for kernel in skinny mega; do
   python tools/bench_pi05_e2e.py \

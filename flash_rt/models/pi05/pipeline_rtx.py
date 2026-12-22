@@ -280,10 +280,15 @@ class Pi05Pipeline(Pi05Loops):
                  fixed_shape: bool = False,
                  denoise_trace: bool = False,
                  prefix_export: bool = False,
-                 kernel_mode: str = "cublaslt",
+                 decoder_kernel: str | None = None,
                  prefix_precision: str = "fp8",
                  sde: bool = False,
-                 decoder_precision: str = "fp8"):
+                 decoder_precision: str = "fp8",
+                 kernel_mode: str | None = None):
+        if kernel_mode is None:
+            kernel_mode = decoder_kernel if decoder_kernel is not None else "cublaslt"
+        elif decoder_kernel is not None and kernel_mode.lower() != decoder_kernel.lower():
+            raise ValueError("Conflicting kernel_mode and decoder_kernel. Set only one kernel mode.")
         self.gemm = gemm
         self.fvk = fvk
         self.attn = attn_backend
@@ -438,7 +443,8 @@ class Pi05Pipeline(Pi05Loops):
             self._skinny_attn_tiles = self._SKINNY_ATTN_WIDE_TILES_NVFP4
         self._mega_requested = (kernel_mode or "").lower() == "mega"
         if self._mega_requested and (not self._dec_fp4 or (prefix_precision or "").lower() != "nvfp4"):
-            raise ValueError("kernel_mode='mega' requires both NVFP4 tiers")
+            raise ValueError("kernel_mode='mega' requires both NVFP4 tiers. "
+                             "Set prefix_precision and decoder_precision to 'nvfp4'.")
         # NVFP4 prefix FFNs: SigLIP and Gemma FFNs on block-scaled 4-bit
         # operands with the quantization fused into their producers; the
         # attention projections keep the calibrated FP8 path.
@@ -462,7 +468,7 @@ class Pi05Pipeline(Pi05Loops):
         # Only the single-sample RTX pipeline has this layout. Decide once,
         # independently of a later decoder fallback on a particular graph.
         if type(self) is Pi05Pipeline and self._mega_requested and self._ffn_fp4:
-            from flash_rt.models.pi05.prefix_ops7 import PrefixOperators
+            from flash_rt.models.pi05.mega_prefix import PrefixOperators
             self._mega_prefix = PrefixOperators.create(_cudart)
 
         # Pre-expand vision position embedding across num_views (see

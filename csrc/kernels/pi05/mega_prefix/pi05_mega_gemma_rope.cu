@@ -9,12 +9,12 @@
 #include <cstring>
 #include "nvfp4_skinny_common.cuh"
 
-namespace o7r {
+namespace pi05_mega_rope {
 using flash_rt::nvfp4_skinny::bf2;
 using flash_rt::nvfp4_skinny::pack_bf2;
 
 // Gemma QKV row: 2048 query + 256 key + 256 value columns; 320 chunks of eight per row.
-extern "C" __global__ void __launch_bounds__(256) o7_gemma_rope_v8(const __nv_bfloat16* __restrict__ qkv,
+extern "C" __global__ void __launch_bounds__(256) pi05_mega_gemma_rope_v8(const __nv_bfloat16* __restrict__ qkv,
                                                                    const __nv_bfloat16* __restrict__ rope,
                                                                    __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ K,
                                                                    __nv_bfloat16* __restrict__ V, int rows) {
@@ -39,23 +39,23 @@ extern "C" __global__ void __launch_bounds__(256) o7_gemma_rope_v8(const __nv_bf
     *reinterpret_cast<uint4*>(dst) = x;
 }
 
-}  // namespace o7r
+}  // namespace pi05_mega_rope
 
 extern "C" {
 
-int o7_gemma_rope_vec(const void* qkv, const void* rope, void* Q, void* K, void* V, int rows, cudaStream_t s) {
+int pi05_mega_gemma_rope_vec(const void* qkv, const void* rope, void* Q, void* K, void* V, int rows, cudaStream_t s) {
     if (rows < 1) return -1;
     for (const void* p : {qkv, rope, static_cast<const void*>(Q), static_cast<const void*>(K), static_cast<const void*>(V)})
         if (reinterpret_cast<uintptr_t>(p) & 15) return -1;
-    o7r::o7_gemma_rope_v8<<<(rows * 320 + 255) / 256, 256, 0, s>>>(
+    pi05_mega_rope::pi05_mega_gemma_rope_v8<<<(rows * 320 + 255) / 256, 256, 0, s>>>(
         static_cast<const __nv_bfloat16*>(qkv), static_cast<const __nv_bfloat16*>(rope), static_cast<__nv_bfloat16*>(Q),
         static_cast<__nv_bfloat16*>(K), static_cast<__nv_bfloat16*>(V), rows);
     return static_cast<int>(cudaGetLastError());
 }
 
-int o7_rows_kernel_info(const char* name, int* out7) {
+int pi05_mega_gemma_rope_kernel_info(const char* name, int* out7) {
     const void* f = nullptr;
-    if (!f && !std::strcmp(name, "o7_gemma_rope_v8")) f = reinterpret_cast<const void*>(o7r::o7_gemma_rope_v8);
+    if (!f && !std::strcmp(name, "pi05_mega_gemma_rope_v8")) f = reinterpret_cast<const void*>(pi05_mega_rope::pi05_mega_gemma_rope_v8);
     if (!f) return -1;
     cudaFuncAttributes at{};
     cudaError_t e = cudaFuncGetAttributes(&at, f);

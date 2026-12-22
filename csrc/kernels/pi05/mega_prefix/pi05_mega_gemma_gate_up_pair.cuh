@@ -2,7 +2,7 @@
 // One 128-row ticket covers adjacent 128-column interleaved GeGLU tiles.
 // The two tiles consume a common A and SFA panel, including register reads.
 #pragma once
-__device__ __forceinline__ void gp_dual(const Fp4Gemm& g,int tm,int tn,uint8_t* smem) {
+__device__ __forceinline__ void gemma_gate_up_pair(const Fp4Gemm& g,int tm,int tn,uint8_t* smem) {
     constexpr unsigned ST = 27648;
     static_assert(3*ST<=P_SMEM);
     const int tid=threadIdx.x, lane=tid&31, warp=tid>>5;
@@ -101,6 +101,6 @@ __device__ __forceinline__ void gp_dual(const Fp4Gemm& g,int tm,int tn,uint8_t* 
     __syncthreads();
     Fp4Gemm full=g;
     full.M=m0+128;
-    gu5_epilogue<128>(full,acc[0],m0,n0,wm,wn,lane,smem);
-    gu5_epilogue<128>(full,acc[1],m0,n0+128,wm,wn,lane,smem+4608);
+    gemma_geglu_epilogue<128>(full,acc[0],m0,n0,wm,wn,lane,smem);
+    gemma_geglu_epilogue<128>(full,acc[1],m0,n0+128,wm,wn,lane,smem+4608);
 }

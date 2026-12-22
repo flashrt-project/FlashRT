@@ -5,7 +5,7 @@
 //
 // Gemma Gate/Up interleaves the two [16384,2048] weights. GeGLU writes the
 // compact [M,16384] NVFP4 input for Down directly. One full row group uses
-// 128x256 tiles sharing the A panel. The w5split schedule splits its final
+// 128x256 tiles sharing the A panel. The split_last_pair schedule splits its final
 // pair into two 128x128 tiles. A tail of up to 32 rows uses masked 32x128
 // tiles and writes zero scales for the padded rows.
 //
@@ -20,28 +20,28 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstring>
-#define PM_GEMM5 1
-#include "pm_gemm.cuh"
+#define PI05_MEGA_FUSED_GEGLU 1
+#include "pi05_mega_nvfp4_gemm.cuh"
 
-namespace pm {
+namespace pi05_mega_tiles {
 constexpr int P_SMEM = 98304;
-#include "pm_gp_dual.cuh"
-#include "pm_gu12.cuh"
-#include "o7_fp8tile.inc"
-}  // namespace pm
+#include "pi05_mega_gemma_gate_up_pair.cuh"
+#include "pi05_mega_gemma_gate_up_tile.cuh"
+#include "pi05_mega_fp8_tile.cuh"
+}  // namespace pi05_mega_tiles
 
-namespace o7 {
-using namespace pm;
+namespace pi05_mega_gemm {
+using namespace pi05_mega_tiles;
 
 // ───────────────────────────── Gemma Gate/Up ─────────────────────────────
 constexpr int GU_N = 32768, GU_K = 2048;
-constexpr int GU_SMEM = 3 * 27648;   // gp_dual's three K128 slots (the largest of the three tile types)
+constexpr int GU_SMEM = 3 * 27648;   // gemma_gate_up_pair's three K128 slots (the largest of the three tile types)
 static_assert(4 * 18432 <= GU_SMEM && TileCfg<32, 128, 4>::SMEM <= GU_SMEM, "Gate/Up tiles");
 
 struct GuArgs {
     const uint8_t* A; const uint8_t* SFA; const uint8_t* B; const uint8_t* SFB;
     uint8_t* D; uint8_t* SFD; const float* ag; const float* au; const float* nc;
-    int M, R, tail, order;   // valid rows, full 128-row groups, valid rows of the last group (0..32), 0 gp8 / 1 row-major
+    int M, R, tail, order;   // valid rows, full 128-row groups, valid rows of the last group (0..32), 0 pair-major / 1 row-major
 };
 
 __device__ __forceinline__ Fp4Gemm gu_gemm(const GuArgs& a) {
@@ -60,12 +60,12 @@ __device__ __forceinline__ void gu_body(const GuArgs& a) {
     constexpr int PAIRS = SPLIT ? 127 : 128;
     const int npair = a.R * PAIRS, nsingle = SPLIT ? 2 * a.R : 0;
     if (x < npair) {
-        // gp8: adjacent CTAs take the same weight pair for successive row groups; row-major: the same rows
+        // pair-major: adjacent CTAs take the same weight pair for successive row groups; row-major: the same rows
         const int row = a.order == 0 ? x % a.R : x / PAIRS, pair = a.order == 0 ? x / a.R : x % PAIRS;
-        gp_dual(g, row, pair, smem);
+        gemma_gate_up_pair(g, row, pair, smem);
     } else if (x < npair + nsingle) {
         const int y = x - npair;               // row y % R, column tile 254 + y / R
-        gu12_full(g, y % a.R, 254 + y / a.R, smem);
+        gemma_gate_up_tile(g, y % a.R, 254 + y / a.R, smem);
     } else {
         const int col = x - npair - nsingle;   // 128-column interleaved tile of the short last row group
         fp4_gemm_tile<32, 128, 2, 4, 4>(g, a.R * 4, col, smem);
@@ -79,10 +79,9 @@ __device__ __forceinline__ void gu_body(const GuArgs& a) {
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1) o7_gemma_gu_pairs(const GuArgs a) { gu_body<0>(a); }
-extern "C" __global__ void __launch_bounds__(256, 1) o7_gemma_gu_w5split(const GuArgs a) { gu_body<1>(a); }
+extern "C" __global__ void __launch_bounds__(256, 1) pi05_mega_gemma_gate_up_pairs(const GuArgs a) { gu_body<0>(a); }
+extern "C" __global__ void __launch_bounds__(256, 1) pi05_mega_gemma_gate_up_split_last_pair(const GuArgs a) { gu_body<1>(a); }
 
-constexpr int DN_SMEM = 98304;   // also the kernel_info fallback
 // ───────────────────────────── Gemma QKV + RoPE ─────────────────────────────
 constexpr int QKV_SMEM = 73728;   // reserved dynamic shared memory for the K/V launch
 static_assert(4 * (32 + 256) * 64 <= QKV_SMEM && 4 * (128 + 64) * 64 <= QKV_SMEM && 4 * (96 + 128) * 64 <= QKV_SMEM, "QKV");
@@ -91,7 +90,7 @@ struct QkvArgs {
     const __nv_bfloat16* rope; __nv_bfloat16* kc; __nv_bfloat16* vc; int M, R, col0;
 };
 // K/V-only (col0 = 2048): 32x64 tiles over the 512 K/V columns, every row (the last row tile masked).
-extern "C" __global__ void __launch_bounds__(256, 1) o7_gemma_qkv_rope_kv32(const QkvArgs a) {
+extern "C" __global__ void __launch_bounds__(256, 1) pi05_mega_gemma_qkv_rope_kv32(const QkvArgs a) {
     extern __shared__ __align__(128) uint8_t smem[];
     const int u = blockIdx.x;
     fp8_tile<1, 64, true, 32, 2, 4>(a.A, a.B, a.Q, a.sa, a.sb, a.M, 2560, 2048, u / 8, 32 + u % 8, 0, smem, a.rope, a.kc, a.vc);
@@ -110,12 +109,12 @@ __device__ __forceinline__ Fp4Gemm v_gemm(const VArgs& a, int epi) {
     g.sk = nullptr; g.sk_tn = 0;
     return g;
 }
-extern "C" __global__ void __launch_bounds__(256, 1) o7_vis_qkv_t128(const VArgs a) {
+extern "C" __global__ void __launch_bounds__(256, 1) pi05_mega_siglip_qkv_t128(const VArgs a) {
     extern __shared__ __align__(128) uint8_t smem[];
     const int nt = a.N / 128;
     fp4_gemm_tile<128, 128, 2, 4, 4>(v_gemm(a, EPI_BIAS), blockIdx.x / nt, blockIdx.x % nt, smem);
 }
-extern "C" __global__ void __launch_bounds__(256, 1) o7_vis_up_t128(const VArgs a) {
+extern "C" __global__ void __launch_bounds__(256, 1) pi05_mega_siglip_up_t128(const VArgs a) {
     extern __shared__ __align__(128) uint8_t smem[];
     const int nt = a.N / 128;
     fp4_gemm_tile<128, 128, 2, 4, 4>(v_gemm(a, EPI_BIAS_GELU_FP4), blockIdx.x / nt, blockIdx.x % nt, smem);
@@ -129,12 +128,12 @@ __device__ __forceinline__ Fp4Gemm vdn_gemm(const VArgs& a) {
     return g;
 }
 // SigLIP bias + in-place residual NVFP4 GEMMs (O: K = 1152, Down: K = 4352), x [M,1152] += alpha * A W^T + bias.
-extern "C" __global__ void __launch_bounds__(256, 1) o7_vis_res_t64(const VArgs a) {
+extern "C" __global__ void __launch_bounds__(256, 1) pi05_mega_siglip_residual_t64(const VArgs a) {
     extern __shared__ __align__(128) uint8_t smem[];
     const int nt = a.N / 64;
     fp4_gemm_tile<64, 64, 2, 4, 4>(vdn_gemm(a), blockIdx.x / nt, blockIdx.x % nt, smem);
 }
-}  // namespace o7
+}  // namespace pi05_mega_gemm
 
 // ───────────────────────────── host API ─────────────────────────────
 namespace {
@@ -142,97 +141,94 @@ template <class K>
 int set_smem(K kernel, int bytes) {
     return static_cast<int>(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
 }
-const void* kernel_by_name(const char* n);
+const void* kernel_by_name(const char* n, int& dyn);
 }  // namespace
 
 extern "C" {
 // Gate/Up. Returns -1 for an unsupported shape (caller keeps the reference path), else a CUDA error code.
-// variant: 0 pairs (all 128 pairs per full row group), 1 w5split. order: 0 gp8, 1 row-major. Writes *units.
-int o7_gemma_gu(const void* A, const void* SFA, const void* B, const void* SFB, void* D, void* SFD, const float* ag,
+// variant: 0 pairs (all 128 pairs per full row group), 1 split_last_pair. order: 0 pair-major, 1 row-major. Writes *units.
+int pi05_mega_gemma_gate_up(const void* A, const void* SFA, const void* B, const void* SFB, void* D, void* SFD, const float* ag,
                 const float* au, const float* nc, int M, int variant, int order, int* units, cudaStream_t s) {
     const int R = M / 128, tail = M % 128;
     if (R < 1 || tail > 32 || (variant != 0 && variant != 1) || (order != 0 && order != 1)) return -1;
-    o7::GuArgs a{static_cast<const uint8_t*>(A), static_cast<const uint8_t*>(SFA), static_cast<const uint8_t*>(B),
+    pi05_mega_gemm::GuArgs a{static_cast<const uint8_t*>(A), static_cast<const uint8_t*>(SFA), static_cast<const uint8_t*>(B),
                  static_cast<const uint8_t*>(SFB), static_cast<uint8_t*>(D), static_cast<uint8_t*>(SFD), ag, au, nc,
                  M, R, tail, order};
     const int n = R * (variant ? 127 : 128) + (variant ? 2 * R : 0) + (tail ? 256 : 0);
     if (units) *units = n;
-    auto k = variant ? o7::o7_gemma_gu_w5split : o7::o7_gemma_gu_pairs;
-    int e = set_smem(k, o7::GU_SMEM);
+    auto k = variant ? pi05_mega_gemm::pi05_mega_gemma_gate_up_split_last_pair : pi05_mega_gemm::pi05_mega_gemma_gate_up_pairs;
+    int e = set_smem(k, pi05_mega_gemm::GU_SMEM);
     if (e) return e;
-    k<<<n, 256, o7::GU_SMEM, s>>>(a);
+    k<<<n, 256, pi05_mega_gemm::GU_SMEM, s>>>(a);
     return static_cast<int>(cudaGetLastError());
 }
 
 // Gemma final-layer K/V projection with RoPE. B has FP8 shape [2560,2048].
 // Only tile 2 with col0 = 2048 is supported.
-int o7_gemma_qkv_rope(const void* A, const void* B, void* Q, const float* sa, const float* sb, const void* rope, void* kc,
+int pi05_mega_gemma_qkv_rope(const void* A, const void* B, void* Q, const float* sa, const float* sb, const void* rope, void* kc,
                       void* vc, int M, int col0, int tile, int* units, cudaStream_t s) {
     const int R = M / 128, tail = M % 128;
     if (M < 1 || (col0 != 0 && col0 != 2048) || tile < 0 || tile > 2 || (tile == 0 && tail > 32) || (tile == 2 && col0 != 2048))
         return -1;
-    o7::QkvArgs a{static_cast<const uint8_t*>(A), static_cast<const uint8_t*>(B), static_cast<__nv_bfloat16*>(Q), sa, sb,
+    pi05_mega_gemm::QkvArgs a{static_cast<const uint8_t*>(A), static_cast<const uint8_t*>(B), static_cast<__nv_bfloat16*>(Q), sa, sb,
                   static_cast<const __nv_bfloat16*>(rope), static_cast<__nv_bfloat16*>(kc), static_cast<__nv_bfloat16*>(vc),
                   M, R, col0};
     int n;
-    void (*k)(o7::QkvArgs);
+    void (*k)(pi05_mega_gemm::QkvArgs);
     if (tile == 2) {
         n = ((M + 31) / 32) * 8;
-        k = o7::o7_gemma_qkv_rope_kv32;
+        k = pi05_mega_gemm::pi05_mega_gemma_qkv_rope_kv32;
     } else {
         return -1;
     }
     if (units) *units = n;
-    int e = set_smem(k, o7::QKV_SMEM);
+    int e = set_smem(k, pi05_mega_gemm::QKV_SMEM);
     if (e) return e;
-    k<<<n, 256, o7::QKV_SMEM, s>>>(a);
+    k<<<n, 256, pi05_mega_gemm::QKV_SMEM, s>>>(a);
     return static_cast<int>(cudaGetLastError());
 }
 
 // Tile 0 (128x128) produces SigLIP QKV with bias (op 0) or quantized Up with bias and GELU (op 1).
-int o7_vis_gemm(const void* A, const void* SFA, const void* B, const void* SFB, const void* bias, void* D, void* SFD,
+int pi05_mega_siglip_gemm(const void* A, const void* SFA, const void* B, const void* SFB, const void* bias, void* D, void* SFD,
                 const float* alpha, const float* nc, int M, int N, int K, int op, int tile, int* units, cudaStream_t s) {
     if (M % 128 != 0 || N % 128 != 0 || K % 128 != 0 || (op == 1 && (tile != 0 || !SFD || !nc)) || op < 0 || op > 1 ||
         tile < 0 || tile > 1)
         return -1;
-    o7::VArgs a{static_cast<const uint8_t*>(A), static_cast<const uint8_t*>(SFA), static_cast<const uint8_t*>(B),
+    pi05_mega_gemm::VArgs a{static_cast<const uint8_t*>(A), static_cast<const uint8_t*>(SFA), static_cast<const uint8_t*>(B),
                 static_cast<const uint8_t*>(SFB), static_cast<const __nv_bfloat16*>(bias), D, static_cast<uint8_t*>(SFD), alpha,
                 nc, M, N, K};
     if (tile != 0) return -1;
-    void (*k)(o7::VArgs) = op == 1 ? o7::o7_vis_up_t128 : o7::o7_vis_qkv_t128;
+    void (*k)(pi05_mega_gemm::VArgs) = op == 1 ? pi05_mega_gemm::pi05_mega_siglip_up_t128 : pi05_mega_gemm::pi05_mega_siglip_qkv_t128;
     const int n = (M / (tile == 0 ? 128 : 64)) * (N / 128);
     if (units) *units = n;
-    int e = set_smem(k, o7::VG_SMEM);
+    int e = set_smem(k, pi05_mega_gemm::VG_SMEM);
     if (e) return e;
-    k<<<n, 256, o7::VG_SMEM, s>>>(a);
+    k<<<n, 256, pi05_mega_gemm::VG_SMEM, s>>>(a);
     return static_cast<int>(cudaGetLastError());
 }
 
 // Tile 0 (64x64) adds bias and the residual in the SigLIP attention output and Down projections.
-int o7_vis_res(const void* H, const void* SFH, const void* B, const void* SFB, const void* bias, void* x, const float* alpha,
+int pi05_mega_siglip_residual(const void* H, const void* SFH, const void* B, const void* SFB, const void* bias, void* x, const float* alpha,
                int M, int K, int tile, int* units, cudaStream_t s) {
     if (M % 64 != 0 || K % 128 != 0 || tile < 0 || tile > 2) return -1;
-    o7::VArgs a{static_cast<const uint8_t*>(H), static_cast<const uint8_t*>(SFH), static_cast<const uint8_t*>(B),
+    pi05_mega_gemm::VArgs a{static_cast<const uint8_t*>(H), static_cast<const uint8_t*>(SFH), static_cast<const uint8_t*>(B),
                 static_cast<const uint8_t*>(SFB), static_cast<const __nv_bfloat16*>(bias), x, nullptr, alpha, nullptr, M, 1152, K};
     if (tile != 0) return -1;
-    void (*k)(o7::VArgs) = o7::o7_vis_res_t64;
+    void (*k)(pi05_mega_gemm::VArgs) = pi05_mega_gemm::pi05_mega_siglip_residual_t64;
     const int n = tile == 0 ? (M / 64) * 18 : tile == 1 ? (M / 32) * 18 : (M / 64) * 36;
     if (units) *units = n;
-    int e = set_smem(k, o7::VG_SMEM);
+    int e = set_smem(k, pi05_mega_gemm::VG_SMEM);
     if (e) return e;
-    k<<<n, 256, o7::VG_SMEM, s>>>(a);
+    k<<<n, 256, pi05_mega_gemm::VG_SMEM, s>>>(a);
     return static_cast<int>(cudaGetLastError());
 }
 
 // Static resources of one kernel of this object: [regs, local bytes, static smem, max threads, binary version,
 // dynamic smem used by its launcher, occupancy (blocks/SM at that smem)]. Returns -1 for an unknown name.
-int o7_gemm_kernel_info(const char* name, int* out7) {
-    const void* f = kernel_by_name(name);
-    if (!f) return -1;
+int pi05_mega_prefix_gemm_kernel_info(const char* name, int* out7) {
     int dyn = 0;
-    dyn = std::strncmp(name, "o7_gemma_gu", 11) == 0 ? o7::GU_SMEM
-          : (std::strncmp(name, "o7_gemma_qkv", 12) == 0 || std::strncmp(name, "o7_gemma_o_", 11) == 0) ? o7::QKV_SMEM
-          : std::strncmp(name, "o7_vis_", 7) == 0 ? o7::VG_SMEM : o7::DN_SMEM;
+    const void* f = kernel_by_name(name, dyn);
+    if (!f) return -1;
     cudaFuncAttributes at{};
     cudaError_t e = cudaFuncGetAttributes(&at, f);
     if (e) return e;
@@ -246,18 +242,21 @@ int o7_gemm_kernel_info(const char* name, int* out7) {
 }
 
 namespace {
-const void* kernel_by_name(const char* n) {
-    struct E { const char* n; const void* f; };
+const void* kernel_by_name(const char* n, int& dyn) {
+    struct E { const char* n; const void* f; int smem; };
     static const E tab[] = {
-        {"o7_gemma_gu_pairs", reinterpret_cast<const void*>(o7::o7_gemma_gu_pairs)},
-        {"o7_gemma_gu_w5split", reinterpret_cast<const void*>(o7::o7_gemma_gu_w5split)},
-        {"o7_gemma_qkv_rope_kv32", reinterpret_cast<const void*>(o7::o7_gemma_qkv_rope_kv32)},
-        {"o7_vis_qkv_t128", reinterpret_cast<const void*>(o7::o7_vis_qkv_t128)},
-        {"o7_vis_up_t128", reinterpret_cast<const void*>(o7::o7_vis_up_t128)},
-        {"o7_vis_res_t64", reinterpret_cast<const void*>(o7::o7_vis_res_t64)},
+        {"pi05_mega_gemma_gate_up_pairs", reinterpret_cast<const void*>(pi05_mega_gemm::pi05_mega_gemma_gate_up_pairs), pi05_mega_gemm::GU_SMEM},
+        {"pi05_mega_gemma_gate_up_split_last_pair", reinterpret_cast<const void*>(pi05_mega_gemm::pi05_mega_gemma_gate_up_split_last_pair), pi05_mega_gemm::GU_SMEM},
+        {"pi05_mega_gemma_qkv_rope_kv32", reinterpret_cast<const void*>(pi05_mega_gemm::pi05_mega_gemma_qkv_rope_kv32), pi05_mega_gemm::QKV_SMEM},
+        {"pi05_mega_siglip_qkv_t128", reinterpret_cast<const void*>(pi05_mega_gemm::pi05_mega_siglip_qkv_t128), pi05_mega_gemm::VG_SMEM},
+        {"pi05_mega_siglip_up_t128", reinterpret_cast<const void*>(pi05_mega_gemm::pi05_mega_siglip_up_t128), pi05_mega_gemm::VG_SMEM},
+        {"pi05_mega_siglip_residual_t64", reinterpret_cast<const void*>(pi05_mega_gemm::pi05_mega_siglip_residual_t64), pi05_mega_gemm::VG_SMEM},
     };
     for (const auto& e : tab)
-        if (std::strcmp(e.n, n) == 0) return e.f;
+        if (std::strcmp(e.n, n) == 0) {
+            dyn = e.smem;
+            return e.f;
+        }
     return nullptr;
 }
 }  // namespace

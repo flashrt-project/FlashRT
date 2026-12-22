@@ -9,7 +9,7 @@
 #include <cstring>
 #include "common.cuh"
 
-extern "C" __global__ void o7_vis_lnf_fp8_b(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
+extern "C" __global__ void pi05_mega_siglip_layernorm_fp8(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
                                             const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ out,
                                             __nv_fp8_e4m3* __restrict__ out8, int dim, float eps,
                                             const float* __restrict__ scale) {
@@ -53,17 +53,17 @@ extern "C" __global__ void o7_vis_lnf_fp8_b(const __nv_bfloat16* __restrict__ x,
 }
 
 extern "C" {
-int o7_vis_final_ln_fp8_b(const void* x, const void* w, const void* b, void* out_bf16, void* out8, int rows, int dim, float eps,
+int pi05_mega_siglip_final_layernorm_fp8(const void* x, const void* w, const void* b, void* out_bf16, void* out8, int rows, int dim, float eps,
                           const float* scale, cudaStream_t s) {
     if (rows < 1 || dim % 2 != 0) return -1;
-    o7_vis_lnf_fp8_b<<<rows, 256, 256 * sizeof(float), s>>>(
+    pi05_mega_siglip_layernorm_fp8<<<rows, 256, 256 * sizeof(float), s>>>(
         static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(w), static_cast<const __nv_bfloat16*>(b),
         static_cast<__nv_bfloat16*>(out_bf16), static_cast<__nv_fp8_e4m3*>(out8), dim, eps, scale);
     return static_cast<int>(cudaGetLastError());
 }
-int o7_lnf_kernel_info(const char* name, int* out7) {
-    if (std::strcmp(name, "o7_vis_lnf_fp8_b")) return -1;
-    const void* f = reinterpret_cast<const void*>(o7_vis_lnf_fp8_b);
+int pi05_mega_siglip_layernorm_kernel_info(const char* name, int* out7) {
+    if (std::strcmp(name, "pi05_mega_siglip_layernorm_fp8")) return -1;
+    const void* f = reinterpret_cast<const void*>(pi05_mega_siglip_layernorm_fp8);
     cudaFuncAttributes at{};
     cudaError_t e = cudaFuncGetAttributes(&at, f);
     if (e) return e;

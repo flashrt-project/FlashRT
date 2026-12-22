@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Included in namespace pm after Fp4Gemm. Reuse the GEMM shared buffer only
+// Included in namespace pi05_mega_tiles after Fp4Gemm. Reuse the GEMM shared buffer only
 // after the last cp.async group has drained and every warp has reached the CTA barrier.
 #pragma once
 
@@ -17,7 +17,7 @@ __device__ __forceinline__ uint2 ge_pack2(unsigned x, int q) {
 }
 
 template<int BM>
-__device__ __forceinline__ void gu5_epilogue(
+__device__ __forceinline__ void gemma_geglu_epilogue(
         const Fp4Gemm& g, float (&acc)[BM / 32][4][4],
         int m0, int n0, int wm0, int wn0, int lane, uint8_t* smem) {
     static_assert(BM == 128 || BM == 32);

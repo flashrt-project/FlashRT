@@ -713,7 +713,7 @@ class Pi05TorchFrontendRtx:
                  use_cuda_graph: bool = True,
                  denoise_trace: bool = False,
                  prefix_features: bool = False,
-                 kernel_mode: Optional[str] = None,
+                 decoder_kernel: Optional[str] = None,
                  prefix_precision: Optional[str] = None,
                  sde: bool = False,
                  decoder_precision: Optional[str] = None,
@@ -721,7 +721,8 @@ class Pi05TorchFrontendRtx:
                  smoothquant_alpha: float = 0.25,
                  smoothquant_preprocessing_id: Optional[str] = None,
                  weights=None,
-                 decoder_wide_rows: bool = False):
+                 decoder_wide_rows: bool = False,
+                 kernel_mode: Optional[str] = None):
         # ``weights``: a mapping of safetensors-style names to tensors (a
         # model already in memory) converted instead of
         # ``checkpoint_dir/model.safetensors``; ``checkpoint_dir`` then only
@@ -742,7 +743,7 @@ class Pi05TorchFrontendRtx:
         self._decoder_wide_rows = bool(decoder_wide_rows)
         # Resolve both tiers once per frontend, before quantization and capture.
         self._kernel_mode, self._prefix_precision, self._decoder_precision = resolve_precision(
-            kernel_mode, prefix_precision, decoder_precision, os.environ)
+            kernel_mode, prefix_precision, decoder_precision, os.environ, decoder_kernel=decoder_kernel)
         # Batched-mode width; set_batched_mode(batch_size=N) changes it.
         self._batch_size = PI05_BATCH_SIZE
         # Prefix features: pipelines export the encoder's final hidden

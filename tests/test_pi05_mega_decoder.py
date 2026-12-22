@@ -288,9 +288,10 @@ def test_one_launch_replaces_the_loop_only_when_requested():
 
 def test_frontend_does_not_quietly_run_something_else():
     rtx = pytest.importorskip("flash_rt.frontends.torch.pi05_rtx")
-    for option in ("prefix_precision", "decoder_precision"):
-        with pytest.raises(ValueError, match="nvfp4-full"):
-            rtx.Pi05TorchFrontendRtx("/nonexistent", kernel_mode="mega", **{option: "fp8"})
+    for selector in ("kernel_mode", "decoder_kernel"):
+        for option in ("prefix_precision", "decoder_precision"):
+            with pytest.raises(ValueError, match="nvfp4-full"):
+                rtx.Pi05TorchFrontendRtx("unused", **{selector: "mega", option: "fp8"})
 
 
 def test_rejects_unknown_kernel_names():

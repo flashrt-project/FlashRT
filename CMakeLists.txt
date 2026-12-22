@@ -2876,25 +2876,24 @@ if(FLASHRT_ENABLE_PI05_NVFP4)
     # The Pi0.5 mega path loads this Linux C ABI library next to the Python
     # extension. Keep its compilation flags local to the prefix operators.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      set(_pi05_prefix_gemm csrc/kernels/pi05/ops7/o7_gemm.cu)
+      set(_pi05_prefix_gemm csrc/kernels/pi05/mega_prefix/pi05_mega_prefix_gemm.cu)
       set(_pi05_prefix_rows
-        csrc/kernels/pi05/ops7/o7_rows.cu
-        csrc/kernels/pi05/ops7/o7_vattn.cu
-        csrc/kernels/pi05/ops7/o7_lnf.cu)
-      add_library(flash_rt_pi05_ops7 SHARED ${_pi05_prefix_gemm} ${_pi05_prefix_rows})
-      set_target_properties(flash_rt_pi05_ops7 PROPERTIES
+        csrc/kernels/pi05/mega_prefix/pi05_mega_gemma_rope.cu
+        csrc/kernels/pi05/mega_prefix/pi05_mega_siglip_attention.cu
+        csrc/kernels/pi05/mega_prefix/pi05_mega_siglip_layernorm.cu)
+      add_library(flash_rt_pi05_mega_prefix SHARED ${_pi05_prefix_gemm} ${_pi05_prefix_rows})
+      set_target_properties(flash_rt_pi05_mega_prefix PROPERTIES
         CUDA_STANDARD 17
         CUDA_VISIBILITY_PRESET default
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
-      target_include_directories(flash_rt_pi05_ops7 PRIVATE
+      target_include_directories(flash_rt_pi05_mega_prefix PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/csrc
         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm/fp4
         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels
-        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/pi05/prefix_mega
-        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/pi05/ops7
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/pi05/mega_prefix
         ${CUTLASS_INCLUDE}
         ${CUTLASS_DIR}/tools/util/include)
-      target_compile_options(flash_rt_pi05_ops7 PRIVATE
+      target_compile_options(flash_rt_pi05_mega_prefix PRIVATE
         -O3 --expt-relaxed-constexpr -lineinfo -Xptxas=-v ${GPU_GENCODE})
       # Match the reference CUTLASS GEMMs and preserve the rounding of
       # the original split/RoPE, attention and normalization kernels.
@@ -2902,8 +2901,8 @@ if(FLASHRT_ENABLE_PI05_NVFP4)
         --use_fast_math --expt-extended-lambda)
       set_property(SOURCE ${_pi05_prefix_rows} APPEND PROPERTY COMPILE_OPTIONS
         --ftz=true --prec-div=false --prec-sqrt=false)
-      add_dependencies(flash_rt_kernels flash_rt_pi05_ops7)
-      install(TARGETS flash_rt_pi05_ops7 LIBRARY DESTINATION flash_rt)
+      add_dependencies(flash_rt_kernels flash_rt_pi05_mega_prefix)
+      install(TARGETS flash_rt_pi05_mega_prefix LIBRARY DESTINATION flash_rt)
       message(STATUS "Pi0.5 mega prefix kernels: ENABLED (Linux SM120)")
     endif()
   endif()
