@@ -1,13 +1,20 @@
 """Routing, fallback and optional byte tests for the Pi0.5 mega prefix."""
 
+import importlib.util
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from flash_rt.frontends.torch._pi05_rtx_precision import resolve_precision
 from flash_rt.models.pi05 import prefix_ops7 as ops
-from tools import bench_pi05_e2e as bench
+
+# NGC can ship an unrelated top-level tools package. Load this checkout's benchmark.
+_spec = importlib.util.spec_from_file_location(
+    "bench_pi05_e2e", Path(__file__).resolve().parents[1] / "tools" / "bench_pi05_e2e.py")
+bench = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bench)
 
 
 class TestMegaSelection(TestCase):

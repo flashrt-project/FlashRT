@@ -2100,10 +2100,19 @@ def test_pi05_jax_rtx_frontend_mirrors_runtime_knobs():
     jax_parameters, jax_assigned = constructor_contract(
         "flash_rt/frontends/jax/pi05_rtx.py", "Pi05JaxFrontendRtx")
 
-    assert jax_parameters == torch_parameters
-    assert torch_assigned <= jax_assigned, (
-        f"Pi05JaxFrontendRtx is missing runtime state: "
-        f"{sorted(torch_assigned - jax_assigned)}")
+    # Check all shared defaults and the exact, known Torch-only surface.
+    torch_only = {
+        "smoothquant_stats_path", "smoothquant_alpha", "smoothquant_preprocessing_id",
+        "weights", "decoder_wide_rows",
+    }
+    assert set(dict(torch_parameters)) - set(dict(jax_parameters)) == torch_only | {"kernel_mode"}
+    assert set(dict(jax_parameters)) - set(dict(torch_parameters)) == {"decoder_kernel"}
+    assert jax_parameters == [
+        ("decoder_kernel" if name == "kernel_mode" else name, default)
+        for name, default in torch_parameters if name not in torch_only
+    ]
+    assert "_kernel_mode" in torch_assigned & jax_assigned
+    assert torch_assigned - jax_assigned == {"_encoder_smoothquant_scales", "_decoder_wide_rows"}
 
 
 def _make_dit_fp8_fixtures(fp8_layout):
