@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 import os
 import pathlib
 import tempfile
@@ -21,6 +22,8 @@ import types
 import torch
 
 from .._native import ensure_native_extensions
+
+logger = logging.getLogger(__name__)
 
 
 class Unsupported(RuntimeError):
@@ -47,6 +50,32 @@ def write_calibration(state: dict, path) -> None:
         raise
 
 
+def calibrate_on_first_batch(frontend, samples, *, blank: bool) -> None:
+    """Give ``frontend`` the calibration it lacks from the batch it is asked for.
+
+    A host may warm its policy up on blank images before the first real
+    observation. Such a batch is computed on scales measured on itself, and
+    they are provisional: not written to the calibration file, and measured
+    again on the first batch with real images.
+    """
+    provisional = getattr(frontend, "calibration_provisional", False)
+    if frontend.holds_calibration and (blank or not provisional):
+        return
+    tier, rows = getattr(frontend, "lerobot_tier", "?"), len(samples)
+    if blank:
+        logger.info("FlashRT %s: blank images (a warm-up); the calibration waits for the first real observation", tier)
+    else:
+        logger.warning(
+            "FlashRT %s: calibrating on the first batch (%d observation%s); pass calibration=<file> "
+            "or sample_batch= for a calibration that does not depend on which batch came first",
+            tier, rows, "" if rows == 1 else "s")
+    frontend.calibrate_samples(samples)
+    frontend.calibration_provisional = blank
+    path = getattr(frontend, "lerobot_calibration_path", None)
+    if path is not None and not blank:
+        write_calibration(frontend.calibration_state(), path)
+
+
 def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=None, calibration_percentile=99.9,
            offload_policy=True, **build_kwargs):
     """Make ``policy.predict_action_chunk`` run on ``binding``'s frontend; returns ``policy``.
@@ -58,7 +87,8 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     as the path of an existing file (checked against this frontend's model,
     tier and shapes); ``sample_batch`` (a batch or a list of batches the
     policy's preprocessor produced; written to ``calibration`` when that is
-    a path); the first batch the policy is asked for (likewise written).
+    a path); the first batch the policy is asked for (likewise written;
+    blank warm-up images only stand in until a real observation comes).
 
     With ``offload_policy`` the policy's own weights, which the attached
     method does not read, move to host memory before the pipeline is built,

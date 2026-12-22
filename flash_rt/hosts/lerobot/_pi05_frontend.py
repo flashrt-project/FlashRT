@@ -256,6 +256,8 @@ class HostPi05Mixin:
         it back, here or in another process."""
         if not self.calibrated or self.pipeline is None:
             raise RuntimeError("calibration_state needs a calibrated frontend")
+        if self.calibration_provisional:
+            raise RuntimeError("only blank images have been seen: no calibration on a real observation yet")
         scales = {name: float(buf.download_new((1,), np.float32)[0])
                   for name, buf in sorted(self.pipeline.fp8_act_scales.items())}
         how = getattr(self, "_calibration_how", {"method": "unknown"})
@@ -287,14 +289,17 @@ class HostPi05Mixin:
         self._calibration_state = {"scales": dict(state["scales"]),
                                    "how": {k: v for k, v in state.items()
                                            if k not in ("format", "identity", "scales")}}
-        if self.pipeline is None:
-            return
-        try:
-            self._apply_calibration_state()
-            self._spread_calibration_state()
-        except BaseException:
-            self._restore_calibration(previous)
-            raise
+        if self.pipeline is not None:
+            try:
+                self._apply_calibration_state()
+                self._spread_calibration_state()
+            except BaseException:
+                self._restore_calibration(previous)
+                raise
+        self.calibration_provisional = False
+
+    #: the held calibration was measured on blank warm-up images only
+    calibration_provisional = False
 
     @property
     def holds_calibration(self) -> bool:
@@ -424,6 +429,7 @@ class HostPi05Mixin:
         except BaseException:
             self._restore_calibration(previous)
             raise
+        self.calibration_provisional = False
 
     def _measure_samples(self, samples) -> list:
         """Every sample's activation maxima, each on the pipeline its prompt

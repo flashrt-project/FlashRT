@@ -19,7 +19,7 @@ What this file protects:
     build without the pass run every row alone; a calibration change drops
     the passes;
   * the calibration: measured on the first batch (and written) unless held,
-    refused on blank warm-up frames;
+    blank warm-up frames computed but never kept as the calibration;
   * the runtime binds groot.
 
 The GPU tests (CUDA, the LeRobot GR00T N1.7 LIBERO checkpoint and its base
@@ -299,10 +299,19 @@ def test_without_a_calibration_the_first_batch_calibrates_and_is_written(tmp_pat
     assert torch.equal(torch.get_rng_state(), before)
 
 
-def test_a_first_batch_of_blank_frames_is_not_calibrated_on():
-    with pytest.raises(binding.Unsupported, match="blank"):
-        binding.predict_chunk(_frontends(calibrated=False), _policy(), _batch([[7]], blank=True),
-                              noise=torch.zeros(1, 40, 132))
+def test_blank_warm_up_frames_do_not_become_the_calibration(tmp_path):
+    fe = _frontends(calibrated=False)
+    fe.lerobot_calibration_path = tmp_path / "groot.json"
+    noise = torch.zeros(1, 40, 132)
+    for _ in range(2):
+        binding.predict_chunk(fe, _policy(), _batch([[7]], blank=True), noise=noise)
+    assert fe.calibration_provisional and not fe.lerobot_calibration_path.exists()
+    blank_sample = fe.base.calibrated_on
+    with pytest.raises(RuntimeError, match="blank"):
+        fe.calibration_state()
+    binding.predict_chunk(fe, _policy(), _batch([[7]]), noise=noise)     # the first real observation
+    assert not fe.calibration_provisional and fe.lerobot_calibration_path.exists()
+    assert fe.base.calibrated_on is not blank_sample
 
 
 def test_the_runtime_binds_groot(monkeypatch):
@@ -488,6 +497,28 @@ def test_prompt_switches_come_back_to_the_same_outputs(lerobot_groot, batching):
     del fe
     gc.collect()
     torch.cuda.empty_cache()
+
+
+@requires_gpu_ckpt
+def test_after_a_blank_warm_up_the_first_real_batch_computes_what_it_computes_cold(lerobot_groot):
+    policy, pre = lerobot_groot
+    real = _frame(pre, 1, TASKS[1])
+    blank = dict(_frame(pre, 0, TASKS[0]))
+    blank["pixel_values"] = torch.full_like(blank["pixel_values"], -1.0)
+    noise = torch.randn(1, 40, 132, generator=torch.Generator().manual_seed(9)).cuda()
+    outs, scales = [], []
+    for warm in (False, True):
+        fe = _frontends_of(policy)
+        if warm:
+            binding.predict_chunk(fe, policy, blank, noise=noise)
+            assert fe.calibration_provisional
+        outs.append(binding.predict_chunk(fe, policy, real, noise=noise).clone())
+        scales.append(fe.calibration_state()["scales"])
+        del fe
+        gc.collect()
+        torch.cuda.empty_cache()
+    assert scales[0] == scales[1]
+    assert torch.equal(outs[0], outs[1])
 
 
 @requires_gpu_ckpt

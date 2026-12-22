@@ -391,13 +391,22 @@ def test_without_a_calibration_the_first_batch_calibrates_before_its_chunks(tmp_
     assert [c[0] for c in frontend.calls].count("calibrate") == 1
 
 
-def test_a_first_batch_of_constant_images_is_not_calibrated_on():
+def test_blank_warm_up_images_do_not_become_the_calibration(tmp_path):
     frontend = _Frontend(holds_calibration=False)
-    batch = _batch(2)
-    batch[VIEWS] = [torch.zeros(2, 3, 224, 224) for _ in range(2)]      # a warm-up's black frames
-    with pytest.raises(binding.Unsupported, match="constant images"):
-        binding.predict_chunk(frontend, _Policy(), batch)
-    assert frontend.calls == []
+    frontend.lerobot_calibration_path = tmp_path / "calib.json"
+    blank = _batch(2)
+    blank[VIEWS] = [torch.zeros(2, 3, 224, 224) for _ in range(2)]      # a policy server's warm-up
+    calibrated = lambda: [c[0] for c in frontend.calls].count("calibrate")   # noqa: E731
+    for _ in range(2):                                                  # computed, on scales of its own
+        assert binding.predict_chunk(frontend, _Policy(), blank).shape == (2, 50, 7)
+    assert calibrated() == 1 and frontend.calibration_provisional
+    assert not frontend.lerobot_calibration_path.exists()
+    binding.predict_chunk(frontend, _Policy(), _batch(1))               # the first real observation
+    assert calibrated() == 2 and not frontend.calibration_provisional
+    assert binding.read_calibration(frontend.lerobot_calibration_path) == frontend.state
+    binding.predict_chunk(frontend, _Policy(), blank)                   # a covered camera later changes nothing
+    binding.predict_chunk(frontend, _Policy(), _batch(1))
+    assert calibrated() == 2
 
 
 def test_the_bf16_tier_takes_a_first_batch_of_constant_images():
@@ -754,6 +763,43 @@ def test_a_refused_calibration_leaves_the_previous_one_in_place():
         fe.load_calibration_state(bad)
     assert fe.calibrated and fe.calibration_state()["scales"] == good["scales"]
     del fe
+    _release()
+
+
+@requires_gpu_ckpt
+@pytest.mark.parametrize("rows", [1, 2])
+def test_after_a_blank_warm_up_the_first_real_batch_computes_what_it_computes_cold(rows, tmp_path):
+    """The calibration and the actions are the bits of a frontend that never saw the blank images."""
+    from flash_rt.hosts.lerobot._attach import calibrate_on_first_batch
+    _release()
+    real = _calibration_samples(rows)
+    blank = [dict(s, image_tensors=torch.full_like(s["image_tensors"], -1.0)) for s in _calibration_samples(rows + 1)[1:]]
+    views = torch.stack([s["image_tensors"] for s in real])
+    noise = torch.randn((rows, 50, 32), generator=torch.Generator().manual_seed(6)).cuda()
+
+    def run(warm):
+        fe = _fp8_frontend()
+        fe.lerobot_calibration_path = tmp_path / f"{warm}.json"
+        if warm:
+            calibrate_on_first_batch(fe, blank, blank=True)
+            if rows > 1:
+                fe.infer_normalized_batch(views * 0 - 1, [s["prompt_tokens"] for s in blank], noise=noise)
+            with pytest.raises(RuntimeError, match="blank"):
+                fe.calibration_state()
+        calibrate_on_first_batch(fe, real, blank=False)
+        ids = [s["prompt_tokens"] for s in real]
+        if rows > 1:
+            out = fe.infer_normalized_batch(views, ids, noise=noise)
+        else:
+            fe.set_prompt_tokens(ids[0])
+            out = fe.infer_normalized({"image_tensors": views[0]}, noise=noise[0])
+        return out.clone(), fe.calibration_state()["scales"]
+
+    cold, cold_scales = run(False)
+    _release()
+    warm, warm_scales = run(True)
+    assert warm_scales == cold_scales
+    assert torch.equal(warm, cold)
     _release()
 
 
