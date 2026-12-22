@@ -93,9 +93,9 @@ def test_sde_frontend_without_sigma_is_the_ode_sampler(engine):
     gc.collect(); torch.cuda.empty_cache()
     kw = {"use_fp8": engine != "bf16"}
     if engine == "fp8-cublaslt":
-        kw["decoder_kernel"] = "cublaslt"
+        kw["kernel_mode"] = "cublaslt"
     elif engine == "fp8-skinny":
-        kw["decoder_kernel"] = "auto"
+        kw["kernel_mode"] = "auto"
     obs = [_make_obs(s) for s in range(2)]
     g = torch.Generator(device="cuda"); g.manual_seed(3)
     noise = torch.randn(10, 32, generator=g, device="cuda", dtype=torch.bfloat16)

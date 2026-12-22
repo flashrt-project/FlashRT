@@ -320,9 +320,9 @@ def test_action_projection_kernels():
 @requires_ckpt
 def test_default_keeps_cublaslt_without_transposed_copies(monkeypatch):
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
-    monkeypatch.delenv("FLASHRT_PI05_DECODER_KERNEL", raising=False)
+    monkeypatch.delenv("FLASHRT_PI05_KERNEL_MODE", raising=False)
     rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2)
-    assert rt._decoder_kernel == "cublaslt"
+    assert rt._kernel_mode == "cublaslt"
     assert not any(key.endswith("__nk") for key in rt._fp8_weights)
     rt.set_prompt(PROMPT)
     assert not rt.pipeline._skinny
@@ -335,12 +335,12 @@ def test_frontend_matches_cublaslt_and_replays_bit_identical():
     g = torch.Generator(device="cuda"); g.manual_seed(7)
     noise = torch.randn(10, 32, generator=g, device="cuda", dtype=torch.bfloat16)
 
-    ref = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, decoder_kernel="cublaslt")
+    ref = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, kernel_mode="cublaslt")
     ref.set_prompt(PROMPT); ref.calibrate(obs)
     ref_actions = [ref.infer(o, noise=noise)["actions"] for o in obs]
     del ref; torch.cuda.empty_cache()
 
-    rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, decoder_kernel="skinny")
+    rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, kernel_mode="skinny")
     assert rt.pipeline is None
     rt.set_prompt(PROMPT); rt.calibrate(obs)
     assert rt.pipeline._skinny
@@ -369,7 +369,7 @@ def test_batched_family_matches_batched_cublaslt():
 
     outs = {}
     for kernel in ("cublaslt", "skinny"):
-        rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, decoder_kernel=kernel)
+        rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, kernel_mode=kernel)
         rt.set_batched_mode(enable=True, batch_size=B)
         rt.set_prompt_batch([PROMPT] * B)
         rt.calibrate_batch(obs)

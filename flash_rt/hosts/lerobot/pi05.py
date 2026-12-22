@@ -81,7 +81,7 @@ TIERS = {
                         "decoder_wide_rows": True},
             "expect": {"fp8": True, "int8": False, "prefix": "fp8", "decoder": "fp8"}},
     "nvfp4": {"options": {"use_fp8": True, "prefix_precision": "nvfp4", "decoder_precision": "nvfp4",
-                          "decoder_kernel": "skinny", "decoder_wide_rows": True},
+                          "kernel_mode": "skinny", "decoder_wide_rows": True},
               "expect": {"fp8": True, "int8": False, "prefix": "nvfp4", "decoder": "nvfp4",
                          "decoder_kernel": "skinny"}},
 }
@@ -180,7 +180,7 @@ def _tier_options(tier: str) -> dict:
         fvk = kernels_for("pi05")
 
         probe = getattr(fvk, "pi05_dec_skinny_available", None)
-        options["decoder_kernel"] = "skinny" if probe is not None and probe() else "cublaslt"
+        options["kernel_mode"] = "skinny" if probe is not None and probe() else "cublaslt"
     return options
 
 

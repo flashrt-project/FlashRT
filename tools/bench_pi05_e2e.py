@@ -6,10 +6,9 @@ from pathlib import Path
 import time
 
 import numpy as np
-import torch
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--observations", required=True,
@@ -17,20 +16,39 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--profile", choices=("default", "skinny", "nvfp4", "nvfp4-full"), default="default",
                         help="nvfp4: NVFP4 prefix tier; nvfp4-full: NVFP4 prefix + decoder (use_fp4=True)")
-    parser.add_argument("--decoder-kernel", choices=("skinny", "mega"),
-                        help="Select the nvfp4-full decoder. Fail if the requested megakernel falls back.")
+    parser.add_argument("--kernel-mode", choices=("skinny", "mega"),
+                        help="Select the Pi0.5 kernel mode. Mega selects the nvfp4-full profile.")
     parser.add_argument("--prompt", default="pick up the black bowl and place it on the plate")
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--no-state-prompt", action="store_true",
                         help="Measure the fixed-text-only input contract explicitly")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.iterations < 1 or args.warmup < 0:
         parser.error("iterations must be positive and warmup non-negative")
-    if args.decoder_kernel is not None and args.profile != "nvfp4-full":
-        parser.error("--decoder-kernel requires --profile nvfp4-full")
+    if args.kernel_mode is not None and args.profile not in ("default", "nvfp4-full"):
+        parser.error("--kernel-mode requires the default or nvfp4-full profile")
 
+    return args
+
+
+def frontend_options(args):
+    options = {"num_views": 2}
+    if args.kernel_mode is not None:
+        options["kernel_mode"] = args.kernel_mode
+    elif args.profile in ("skinny", "nvfp4"):
+        options["kernel_mode"] = "skinny"
+    if args.profile in ("nvfp4", "nvfp4-full"):
+        options["prefix_precision"] = "nvfp4"
+    if args.profile == "nvfp4-full":
+        options["decoder_precision"] = "nvfp4"
+    return options
+
+
+def main():
+    args = parse_args()
+    import torch
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     from flash_rt import flash_rt_kernels
 
@@ -40,16 +58,11 @@ def main():
                          "state": data[f"state_{i}"].copy()}
                         for i in range(int(data["n"]))]
     if not observations:
-        parser.error("observation fixture is empty")
-    options = {"num_views": 2}
-    if args.profile != "default":
-        options["decoder_kernel"] = args.decoder_kernel or "skinny"
-    if args.profile in ("nvfp4", "nvfp4-full"):
-        options["prefix_precision"] = "nvfp4"
-    if args.profile == "nvfp4-full":
-        options["decoder_precision"] = "nvfp4"
+        raise ValueError("observation fixture is empty")
+    options = frontend_options(args)
     torch.manual_seed(args.seed)
     model = Pi05TorchFrontendRtx(args.checkpoint, **options)
+
     def set_observation_prompt(observation):
         if args.no_state_prompt:
             return
@@ -93,7 +106,9 @@ def main():
         raise RuntimeError("non-finite final actions")
     report = {
         "metric": "synchronized observation-to-final-action wall-clock E2E",
-        "profile": args.profile, "torch": torch.__version__, "cuda": torch.version.cuda,
+        "profile": "nvfp4-full" if model._kernel_mode == "mega" else args.profile,
+        "kernel_mode": model._kernel_mode, "torch": torch.__version__, "cuda": torch.version.cuda,
+        "prefix_precision": model._prefix_precision, "decoder_precision": model._decoder_precision,
         "gpu": torch.cuda.get_device_name(), "views": 2, "batch": 1,
         "denoise_steps": model._num_steps, "chunk_size": model.chunk_size,
         "state_in_prompt": not args.no_state_prompt,
@@ -106,12 +121,11 @@ def main():
         "finite": True,
         "boundary": "CPU observation -> per-frame state normalization/tokenization/embedding (unless explicitly disabled) -> image normalization/H2D -> vision -> prefix -> all denoise steps -> action unnormalization/D2H; one-time capture/calibration excluded",
     }
-    if args.decoder_kernel is not None:
-        report["decoder_kernel"] = args.decoder_kernel
-    if args.decoder_kernel == "mega":
+    if model._kernel_mode == "mega":
         # Check every warmed length after timing. A requested decoder can
         # fall back on a GPU that cannot keep the cooperative grid resident.
         captures = {}
+        prefixes = {}
         for pipe in model._live_pipelines():
             mega = getattr(pipe, "_mega", None)
             if mega is None or pipe._graph is None:
@@ -119,9 +133,18 @@ def main():
             if mega.check():
                 raise RuntimeError("Mega decoder timed out during benchmark")
             captures[pipe.encoder_seq_len] = mega.info
+            if pipe._mega_prefix is None:
+                raise RuntimeError(f"No specialized prefix for encoder length {pipe.encoder_seq_len}")
+            info = pipe._mega_prefix.info()
+            kernels = {call["kernel"] for call in info["calls"]}
+            for stage in ("vis", "gemma"):
+                if not any(name.startswith(f"o7_{stage}_") for name in kernels):
+                    raise RuntimeError(f"Missing {stage} kernels for encoder length {pipe.encoder_seq_len}")
+            prefixes[pipe.encoder_seq_len] = info
         if not captures:
             raise RuntimeError("No captured mega decoder")
         report["captured_decoders"] = captures
+        report["prefix_dispatch"] = prefixes
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez(output.with_suffix(".npz"), actions=actions, e2e_ms=samples)

@@ -198,7 +198,7 @@ def test_nvfp4_decoder_matches_fp8():
     g = torch.Generator(device="cuda"); g.manual_seed(4)
     noise = torch.randn(10, 32, generator=g, device="cuda", dtype=torch.bfloat16)
 
-    fp8 = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, decoder_kernel="skinny")
+    fp8 = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, kernel_mode="skinny")
     fp8.set_prompt(PROMPT); fp8.calibrate(obs)
     ref = [fp8.infer(o, noise=noise)["actions"] for o in obs]
     del fp8; gc.collect(); torch.cuda.empty_cache()

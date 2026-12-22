@@ -2173,7 +2173,7 @@ def test_groot_n17_dit_fp8_nk_layout_dispatches_nt_dev():
 @pytest.mark.parametrize("framework", ["torch", "jax"])
 @pytest.mark.parametrize("options,message", [
     ({"decoder_precision": "invalid"}, "decoder_precision must be fp8 or nvfp4"),
-    ({"decoder_precision": "nvfp4", "decoder_kernel": "cublaslt"},
+    ({"decoder_precision": "nvfp4", "kernel_mode": "cublaslt"},
      "runs on the skinny decoder family"),
     ({"prefix_precision": "invalid"}, "prefix_precision must be fp8 or nvfp4"),
 ])
@@ -2182,8 +2182,11 @@ def test_pi05_rtx_precision_options_reject_invalid_combinations_before_loading(
     import importlib
 
     for name in ("FLASHRT_PI05_PREFIX_PRECISION", "FLASHRT_PI05_DECODER_PRECISION",
-                 "FLASHRT_PI05_DECODER_KERNEL"):
+                 "FLASHRT_PI05_KERNEL_MODE", "FLASHRT_PI05_DECODER_KERNEL"):
         monkeypatch.delenv(name, raising=False)
+    if framework == "jax" and "kernel_mode" in options:
+        options = dict(options)
+        options["decoder_kernel"] = options.pop("kernel_mode")
     module = importlib.import_module(f"flash_rt.frontends.{framework}.pi05_rtx")
     cls = getattr(module, "Pi05JaxFrontendRtx" if framework == "jax"
                   else "Pi05TorchFrontendRtx")
