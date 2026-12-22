@@ -67,3 +67,5 @@ def _bind_sm100(lib):
     lib.frt_hy_repack_fp4_umma.restype = I
     lib.frt_hy_rows_fp4 = lib.frt_hy_rows_fp4_umma
     lib.frt_hy_repack_fp4 = lib.frt_hy_repack_fp4_umma
+    lib.frt_hy_rows_mx8_umma.argtypes = [P, P, P, I, I, I, P, I, I, P, P, P, P, I]   # LinearOptions.fp8_rows
+    lib.frt_hy_rows_mx8_umma.restype = I

@@ -21,6 +21,12 @@ from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
 FP4_ROWS = int(os.environ.get("FRT_SM100_FP4_ROWS", "0"))
 
 
+# VALUE-CHANGING, off by default: FP8 calls of this many rows or more (up to 16) run W8A8 with MXFP8 activations (the
+# long rows' operand) on the tcgen05 rows GEMM; 0: BF16 activations on the weight-only rows GEMM (with Thor's NVFP4
+# images of the projections in the action passes)
+FP8_ROWS = int(os.environ.get("FRT_SM100_FP8_ROWS", "0"))
+
+
 class HybridDecoderSm100(HybridDecoderThor):
     ROWS_FP4 = True
     dynamic_prefill = bool(int(os.environ.get("FRT_SM100_PREFILL_GRAPH", "1")))
@@ -30,7 +36,7 @@ def ora_sm100_options():
     """The tcgen05 paths of the Thor program; FRT_SM100_OPT (JSON: DecoderOptions fields, "linear.<field>" for
     LinearOptions) overrides fields for experiments."""
     o = ora_thor_options()
-    o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS))
+    o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS))
     ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
     lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
     top = {k: (tuple(v) if isinstance(v, list) else v) for k, v in ov.items() if not k.startswith("linear.")}
