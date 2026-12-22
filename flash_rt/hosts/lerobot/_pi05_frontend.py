@@ -44,7 +44,8 @@ CAMERA_VIEWS = (1, 2, 3)
 def check_identity(theirs: dict, mine: dict, *, any_views: bool) -> None:
     """A calibration is of one model, tier and set of shapes. ``any_views``: a frontend that has measured nothing yet
     takes the calibration's camera count for its own."""
-    for key, value in mine.items():
+    for key in [*mine, *sorted(set(theirs) - set(mine))]:
+        value = mine.get(key)
         if theirs.get(key) != value and not (any_views and key == "num_views" and theirs.get(key) in CAMERA_VIEWS):
             raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
                              f"this frontend has {key}={value!r}")

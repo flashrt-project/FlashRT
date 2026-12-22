@@ -288,7 +288,7 @@ def test_a_calibration_brings_its_camera_count_to_a_frontend_without_one():
     mine = {"weights": "w", "num_views": 3}
     check_identity({"weights": "w", "num_views": 2}, mine, any_views=True)
     for theirs, any_views in (({"weights": "w", "num_views": 2}, False), ({"weights": "x", "num_views": 2}, True),
-                              ({"weights": "w"}, True)):
+                              ({"weights": "w"}, True), ({"weights": "w", "num_views": 3, "precision": "nvfp4"}, True)):
         with pytest.raises(ValueError, match="calibration was measured with"):
             check_identity(theirs, mine, any_views=any_views)
 
@@ -408,6 +408,7 @@ def test_each_hardware_has_its_default_tier(hardware, default):
 
 
 def test_unverified_hardware_runs_with_a_warning(monkeypatch, caplog):
+    monkeypatch.setitem(binding.HARDWARE, "rtx_sm89", {**binding.HARDWARE["rtx_sm89"], "verified": False})
     def reached(hardware):
         raise LookupError(hardware)
 
@@ -424,17 +425,30 @@ def test_unverified_hardware_runs_with_a_warning(monkeypatch, caplog):
     assert not caplog.text
 
 
-def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypatch):
+def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypatch, caplog):
     built = {}
 
     class Thor:
         def __init__(self, weights, **options):
             built.update(options)
 
-    monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor", types.SimpleNamespace(HostPi05Thor=Thor))
+        def effective_precision(self):
+            return {"decoder": "fp8"}
+
+    class ThorFP4(Thor):
+        def effective_precision(self):
+            return {"decoder": "nvfp4" if built["chunk_size"] == 10 else "fp8"}
+
+    monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor",
+                        types.SimpleNamespace(HostPi05Thor=Thor, HostPi05ThorFP4=ThorFP4))
     frontend = binding.build_frontend(_Policy(), hardware="thor", batching="auto")
     assert built == {"num_views": 2, "chunk_size": 50}
-    assert frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
+    assert type(frontend) is Thor and frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
+    with caplog.at_level("INFO"):
+        binding.build_frontend(_Policy(_config(chunk_size=10)), hardware="thor", precision="nvfp4")
+        assert not caplog.records
+        assert type(binding.build_frontend(_Policy(), hardware="thor", precision="nvfp4")) is ThorFP4
+    assert "chunk_size of 50 runs the action decoder in fp8" in caplog.text
     with pytest.raises(binding.Unsupported, match="takes 10"):
         binding.build_frontend(_Policy(_config(num_inference_steps=5)), hardware="thor")
     with pytest.raises(binding.Unsupported, match="options on thor"):

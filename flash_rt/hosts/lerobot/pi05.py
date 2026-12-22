@@ -64,10 +64,10 @@ IMAGE_SIZE = (224, 224)
 # been checked against LeRobot on that hardware (it runs with a warning where not).
 HARDWARE = {
     "rtx_sm120": {"tiers": ("fp8", "bf16", "nvfp4"), "default": "fp8", "verified": True},
-    "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": False},
-    "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": False},
+    "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": True},
+    "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": True},
     "rtx_sm80": {"tiers": ("bf16",), "default": "bf16", "verified": True},
-    "thor": {"tiers": ("fp8",), "default": "fp8", "verified": True},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
 }
 
 # Each tier as frontend options and as the precision the frontend must report.
@@ -223,10 +223,13 @@ def _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs):
         raise Unsupported(f"frontend options on thor ({sorted(frontend_kwargs) or 'prompt_mode'})")
     if config.num_inference_steps != 10:
         raise Unsupported(f"num_inference_steps={config.num_inference_steps} on thor; its pipeline takes 10")
-    from flash_rt.hosts.lerobot._pi05_thor import HostPi05Thor
+    from flash_rt.hosts.lerobot._pi05_thor import HostPi05Thor, HostPi05ThorFP4
 
-    frontend = HostPi05Thor(_weights(policy, checkpoint_dir), num_views=camera_views(config),
-                            chunk_size=config.chunk_size)
+    cls = {"fp8": HostPi05Thor, "nvfp4": HostPi05ThorFP4}[tier]
+    frontend = cls(_weights(policy, checkpoint_dir), num_views=camera_views(config), chunk_size=config.chunk_size)
+    if frontend.effective_precision()["decoder"] != tier:
+        logger.info("FlashRT: %s on thor with a chunk_size of %d runs the action decoder in %s; its NVFP4 decoder takes "
+                    "10 rows", tier, config.chunk_size, frontend.effective_precision()["decoder"])
     frontend.lerobot_tier, frontend.lerobot_batching = tier, "rows"
     return frontend
 
