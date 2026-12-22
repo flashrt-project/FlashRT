@@ -69,3 +69,106 @@ def _bind_sm100(lib):
     lib.frt_hy_repack_fp4 = lib.frt_hy_repack_fp4_umma
     lib.frt_hy_rows_mx8_umma.argtypes = [P, P, P, I, I, I, P, I, I, P, P, P, P, I]   # LinearOptions.fp8_rows
     lib.frt_hy_rows_mx8_umma.restype = I
+    lib.frt_hy_rows_umma.argtypes = [P, P]
+    lib.frt_hy_rows_umma.restype = I
+
+
+class RowsUmmaArgs(ctypes.Structure):
+    """frt_hy_rows_umma_args (csrc/hybrid_sm100/rows_umma.h)."""
+    _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    _fields_ = [("format", _I), ("w", _P), ("w_sf", _P), ("R", _I), ("N", _I), ("K", _I), ("mode", _I), ("x", _P),
+                ("ldx", _I), ("norm_w", _P), ("eps", _F), ("offset", _F), ("xn", _P), ("ldn", _I), ("pqs", _P),
+                ("gs", _P), ("xq", _P), ("xsf", _P), ("xgs", _P), ("y", _P), ("ldy", _I), ("epilogue", _I),
+                ("seg_end", _I * 4), ("seg_scale", _F * 4), ("row_scale", _P), ("pdl", _I)]
+
+
+# where frt_hy_rows_umma takes its activation operand from (FRT_HY_UMMA_*)
+UMMA_Q, UMMA_BF16, UMMA_NORM, UMMA_SILU = 0, 1, 2, 3
+
+
+def rows_umma(pw, y: torch.Tensor, R: int, epi: int, stream, mode: int, x: torch.Tensor | None = None, norm=None,
+              xn: torch.Tensor | None = None, pqs: torch.Tensor | None = None, q=None, pdl: int = 1):
+    """One tcgen05 rows GEMM of pw (NVFP4 with its units copy, or FP8) into y [R, N]. The activation operand: q (the
+    quantized scratch, mode UMMA_Q) or made in the kernel from BF16 rows x (UMMA_BF16), from their RMSNorm
+    (UMMA_NORM, norm = (weight, eps, offset); xn: the normed rows are also written there) or from the SwiGLU of
+    x = [gate | up] times pqs (UMMA_SILU) -- NVFP4 on the weight's calibrated act_scale, FP8 as MXFP8."""
+    a = RowsUmmaArgs()
+    a.format, a.R, a.N, a.K, a.mode = pw.fmt, R, pw.N, pw.K, mode
+    if pw.fmt == hy.NVFP4:
+        a.w, a.w_sf = pw.units.data_ptr(), pw.units_sf.data_ptr()
+        if mode != UMMA_Q:
+            a.gs = pw.act_scale.data_ptr()
+    else:
+        a.w = pw.data.data_ptr()
+    if mode == UMMA_Q:
+        a.xq, a.xsf = q.xq.data_ptr(), q.xsf.data_ptr()
+        if pw.fmt == hy.NVFP4:
+            a.xgs = q.xgs.data_ptr()
+    else:
+        a.x, a.ldx = x.data_ptr(), x.stride(0)
+    if mode == UMMA_NORM:
+        nw, eps, offset = norm
+        a.norm_w, a.eps, a.offset = nw.data_ptr(), eps, offset
+        if xn is not None:
+            a.xn, a.ldn = xn.data_ptr(), xn.stride(0)
+    if mode == UMMA_SILU:
+        a.pqs = pqs.data_ptr()
+    a.y, a.ldy, a.epilogue = y.data_ptr(), y.stride(0), epi
+    for i, (e, sc) in enumerate(zip(pw.seg_end, pw.seg_scale)):
+        a.seg_end[i], a.seg_scale[i] = e, sc
+    a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
+    a.pdl = pdl
+    rc = hy.lib().frt_hy_rows_umma(ctypes.byref(a), stream.cuda_stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_rows_umma failed ({rc})")
+
+
+# the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
+# the quantization kernels before it); 0: those kernels, then the GEMM on their operand
+INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
+
+
+class Linear(hy.Linear):
+    """hy.Linear on SM 10.0: the rows calls that quantize their activations (LinearOptions.fp4_rows with the
+    checkpoint's static scales, LinearOptions.fp8_rows) are one kernel each, with the operand -- and the RMSNorm or
+    SwiGLU before it -- made by the GEMM's blocks for the columns they multiply (frt_hy_rows_umma)."""
+
+    def _inline(self, R: int) -> bool:
+        return INLINE and all(self._fp8_rows(p.w, R) or (self._fp4_rows(p.w, R) and self._static(p.w))
+                              for p in self.parts)
+
+    def _each(self, y, R, epi, stream, mode, **kw):
+        s = stream or torch.cuda.current_stream()
+        col = 0
+        for gm in self.parts:
+            rows_umma(gm.w, y[:, col:col + gm.w.N], R, epi, s, mode, **kw)
+            col += gm.w.N
+
+    def __call__(self, x, y, R, epi=hy.EPI_BF16, stream=None):
+        if not self._inline(R):
+            return super().__call__(x, y, R, epi, stream)
+        self._each(y, R, epi, stream, UMMA_BF16, x=x)
+
+    def norm_ok(self, R: int) -> bool:
+        if self._inline(R):
+            return all(p.w.K <= 5120 for p in self.parts)
+        return super().norm_ok(R)
+
+    def call_norm(self, h, y, R, norm, epi=hy.EPI_BF16, stream=None):
+        if not self._inline(R):
+            return super().call_norm(h, y, R, norm, epi, stream)
+        self._each(y, R, epi, stream, UMMA_NORM, x=h, norm=norm)
+
+    def rows_gu_ok(self, R: int) -> bool:
+        return not self._inline(R) and super().rows_gu_ok(R)
+
+    def fp4_static_ok(self, R: int) -> bool:   # the operand kernels of that path are inside the GEMM here
+        return not self._inline(R) and super().fp4_static_ok(R)
+
+    def mlp_down(self, gu, pqs, y, R, epi, stream=None) -> bool:
+        """hy.Linear.mlp_down; at R <= 16 rows the down projection takes bf16(silu(g) * u * pqs) of gu inside its
+        kernel."""
+        if R > self.ROWS_MAX or not self._inline(R):
+            return super().mlp_down(gu, pqs, y, R, epi, stream)
+        self._each(y, R, epi, stream, UMMA_SILU, x=gu, pqs=pqs)
+        return True

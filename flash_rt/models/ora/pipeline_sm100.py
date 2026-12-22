@@ -29,6 +29,7 @@ FP8_ROWS = int(os.environ.get("FRT_SM100_FP8_ROWS", "0"))
 
 class HybridDecoderSm100(HybridDecoderThor):
     ROWS_FP4 = True
+    linear_cls = hybrid_sm100.Linear
     dynamic_prefill = bool(int(os.environ.get("FRT_SM100_PREFILL_GRAPH", "1")))
 
 

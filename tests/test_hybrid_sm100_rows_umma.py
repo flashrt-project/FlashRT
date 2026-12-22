@@ -1,6 +1,7 @@
 """The rows GEMMs on tcgen05 (libflashrt_hybrid_sm100, csrc/hybrid_sm100/rows_umma.cu) against an FP64 product of the
-decoded operands: W4A4 (NVFP4 x NVFP4) and W8A8 (FP8 x MXFP8); every epilogue, 1..16 rows, one block per tile and K
-split over blocks (the partial sums added inside the kernel, the same bits every time)."""
+decoded operands: W4A4 (NVFP4 x NVFP4) and W8A8 (FP8 x MXFP8); every epilogue, 1..16 rows, the work split over blocks
+(the partial sums added inside the kernel, the same bits every time). The operand a kernel makes for itself (plain
+rows, their RMSNorm, the SwiGLU of gate | up) against the kernels that make it otherwise, bit for bit."""
 import pytest
 import torch
 
@@ -178,3 +179,106 @@ def test_rows_mx8_each_row_is_its_one_row_call(hy):
         lin(x[:R].contiguous(), y, R, hy.EPI_F32)
         torch.cuda.synchronize()
         assert torch.equal(y, full[:R])
+
+
+# ------------------------------------------------------------------------------- the operand made inside the kernel
+def _norm_ref(hy, x, nw, R, K, s):
+    xn = torch.zeros(R, K, dtype=BF16, device="cuda")
+    hy.call("frt_hy_rmsnorm_strided", x.data_ptr(), x.stride(0), nw.data_ptr(), xn.data_ptr(), K, R, K, 1e-6, 1.0,
+            s.cuda_stream, 0)
+    return xn
+
+
+def _silu_ref(hy, gu, pqs, R, K, s):
+    act = torch.zeros(R, K, dtype=BF16, device="cuda")
+    hy.call("frt_hy_silu_mul_scaled", gu.data_ptr(), gu.stride(0), pqs.data_ptr(), act.data_ptr(), K, R, K,
+            s.cuda_stream, 0)
+    return act
+
+
+def _sources(hy, R, K, gen):
+    """(mode, kernel arguments, the BF16 rows the mode quantizes -- from the kernels the decoder runs otherwise)."""
+    from flash_rt.hardware.blackwell import hybrid_sm100 as s100
+    s = torch.cuda.current_stream()
+    x = (torch.randn(R, K + 8, device="cuda", generator=gen) * torch.logspace(-2, 1, K + 8, device="cuda")).to(BF16)
+    nw = (torch.randn(K, device="cuda", generator=gen) * 0.2).to(BF16)
+    gu = (torch.randn(R, 2 * K + 8, device="cuda", generator=gen) * 3).to(BF16)
+    pqs = (torch.rand(K, device="cuda", generator=gen) + 0.5).to(BF16)
+    out = [(s100.UMMA_BF16, dict(x=x), x[:, :K].contiguous()),
+           (s100.UMMA_SILU, dict(x=gu, pqs=pqs), _silu_ref(hy, gu, pqs, R, K, s))]
+    if K <= 5120:
+        out.append((s100.UMMA_NORM, dict(x=x, norm=(nw, 1e-6, 1.0)), _norm_ref(hy, x, nw, R, K, s)))
+    return out
+
+
+@pytest.mark.parametrize("N,K", [(128, 256), (4096, 4096), (24576, 4096), (4096, 12288), (384, 5120)])
+@pytest.mark.parametrize("R", [1, 3, 8, 9, 16])
+def test_fp4_operand_in_kernel_is_the_quantization_kernel(hy, N, K, R):
+    """W4A4 on the static scale: the kernel's own operand (plain, normed, SwiGLU) gives the bits of the norm / SwiGLU
+    kernel, frt_hy_quant_rows_fp4_static and the GEMM on that operand."""
+    from flash_rt.hardware.blackwell import hybrid_sm100 as s100
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R + 1)
+    pw, q, _, _ = _case(hy, N, K, R, gen, row_scale=True)
+    pw.act_scale = torch.tensor([0.0113], dtype=F32, device="cuda")
+    s = torch.cuda.current_stream()
+    for mode, kw, rows in _sources(hy, R, K, gen):
+        hy.call("frt_hy_quant_rows_fp4_static", rows.data_ptr(), rows.stride(0), R, K, pw.act_scale.data_ptr(),
+                q.xq.data_ptr(), q.xsf.data_ptr(), q.xgs.data_ptr(), s.cuda_stream, 0)
+        ref = torch.zeros(R, N, dtype=F32, device="cuda")
+        hy._rows_fp4(pw, q, ref, R, hy.EPI_F32, s)
+        y = torch.zeros(R, N + 8, dtype=F32, device="cuda")
+        xn = torch.zeros(R, K + 8, dtype=BF16, device="cuda") if mode == s100.UMMA_NORM else None
+        s100.rows_umma(pw, y, R, hy.EPI_F32, s, mode, xn=xn, **kw)
+        torch.cuda.synchronize()
+        assert ref.abs().max() > 0
+        assert torch.equal(y[:, :N], ref), mode
+        assert not y[:, N:].any()
+        if xn is not None:
+            assert torch.equal(xn[:, :K], rows) and not xn[:, K:].any()
+
+
+@pytest.mark.parametrize("N,K", [(128, 128), (12352, 4096), (4096, 4096), (2944, 8192), (200, 2048)])
+@pytest.mark.parametrize("R", [1, 3, 8, 9, 16])
+def test_mx8_operand_in_kernel_is_the_quantization_kernel(hy, N, K, R):
+    """W8A8: the kernel's own MXFP8 operand gives the bits of frt_hy_quant_mx8 and the GEMM on that operand."""
+    from flash_rt.hardware.blackwell import hybrid_sm100 as s100
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R + 2)
+    pw, _, _, _ = _mx8_case(hy, N, K, R, gen, True)
+    q = hy._mx8_scratch(K, "cuda")
+    s = torch.cuda.current_stream()
+    for mode, kw, rows in _sources(hy, R, K, gen):
+        hy.call("frt_hy_quant_mx8", rows.data_ptr(), rows.stride(0), R, K, q.xq.data_ptr(), q.xsf.data_ptr(),
+                s.cuda_stream, 0)
+        ref = torch.zeros(R, N, dtype=F32, device="cuda")
+        hy._rows_mx8(pw, q, ref, R, hy.EPI_F32, s)
+        h0 = (torch.randn(R, N, device="cuda", generator=gen) * 3).to(BF16)
+        h = h0.clone()
+        y = torch.zeros(R, N + 8, dtype=F32, device="cuda")
+        s100.rows_umma(pw, y, R, hy.EPI_F32, s, mode, **kw)
+        s100.rows_umma(pw, h, R, hy.EPI_ADD, s, mode, **kw)
+        torch.cuda.synchronize()
+        assert ref.abs().max() > 0
+        assert torch.equal(y[:, :N], ref), mode
+        assert not y[:, N:].any()
+        assert torch.equal(h, (h0.to(F32) + ref.to(BF16).to(F32)).to(BF16))
+
+
+def test_operand_in_kernel_repeats_and_rows_are_independent(hy):
+    """The split of the work over blocks is a function of the shape alone: a call's bits repeat, and a row's values do
+    not depend on the rows next to it (W4A4, operand made in the kernel)."""
+    from flash_rt.hardware.blackwell import hybrid_sm100 as s100
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    N, K = 24576, 4096
+    pw, _, _, _ = _case(hy, N, K, 16, gen)
+    pw.act_scale = torch.tensor([0.02], dtype=F32, device="cuda")
+    s = torch.cuda.current_stream()
+    x = (torch.randn(16, K, device="cuda", generator=gen) * 2).to(BF16)
+    nw = (torch.randn(K, device="cuda", generator=gen) * 0.2).to(BF16)
+    full = torch.zeros(16, N, dtype=F32, device="cuda")
+    s100.rows_umma(pw, full, 16, hy.EPI_F32, s, s100.UMMA_NORM, x=x, norm=(nw, 1e-6, 1.0))
+    for R in (1, 4, 8, 9, 16):
+        for _ in range(2):
+            y = torch.zeros(R, N, dtype=F32, device="cuda")
+            s100.rows_umma(pw, y, R, hy.EPI_F32, s, s100.UMMA_NORM, x=x[:R].contiguous(), norm=(nw, 1e-6, 1.0))
+            torch.cuda.synchronize()
+            assert torch.equal(y, full[:R])
