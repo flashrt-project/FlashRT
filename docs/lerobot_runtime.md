@@ -1,0 +1,73 @@
+# The LeRobot runtime
+
+`flash_rt.hosts.lerobot` registers the runtime `flashrt` for LeRobot's `--policy.runtime`. LeRobot does not know what
+hardware it runs on; that is decided here.
+
+```bash
+pip install "flash-rt[hub]"            # prebuilt kernels where there are any
+pip install "flash-rt[hub,build]"      # and the tools to build them here where there are none
+lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
+```
+
+## Hardware
+
+| | π0.5 | GR00T N1.7 | prebuilt |
+|---|---|---|---|
+| SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4 | yes |
+| SM89: RTX 4090 | fp8 (default), bf16 | – | build |
+| SM90: H100 | bf16 | – | build |
+| SM80: A100, A800 | bf16 | – | build |
+| SM110: Jetson AGX Thor | fp8, 10 denoising steps, one observation at a time | – | build |
+
+The binding's `HARDWARE` table (`flash_rt/hosts/lerobot/pi05.py`, `groot.py`) says what is offered. A row whose
+`verified` is false runs the native pipeline of that hardware but has not been compared with LeRobot's own actions
+there: it logs a warning. SM120, SM80 (A800) and Thor have been compared; SM89 and SM90 have not. Hardware without a
+row is refused by name before anything is downloaded or built.
+
+## Where the native extensions come from
+
+In order, for the device the policy is on:
+
+1. a build in the package itself, or one made here before;
+2. the Kernel Hub, `flashrt/flashrt-<component>-<smXY>`;
+3. a build on this machine, once, into `~/.cache/flash_rt`.
+
+If none works, the error gives the reason for each. The runtime never falls back to the policy's own forward pass.
+
+The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]` (cmake, ninja, pybind11). It
+downloads the sources of the installed FlashRT version and CUTLASS, takes 6 minutes on a desktop with an RTX 5090 and
+longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it ahead of time:
+
+```bash
+python -c "from flash_rt.hosts._native import ensure_native_extensions as e; e('pi05')"
+```
+
+| variable | |
+|---|---|
+| `FLASHRT_AUTO_BUILD=0` | never build |
+| `FLASHRT_CACHE_DIR` | where builds go |
+| `FLASHRT_SOURCE_DIR`, `CUTLASS_DIR` | sources already on the machine (no download) |
+| `CUDACXX`, `CUDA_HOME` | the toolkit |
+| `FLASHRT_BUILD_JOBS` | files compiled at a time |
+
+## Publishing components for more hardware
+
+An installed FlashRT asks the Hub for a component by the device's name, so publishing one is enough: no FlashRT
+release is needed for it to be found. A component is taken when all of this holds:
+
+- its repository is `flashrt/flashrt-<component>-<smXY>`: `core`, `fa2`, `pi05`, `groot-n17` with `sm80`, `sm89`,
+  `sm90`, `sm110`, `sm121` (on `sm110`, `fp4` in place of `fa2`);
+- its version is the `_VERSION` of `flash_rt/hosts/_native.py`, and its `_COMPONENT` is `(_SOURCE, _VERSION, role)`:
+  every architecture of a version is built from the same kernel sources;
+- it has a variant for the torch and CUDA in use.
+
+A new `_SOURCE` or `_VERSION` in a release means publishing every architecture again; until then those not republished
+are built locally.
+
+## Adding hardware
+
+1. A row in `flash_rt/hosts/_targets.py`: the extension modules its frontends import and the CMake options.
+2. A row in the binding's `HARDWARE`, and the native frontend behind it. One derived from the RTX frontend needs
+   nothing else; a frontend of its own (Thor's) gets a host subclass like `_pi05_thor.py`.
+3. Its actions compared with LeRobot's on the device; then `verified`.
+4. Published components, when they are worth having.

@@ -6,10 +6,8 @@ binding module with an ``attach``; the options are the binding's
 (``precision``, ``calibration``, ...), passed through from
 ``--policy.runtime_kwargs``.
 
-A local build of core and FA2 takes precedence. With neither installed,
-``pip install "flash-rt[hub]"`` enables automatic download of the Kernel Hub
-builds at attachment (see ``flash_rt.hosts._native``); once cached, they work
-with HF_HUB_OFFLINE=1.
+The native extensions are the ones built here, else the Kernel Hub's for this
+device, else they are built on this machine (``docs/lerobot_runtime.md``).
 """
 
 from __future__ import annotations

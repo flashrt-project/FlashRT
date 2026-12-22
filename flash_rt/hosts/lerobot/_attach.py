@@ -21,6 +21,8 @@ import types
 
 import torch
 
+from flash_rt.hardware import detect_arch
+
 from .._native import ensure_native_extensions
 
 logger = logging.getLogger(__name__)
@@ -109,6 +111,8 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
         device = torch.device("cuda", torch.cuda.current_device())
     if frontend is None:
         with torch.cuda.device(device):
+            # what this hardware does not run is refused before anything is downloaded or built for it
+            binding.resolve_tier(build_kwargs.get("precision"), build_kwargs.get("hardware") or detect_arch())
             ensure_native_extensions(binding.KERNEL_COMPONENT)
     if offload_policy:
         with torch.cuda.device(device):
