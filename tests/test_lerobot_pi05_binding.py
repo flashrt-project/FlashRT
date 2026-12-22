@@ -727,7 +727,7 @@ def _fp8_frontend(mode="fixed", use_fp8=True):
     from flash_rt.hosts.lerobot._pi05_frontend import host_frontend_class
     Pi05TorchFrontendRtx = host_frontend_class(_Native)   # the frontend as a host drives it
     return Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, chunk_size=50, use_fp8=use_fp8, state_prompt_mode=mode,
-                                prefix_precision="fp8", decoder_precision="fp8", decoder_kernel="cublaslt")
+                                prefix_precision="fp8", decoder_precision="fp8", kernel_mode="cublaslt")
 
 
 @requires_gpu_ckpt

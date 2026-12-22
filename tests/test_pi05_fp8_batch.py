@@ -163,7 +163,7 @@ def frontend():
     gc.collect()
     torch.cuda.empty_cache()
     fe = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, chunk_size=50, use_fp8=True, state_prompt_mode="fixed",
-                              prefix_precision="fp8", decoder_precision="fp8", decoder_kernel="cublaslt")
+                              prefix_precision="fp8", decoder_precision="fp8", kernel_mode="cublaslt")
     fe.calibrate_samples([{"prompt_tokens": _ids(100 + i, 40 + i), "image_tensors": _views(100 + i)}
                           for i in range(3)])
     yield fe

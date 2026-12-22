@@ -339,7 +339,7 @@ out = rt.infer_batch([obs_0, ..., obs_7], noise=noise_8)   # list of 8 results
 The batched attention backend and `Pi05BatchedPipeline` take their
 width from `batch_size`; every folded buffer scales with it. The decoder
 defaults to cuBLASLt. The skinny GEMM family requires both
-`FLASHRT_ENABLE_PI05_SKINNY=ON` and explicit `decoder_kernel="skinny"`
+`FLASHRT_ENABLE_PI05_SKINNY=ON` and explicit `kernel_mode="skinny"`
 in the single or batched frontend; see `docs/pi05_decoder_skinny.md`.
 The separate `FLASHRT_ENABLE_PI05_NVFP4=ON` build option and explicit
 `prefix_precision="nvfp4"` move vision and encoder GEMMs to approximate

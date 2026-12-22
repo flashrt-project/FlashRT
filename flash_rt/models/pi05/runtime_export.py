@@ -373,7 +373,7 @@ def _parts(pl, identity, extra_regions, *, robot_action_dim=None,
         raise RuntimeError("export_runtime requires record_infer_graph() first")
     # Native consumers cannot run the Python timeout check and counter reset.
     if getattr(pl, "_mega", None) is not None:
-        raise RuntimeError("Pi0.5 runtime export requires decoder_kernel='skinny' instead of 'mega'")
+        raise RuntimeError("Pi0.5 runtime export requires kernel_mode='skinny' instead of 'mega'")
     exec_enable(pl)
     from flash_rt.runtime import export as _rt
 

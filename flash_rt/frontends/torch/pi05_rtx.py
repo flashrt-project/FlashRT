@@ -36,6 +36,7 @@ import torch.nn.functional as F
 
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
 from flash_rt.frontends._fp8_layout import select_fp8_layout
+from flash_rt.frontends.torch._pi05_rtx_precision import resolve_precision
 from flash_rt.frontends.torch._pi05_smoothquant import (
     calibration_identity,
     ENCODER_PROJECTIONS, inverse_input_scale, load_activation_max,
@@ -687,6 +688,9 @@ class Pi05TorchFrontendRtx:
     Mirrors the :class:`ThorPipelineTorch` public API (``set_prompt`` +
     ``infer`` + ``calibrate_with_real_data`` + ``get_latency_stats``) so the
     same eval scripts work on both hardware families.
+
+    On Linux SM120, ``kernel_mode="mega"`` selects the NVFP4 Full path for
+    SigLIP, the Gemma encoder and the action decoder before calibration.
     """
 
     # Pipeline class of the single-sample paths. A hardware binding of this
@@ -717,7 +721,8 @@ class Pi05TorchFrontendRtx:
                  smoothquant_alpha: float = 0.25,
                  smoothquant_preprocessing_id: Optional[str] = None,
                  weights=None,
-                 decoder_wide_rows: bool = False):
+                 decoder_wide_rows: bool = False,
+                 kernel_mode: Optional[str] = None):
         # ``weights``: a mapping of safetensors-style names to tensors (a
         # model already in memory) converted instead of
         # ``checkpoint_dir/model.safetensors``; ``checkpoint_dir`` then only
@@ -731,47 +736,14 @@ class Pi05TorchFrontendRtx:
         # sigma the sampler is the ODE one bit for bit. Construction-time
         # because the buffers are read by the captured graph.
         self._sde = bool(sde)
-        # Prefix (SigLIP + Gemma-2B) precision: "fp8" (per-tensor, calibrated)
-        # or "nvfp4" (sm_120a): every SigLIP GEMM and the Gemma FFNs run
-        # block-scaled 4-bit weights and activations with the quantization
-        # fused into their producers; the Gemma attention projections stay
-        # FP8.
-        # The decoder is not affected. FLASHRT_PI05_PREFIX_PRECISION
-        # overrides the default.
-        self._prefix_precision = (prefix_precision
-                                  or os.environ.get("FLASHRT_PI05_PREFIX_PRECISION", "fp8")).lower()
-        if self._prefix_precision not in ("fp8", "nvfp4"):
-            raise ValueError(f"prefix_precision must be fp8 or nvfp4, got {self._prefix_precision!r}")
-        # Decoder GEMM family for the calibrated FP8 decoder: "auto" picks
-        # the skinny K-split kernels on sm_120a builds, "cublaslt" keeps
-        # the library GEMMs, "skinny" requires the kernels, "mega" runs the
-        # NVFP4 decoder as one kernel on top of them. The environment
-        # variable FLASHRT_PI05_DECODER_KERNEL overrides the default.
         self._lifecycle_lock = threading.RLock()
         self._reload_failed = False
         # A skinny decoder chunk of 17 to 64 rows on the wide kernels (opt-in:
         # other kernels than the one-tile family, other bits).
         self._decoder_wide_rows = bool(decoder_wide_rows)
-        self._decoder_kernel = (decoder_kernel
-                                or os.environ.get("FLASHRT_PI05_DECODER_KERNEL", "cublaslt"))
-        # Decoder GEMM precision: "fp8" (per-tensor, calibrated) or "nvfp4"
-        # (block-scaled 4-bit weights and activations on the skinny decoder
-        # family, sm_120a only; activation global scales reuse the FP8
-        # calibration). FLASHRT_PI05_DECODER_PRECISION overrides the default.
-        default_precision = "nvfp4" if self._decoder_kernel == "mega" else "fp8"
-        self._decoder_precision = (decoder_precision
-                                   or os.environ.get("FLASHRT_PI05_DECODER_PRECISION", default_precision)).lower()
-        if self._decoder_precision not in ("fp8", "nvfp4"):
-            raise ValueError(f"decoder_precision must be fp8 or nvfp4, got {self._decoder_precision!r}")
-        if self._decoder_kernel == "mega" and self._decoder_precision != "nvfp4":
-            raise ValueError("decoder_kernel='mega' runs the NVFP4 decoder: it needs decoder_precision='nvfp4'")
-        if self._decoder_precision == "nvfp4":
-            if decoder_kernel is None and "FLASHRT_PI05_DECODER_KERNEL" not in os.environ:
-                self._decoder_kernel = "skinny"
-            elif self._decoder_kernel not in ("skinny", "mega"):
-                raise ValueError("decoder_precision='nvfp4' runs on the skinny decoder family "
-                                 "(decoder_kernel='skinny' or 'mega'), "
-                                 f"got decoder_kernel={self._decoder_kernel!r}")
+        # Resolve both tiers once per frontend, before quantization and capture.
+        self._kernel_mode, self._prefix_precision, self._decoder_precision = resolve_precision(
+            kernel_mode, prefix_precision, decoder_precision, os.environ, decoder_kernel=decoder_kernel)
         # Batched-mode width; set_batched_mode(batch_size=N) changes it.
         self._batch_size = PI05_BATCH_SIZE
         # Prefix features: pipelines export the encoder's final hidden
@@ -1018,7 +990,7 @@ class Pi05TorchFrontendRtx:
 
     def _pipeline_precision_kwargs(self) -> dict:
         kwargs = self._pipeline_precision_kwargs_base()
-        kwargs["decoder_kernel"] = self._decoder_kernel
+        kwargs["kernel_mode"] = self._kernel_mode
         kwargs["prefix_precision"] = self._prefix_precision
         kwargs["decoder_precision"] = self._decoder_precision
         return kwargs
@@ -1157,28 +1129,31 @@ class Pi05TorchFrontendRtx:
 
         logger.info("FP8 quantized %d GEMM weights (layout=%s)", len(fp8), self.fp8_layout)
 
-        # The skinny decoder family streams weight rows, i.e. wants [N, K].
-        # On the "kn" layout keep a transposed copy of the decoder weights
-        # under "<name>__nk" (same values, same per-tensor scale); the
-        # calibration and fallback paths keep using the "kn" tensors.
-        if (self.fp8_layout == "kn" and self._skinny_weights_wanted()
-                and self._decoder_precision != "nvfp4"):
-            n_copies = 0
-            for i in range(DEC_L):
-                for base in ("decoder_attn_qkv_w", "decoder_attn_o_w",
-                             "decoder_ffn_gate_up_w", "decoder_ffn_down_w"):
-                    name = f"{base}_{i}"
-                    w_fp8, scale = store[store_index[name]], store[store_index[name] + 1]
-                    w_nk = w_fp8.view(torch.uint8).t().contiguous().view(w_fp8.dtype)
-                    if inplace:
-                        store[store_index[name + "__nk"]].copy_(w_nk)
-                        continue
-                    store_index[name + "__nk"] = len(store)
-                    store.append(w_nk)
-                    fp8[name + "__nk"] = (w_nk.data_ptr(), scale.data_ptr())
-                    n_copies += 1
-            if not inplace:
-                logger.info("FP8 decoder weights transposed for the skinny family: %d", n_copies)
+        # The skinny decoder and final Gemma K/V tile read [N,K]. Store
+        # the transpose with its owning weights so all prompt graphs share
+        # one address and reload updates it in place. Preserve every FP8 bit.
+        def transpose_weight(name):
+            idx = store_index[name]
+            src, scale = store[idx], store[idx + 1]
+            packed = src.view(torch.uint8).t().contiguous().view(src.dtype)
+            key = name + "__nk"
+            if inplace:
+                store[store_index[key]].copy_(packed)
+            else:
+                store_index[key] = len(store)
+                store.append(packed)
+                fp8[key] = (packed.data_ptr(), scale.data_ptr())
+
+        if self.fp8_layout == "kn":
+            if self._kernel_mode == "mega" and self._prefix_precision == "nvfp4":
+                transpose_weight(f"encoder_attn_qkv_w_{ENC_L - 1}")
+            if self._skinny_weights_wanted() and self._decoder_precision != "nvfp4":
+                for i in range(DEC_L):
+                    for base in ("decoder_attn_qkv_w", "decoder_attn_o_w",
+                                 "decoder_ffn_gate_up_w", "decoder_ffn_down_w"):
+                        transpose_weight(f"{base}_{i}")
+                if not inplace:
+                    logger.info("FP8 decoder weights transposed for the skinny family: %d", 4 * DEC_L)
 
     # -----------------------------------------------------------------
     # Weight hot swap
@@ -1495,7 +1470,7 @@ class Pi05TorchFrontendRtx:
 
     def _skinny_weights_wanted(self) -> bool:
         """Whether the FP8 decoder may run on the skinny GEMM family."""
-        if not self.use_fp8 or self._decoder_kernel == "cublaslt":
+        if not self.use_fp8 or self._kernel_mode == "cublaslt":
             return False
         from flash_rt import flash_rt_kernels as fvk
         probe = getattr(fvk, "pi05_dec_skinny_available", None)

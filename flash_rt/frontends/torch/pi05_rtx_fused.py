@@ -159,7 +159,7 @@ def check_fused_options(*,
                 "tiers are Blackwell (SM120) kernels. Leave it unset.")
     spelled, kernel = requested(
         "decoder_kernel", decoder_kernel, "FLASHRT_PI05_DECODER_KERNEL")
-    if kernel == "skinny":
+    if kernel in ("skinny", "mega"):
         raise ValueError(
             f"{spelled} is not available on {target_name}: the skinny decoder "
             "family is an sm_120a kernel build. Leave it unset (library "
@@ -356,7 +356,8 @@ class Pi05TorchFrontendRtxFused(Pi05TorchFrontendRtx):
             use_cuda_graph=use_cuda_graph,
             denoise_trace=denoise_trace and not self._isomorphic,
             prefix_features=prefix_features,
-            decoder_kernel=decoder_kernel,
+            # The BF16 bindings select their own decoder independently of SM120.
+            kernel_mode=decoder_kernel or os.environ.get("FLASHRT_PI05_DECODER_KERNEL", "cublaslt"),
             prefix_precision=prefix_precision,
             sde=sde and not self._isomorphic,
             decoder_precision=decoder_precision,

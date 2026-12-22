@@ -475,7 +475,7 @@ class Pi05JaxFrontendRtx(Pi05TorchFrontendRtx):
                 f"prefix_precision must be fp8 or nvfp4, got {self._prefix_precision!r}")
         self._lifecycle_lock = threading.RLock()
         self._reload_failed = False
-        self._decoder_kernel = (
+        self._kernel_mode = (
             decoder_kernel
             or os.environ.get("FLASHRT_PI05_DECODER_KERNEL", "cublaslt")
         )
@@ -489,10 +489,10 @@ class Pi05JaxFrontendRtx(Pi05TorchFrontendRtx):
             raise ValueError(f"decoder_precision must be fp8 or nvfp4, got {self._decoder_precision!r}")
         if self._decoder_precision == "nvfp4":
             if decoder_kernel is None and "FLASHRT_PI05_DECODER_KERNEL" not in os.environ:
-                self._decoder_kernel = "skinny"
-            elif self._decoder_kernel != "skinny":
+                self._kernel_mode = "skinny"
+            elif self._kernel_mode != "skinny":
                 raise ValueError("decoder_precision='nvfp4' runs on the skinny decoder family "
-                                 f"(decoder_kernel='skinny'), got decoder_kernel={self._decoder_kernel!r}")
+                                 f"(decoder_kernel='skinny'), got decoder_kernel={self._kernel_mode!r}")
         self._batch_size = PI05_BATCH_SIZE
         self._prefix_features = bool(prefix_features)
         self._last_prompt_len = 0

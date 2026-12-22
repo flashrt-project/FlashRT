@@ -62,7 +62,7 @@ def _frontend(kernel, chunk=10):
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     # Calibration draws noise: frontends only agree when it is the same noise.
     torch.manual_seed(2026)
-    rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, chunk_size=chunk, decoder_kernel=kernel,
+    rt = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, chunk_size=chunk, kernel_mode=kernel,
                               prefix_precision="nvfp4", decoder_precision="nvfp4")
     obs = [_make_obs(s) for s in range(3)]
     rt.set_prompt(PROMPT)
@@ -267,7 +267,7 @@ def test_nonfinite_output_without_timeout_is_rejected():
 
 def test_mega_graph_requires_python_error_handling():
     pipe = _covered_pipeline(_graph=object(), _mega=object())
-    with pytest.raises(RuntimeError, match="decoder_kernel='skinny'"):
+    with pytest.raises(RuntimeError, match="kernel_mode='skinny'"):
         pipe.export_runtime()
 
 
@@ -288,8 +288,10 @@ def test_one_launch_replaces_the_loop_only_when_requested():
 
 def test_frontend_does_not_quietly_run_something_else():
     rtx = pytest.importorskip("flash_rt.frontends.torch.pi05_rtx")
-    with pytest.raises(ValueError, match="nvfp4"):
-        rtx.Pi05TorchFrontendRtx("/nonexistent", decoder_kernel="mega", decoder_precision="fp8")
+    for selector in ("kernel_mode", "decoder_kernel"):
+        for option in ("prefix_precision", "decoder_precision"):
+            with pytest.raises(ValueError, match="nvfp4-full"):
+                rtx.Pi05TorchFrontendRtx("unused", **{selector: "mega", option: "fp8"})
 
 
 def test_rejects_unknown_kernel_names():

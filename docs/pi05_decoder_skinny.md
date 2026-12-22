@@ -1,7 +1,7 @@
 # Pi0.5 decoder on the skinny FP8 GEMM family (RTX 5090, sm_120a)
 
 This experimental path requires `-DFLASHRT_ENABLE_PI05_SKINNY=ON` at
-build time and `decoder_kernel="skinny"` at runtime. Both the frontend
+build time and `kernel_mode="skinny"` at runtime. Both the frontend
 and pipeline default to `cublaslt`; a default build excludes these kernels.
 
 The action expert of Pi0.5 runs ten denoising steps over a ten-row action
@@ -18,8 +18,10 @@ so every GEMM prefetches its weights while the previous kernel drains.
 
 Source: `csrc/kernels/pi05/pi05_decoder_skinny_fp8_sm120.cu` (bindings `pi05_dec_skinny_*`),
 selected by the `Pi05Pipeline` / `Pi05TorchFrontendRtx` keyword
-`decoder_kernel` (`"cublaslt"` default, `"skinny"`, `"auto"`) or the
-environment variable `FLASHRT_PI05_DECODER_KERNEL`. Only the calibrated FP8
+`kernel_mode` (`"cublaslt"` default, `"skinny"`, `"auto"`) or the
+environment variable `FLASHRT_PI05_KERNEL_MODE`. For `"mega"` and the
+NVFP4 Full profile, see [Pi0.5 Megakernel](pi05_mega_decoder.md).
+Only the calibrated FP8
 decoder uses it; calibration, the BF16 decoder, INT8, the encoder and the
 vision tower are unchanged. `FLASHRT_PI05_SKINNY_PDL=0` disables the
 programmatic dependent launch attribute for debugging.

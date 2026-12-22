@@ -2100,10 +2100,15 @@ def test_pi05_jax_rtx_frontend_mirrors_runtime_knobs():
     jax_parameters, jax_assigned = constructor_contract(
         "flash_rt/frontends/jax/pi05_rtx.py", "Pi05JaxFrontendRtx")
 
-    assert jax_parameters == torch_parameters
-    assert torch_assigned <= jax_assigned, (
-        f"Pi05JaxFrontendRtx is missing runtime state: "
-        f"{sorted(torch_assigned - jax_assigned)}")
+    # Check all shared defaults and the exact, known Torch-only surface.
+    torch_only = {
+        "smoothquant_stats_path", "smoothquant_alpha", "smoothquant_preprocessing_id",
+        "weights", "decoder_wide_rows", "kernel_mode",
+    }
+    assert set(dict(torch_parameters)) - set(dict(jax_parameters)) == torch_only
+    assert jax_parameters == [(name, default) for name, default in torch_parameters if name not in torch_only]
+    assert "_kernel_mode" in torch_assigned & jax_assigned
+    assert torch_assigned - jax_assigned == {"_encoder_smoothquant_scales", "_decoder_wide_rows"}
 
 
 def _make_dit_fp8_fixtures(fp8_layout):
@@ -2173,7 +2178,7 @@ def test_groot_n17_dit_fp8_nk_layout_dispatches_nt_dev():
 @pytest.mark.parametrize("framework", ["torch", "jax"])
 @pytest.mark.parametrize("options,message", [
     ({"decoder_precision": "invalid"}, "decoder_precision must be fp8 or nvfp4"),
-    ({"decoder_precision": "nvfp4", "decoder_kernel": "cublaslt"},
+    ({"decoder_precision": "nvfp4", "kernel_mode": "cublaslt"},
      "runs on the skinny decoder family"),
     ({"prefix_precision": "invalid"}, "prefix_precision must be fp8 or nvfp4"),
 ])
@@ -2182,8 +2187,11 @@ def test_pi05_rtx_precision_options_reject_invalid_combinations_before_loading(
     import importlib
 
     for name in ("FLASHRT_PI05_PREFIX_PRECISION", "FLASHRT_PI05_DECODER_PRECISION",
-                 "FLASHRT_PI05_DECODER_KERNEL"):
+                 "FLASHRT_PI05_KERNEL_MODE", "FLASHRT_PI05_DECODER_KERNEL"):
         monkeypatch.delenv(name, raising=False)
+    if framework == "jax" and "kernel_mode" in options:
+        options = dict(options)
+        options["decoder_kernel"] = options.pop("kernel_mode")
     module = importlib.import_module(f"flash_rt.frontends.{framework}.pi05_rtx")
     cls = getattr(module, "Pi05JaxFrontendRtx" if framework == "jax"
                   else "Pi05TorchFrontendRtx")

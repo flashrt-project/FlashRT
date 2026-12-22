@@ -161,7 +161,7 @@ class Pi05Loops:
 
     def _decoder_one_kernel(self, rtc_prefix_len: int, stream: int) -> bool:
         """Launch the denoising loop below as one kernel, if the pass has one
-        for this call (:class:`Pi05Pipeline` with ``decoder_kernel="mega"``).
+        for this call (:class:`Pi05Pipeline` with ``kernel_mode="mega"``).
         Returns whether it did."""
         return False
 
@@ -260,11 +260,11 @@ class Pi05Pipeline(Pi05Loops):
     # Epsilon of the BF16 path's SigLIP layer norms.
     _siglip_ln_eps = 1e-5
 
-    # decoder_kernel="mega": the NVFP4 decoder as one persistent kernel, for
-    # the runs it implements (flash_rt/models/pi05/mega_decoder.py). Captured
-    # graphs use its device memory, so it lives as long as the pipeline.
+    # Megakernel mode uses specialized prefix operators and a persistent
+    # decoder. Graphs reference their resources for the pipeline lifetime.
     _mega_requested = False
     _mega = None
+    _mega_prefix = None
 
     def __init__(self, gemm, fvk, attn_backend, weights, *,
                  num_views: int, max_prompt_len: int,
@@ -280,10 +280,15 @@ class Pi05Pipeline(Pi05Loops):
                  fixed_shape: bool = False,
                  denoise_trace: bool = False,
                  prefix_export: bool = False,
-                 decoder_kernel: str = "cublaslt",
+                 decoder_kernel: str | None = None,
                  prefix_precision: str = "fp8",
                  sde: bool = False,
-                 decoder_precision: str = "fp8"):
+                 decoder_precision: str = "fp8",
+                 kernel_mode: str | None = None):
+        if kernel_mode is None:
+            kernel_mode = decoder_kernel if decoder_kernel is not None else "cublaslt"
+        elif decoder_kernel is not None and kernel_mode.lower() != decoder_kernel.lower():
+            raise ValueError("Conflicting kernel_mode and decoder_kernel. Set only one kernel mode.")
         self.gemm = gemm
         self.fvk = fvk
         self.attn = attn_backend
@@ -428,19 +433,18 @@ class Pi05Pipeline(Pi05Loops):
         self._gemms_autotuned = False
         self._fp8_current_decoder_step = -1
         self._allocate_fp8_scratch()
-        # Skinny FP8 decoder GEMM family (sm_120a): K-split partials with
-        # fused consumers and programmatic dependent launch. Selected by
-        # ``decoder_kernel`` ("auto" | "skinny" | "mega" | "cublaslt"); only the
-        # calibrated FP8 decoder path uses it, everything else is unchanged.
-        self._skinny = self._init_skinny_decoder(decoder_kernel)
+        # Both skinny and mega use the calibrated skinny decoder resources.
+        # Mega additionally selects the specialized NVFP4 prefix below.
+        self._skinny = self._init_skinny_decoder(kernel_mode)
         # NVFP4 decoder: the skinny family's GEMMs on block-scaled 4-bit
         # weights and activations; the consumers emit NVFP4 directly.
         self._dec_fp4 = self._init_decoder_nvfp4(decoder_precision)
         if self._skinny and self._dec_fp4:
             self._skinny_attn_tiles = self._SKINNY_ATTN_WIDE_TILES_NVFP4
-        self._mega_requested = (decoder_kernel or "").lower() == "mega"
-        if self._mega_requested and not self._dec_fp4:
-            raise ValueError("decoder_kernel='mega' runs the NVFP4 decoder: it needs decoder_precision='nvfp4'")
+        self._mega_requested = (kernel_mode or "").lower() == "mega"
+        if self._mega_requested and (not self._dec_fp4 or (prefix_precision or "").lower() != "nvfp4"):
+            raise ValueError("kernel_mode='mega' requires both NVFP4 tiers. "
+                             "Set prefix_precision and decoder_precision to 'nvfp4'.")
         # NVFP4 prefix FFNs: SigLIP and Gemma FFNs on block-scaled 4-bit
         # operands with the quantization fused into their producers; the
         # attention projections keep the calibrated FP8 path.
@@ -461,6 +465,11 @@ class Pi05Pipeline(Pi05Loops):
         self._graph_stream = None  # ctypes.c_void_p
         from flash_rt.core.cuda_buffer import _cudart
         self._cudart = _cudart
+        # Only the single-sample RTX pipeline has this layout. Decide once,
+        # independently of a later decoder fallback on a particular graph.
+        if type(self) is Pi05Pipeline and self._mega_requested and self._ffn_fp4:
+            from flash_rt.models.pi05.mega_prefix import PrefixOperators
+            self._mega_prefix = PrefixOperators.create(_cudart)
 
         # Pre-expand vision position embedding across num_views (see
         # ``vision_encoder``'s patch embed path). Blackwell uses
@@ -984,7 +993,7 @@ class Pi05Pipeline(Pi05Loops):
     def _init_skinny_decoder(self, mode: str) -> bool:
         mode = (mode or "auto").lower()
         if mode not in ("auto", "skinny", "mega", "cublaslt"):
-            raise ValueError(f"decoder_kernel must be auto|skinny|mega|cublaslt, got {mode!r}")
+            raise ValueError(f"kernel_mode must be auto|skinny|mega|cublaslt, got {mode!r}")
         if mode == "cublaslt" or not (self.use_fp8 and self.use_fp8_decoder):
             return False
         probe = getattr(self.fvk, "pi05_dec_skinny_available", None)
@@ -992,7 +1001,7 @@ class Pi05Pipeline(Pi05Loops):
         if not available:
             if mode in ("skinny", "mega"):
                 raise RuntimeError(
-                    f"decoder_kernel={mode!r} needs the sm_120a kernel build "
+                    f"kernel_mode={mode!r} needs the sm_120a kernel build "
                     "(GPU_ARCH=120, FLASHRT_ENABLE_PI05_SKINNY=ON) on a Blackwell GPU")
             return False
         # Weight rows: the family reads [N, K]; the "kn" layout carries a
@@ -1007,7 +1016,7 @@ class Pi05Pipeline(Pi05Loops):
         else:
             if mode == "skinny":
                 raise RuntimeError(
-                    "decoder_kernel='skinny' needs [N, K] decoder weights; the "
+                    "kernel_mode='skinny' needs [N, K] decoder weights; the "
                     "frontend did not provide the transposed copies")
             return False
         self._skinny_pdl = os.environ.get("FLASHRT_PI05_SKINNY_PDL", "1") != "0"
@@ -1270,7 +1279,7 @@ class Pi05Pipeline(Pi05Loops):
         if not self._skinny:
             raise RuntimeError(
                 "decoder_precision='nvfp4' runs on the skinny decoder family: it needs "
-                "decoder_kernel='skinny', the calibrated FP8 decoder and a "
+                "kernel_mode='skinny', the calibrated FP8 decoder and a "
                 "FLASHRT_ENABLE_PI05_SKINNY=ON build")
         missing = [fn for fn in self._DEC_FP4_KERNELS if not hasattr(self.fvk, fn)]
         if missing:
@@ -1570,20 +1579,28 @@ class Pi05Pipeline(Pi05Loops):
         _ck(fvk.nvfp4_norm_quant(x_ptr, W["vision_pre_attn_norm_w"][i], W["vision_pre_attn_norm_b"][i], 0, 1e-5,
                                  x4, x4sf, one, m, VIS_D, stream), "norm")
         w, sf, _ = t["qkv"]
-        _ck(fvk.nvfp4_gemm_bias_res_bf16out(x4, w, x4sf, sf, W["vision_attn_qkv_b"][i], 0, qkv_ptr,
-                                            m, 3 * VIS_D, VIS_D, self._ffn_fp4_s(("vis", i, "qkv")), 0.0, 0,
-                                            stream), "qkv")
+        ops = self._mega_prefix
+        if ops is None or not ops.vis_qkv(
+                i, m, x4, x4sf, w, sf, W["vision_attn_qkv_b"][i], qkv_ptr,
+                self._ffn_fp4_s(("vis", i, "qkv")), stream):
+            _ck(fvk.nvfp4_gemm_bias_res_bf16out(x4, w, x4sf, sf, W["vision_attn_qkv_b"][i], 0, qkv_ptr,
+                                                m, 3 * VIS_D, VIS_D, self._ffn_fp4_s(("vis", i, "qkv")), 0.0, 0,
+                                                stream), "qkv")
         if o_ptr and hasattr(fvk, "fused_qkv_attention"):
-            _ck(fvk.fused_qkv_attention(1, qkv_ptr, qkv_ptr + 2 * VIS_D, qkv_ptr + 4 * VIS_D, 3 * VIS_D, 0, 0, 0,
-                                        0, 0, o_ptr, VIS_D, views, m // views, VIS_NH, VIS_HD, VIS_HD ** -0.5,
-                                        stream), "attention")
+            if ops is None or not ops.vis_attn(i, m, qkv_ptr, o_ptr, views, stream):
+                _ck(fvk.fused_qkv_attention(1, qkv_ptr, qkv_ptr + 2 * VIS_D, qkv_ptr + 4 * VIS_D, 3 * VIS_D, 0, 0, 0,
+                                            0, 0, o_ptr, VIS_D, views, m // views, VIS_NH, VIS_HD, VIS_HD ** -0.5,
+                                            stream), "attention")
         else:
             split_fn()
             o_ptr = attn_fn()
         _ck(fvk.nvfp4_quant(o_ptr, VIS_D, x4, x4sf, one, m, VIS_D, stream), "o quant")
         w, sf, _ = t["o"]
-        _ck(fvk.nvfp4_gemm_bias_res_bf16out(x4, w, x4sf, sf, W["vision_attn_o_b"][i], x_ptr, x_ptr,
-                                            m, VIS_D, VIS_D, self._ffn_fp4_s(("vis", i, "o")), 1.0, 0, stream), "o")
+        if ops is None or not ops.vis_res(
+                "Vot", i, m, x4, x4sf, w, sf, W["vision_attn_o_b"][i], x_ptr,
+                self._ffn_fp4_s(("vis", i, "o")), VIS_D, stream):
+            _ck(fvk.nvfp4_gemm_bias_res_bf16out(x4, w, x4sf, sf, W["vision_attn_o_b"][i], x_ptr, x_ptr,
+                                                m, VIS_D, VIS_D, self._ffn_fp4_s(("vis", i, "o")), 1.0, 0, stream), "o")
 
     def _vision_ffn_nvfp4(self, i: int, m: int, x_ptr: int, stream: int) -> None:
         """x += FFN(LayerNorm(x)) on NVFP4: LayerNorm -> e2m1, up GEMM with
@@ -1604,13 +1621,20 @@ class Pi05Pipeline(Pi05Loops):
         _ck(fvk.nvfp4_norm_quant(x_ptr, W["vision_pre_ffn_norm_w"][i], W["vision_pre_ffn_norm_b"][i], 0, 1e-5,
                                  x4, x4sf, self._ffn_fp4_one.ptr.value, m, VIS_D, stream), "norm")
         up_w, up_sf, _ = t["up"]
-        _ck(fvk.nvfp4_gemm_bias_gelu_fp4out(x4, up_w, x4sf, up_sf, t["up_b"], h4, h4sf, mp, hp, VIS_D,
-                                            self._ffn_fp4_s(("vis", i, "up")), self._ffn_fp4_s(("vis", i, "nc")),
-                                            stream), "up")
+        ops = self._mega_prefix
+        if ops is None or not ops.vis_up(
+                i, mp, x4, x4sf, up_w, up_sf, t["up_b"], h4, h4sf, self._ffn_fp4_s(("vis", i, "up")),
+                self._ffn_fp4_s(("vis", i, "nc")), hp, stream):
+            _ck(fvk.nvfp4_gemm_bias_gelu_fp4out(x4, up_w, x4sf, up_sf, t["up_b"], h4, h4sf, mp, hp, VIS_D,
+                                                self._ffn_fp4_s(("vis", i, "up")), self._ffn_fp4_s(("vis", i, "nc")),
+                                                stream), "up")
         dn_w, dn_sf, _ = t["down"]
-        _ck(fvk.nvfp4_gemm_bias_res_bf16out(h4, dn_w, h4sf, dn_sf, W["vision_ffn_down_b"][i], x_ptr, x_ptr,
-                                            m, VIS_D, hp, self._ffn_fp4_s(("vis", i, "down")), 1.0, 0, stream),
-            "down")
+        if ops is None or not ops.vis_res(
+                "Vdn", i, m, h4, h4sf, dn_w, dn_sf, W["vision_ffn_down_b"][i], x_ptr,
+                self._ffn_fp4_s(("vis", i, "down")), hp, stream):
+            _ck(fvk.nvfp4_gemm_bias_res_bf16out(h4, dn_w, h4sf, dn_sf, W["vision_ffn_down_b"][i], x_ptr, x_ptr,
+                                                m, VIS_D, hp, self._ffn_fp4_s(("vis", i, "down")), 1.0, 0, stream),
+                "down")
 
     def _encoder_ffn_nvfp4(self, i: int, m: int, x_ptr: int, x_norm_ptr: int, stream: int) -> None:
         """x += x_norm (the attention projection), then x_norm = FFN(RMS(x))
@@ -1632,10 +1656,12 @@ class Pi05Pipeline(Pi05Loops):
         _ck(fvk.nvfp4_norm_quant(x_ptr, 0, 0, 1, 1e-6, x4, x4sf, self._ffn_fp4_one.ptr.value, m, ENC_D, stream,
                                  residual=x_norm_ptr), "residual norm")
         gu_w, gu_sf = t["gate_up"][:2]
-        _ck(fvk.nvfp4_gemm_geglu_fold_fp4out(x4, gu_w, x4sf, gu_sf, fold, h4sf, mp, 2 * ENC_H, ENC_D,
-                                             self._ffn_fp4_s(("enc", i, "gate")), self._ffn_fp4_s(("enc", i, "up")),
-                                             self._ffn_fp4_s(("enc", i, "nc")), stream), "gate_up")
-        fvk.fp4_swiglu_even_col_compact_v2(fold, h4, m, ENC_H, stream)
+        ops = self._mega_prefix
+        if ops is None or not ops.gemma_gu(self, i, m, x4, x4sf, gu_w, gu_sf, h4, h4sf, stream):
+            _ck(fvk.nvfp4_gemm_geglu_fold_fp4out(x4, gu_w, x4sf, gu_sf, fold, h4sf, mp, 2 * ENC_H, ENC_D,
+                                                 self._ffn_fp4_s(("enc", i, "gate")), self._ffn_fp4_s(("enc", i, "up")),
+                                                 self._ffn_fp4_s(("enc", i, "nc")), stream), "gate_up")
+            fvk.fp4_swiglu_even_col_compact_v2(fold, h4, m, ENC_H, stream)
         dn_w, dn_sf, _ = t["down"]
         _ck(fvk.nvfp4_gemm_bias_res_bf16out(h4, dn_w, h4sf, dn_sf, self._ffn_fp4_zero_bias.ptr.value, 0, x_norm_ptr,
                                             m, ENC_D, ENC_H, self._ffn_fp4_s(("enc", i, "down")), 0.0, 1, stream),
@@ -2089,23 +2115,37 @@ class Pi05Pipeline(Pi05Loops):
         # B0: LayerNorm(vision output) → project 1152→2048 + bias → encoder_x[:vs_enc]
         # When vision_pool_factor > 1, read from vision_x_pooled (reduced token count);
         # otherwise vision_x_pooled aliases vision_x so behaviour is unchanged.
-        fvk.layer_norm(
-            B["vision_x_pooled"].ptr.value,
-            W["vision_final_norm_w"], W["vision_final_norm_b"],
-            B["vision_x_norm"].ptr.value,
-            vs_enc, VIS_D, self._siglip_ln_eps, stream=stream)
+        ops = self._mega_prefix
+        projector_fp8 = use_fp8 and "vision_projector_w" in W.get("fp8", {})
+        projected = False
+        if (ops is not None and projector_fp8 and self.fp8_calibrated
+                and "vision_projector_w" in self.fp8_act_scales):
+            act_fp8_ptr, _ = self._pick_fp8_scratch("vision_projector_w", vs_enc * VIS_D)
+            sp = self._fp8_static_scale_ptr("vision_projector_w")
+            if ops.vis_final_ln_fp8(B["vision_x_pooled"].ptr.value, W["vision_final_norm_w"],
+                                    W["vision_final_norm_b"], act_fp8_ptr, vs_enc, self._siglip_ln_eps, sp, stream):
+                w_fp8_ptr, w_scale_ptr = self._weight_fp8("vision_projector_w")
+                self._fp8_matmul(act_fp8_ptr, w_fp8_ptr, B["encoder_x"].ptr.value, vs_enc, ENC_D, VIS_D, sp,
+                                 w_scale_ptr, stream)
+                projected = True
+        if not projected:
+            fvk.layer_norm(
+                B["vision_x_pooled"].ptr.value,
+                W["vision_final_norm_w"], W["vision_final_norm_b"],
+                B["vision_x_norm"].ptr.value,
+                vs_enc, VIS_D, self._siglip_ln_eps, stream=stream)
 
-        if use_fp8 and "vision_projector_w" in self.weights.get("fp8", {}):
-            self._fp8_gemm(
-                B["vision_x_norm"].ptr.value, vs_enc * VIS_D,
-                "vision_projector_w",
-                B["encoder_x"].ptr.value,
-                vs_enc, ENC_D, VIS_D, stream)
-        else:
-            gemm.bf16_nn(
-                B["vision_x_norm"].ptr.value, W["encoder_multi_modal_projector_w"],
-                B["encoder_x"].ptr.value,
-                vs_enc, ENC_D, VIS_D, stream=stream)
+            if projector_fp8:
+                self._fp8_gemm(
+                    B["vision_x_norm"].ptr.value, vs_enc * VIS_D,
+                    "vision_projector_w",
+                    B["encoder_x"].ptr.value,
+                    vs_enc, ENC_D, VIS_D, stream)
+            else:
+                gemm.bf16_nn(
+                    B["vision_x_norm"].ptr.value, W["encoder_multi_modal_projector_w"],
+                    B["encoder_x"].ptr.value,
+                    vs_enc, ENC_D, VIS_D, stream=stream)
         if not self._strict_visual_fusion:
             fvk.add_bias_bf16(
                 B["encoder_x"].ptr.value, W["encoder_multi_modal_projector_b"],
@@ -2115,6 +2155,32 @@ class Pi05Pipeline(Pi05Loops):
 
         # B1-B5: 18 encoder layers. Fuse previous B5 residual into this B1's RMS→FP8
         self._encoder_layers(seq, use_fp8 and self.fp8_calibrated, stream)
+
+    def _enc_attn_fp8out(self, i: int, seq: int, stream: int) -> None:
+        """Write the calibrated FP8 input of the O projection in the FA2 epilogue.
+
+        This saves the BF16 store and the subsequent quantize_fp8_static launch.
+        """
+        a = self.attn
+        wn = f"encoder_attn_o_w_{i}"
+        act_fp8_ptr, _ = self._pick_fp8_scratch(wn, seq * ENC_D)
+        sp = self._fp8_static_scale_ptr(wn)
+        q = a.enc_Q[:seq].unsqueeze(0)
+        k = a.enc_K[i, :seq].unsqueeze(0)
+        v = a.enc_V[i, :seq].unsqueeze(0)
+        o = a._enc_O[:, :seq]
+        la, oa = a._enc_lse_accum, a._enc_o_accum
+        a._fa2.fwd_bf16_fp8out(
+            Q=q.data_ptr(), K=k.data_ptr(), V=v.data_ptr(), O=o.data_ptr(), softmax_lse=a._enc_lse.data_ptr(),
+            softmax_lse_accum=la.data_ptr() if la is not None else 0, o_accum=oa.data_ptr() if oa is not None else 0,
+            batch=1, seqlen_q=seq, seqlen_k=seq, num_heads_q=q.shape[2], num_heads_kv=k.shape[2], head_dim=q.shape[3],
+            q_strides=(q.stride(0), q.stride(1), q.stride(2)), k_strides=(k.stride(0), k.stride(1), k.stride(2)),
+            v_strides=(v.stride(0), v.stride(1), v.stride(2)), o_strides=(o.stride(0), o.stride(1), o.stride(2)),
+            O_fp8=act_fp8_ptr, o_fp8_scale=sp, o_fp8_strides=(seq * ENC_D, ENC_D, ENC_HD), skip_bf16_output=True,
+            softmax_scale=1.0 / (q.shape[3] ** 0.5), num_sms=a._num_sms, stream=stream)
+        w_fp8_ptr, w_scale_ptr = self._weight_fp8(wn)
+        self._fp8_matmul(act_fp8_ptr, w_fp8_ptr, self.bufs["encoder_x_norm"].ptr.value, seq, ENC_D, ENC_D, sp,
+                         w_scale_ptr, stream)
 
     def _encoder_layer(self, i: int, seq: int, fuse_b1: bool, stream: int) -> None:
         """One Gemma-2B encoder layer."""
@@ -2127,6 +2193,8 @@ class Pi05Pipeline(Pi05Loops):
         use_int8_enc = self.use_int8_encoder
 
         # B1: RMSNorm → QKV GEMM
+        ops = self._mega_prefix
+        kv_done = False
         if use_int8_enc:
             # Fused RMSNorm → INT8 (one global-memory pass, no intermediate BF16)
             qkv_name = f"encoder_attn_qkv_w_{i}"
@@ -2166,11 +2234,14 @@ class Pi05Pipeline(Pi05Loops):
                     B["encoder_x"].ptr.value, self._rms_ones_enc.ptr.value,
                     B["enc_act_fp8"].ptr.value,
                     seq, ENC_D, 1e-6, act_scale_ptr, stream=stream)
-            self._fp8_gemm_fused(
-                B["enc_act_fp8"].ptr.value, qkv_name,
-                B["encoder_QKV"].ptr.value,
-                seq, (ENC_NH + 2 * ENC_NKV) * ENC_HD, ENC_D,
-                act_scale_ptr, stream)
+            if ops is not None and i == ENC_L - 1 and not self.prefix_export:
+                kv_done = ops.gemma_kv_last(self, i, seq, B["enc_act_fp8"].ptr.value, act_scale_ptr, stream)
+            if not kv_done:
+                self._fp8_gemm_fused(
+                    B["enc_act_fp8"].ptr.value, qkv_name,
+                    B["encoder_QKV"].ptr.value,
+                    seq, (ENC_NH + 2 * ENC_NKV) * ENC_HD, ENC_D,
+                    act_scale_ptr, stream)
         elif self.use_fp8:
             # Pre-calibration FP8 path: separate RMSNorm + dynamic quant inside _fp8_gemm
             fvk.rms_norm(
@@ -2194,13 +2265,18 @@ class Pi05Pipeline(Pi05Loops):
 
         # Split QKV + apply RoPE. K/V go into attn_backend's layer cache slice.
         k_ptr, v_ptr = self._enc_kv_layer_ptrs(i, offset_tokens=0)
-        fvk.qkv_split_rope(
-            B["encoder_QKV"].ptr.value,
-            B["encoder_rope_weights"].ptr.value,
-            attn_ptrs["enc_Q"],  # (seq, 8, 256) — split from QKV into attn buf
-            k_ptr, v_ptr,
-            seq, ENC_NH * ENC_HD, ENC_NKV * ENC_HD, ENC_NKV * ENC_HD,
-            ENC_HD, stream=stream)
+        if not kv_done and ops is not None and fused and not use_int8_enc:
+            kv_done = ops.gemma_rope_vec(
+                i, B["encoder_QKV"].ptr.value, B["encoder_rope_weights"].ptr.value,
+                attn_ptrs["enc_Q"], k_ptr, v_ptr, seq, stream)
+        if not kv_done:
+            fvk.qkv_split_rope(
+                B["encoder_QKV"].ptr.value,
+                B["encoder_rope_weights"].ptr.value,
+                attn_ptrs["enc_Q"],  # (seq, 8, 256) — split from QKV into attn buf
+                k_ptr, v_ptr,
+                seq, ENC_NH * ENC_HD, ENC_NKV * ENC_HD, ENC_NKV * ENC_HD,
+                ENC_HD, stream=stream)
 
         if i == ENC_L - 1 and not self.prefix_export:
             # Last layer: no post-attn projection/FFN needed — encoder output is
@@ -2209,40 +2285,48 @@ class Pi05Pipeline(Pi05Loops):
             # hidden state is the true final residual stream.
             return
 
-        # B2: Attention (GQA) — returns output pointer (no copy).
-        enc_o_ptr = self.attn.run("encoder", i, q_seq=seq, stream=stream)
-
-        # B3: Attn output projection → x_norm (NVFP4 when the frontend
-        # quantized it: FLASHRT_PI05_ENC_O_NVFP4=1, ~1% faster, action cosine
-        # min 0.9990 vs 0.9992 on the LIBERO eval frames)
-        if fused and self._ffn_fp4 and self._enc_o_fp4 and self.fp8_calibrated:
-            self._ffn_fp4_check(seq, stream)
-            x4, x4sf = B["ffn4_enc_x"].ptr.value, B["ffn4_enc_x_sf"].ptr.value
-            o_w, o_sf, _ = self.weights["ffn_nvfp4"]["enc"][i]["o"]
-            rc = fvk.nvfp4_quant(enc_o_ptr, ENC_D, x4, x4sf, self._ffn_fp4_s(("enc_o", i, "gs")), seq, ENC_D, stream)
-            if rc == 0:
-                rc = fvk.nvfp4_gemm_bias_res_bf16out(x4, o_w, x4sf, o_sf, self._ffn_fp4_zero_bias.ptr.value, 0,
-                                                     B["encoder_x_norm"].ptr.value, seq, ENC_D, ENC_D,
-                                                     self._ffn_fp4_s(("enc_o", i, "alpha")), 0.0, 1, stream)
-            if rc != 0:
-                raise RuntimeError(f"Gemma NVFP4 attention output layer {i} failed: status {rc}")
-        elif use_int8_enc:
-            self._enc_int8_gemm(
-                enc_o_ptr, seq * ENC_D,
-                f"encoder_attn_o_w_{i}",
-                B["encoder_x_norm"].ptr.value,
-                seq, ENC_D, ENC_D, stream)
-        elif self.use_fp8:
-            self._fp8_gemm(
-                enc_o_ptr, seq * ENC_D,
-                f"encoder_attn_o_w_{i}",
-                B["encoder_x_norm"].ptr.value,
-                seq, ENC_D, ENC_D, stream)
+        if (ops is not None and fused and not use_int8_enc and not self._enc_o_fp4
+                and not self._fixed_shape and not getattr(self.attn, "_fixed_shape", False)
+                and getattr(self.attn, "_fa2_sites", {}).get("encoder", False)
+                and hasattr(getattr(self.attn, "_fa2", None), "fwd_bf16_fp8out")
+                and f"encoder_attn_o_w_{i}" in self.fp8_act_scales):
+            self._enc_attn_fp8out(i, seq, stream)
+            ops.record("Fo8", "fwd_bf16_fp8out", seq)
         else:
-            gemm.bf16_nn(
-                enc_o_ptr, W["encoder_attn_o_w"][i],
-                B["encoder_x_norm"].ptr.value,
-                seq, ENC_D, ENC_D, stream=stream)
+            # B2: Attention (GQA) — returns output pointer (no copy).
+            enc_o_ptr = self.attn.run("encoder", i, q_seq=seq, stream=stream)
+
+            # B3: Attn output projection → x_norm (NVFP4 when the frontend
+            # quantized it: FLASHRT_PI05_ENC_O_NVFP4=1, ~1% faster, action cosine
+            # min 0.9990 vs 0.9992 on the LIBERO eval frames)
+            if fused and self._ffn_fp4 and self._enc_o_fp4 and self.fp8_calibrated:
+                self._ffn_fp4_check(seq, stream)
+                x4, x4sf = B["ffn4_enc_x"].ptr.value, B["ffn4_enc_x_sf"].ptr.value
+                o_w, o_sf, _ = self.weights["ffn_nvfp4"]["enc"][i]["o"]
+                rc = fvk.nvfp4_quant(enc_o_ptr, ENC_D, x4, x4sf, self._ffn_fp4_s(("enc_o", i, "gs")), seq, ENC_D, stream)
+                if rc == 0:
+                    rc = fvk.nvfp4_gemm_bias_res_bf16out(x4, o_w, x4sf, o_sf, self._ffn_fp4_zero_bias.ptr.value, 0,
+                                                         B["encoder_x_norm"].ptr.value, seq, ENC_D, ENC_D,
+                                                         self._ffn_fp4_s(("enc_o", i, "alpha")), 0.0, 1, stream)
+                if rc != 0:
+                    raise RuntimeError(f"Gemma NVFP4 attention output layer {i} failed: status {rc}")
+            elif use_int8_enc:
+                self._enc_int8_gemm(
+                    enc_o_ptr, seq * ENC_D,
+                    f"encoder_attn_o_w_{i}",
+                    B["encoder_x_norm"].ptr.value,
+                    seq, ENC_D, ENC_D, stream)
+            elif self.use_fp8:
+                self._fp8_gemm(
+                    enc_o_ptr, seq * ENC_D,
+                    f"encoder_attn_o_w_{i}",
+                    B["encoder_x_norm"].ptr.value,
+                    seq, ENC_D, ENC_D, stream)
+            else:
+                gemm.bf16_nn(
+                    enc_o_ptr, W["encoder_attn_o_w"][i],
+                    B["encoder_x_norm"].ptr.value,
+                    seq, ENC_D, ENC_D, stream=stream)
 
         if fused and self._ffn_fp4:
             # NVFP4 FFN: x += x_norm, x_norm = FFN(RMS(x)); the next layer's
@@ -2408,7 +2492,7 @@ class Pi05Pipeline(Pi05Loops):
             try:
                 self._mega = mega_decoder.MegaDecoder(self)
             except mega_decoder.MegaDecoderUnavailable as e:
-                logger.warning("decoder_kernel='mega' falls back to the skinny kernels: %s", e)
+                logger.warning("kernel_mode='mega' falls back to the skinny kernels: %s", e)
                 self._mega_unavailable = str(e)
                 self._mega_requested = False
                 return False
@@ -3076,7 +3160,7 @@ class Pi05Pipeline(Pi05Loops):
             self.run_pipeline(stream=stream_int)
         self._cudart.cudaStreamSynchronize(stream_handle)
         if self._mega_requested and self._mega is None:
-            logger.warning("decoder_kernel='mega' does not cover this pipeline: its graphs use the skinny kernels")
+            logger.warning("kernel_mode='mega' does not cover this pipeline: its graphs use the skinny kernels")
 
         # Capture full pipeline
         self._graph.begin_capture(stream_handle)

@@ -248,7 +248,7 @@ def _np_cos(a, b):
 def _chunk_50_frontend(kernel, samples, precision="fp8", wide=True):
     from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     fe = Pi05TorchFrontendRtx(CKPT_PI05, num_views=2, chunk_size=50, use_fp8=True, state_prompt_mode="fixed",
-                              prefix_precision=precision, decoder_precision=precision, decoder_kernel=kernel,
+                              prefix_precision=precision, decoder_precision=precision, kernel_mode=kernel,
                               decoder_wide_rows=wide)
     task, state, _ = samples[0]
     fe.set_prompt(task, state)
