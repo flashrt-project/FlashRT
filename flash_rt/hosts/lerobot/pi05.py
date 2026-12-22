@@ -66,7 +66,7 @@ HARDWARE = {
     "rtx_sm120": {"tiers": ("fp8", "bf16", "nvfp4"), "default": "fp8", "verified": True},
     "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": False},
     "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": False},
-    "rtx_sm80": {"tiers": ("bf16",), "default": "bf16", "verified": False},
+    "rtx_sm80": {"tiers": ("bf16",), "default": "bf16", "verified": True},
     "thor": {"tiers": ("fp8",), "default": "fp8", "verified": True},
 }
 

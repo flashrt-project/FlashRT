@@ -246,7 +246,7 @@ def source(monkeypatch, tmp_path):
     cmake.chmod(0o755)
     monkeypatch.setenv("FLASHRT_SOURCE_DIR", str(tree))
     monkeypatch.delenv("CUTLASS_DIR", raising=False)
-    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
+    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
     return tree
 
 
@@ -284,7 +284,21 @@ def test_the_toolkit_has_torchs_cuda_major_version(monkeypatch):
     monkeypatch.setattr(_native._build.shutil, "which", lambda name: "/usr/local/cuda-13.0/bin/nvcc")
     monkeypatch.setattr(_native._build.pathlib.Path, "glob", lambda self, pattern: [Path(v) for v in versions])
     monkeypatch.setattr(_native._build, "_nvcc_version", versions.get)
-    assert _native._build.find_nvcc("12.6") == ("/usr/local/cuda-12.4/bin/nvcc", None)
-    assert _native._build.find_nvcc("13.2") == ("/usr/local/cuda-13.0/bin/nvcc", None)
-    path, why = _native._build.find_nvcc("11.8")
+    assert _native._build.find_nvcc("12.6", "sm80") == ("/usr/local/cuda-12.4/bin/nvcc", None)
+    assert _native._build.find_nvcc("12.6", "sm120") == ("/usr/local/cuda-12.8/bin/nvcc", None)
+    assert _native._build.find_nvcc("13.2", "sm80") == ("/usr/local/cuda-13.0/bin/nvcc", None)
+    path, why = _native._build.find_nvcc("11.8", "sm80")
     assert path is None and "CUDA 11.x" in why and "13.0" in why
+    versions["/usr/local/cuda-12.4/bin/nvcc"] = versions["/usr/local/cuda-12.8/bin/nvcc"] = (12, 3)
+    path, why = _native._build.find_nvcc("12.6", "sm80")            # said now, not after ten minutes of compiling
+    assert path is None and "12.4 or later" in why and "12.3" in why
+
+
+def test_downloads_check_certificates_and_find_the_authorities(monkeypatch, tmp_path):
+    import ssl
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "none.pem"))         # a Python that knows no authority
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    context = _native._build._trust()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    if any(Path(p).exists() for p in _native._build.SYSTEM_AUTHORITIES):
+        assert context.cert_store_stats()["x509_ca"] > 0

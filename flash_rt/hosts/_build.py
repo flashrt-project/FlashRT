@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import sysconfig
@@ -39,6 +40,9 @@ SOURCE_URL = "https://github.com/flashrt-project/FlashRT/archive/refs/tags/v{ver
 CUTLASS_VERSION = "v4.4.2"
 CUTLASS_URL = "https://github.com/NVIDIA/cutlass/archive/refs/tags/{version}.tar.gz"
 DOWNLOAD_ATTEMPTS = 3
+# the CUDA toolkits the kernel sources compile with (docs/INSTALL.md)
+OLDEST_TOOLKIT = {"any": (12, 4), "sm120": (12, 8), "sm121": (12, 8)}
+SYSTEM_AUTHORITIES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt")
 GB_PER_JOB = 6          # a CUTLASS or FlashAttention file's compile, nvcc's own threads included
 _DONE = "build.json"
 
@@ -93,6 +97,21 @@ def _source_id(source: pathlib.Path | None) -> str:
     return h.hexdigest()[:12]
 
 
+def _trust() -> ssl.SSLContext:
+    """Certificates are always checked. Some Pythons (conda's, relocated ones) look for the authorities where there
+    are none, so the system's and certifi's lists are read as well."""
+    context = ssl.create_default_context()
+    lists = [*SYSTEM_AUTHORITIES]
+    with contextlib.suppress(ImportError):
+        import certifi
+
+        lists.append(certifi.where())
+    for path in lists:
+        with contextlib.suppress(OSError):          # not on this system
+            context.load_verify_locations(path)
+    return context
+
+
 def _fetch(url: str, into: pathlib.Path, marker: str, variable: str) -> pathlib.Path:
     """``url``'s single top-level directory as ``into``, whole or not at all; ``variable`` names one already here."""
     if (into / marker).exists():
@@ -103,7 +122,7 @@ def _fetch(url: str, into: pathlib.Path, marker: str, variable: str) -> pathlib.
         archive = pathlib.Path(tmp) / "source.tar.gz"
         for attempt in range(DOWNLOAD_ATTEMPTS):
             try:
-                with urllib.request.urlopen(url, timeout=120) as response, open(archive, "wb") as f:
+                with urllib.request.urlopen(url, timeout=120, context=_trust()) as response, open(archive, "wb") as f:
                     shutil.copyfileobj(response, f)
                 break
             except (OSError, http.client.HTTPException) as exc:
@@ -152,12 +171,13 @@ def _nvcc_version(nvcc: str) -> tuple | None:
     return tuple(map(int, found.groups())) if found else None
 
 
-def find_nvcc(cuda: str) -> tuple:
+def find_nvcc(cuda: str, sm: str) -> tuple:
     """``(nvcc, None)`` of the toolkit to build with for a torch built with CUDA ``cuda``, or ``(None, why not)``.
 
     The extensions share torch's CUDA runtime and cuBLASLt, so the major version has to be torch's; among several
-    toolkits the nearest minor version is taken. One named by CUDACXX or CUDA_HOME is taken or refused."""
+    toolkits recent enough for the device (:data:`OLDEST_TOOLKIT`) the nearest minor version is taken. One named by CUDACXX or CUDA_HOME is taken or refused."""
     want = tuple(map(int, cuda.split(".")[:2]))
+    oldest = OLDEST_TOOLKIT.get(sm, OLDEST_TOOLKIT["any"])
     named = os.environ.get("CUDACXX") or (os.environ.get("CUDA_HOME") and os.environ["CUDA_HOME"] + "/bin/nvcc")
     if named:
         candidates = [named]
@@ -165,16 +185,17 @@ def find_nvcc(cuda: str) -> tuple:
         candidates = [p for p in (shutil.which("nvcc"), "/usr/local/cuda/bin/nvcc") if p]
         candidates += map(str, sorted(pathlib.Path("/usr/local").glob("cuda-*/bin/nvcc")))
     versions = {path: _nvcc_version(path) for path in candidates}
-    fitting = [path for path, v in versions.items() if v and v[0] == want[0]]
+    fitting = [path for path, v in versions.items() if v and v[0] == want[0] and v >= oldest]
     if not fitting:
         seen = ", ".join(f"{path} ({'.'.join(map(str, v))})" for path, v in versions.items() if v) or "none"
-        return None, f"a CUDA {want[0]}.x toolkit with nvcc (torch uses CUDA {cuda}; found: {seen})"
+        at_least = f", {oldest[0]}.{oldest[1]} or later" if want[0] == oldest[0] else ""
+        return None, f"a CUDA {want[0]}.x toolkit with nvcc{at_least} (torch uses CUDA {cuda}; found: {seen})"
     return min(fitting, key=lambda p: abs(versions[p][1] - want[1])), None
 
 
-def _toolchain(cuda: str) -> dict:
+def _toolchain(cuda: str, sm: str) -> dict:
     missing = []
-    nvcc, why = find_nvcc(cuda)
+    nvcc, why = find_nvcc(cuda, sm)
     if why:
         missing.append(why)
     cmake = _program("cmake")
@@ -285,7 +306,7 @@ def build(target, sm: str) -> pathlib.Path:
     with _locked(directory):
         if _finished(directory):
             return directory
-        tools = _toolchain(torch.version.cuda)
+        tools = _toolchain(torch.version.cuda, sm)
         if source is None:
             source = _fetch(SOURCE_URL.format(version=_version()),
                             cache_root() / "src" / f"FlashRT-{_version()}", "CMakeLists.txt",

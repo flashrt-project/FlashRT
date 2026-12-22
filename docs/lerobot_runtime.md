@@ -21,7 +21,8 @@ lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
 
 The binding's `HARDWARE` table (`flash_rt/hosts/lerobot/pi05.py`, `groot.py`) says what is offered. A row whose
 `verified` is false runs the native pipeline of that hardware but has not been compared with LeRobot's own actions
-there: it logs a warning. Hardware without a row is refused by name before anything is downloaded or built.
+there: it logs a warning. SM120, SM80 (A800) and Thor have been compared; SM89 and SM90 have not. Hardware without a
+row is refused by name before anything is downloaded or built.
 
 ## Where the native extensions come from
 
@@ -33,7 +34,7 @@ In order, for the device the policy is on:
 
 If none works, the error gives the reason for each. The runtime never falls back to the policy's own forward pass.
 
-The build needs a CUDA toolkit of torch's major version, g++, and `flash-rt[build]` (cmake, ninja, pybind11). It
+The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]` (cmake, ninja, pybind11). It
 downloads the sources of the installed FlashRT version and CUTLASS, takes 6 minutes on a desktop with an RTX 5090 and
 longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it ahead of time:
 

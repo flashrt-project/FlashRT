@@ -357,8 +357,8 @@ def test_unverified_hardware_runs_with_a_warning(monkeypatch, caplog):
     monkeypatch.setattr(binding, "_tier_options", lambda tier: {})
     for options, warned in (({}, True), ({"allow_unverified": True}, False)):
         caplog.clear()
-        with pytest.raises(LookupError, match="rtx_sm80"):
-            binding.build_frontend(_Policy(), hardware="rtx_sm80", **options)
+        with pytest.raises(LookupError, match="rtx_sm89"):
+            binding.build_frontend(_Policy(), hardware="rtx_sm89", **options)
         assert ("not been checked" in caplog.text) is warned
     caplog.clear()
     with pytest.raises(LookupError, match="rtx_sm120"):
@@ -818,6 +818,7 @@ def test_after_a_blank_warm_up_the_first_real_batch_computes_what_it_computes_co
 
     def run(warm):
         fe = _fp8_frontend()
+        fe.gemm = binding.same_bits_runner(fe.gemm)      # as the binding builds it: no algorithm picked by timing
         fe.lerobot_calibration_path = tmp_path / f"{warm}.json"
         if warm:
             calibrate_on_first_batch(fe, blank, blank=True)
