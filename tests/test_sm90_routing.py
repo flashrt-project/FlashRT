@@ -244,7 +244,7 @@ def test_binding_hands_every_option_to_the_shared_frontend(monkeypatch, tmp_path
     Pi05TorchFrontendRtxSm90(tmp_path, **given)
     # (the arithmetic mode and its trainer's prefix rows are the binding's own options)
     names = set(inspect.signature(Pi05TorchFrontendRtxSm90).parameters) - {"arithmetic", "isomorphic_prefix_rows"}
-    # The BF16 public API keeps decoder_kernel. Its shared Torch parent takes kernel_mode.
+    # The BF16 binding accepts decoder_kernel and forwards it as kernel_mode.
     assert "decoder_kernel" in names and "kernel_mode" not in names
     assert "kernel_mode" in seen and "decoder_kernel" not in seen
     seen["decoder_kernel"] = seen.pop("kernel_mode")
@@ -277,11 +277,11 @@ def test_binding_signature_tracks_the_shared_frontend():
     # The binding's options of its own come last: the arithmetic (deploy by default), the trainer's prefix rows.
     # SmoothQuant is an Orin-only INT8 option.
     orin_only = {"smoothquant_stats_path", "smoothquant_alpha", "smoothquant_preprocessing_id"}
-    assert "kernel_mode" in base and "decoder_kernel" not in base
+    # Compare the shared decoder_kernel parameter directly. Only the parent exposes both names.
+    assert "decoder_kernel" in base and "kernel_mode" in base
+    assert base["kernel_mode"].default is base["decoder_kernel"].default is None
     assert "decoder_kernel" in bound and "kernel_mode" not in bound
-    base = {("decoder_kernel" if name == "kernel_mode" else name): parameter
-            for name, parameter in base.items()}
-    shared = [name for name in base if name not in orin_only]
+    shared = [name for name in base if name not in orin_only and name != "kernel_mode"]
     assert list(bound) == shared + ["arithmetic", "isomorphic_prefix_rows"]
     assert bound["arithmetic"].default == "deploy" and bound["isomorphic_prefix_rows"].default is None
     for name in shared:
