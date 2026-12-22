@@ -28,7 +28,7 @@ Usage::
                             prompt="pick up the red block")
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 # ── Windows: register CUDA / cuDNN DLL search paths ──
 # Python 3.8+ on Windows ignores PATH for C-extension dependencies
