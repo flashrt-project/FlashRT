@@ -1,11 +1,9 @@
-# Pi0.5 NVFP4 decoder in one CUDA kernel
+# Pi0.5 Megakernel for nvfp4-full on SM120
 
-For a ten-row chunk with ten denoising steps, the [skinny decoder](pi05_prefix_nvfp4.md)
-records `10 × (18 × 10 + 2) = 1,820` kernel nodes in a CUDA Graph. The
-megakernel records one decoder node. Each thread block keeps its job through
-all layers and steps. This lets a block fetch weights while waiting for the
-previous operation and lets a row keep its residual and noise in shared memory.
-Vision and prefix encoding stay outside the kernel.
+Pi0.5 Megakernel covers SigLIP, the Gemma encoder and the action decoder.
+On Linux SM120, the prefix runs specialized operators in the same CUDA Graph
+as the persistent decoder. Each prefix operator has its own grid, register
+budget and shared memory allocation.
 
 ## Try it
 
@@ -16,22 +14,32 @@ Select the kernel on the Torch RTX frontend before calibration.
 ```python
 from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
 
-rt = Pi05TorchFrontendRtx(
-    checkpoint_dir, num_views=2, chunk_size=10, num_steps=10,
-    prefix_precision="nvfp4", decoder_precision="nvfp4", decoder_kernel="mega",
-)
+rt = Pi05TorchFrontendRtx(checkpoint_dir, kernel_mode="mega")
 rt.set_prompt("pick up the black bowl and place it on the plate")
 rt.calibrate(observations)
 actions = rt.infer(observations[0])["actions"]
 ```
 
-`FLASHRT_PI05_DECODER_KERNEL=mega` also works when the frontend receives
-no explicit kernel. The choice implies NVFP4 decoder precision unless
-overridden. Requesting a conflicting precision raises an error. The prefix
-precision is independent. Use `decoder_kernel="skinny"` to go back to the
-original NVFP4 decoder.
+The Torch RTX frontend selects both NVFP4 tiers with this one option.
+`FLASHRT_PI05_KERNEL_MODE=mega` selects the same mode when the Python
+argument is omitted. An explicit FP8 tier conflicts with `mega` and raises
+before the checkpoint is loaded.
 
-## Which blocks do what?
+For the reference NVFP4 path, set `kernel_mode="skinny"` with both precision
+arguments set to `"nvfp4"`. Omitting the mode and precisions retains the usual
+frontend defaults. Select a mode before loading weights and capturing graphs.
+
+The [prefix operators](pi05_prefix_nvfp4.md#specialized-prefix-in-mega-mode)
+build with `flash_rt_kernels` under the same two build options on Linux.
+The standard `flash_rt_fa2` build supplies the encoder attention epilogue.
+
+## How the decoder divides the work
+
+For a ten-row chunk with ten denoising steps, the [skinny decoder](pi05_prefix_nvfp4.md)
+records `10 × (18 × 10 + 2) = 1,820` kernel nodes in a CUDA Graph. The
+persistent decoder records one. Each block keeps its job through all layers
+and steps. This lets a block prefetch weights while waiting for activations
+and keep residuals and noise in shared memory.
 
 Let `M` be the chunk length and `E` the allocated prefix length in tokens.
 Attention uses `S = ceil((E + M) / 64)` splits. Each block (CTA) has 256
@@ -129,18 +137,23 @@ and `FLASH_RT_PALIGEMMA_TOKENIZER` to the SentencePiece model. From the
 repository root, after building the extensions, run
 
 ```bash
-python -m pytest -q -rs tests/test_pi05_mega_decoder.py
+python -m pytest -q -rs tests/test_pi05_mega_decoder.py tests/test_pi05_prefix_ops7.py \
+  tests/test_pi05_mega_prefix_inference.py
 for kernel in skinny mega; do
   python tools/bench_pi05_e2e.py \
     --checkpoint "$PI05_LIBERO_PYTORCH_CHECKPOINT" \
     --observations examples/thor/assets/pi05_libero.npz \
-    --profile nvfp4-full --decoder-kernel "$kernel" --no-state-prompt \
+    --profile nvfp4-full --kernel-mode "$kernel" --no-state-prompt \
     --warmup 30 --iterations 200 --seed 2026 --output "$kernel.json"
 done
 ```
 
-The benchmark measures synchronized observation-to-action time and
-rejects fallback for an explicit mega run. Remove `--no-state-prompt`
+The benchmark measures synchronized observation-to-action time. The explicit
+`nvfp4-full` profile holds precision fixed for both modes. You can also use
+`--kernel-mode mega` alone to check the frontend defaults. The benchmark
+checks that each warmed length has a captured persistent decoder and
+dispatches both SigLIP and Gemma kernels. The JSON report lists any
+per-operator fallbacks. Remove `--no-state-prompt`
 to update the prompt with state each frame. By default each prompt length
 uses its own graph. For a single padded graph use
 `FLASHRT_PI05_STATE_PROMPT_MODE=fixed` with state enabled.

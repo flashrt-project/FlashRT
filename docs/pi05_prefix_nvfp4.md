@@ -6,9 +6,8 @@ default to OFF.
 
 The tier runs the Pi0.5 vision tower, the Gemma-2B FFNs and the action
 decoder on NVFP4 (e2m1 values, UE4M3 scales per 16 elements, a per-tensor
-global scale). Every quantization happens inside the kernel that produces the
-operand — a norm, a GEMM epilogue or a decoder consumer — so the graph has no
-standalone quantize or dequantize pass around the 4-bit GEMMs.
+global scale). Most quantization runs in a norm, GEMM epilogue or decoder
+consumer. SigLIP attention writes BF16 output for a separate NVFP4 quantizer.
 
 It is a tier, not the default: against the FP8 skinny profile it trades about
 1e-4 of action cosine (vs the FP16 engine) for ~1.46x lower E2E latency.
@@ -37,8 +36,36 @@ static global scales below. `reload_weights` re-quantizes in place.
 
 The default NVFP4 decoder uses the skinny kernels. For a single sample with
 1–16 action rows, the Torch RTX frontend can also run the denoising loop as
-[one persistent kernel](pi05_mega_decoder.md) with `decoder_kernel="mega"`.
+[one persistent kernel](pi05_mega_decoder.md) with `kernel_mode="mega"`.
 This option requires a cooperative grid that fits on the GPU.
+
+## Specialized prefix in mega mode
+
+On Linux SM120, [Pi0.5 Megakernel](pi05_mega_decoder.md) selects
+the NVFP4 prefix and decoder together. Set the mode before calibration.
+
+```python
+rt = Pi05TorchFrontendRtx(ckpt, kernel_mode="mega")
+```
+
+The single-sample pipeline uses separate grids for SigLIP QKV, attention,
+output and FFN projections. Final LayerNorm writes the FP8 projector input.
+Gemma packs the GeGLU result directly into the compact NVFP4 layout, uses
+vectorized split and RoPE and can produce FP8 output directly from FA2.
+When prefix export is disabled the last layer projects only K/V. A model
+with K-major weights keeps one transposed FP8 copy for this tile and
+updates it in place on weight reload.
+
+The library builds alongside `flash_rt_kernels` with the options above.
+Unsupported inputs keep the reference implementation for that operator.
+A missing library or symbol leaves the whole prefix on the existing NVFP4
+path and logs a warning. CUDA launch errors raise. The prefix choice stays
+independent of the decoder's cooperative grid residency check. Batched and
+CFG pipelines keep their existing prefix kernels.
+
+To compare at the same precision, use `--profile nvfp4-full` with
+`--kernel-mode skinny` or `--kernel-mode mega`. The measurements below
+use the reference prefix and skinny decoder unless stated otherwise.
 
 ## What runs where
 
