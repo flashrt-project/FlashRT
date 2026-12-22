@@ -262,7 +262,10 @@ def test_a_build_is_kept_and_leaves_the_sources_alone(source):
     assert sorted(json.loads((directory / "build.json").read_text())["files"]) == [n + ".cpython.so" for n in sorted(PAIR)]
     assert sorted(source.rglob("*")) == before and not (directory / "objects").exists()
     assert _native._build.cached(TARGET, "sm89") is None            # another device's is another build
-    (source / "csrc" / "kernel.cu").write_text("edited")            # so are edited sources
+    (source / "csrc" / "__pycache__").mkdir()                       # Python's, for a module imported from csrc
+    (source / "csrc" / "__pycache__" / "a.pyc").write_text("")
+    assert _native._build.cached(TARGET, "sm80") == directory
+    (source / "csrc" / "kernel.cu").write_text("edited")            # edited sources are another build too
     assert _native._build.cached(TARGET, "sm80") is None
 
 

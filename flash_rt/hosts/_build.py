@@ -90,7 +90,9 @@ def _source_id(source: pathlib.Path | None) -> str:
     if source is None:
         return "release"
     h = hashlib.sha256()
-    files = [source / "CMakeLists.txt"] + sorted(p for p in (source / "csrc").rglob("*") if p.is_file())
+    # not the bytecode Python leaves next to the modules it imports from there (flashrt_fa4): it is no source
+    files = [source / "CMakeLists.txt"] + sorted(
+        p for p in (source / "csrc").rglob("*") if p.is_file() and "__pycache__" not in p.parts)
     for path in files:
         h.update(f"{path.relative_to(source)}\0{path.stat().st_size}\0".encode())
         h.update(path.read_bytes())
