@@ -39,13 +39,14 @@ TARGETS = {
                                  "FLASHRT_ENABLE_PI05_FUSED_BF16": "ON", "FLASHRT_ENABLE_PERIODIC_STYLE_NORMS": "ON"}),
     "rtx_sm90": Target(options={**_SLIM, "FA2_HDIMS": "96;256", "FA2_DTYPES": "bf16",
                                 "FLASHRT_ENABLE_PI05_FUSED_BF16": "ON", "FLASHRT_ENABLE_PI05_SM90": "ON"}),
-    "rtx_sm89": Target(options=dict(_SLIM)),
+    "rtx_sm89": Target(options={**_SLIM, "FLASHRT_ENABLE_FP8_PREFILL": "ON"}),
     "rtx_sm80": Target(options={**_SLIM, "FA2_HDIMS": "96;256", "FA2_DTYPES": "bf16",
                                 "FLASHRT_ENABLE_PI05_FUSED_BF16": "ON"}),
     # Jetson AGX Thor: its own attention path, no FlashAttention-2
-    "thor": Target(modules=("flash_rt_kernels", "flash_rt_fp4"), libraries=("libfmha_fp16_strided.so",),
-                   components={"core": "flash_rt_kernels", "fp4": "flash_rt_fp4"},
-                   options={**_SLIM, "CMAKE_CUDA_ARCHITECTURES": "OFF"}),
+    "thor": Target(modules=("flash_rt_kernels", "flash_rt_fp4", "flash_rt_pi05_thor"),
+                   libraries=("libfmha_fp16_strided.so",),
+                   components={"core": "flash_rt_kernels", "fp4": "flash_rt_fp4", "pi05-thor": "flash_rt_pi05_thor"},
+                   options={**_SLIM, "CMAKE_CUDA_ARCHITECTURES": "OFF", "FLASHRT_ENABLE_PI05_THOR": "ON"}),
 }
 
 

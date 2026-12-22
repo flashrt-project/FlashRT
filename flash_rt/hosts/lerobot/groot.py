@@ -72,6 +72,8 @@ ACTION_WIDTH = 132
 # been checked against LeRobot on that hardware.
 HARDWARE = {
     "rtx_sm120": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
+    "rtx_sm89": {"tiers": ("fp8",), "default": "fp8", "verified": True},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
 }
 
 # Each tier as the frontend class computing it. Both have the FP8 backbone (the
@@ -80,6 +82,11 @@ HARDWARE = {
 TIERS = {
     "fp8": ("flash_rt.frontends.torch.groot_n17_rtx_fp8", "GrootN17TorchFrontendRtxFP8"),
     "nvfp4": ("flash_rt.frontends.torch.groot_n17_rtx_fp4", "GrootN17TorchFrontendRtxFP4"),
+}
+# Thor's own frontends: the same split, its ViT in FP8 on the image path too.
+THOR_TIERS = {
+    "fp8": ("flash_rt.frontends.torch.groot_n17_thor_fp8", "GrootN17TorchFrontendThorFP8"),
+    "nvfp4": ("flash_rt.frontends.torch.groot_n17_thor_fp4", "GrootN17TorchFrontendThorFP4"),
 }
 
 # The model the pipeline computes, as read from the policy's model config;
@@ -294,12 +301,14 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
         logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
                        "against LeRobot there yet; compare its actions before running a robot on it "
                        "(allow_unverified=True silences this)", tier, hardware)
-    module, name = TIERS[tier]
+    on_thor = hardware == "thor"
+    module, name = (THOR_TIERS if on_thor else TIERS)[tier]
     cls = host_frontend_class(getattr(importlib.import_module(module), name))
     config = policy.config
     model = policy._groot_model
     frontend_kwargs = dict(frontend_kwargs)
-    frontend_kwargs.setdefault("image_embeds_from_pixels", True)    # LeRobot's processor gives pixel values
+    if not on_thor:         # its frontends have no such option: they always take pixel values here
+        frontend_kwargs.setdefault("image_embeds_from_pixels", True)    # LeRobot's processor gives pixel values
     base = cls(None, weights=_ModelNames(policy.state_dict()), num_views=len(config.image_features),
                embodiment_tag=config.embodiment_tag, device=f"cuda:{torch.cuda.current_device()}",
                **frontend_kwargs)

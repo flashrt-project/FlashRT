@@ -1,4 +1,4 @@
-"""The GR00T N1.7 RTX frontends as a host drives them: a frontend per prompt layout, one calibration as a value.
+"""The GR00T N1.7 frontends as a host drives them: a frontend per prompt layout, one calibration as a value.
 
 A host sees prompts of several layouts (lengths, image placement) over one model: :meth:`HostGrootMixin.fork`
 gives a frontend for another layout that shares the weights, what is derived from them and the calibration. The
@@ -22,6 +22,7 @@ from flash_rt.frontends.torch.groot_n17_rtx_fp8 import (
     GrootN17TorchFrontendRtxFP8FP16DiT,
     _GrootN17FP8BackboneMixin,
 )
+from flash_rt.frontends.torch.groot_n17_thor_fp8 import GrootN17TorchFrontendThorFP8
 
 
 def _amax_keys():
@@ -31,7 +32,7 @@ def _amax_keys():
 
 
 class HostGrootMixin:
-    """What a host adds to a GR00T N1.7 RTX FP8/NVFP4 frontend; mixed in front of the native class."""
+    """What a host adds to a GR00T N1.7 FP8/NVFP4 frontend; mixed in front of the native class."""
 
     CALIBRATION_FORMAT = 1
 
@@ -350,7 +351,13 @@ class HostGrootMixin:
 
 @functools.lru_cache(maxsize=None)
 def host_frontend_class(native: type) -> type:
-    """The native GR00T N1.7 RTX frontend class ``native`` with :class:`HostGrootMixin` in front."""
-    if not (isinstance(native, type) and issubclass(native, _GrootN17FP8BackboneMixin)):
-        raise TypeError(f"{native!r} is not a GR00T N1.7 RTX FP8 frontend")
-    return type(f"Host{native.__name__}", (HostGrootMixin, native), {"__module__": __name__, "native": native})
+    """The native GR00T N1.7 frontend class ``native`` (an RTX FP8 one, or one of Thor's) as a host drives it."""
+    if isinstance(native, type) and issubclass(native, _GrootN17FP8BackboneMixin):
+        bases = (HostGrootMixin, native)
+    elif isinstance(native, type) and issubclass(native, GrootN17TorchFrontendThorFP8):
+        from flash_rt.hosts.lerobot._groot_thor import ThorFrames
+
+        bases = (HostGrootMixin, ThorFrames, native)
+    else:
+        raise TypeError(f"{native!r} is not a GR00T N1.7 RTX FP8 or Thor frontend")
+    return type(f"Host{native.__name__}", bases, {"__module__": __name__, "native": native})

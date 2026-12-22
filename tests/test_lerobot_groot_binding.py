@@ -193,13 +193,52 @@ def test_another_gr00t_model_is_refused():
 def test_tiers_per_hardware():
     assert binding.resolve_tier(None, "rtx_sm120") == "fp8"
     assert binding.resolve_tier("nvfp4", "rtx_sm120") == "nvfp4"
+    assert binding.resolve_tier(None, "rtx_sm89") == binding.resolve_tier(None, "thor") == "fp8"
+    assert binding.resolve_tier("nvfp4", "thor") == "nvfp4"
+    with pytest.raises(binding.Unsupported, match="precision"):
+        binding.resolve_tier("nvfp4", "rtx_sm89")
     with pytest.raises(binding.Unsupported, match="hardware"):
-        binding.resolve_tier(None, "thor")
+        binding.resolve_tier(None, "rtx_sm90")
     with pytest.raises(binding.Unsupported, match="precision"):
         binding.resolve_tier("bf16", "rtx_sm120")
 
 
 # ── inputs ────────────────────────────────────────────────────────────
+
+def test_a_thor_frontend_takes_a_frame_as_the_host_has_it():
+    """The native Thor class behind ThorFrames: a prompt from token ids and pixels alone, another prompt of the layout
+    embedded per frame, and the frame's features before the action head."""
+    from flash_rt.hosts.lerobot._groot_thor import ThorFrames
+
+    class Native:
+        device = "cpu"
+
+        def __init__(self):
+            self._embed_tokens_w = torch.arange(20, dtype=torch.float16)[:, None].repeat(1, 4)
+            self.seen = []
+
+        def set_prompt(self, *, aux, prompt=None):
+            self.seen.append(aux)
+            self._kbb_llm_base = torch.zeros(aux["llm_input_embeds"].shape[1], 4, dtype=torch.float16)
+
+        def run_backbone_graph(self, aux):
+            return self._kbb_llm_base.clone()
+
+        def infer(self, state, **kwargs):
+            return self._backbone_features, kwargs
+
+    class Host(ThorFrames, Native):
+        def _use_merger_fp16(self):
+            pass
+
+    host = Host()
+    frame = {"input_ids": torch.tensor([[3, 1, 2]]), "pixel_values": torch.zeros(4, 1536)}
+    host.set_prompt(aux=frame)
+    assert host.seen[0]["pixel_values"] is frame["pixel_values"]
+    for ids in ([3, 1, 2], [5, 6, 7]):
+        features, passed = host.infer(None, aux={**frame, "input_ids": torch.tensor([ids])}, initial_noise="noise")
+        assert features[:, 0].tolist() == ids and passed == {"initial_noise": "noise"}
+
 
 def test_rows_are_the_ids_at_their_real_length_with_their_own_images():
     fe = _frontends()

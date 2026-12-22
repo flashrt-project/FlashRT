@@ -14,15 +14,21 @@ lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
 | | π0.5 | GR00T N1.7 | prebuilt |
 |---|---|---|---|
 | SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4 | yes |
-| SM89: RTX 4090 | fp8 (default), bf16 | – | build |
+| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 | build |
 | SM90: H100 | bf16 | – | build |
 | SM80: A100, A800 | bf16 | – | build |
-| SM110: Jetson AGX Thor | fp8, 10 denoising steps, one observation at a time | – | build |
+| SM110: Jetson AGX Thor | fp8 (default), nvfp4; 10 denoising steps, one observation at a time | fp8 (default), nvfp4 | build |
+
+On Thor, π0.5's nvfp4 computes the action decoder in NVFP4 for a `chunk_size` of 10 and in FP8 for any other.
 
 The binding's `HARDWARE` table (`flash_rt/hosts/lerobot/pi05.py`, `groot.py`) says what is offered. A row whose
 `verified` is false runs the native pipeline of that hardware but has not been compared with LeRobot's own actions
-there: it logs a warning. SM120, SM80 (A800) and Thor have been compared; SM89 and SM90 have not. Hardware without a
-row is refused by name before anything is downloaded or built.
+there: it logs a warning. Compared so far: both models on SM120, SM89 and Thor, π0.5 on SM90 and SM80. Hardware without a row
+is refused by name before anything is downloaded or built.
+
+The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
+three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
+calibration decide the count, 1 to 3; once the pipeline is calibrated, another count is refused.
 
 ## Where the native extensions come from
 
@@ -56,7 +62,7 @@ An installed FlashRT asks the Hub for a component by the device's name, so publi
 release is needed for it to be found. A component is taken when all of this holds:
 
 - its repository is `flashrt/flashrt-<component>-<smXY>`: `core`, `fa2`, `pi05`, `groot-n17` with `sm80`, `sm89`,
-  `sm90`, `sm110`, `sm121` (on `sm110`, `fp4` in place of `fa2`);
+  `sm90`, `sm110`, `sm121` (on `sm110`, `fp4` and `pi05-thor` in place of `fa2`);
 - its version is the `_VERSION` of `flash_rt/hosts/_native.py`, and its `_COMPONENT` is `(_SOURCE, _VERSION, role)`:
   every architecture of a version is built from the same kernel sources;
 - it has a variant for the torch and CUDA in use.
