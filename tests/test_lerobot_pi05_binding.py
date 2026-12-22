@@ -184,6 +184,20 @@ def test_options_the_pipeline_does_not_compute_are_refused(overrides, words):
         binding.check_supported(_Policy(_config(**overrides)))
 
 
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_the_token_embeddings_are_those_lerobot_embeds_with(prefix):
+    """LeRobot trains ``embed_tokens`` and leaves ``lm_head``, which the loader reads, as it was."""
+    trained, stale = torch.ones(3, 2), torch.zeros(3, 2)
+    head = prefix + "paligemma_with_expert.paligemma.lm_head.weight"
+    embeddings = prefix + "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+    expert = prefix + "paligemma_with_expert.gemma_expert.lm_head.weight"
+    for source in ({head: stale, embeddings: trained, expert: stale}, {embeddings: trained, head: stale},
+                   {embeddings: trained}):
+        assert binding._PipelineNames(source)[head] is trained
+    assert binding._PipelineNames({head: stale})[head] is stale         # openpi's checkpoints have only this one
+    assert binding._PipelineNames({embeddings: trained, expert: stale})[expert] is stale
+
+
 def test_a_peft_wrapped_policy_is_refused():
     policy = _Policy()
     policy.get_base_model = lambda: policy
@@ -733,6 +747,22 @@ def test_in_memory_weights_convert_to_what_the_file_converts_to():
             assert tensor.dtype == other.dtype and torch.equal(tensor, other), name
         else:
             assert tensor == from_memory[name], name
+
+
+@requires_gpu_ckpt
+def test_the_converted_model_embeds_with_the_table_lerobot_trains():
+    from safetensors.torch import load_file
+    from flash_rt.frontends.torch.pi05_rtx import convert_pi05_safetensors
+    _release()
+    weights = load_file(os.path.join(CKPT_PI05, "model.safetensors"))
+    head, = (name for name in weights if name.endswith(binding._LM_HEAD))
+    trained = weights[head] * 1.5
+    converted = {}
+    for name, source in {"trained": {**weights, head.removesuffix(binding._LM_HEAD) + binding._EMBEDDINGS: trained},
+                         "one table": {**weights, head: trained}}.items():
+        _release()
+        converted[name] = convert_pi05_safetensors(binding._PipelineNames(source))["embedding_weight"].cpu()
+    assert torch.equal(converted["trained"], converted["one table"])
 
 
 @requires_gpu_ckpt

@@ -103,6 +103,8 @@ _REFUSALS = (
 
 _SIGLIP = "paligemma.model.vision_tower."
 _SIGLIP_NESTED = _SIGLIP + "vision_model."
+_EMBEDDINGS = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+_LM_HEAD = "paligemma_with_expert.paligemma.lm_head.weight"
 
 
 class _PipelineNames:
@@ -110,7 +112,10 @@ class _PipelineNames:
 
     transformers 5 keeps the SigLIP tower's parameters directly under
     ``vision_tower.``; the loader reads the ``vision_tower.vision_model.``
-    names of the earlier layout. Only names change; no tensor is copied.
+    names of the earlier layout. The loader also takes the token embeddings
+    from ``lm_head``, which openpi's checkpoints tie to them; LeRobot embeds
+    with ``embed_tokens`` and trains that one alone, so where a source has it,
+    ``lm_head`` reads as it. Only names change; no tensor is copied.
     """
 
     def __init__(self, source):
@@ -124,6 +129,9 @@ class _PipelineNames:
             names = list(source.keys())
             self._get = source.__getitem__
         self._to_source = {self._pipeline_name(n): n for n in names}
+        for name in names:
+            if name.endswith(_EMBEDDINGS):
+                self._to_source[name.removesuffix(_EMBEDDINGS) + _LM_HEAD] = name
 
     @staticmethod
     def _pipeline_name(name: str) -> str:
