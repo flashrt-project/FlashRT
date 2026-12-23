@@ -57,6 +57,8 @@ class HybridDecoderThor(HybridDecoderRtx):
             if hy.lib().frt_hy_gdn_wyf_ws_bytes(self.Rm, g.lin_v_heads) > self.gdn_wy_ws.numel():
                 raise RuntimeError("gdn_wyf workspace exceeds the WY workspace")
             self.gdn_wy_fn = "frt_hy_gdn_recur_wyf"
+            if opt.seg_parallel and max(k * self._wy_run_bytes(self.Rm // k) for k in (2, 3, 4)) > self.gdn_wy_ws.numel():
+                raise RuntimeError("gdn_wyf workspaces of runs side by side exceed the WY workspace")
         self._defer_rowscale()
         if opt.silu_table:   # the long-row gated norms' SiLU by lookup (same values)
             from flash_rt.hardware.thor import hybrid_sm110
@@ -174,12 +176,20 @@ class HybridDecoderThor(HybridDecoderRtx):
             return None
         return lin.parts[0].w.row_scale.data_ptr() + 4 * col
 
-    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None, segs=None):
+    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None, segs=None,
+             run=1):
         if snaps and R > hy.Linear.ROWS_MAX and any(gm.get("qkvz") is not None and gm["qkvz"].defer_rowscale
                                                     for gm in self.gemms):
             raise ValueError("long rows with state snapshots read the projection outside the scaling readers")
         return super().rows(R, mode, pos3=pos3, parity=parity, pending=pending, snaps=snaps,
-                            last_row_out=last_row_out, bound=bound, segs=segs)
+                            last_row_out=last_row_out, bound=bound, segs=segs, run=run)
+
+    attn_runs_parallel = True      # FA4 and the rows prep keep no scratch between calls
+
+    def _wy_run_bytes(self, R: int) -> int:
+        if self.gdn_wy_fn != "frt_hy_gdn_recur_wyf":
+            return super()._wy_run_bytes(R)
+        return (int(hy.lib().frt_hy_gdn_wyf_ws_bytes(R, self.g.lin_v_heads)) + 255) // 256 * 256
 
     def _attn_prep(self, lin, R, *args):
         if R > hy.Linear.ROWS_MAX:
