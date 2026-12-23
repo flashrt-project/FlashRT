@@ -1,0 +1,260 @@
+"""Shared observations (OraRtx.observe_batch) on the program of the card, with the real checkpoint:
+FRT_TEST_ORA_POLICY and FRT_TEST_ORA_DRAFTER as test_ora_rtx_model.py.
+
+- a batch of 2, 3 or 4 sessions gives every session the route token, the route scores and the parked state (DeltaNet
+  states, K / V rows, lengths, positions, sampling state, host bookkeeping) of its own observe(), bit for bit, in
+  any order of the sessions;
+- a session that a batch leaves on the text route goes on as after its own observe(): the same text, the same next
+  turn;
+- episodes' first turns, sessions in a text turn and groups that do not fit the prefill buffers are refused before
+  anything is written.
+
+Where a row's bits depend on the row count of a long-row GEMM the first two are not properties of the default build
+(OraRtx.observe_batch_exact): on SM 12.0 cuBLASLt's split-K is switched off for this file (the program's structure
+is what is tested there).
+"""
+import dataclasses
+import os
+
+import numpy as np
+import pytest
+import torch
+
+POLICY = os.environ.get("FRT_TEST_ORA_POLICY", "")
+DRAFTER = os.environ.get("FRT_TEST_ORA_DRAFTER", "")
+CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+pytestmark = pytest.mark.skipif(
+    not (POLICY and DRAFTER and CAP in ((12, 0), (10, 0))),
+    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0 or SM 10.0 GPU")
+
+CAMS = ((450, 600),) * 3
+N = 4
+
+
+def _program():
+    if CAP == (10, 0):
+        from flash_rt.models.ora.pipeline_sm100 import OraSm100 as Program
+        return Program
+    from flash_rt.models.ora.program_rtx import OraRtx
+
+    class NoSplitK(OraRtx):          # the long-row GEMMs without cuBLASLt's split-K: a row's bits at any row count
+        @staticmethod
+        def options():
+            o = OraRtx.options()
+            return dataclasses.replace(o, linear=dataclasses.replace(o.linear, lt_split_k=0))
+    return NoSplitK
+
+
+def _frames(seed):
+    rng = np.random.default_rng(seed)
+    return [np.kron(rng.integers(0, 256, (15, 20, 3), dtype=np.uint8), np.ones((30, 30, 1), np.uint8)) for _ in CAMS]
+
+
+def _state(seed):
+    s = np.zeros(20, np.float32)
+    s[[3, 7, 13, 17]] = 1.0
+    return s + 0.01 * np.random.default_rng(1000 + seed).standard_normal(20).astype(np.float32)
+
+
+def _turn(m, route):
+    m.act() if m.L.is_action(route) else m.think_spec()
+
+
+def _episode(m, s, i):
+    """Session s into its own episode: an opening turn and 2 + i steady ones."""
+    m.activate(s)
+    m.reset_session(seed=100 + i)
+    _turn(m, m.observe(_frames(i), _state(i), prompt=("turn the mug right side up", "put the block in the bowl")[i % 2]))
+    for k in range(2 + i):
+        _turn(m, m.observe(_frames(10 * i + k + 1), _state(10 * i + k + 1)))
+    m.deactivate()
+
+
+@pytest.fixture(scope="module")
+def model():
+    Program = _program()
+    probe = Program.turn_rows_for
+    from flash_rt.models.ora.layout import OraLayout
+    rows = probe(OraLayout(POLICY), CAMS)                  # (the default buffers: one turn and its prompt)
+    m = Program(POLICY, DRAFTER, max_seq=8192, camera_shapes=CAMS, max_turn_rows=N * rows)
+    m.capture_all()
+    if not m.observe_batch_exact:
+        pytest.skip("this build's long rows give a row bits that depend on the row count (observe_batch_exact)")
+    return m
+
+
+@pytest.fixture(scope="module")
+def sessions(model):
+    m = model
+    S = [m.new_session(seed=100 + i) for i in range(N)]
+    for i, s in enumerate(S):
+        _episode(m, s, i)
+    torch.cuda.synchronize()
+    return S
+
+
+def _parked(s):
+    n = s.rows
+    return dict(conv=s.dec["conv_state"].clone(), rec=s.dec["rec_state"].clone(), kv_len=s.dec["kv_len"].clone(),
+                pos=s.dec["pos"].clone(), k=s.k[:, :n].clone(), v=s.v[:, :n].clone(), rows=n, host_len=s.host_len,
+                model={k: v.clone() for k, v in s.model.items()},
+                host={k: v for k, v in s.host.items() if k != "_think"})
+
+
+def _same(a, b):
+    if torch.is_tensor(a):
+        return a.shape == b.shape and bool(torch.equal(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return a == b
+
+
+@pytest.fixture(scope="module")
+def solo(model, sessions):
+    """Per session: (capsule before, route, route scores, parked state) of its own observe() of the test frames."""
+    m, out = model, []
+    for i, s in enumerate(sessions):
+        m.activate(s)
+        cap = m.capsule()
+        r = m.observe(_frames(500 + i), _state(500 + i))
+        sc = m.route_scores[0, : m.n_route].clone()
+        m.deactivate()
+        out.append((cap, int(r), sc, _parked(s)))
+        m.activate(s)
+        m.restore(cap)
+        m.deactivate()
+    torch.cuda.synchronize()
+    return out
+
+
+def _back(m, sessions, solo, group):
+    for i in group:
+        m.activate(sessions[i])
+        m.restore(solo[i][0])
+    m.deactivate()
+
+
+@pytest.mark.parametrize("group", [[0, 1], [3, 2], [0, 1, 2], [3, 1, 0], [0, 1, 2, 3], [2, 0, 3, 1]])
+def test_batch_equals_solo(model, sessions, solo, group):
+    m = model
+    ss = [sessions[i] for i in group]
+    info = []
+    try:
+        routes = m.observe_batch(ss, [_frames(500 + i) for i in group], [_state(500 + i) for i in group], info=info)
+        torch.cuda.synchronize()
+        order = sorted(range(len(group)), key=lambda j: ss[j].index)
+        for j, i in enumerate(group):
+            _, r, sc, st = solo[i]
+            assert int(routes[j]) == r, (group, i)
+            assert torch.equal(m.batch_route[order.index(j), : m.n_route], sc), (group, i)
+            assert _same(st, _parked(sessions[i])), (group, i)
+            assert info[j]["turn_rows"] == st["host"]["turn_rows"]
+            assert info[j]["sampling"] == (float(st["model"]["temp"]), int(st["model"]["repeat_slot"]))
+    finally:
+        _back(m, sessions, solo, group)
+
+
+def test_action_turn_after_a_batch_equals_solo(model, sessions, solo):
+    """observe_batch, then each session's own act(): the tokens and actions of observe() + act()."""
+    m, group = model, [0, 1]
+    ref = []
+    for i in group:
+        m.activate(sessions[i])
+        r = m.observe(_frames(500 + i), _state(500 + i))
+        assert m.L.is_action(r)
+        a = m.act()
+        ref.append((list(a.tokens), np.asarray(a.actions).copy()))
+        m.restore(solo[i][0])
+    m.deactivate()
+    try:
+        m.observe_batch([sessions[i] for i in group], [_frames(500 + i) for i in group], [_state(500 + i) for i in group])
+        for j, i in enumerate(group):
+            m.activate(sessions[i])
+            a = m.act()
+            assert list(a.tokens) == ref[j][0] and np.array_equal(np.asarray(a.actions), ref[j][1])
+    finally:
+        _back(m, sessions, solo, group)
+
+
+@pytest.mark.parametrize("group", [[0, 1], [3, 1, 2], [0, 1, 2, 3]])
+def test_shared_step_on_parked_sessions_equals_solo(model, sessions, solo, group):
+    """A whole robot step without binding a session -- observe_batch, act_batch, each session's tail on its own
+    buffers (act_finish_parked) -- against observe() + act(): the tokens, the actions and the state it leaves; and
+    again, so that the per-session tail graphs are replayed too."""
+    m = model
+    if len(m.batch_graphs) == 0:
+        m.capture_action_batches([m.new_session(seed=50 + i) for i in range(N)])
+    ref = []
+    for i in group:
+        m.activate(sessions[i])
+        r = m.observe(_frames(500 + i), _state(500 + i))
+        assert m.L.is_action(r)
+        a = m.act()
+        m.deactivate()
+        ref.append((list(a.tokens), np.asarray(a.actions).copy(), _parked(sessions[i])))
+        m.activate(sessions[i])
+        m.restore(solo[i][0])
+    m.deactivate()
+    ss = [sessions[i] for i in group]
+    try:
+        for _ in range(2):
+            m.observe_batch(ss, [_frames(500 + i) for i in group], [_state(500 + i) for i in group])
+            out = m.act_batch(ss)
+            for s in ss:
+                m.act_finish_parked(s)
+            torch.cuda.synchronize()
+            assert m.active is None
+            for j, i in enumerate(group):
+                assert list(out[j].tokens) == ref[j][0] and np.array_equal(np.asarray(out[j].actions), ref[j][1])
+                assert _same(ref[j][2], _parked(sessions[i])), (group, i)
+            _back(m, sessions, solo, group)
+    finally:
+        _back(m, sessions, solo, group)
+
+
+def test_text_route_after_a_batch_equals_solo(model):
+    """Two sessions with the same history; one observes alone, the other in a batch, both are sent down the text
+    route: the same text and the same turn after it (the batch handed the session its rows' features)."""
+    m, L = model, model.L
+    a, b, c = (m.new_session(seed=7), m.new_session(seed=7), m.new_session(seed=8))
+    for s in (a, b):
+        _episode(m, s, 1)
+    _episode(m, c, 2)
+    fr, st = _frames(900), _state(900)
+
+    def text_then_turn():
+        m.route_tok.fill_(L.think)                     # (the model's route was the action: the text is forced)
+        out = [list(m.think_spec().tokens)]
+        r = m.observe(_frames(901), _state(901))
+        out += [int(r), m.route_scores[0, : m.n_route].clone()]
+        m.deactivate()
+        return out
+
+    m.activate(a)
+    m.observe(fr, st)
+    ref = text_then_turn()
+    is_action = L.is_action
+    L.is_action = lambda t: False                      # the batch keeps every session's features, as for a text route
+    try:
+        m.observe_batch([b, c], [fr, _frames(902)], [st, _state(902)])
+    finally:
+        L.is_action = is_action
+    assert b.turn_taps is not None
+    m.activate(b)
+    got = text_then_turn()
+    assert len(ref[0]) >= 8
+    assert got[0] == ref[0] and got[1] == ref[1] and torch.equal(got[2], ref[2])
+
+
+def test_refused_before_anything_is_written(model, sessions):
+    m = model
+    fresh = m.new_session(seed=1)
+    before = [_parked(s) for s in sessions[:2]]
+    with pytest.raises(ValueError, match="steady robot turns"):
+        m.observe_batch([sessions[0], fresh], [_frames(1), _frames(2)], [_state(1), _state(2)])
+    with pytest.raises(ValueError, match="2..4 sessions"):
+        m.observe_batch([sessions[0]], [_frames(1)], [_state(1)])
+    bad = [f[:, :-1] for f in _frames(3)]
+    with pytest.raises(ValueError):
+        m.observe_batch(sessions[:2], [_frames(1), bad], [_state(1), _state(2)])
+    assert all(_same(x, _parked(s)) for x, s in zip(before, sessions[:2]))
