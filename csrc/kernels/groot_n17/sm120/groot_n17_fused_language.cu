@@ -11,8 +11,8 @@ namespace language {
 constexpr int ROWS = 160, WIDTH = 2048, HEAD = 128, QUERY_HEADS = 16, KEY_HEADS = 8, FFN = 6144, VL_FFN = 8192;
 
 struct Qkv : Int8Defaults {
-    static constexpr int M = ROWS, N = (QUERY_HEADS + 2 * KEY_HEADS) * HEAD, K = WIDTH, TILE_M = 80, TILE_N = 64, WARPS_M = 1,
-                         WARPS_N = 4, STAGES = 4;
+    static constexpr int M = ROWS, N = (QUERY_HEADS + 2 * KEY_HEADS) * HEAD, K = WIDTH, TILE_M = 80, TILE_N = 64, WARPS_M = 5,
+                         WARPS_N = 2, STAGES = 4;
 };
 struct AttentionOutput : Int8Defaults {
     static constexpr int M = ROWS, N = WIDTH, K = WIDTH, TILE_M = 32, TILE_N = 64, WARPS_M = 2, WARPS_N = 2, STAGES = 4,
@@ -31,12 +31,22 @@ struct VlQkv : Int8Defaults {
     static constexpr int M = ROWS, N = 3 * WIDTH, K = WIDTH, TILE_M = 80, TILE_N = 96, WARPS_M = 1, WARPS_N = 4, STAGES = 3;
 };
 struct VlFfnUp : Int8Defaults {
-    static constexpr int M = ROWS, N = VL_FFN, K = WIDTH, TILE_M = 80, TILE_N = 128, WARPS_M = 1, WARPS_N = 8, STAGES = 3,
+    static constexpr int M = ROWS, N = VL_FFN, K = WIDTH, TILE_M = 80, TILE_N = 128, WARPS_M = 5, WARPS_N = 2, STAGES = 3,
                          OUT_BYTES = 1;
 };
 struct VlFfnDown : FfnDown { static constexpr int K = VL_FFN, STAGES = 2, SCALE_COLUMNS = 64; };
 struct VlFfnDownLast : VlFfnDown { static constexpr int OUT_BYTES = 2; };
 
+// Weights on their way into the L2 cache while the launches beside this one leave the device memory alone: rows of 2048 bytes,
+// `whole_rows` of them whole and of `part_rows` the first bytes. No launch may be behind it: it ends when all of them are there.
+FUSED_KERNEL(fetch_weights, 256,
+             const char* whole, uint32_t whole_rows, const char* part, uint32_t part_rows, uint32_t part_bytes) {
+    let_successor_start();
+    wait_for_predecessor();
+    const uint32_t first = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x;
+    for (uint32_t row = first; row < whole_rows; row += threads) fetch_into_cache(whole + row * 2048ull, 2048);
+    for (uint32_t row = first; row < part_rows; row += threads) fetch_into_cache(part + row * 2048ull, part_bytes);
+}
 FUSED_KERNEL(llm_qkv, Int8Product<Qkv>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, const float* weight_scale, const float* head_norm_weight,
              TENSOR output, const char* input_stats, float eps, char* clear_head_sums, char* head_sums, const float2* rope) {

@@ -190,6 +190,10 @@ FUSED_FN void copy_in(uint32_t to, const void* from, uint32_t bytes, uint32_t ba
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  :: "r"(to), "l"(from), "r"(bytes), "r"(barrier) : "memory");
 }
+// Into the L2 cache only. A block does not end before what it has asked for is there.
+FUSED_FN void fetch_into_cache(const char* from, uint32_t bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(from), "r"(bytes) : "memory");
+}
 // The tensor's box whose first element is (x, y), to and from shared memory
 FUSED_FN void copy_box_in(uint32_t to, const TensorMap& tensor, uint32_t x, uint32_t y, uint32_t barrier) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"

@@ -21,8 +21,9 @@ template <class Layer> FUSED_FN constexpr bool normalizes(...) { return false; }
 template <class Layer> FUSED_FN constexpr bool in_steps(decltype(&Layer::work_out)) { return true; }
 template <class Layer> FUSED_FN constexpr bool in_steps(...) { return false; }
 
-template <class Product, class Layer, class Also = Nothing>
-FUSED_FN void run_layer(Product& product, const Layer& common, const Also& also_behind = Also()) {
+// also_behind(): behind the wait. ahead(): in front of it, when the weights have been asked for.
+template <class Product, class Layer, class Also = Nothing, class Ahead = Nothing>
+FUSED_FN void run_layer(Product& product, const Layer& common, const Also& also_behind = Also(), const Ahead& ahead = Ahead()) {
     constexpr bool kNorm = normalizes<Layer>(0);
     Layer layer[Product::QUADS];
     Quad piece[Product::QUADS];
@@ -41,6 +42,7 @@ FUSED_FN void run_layer(Product& product, const Layer& common, const Also& also_
         row_stats = common.norm.stats + static_cast<uint64_t>(product.row0 + norm_row) * kStatsStride;
     }
     product.load_weights();
+    ahead();
     FUSED_KEEP_ABOVE([&] {
         uint64_t x = product.seen() ^ as_word(row_stats);
 #pragma unroll

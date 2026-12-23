@@ -34,6 +34,12 @@ DeepStack mergers (from the layer they tap to the language layer that adds
 them) and the cross-attention keys and values: the image's while the first two
 action layers run, the text's a layer at a time, a few action layers ahead.
 
+Weights. Outside the tower a launch waits for weights rather than for the
+tensor cores. So a part of them is brought into the L2 cache while the device
+memory has little to do: in the language model and the VL self-attention by
+small launches beside the attention and the FFN's first product, which nothing
+waits for (``fetch_weights``), in the action layers by the layer's first launch.
+
 In the tower a block does not wait for the whole launch in front of it. Every
 output tile has a word in device memory that says it is written, and a block
 sends for each part of its operand as soon as the tiles in it are
@@ -80,6 +86,10 @@ HEAD_SUMS_ROW = (L_HEADS + L_KV_HEADS) * 8  # bytes: a 64-bit sum per query and 
 TILE_WORDS = 512  # bytes: the words of a launch of the vision tower, up to 128 tiles
 TAP_PIECES = 4  # launches a DeepStack merger's product is divided into: small ones beside the main line
 TEXT_KV_AHEAD = 3  # action layers between a text layer's keys and values and the layer that reads them
+
+# Bytes of the FFN's weights that are fetched ahead: of every 2048 in the language model and in the VL self-attention, of
+# every 2304 of its first product's in the action layers that attend to the backbone and in those that attend to themselves
+L_FETCHED, S_FETCHED, A_FETCHED_CROSS, A_FETCHED_SELF = 512, 1024, 1728, 576
 
 ACTION_ROWS_PADDED = 48  # action operands are laid out for whole tiles of 16 rows
 OPERAND_COPIES = 3  # of an A_WIDTH-wide operand; its many reading blocks share them out
@@ -128,7 +138,8 @@ _ffn_down_t = {"residual": _t_residual, "output": _codes(L_WIDTH, _T, (64, 32))}
 # Launch shape of every kernel: grid, threads per block, the shared memory
 # (bytes) a launch provides beyond the kernel's own, the form of its tensors.
 # For the action kernels, which declare their own, those bytes only set how
-# many blocks share a multiprocessor. The vision layers' grids are a picture's.
+# many blocks share a multiprocessor. The vision layers' and the last merger's
+# grids are a picture's.
 KERNELS = {
     "clear_tile_words": ((4, 1, 1), 256, 0, {}),
     "copy": ((1, 1, 1), 256, 0, {}),                                 # grid: by the bytes to copy
@@ -155,13 +166,14 @@ KERNELS = {
         **_product(IMAGE_TOKENS, MERGED, MERGED, 128, 128), "output": _codes(MERGED, IMAGE_TOKENS, (128, 128))}),
     "tap_fc2": ((8, 1, 1), 288, 78848, {
         **_product(IMAGE_TOKENS, MERGED, L_WIDTH, 128, 64), "output": _halves(L_WIDTH, _T, (32, 64))}),
-    "merger_norm": ((128, 1, 1), 256, 0, {}),
-    "merger_fc1": ((64, 2, 1), 288, 54272, {
+    "merger_norm": ((64, 1, 1), 256, 0, {}),
+    "merger_fc1": ((64, 1, 1), 288, 54272, {
         **_product(IMAGE_TOKENS, MERGED, MERGED, 64, 64), "output": _codes(MERGED, IMAGE_TOKENS, (64, 64))}),
-    "merger_fc2": ((64, 2, 1), 160, 54272, {
+    "merger_fc2": ((64, 1, 1), 160, 54272, {
         **_product(IMAGE_TOKENS, MERGED, L_WIDTH, 64, 32), "output": _halves(L_WIDTH, _T, (16, 64))}),
+    "fetch_weights": ((8, 1, 1), 256, 0, {}),
     "llm_first_norm": ((80, 1, 1), 256, 0, {}),
-    "llm_qkv": ((64, 2, 1), 160, 79872, {
+    "llm_qkv": ((64, 2, 1), 352, 79872, {
         **_product(_T, L_WIDTH, 2 * L_WIDTH, 80, 64), "output": _halves(2 * L_WIDTH, _T, (32, 80))}),
     "llm_attention": ((10, 16, 1), 128, 90112, {
         "keys_values": _codes(4 * L_WIDTH, _T, (128, 32)), "query": _codes(4 * L_WIDTH, _T, (128, 16)),
@@ -179,7 +191,7 @@ KERNELS = {
     "vlsa_attention": ((5, 32, 1), 64, 48128, {
         "keys_values": _codes(6 * L_WIDTH, _T, (128, 32)), "query": _codes(6 * L_WIDTH, _T, (128, 32)),
         "output": _codes(L_WIDTH, _T, (64, 32))}),
-    "vlsa_ffn_up": ((64, 2, 1), 288, 86016, {
+    "vlsa_ffn_up": ((64, 2, 1), 352, 86016, {
         **_product(_T, L_WIDTH, S_FFN, 80, 128), "output": _codes(S_FFN, _T, (128, 80))}),
     "vlsa_ffn_down": ((32, 1, 5), 288, 67584, {**_product(_T, S_FFN, L_WIDTH, 160, 64), **_ffn_down_t}),
     "vlsa_ffn_down_last": ((32, 1, 5), 288, 67584, {
@@ -189,7 +201,7 @@ KERNELS = {
     "cross_image_rows": ((256, 1, 1), 256, 0, {}),
     "dit_cross_attention_kv64": ((32, 1, 3), 128, 36864, {}),
     "dit_cross_attention_kv128": ((32, 1, 3), 128, 0, {}),
-    "dit_self_qkv": ((96, 1, 1), 128, 7808, {}),
+    "dit_self_qkv": ((72, 1, 1), 128, 7808, {}),
     "dit_self_attention": ((32, 1, 3), 128, 16384, {}),
     "dit_attention_output": ((48, 1, 1), 128, 21120, {}),
     "dit_ffn_up": ((64, 1, 1), 256, 19072, {}),
@@ -346,22 +358,39 @@ def _tap(g, k, b, w, dims, t, last: list):
     return last[0]
 
 
-def _merger(g, k, b, w, dims, after):
+def _merger(g, k, b, w, dims, ends) -> list:
     """2 x 2 patches of the last vision residual -> a row of the language
-    model: norm, fc1 + GELU, fc2 into the image rows of its input."""
-    m, own = w["mergers"][len(TAPS)], b["mergers"][len(TAPS)]
-    last = g.add(k["merger_norm"], after=after, residual=b["v_residual"], input_stats=b["v_end_stats"], eps=EPS_VISION,
-                 output=own["codes"][0], output_scale=own["scales"][0], **m["norm"])
-    last = g.add(k["merger_fc1"], after=[early(last)], input=own["codes"][0], input_scale=own["scales"][0],
-                 output=own["codes"][1], output_scale=own["scales"][1], **m["fc1"])
-    return g.add(k["merger_fc2"], after=[early(last)], input=own["codes"][1], input_scale=own["scales"][1],
-                 output=(b["t_residual"], dims["tokens"]), row0=dims["image_runs"][0], row1=dims["image_runs"][1],
-                 **m["fc2"])
+    model: norm, fc1 + GELU, fc2 into the image rows of its input. Each
+    picture's behind its own chain (``ends``); returns the last node of both."""
+    m, own, rows = w["mergers"][len(TAPS)], b["mergers"][len(TAPS)], IMAGE_TOKENS // VIEWS
+
+    def codes(i, view):
+        return own["codes"][i] + view * rows * MERGED
+
+    def scales(i, view):
+        return own["scales"][i] + view * rows * 4
+
+    last = [g.add(k["merger_norm"], after=[early(end)], residual=b["v_residual"] + view * VIEW_PATCHES * V_WIDTH * 2,
+                  input_stats=b["v_end_stats"] + view * VIEW_PATCHES * STATS_STRIDE, eps=EPS_VISION,
+                  output=codes(0, view), output_scale=scales(0, view), **m["norm"]) for view, end in enumerate(ends)]
+    last = [g.add(k["merger_fc1"], after=[early(node)], input=codes(0, view), input_scale=scales(0, view),
+                  output=codes(1, view), output_scale=scales(1, view), **m["fc1"]) for view, node in enumerate(last)]
+    return [g.add(k["merger_fc2"], after=[early(node)], input=codes(1, view), input_scale=scales(1, view),
+                  output=(b["t_residual"], dims["tokens"]), row0=run, row1=run, **m["fc2"])
+            for view, (node, run) in enumerate(zip(last, dims["image_runs"]))]
+
+
+def _fetch(g, k, after, *, whole=0, whole_rows=0, part, part_rows, part_bytes):
+    """Weights of the launches to come, fetched beside the next launch behind
+    ``after``. It is added to the graph in front of that one: behind it, it
+    would wait until all of that launch's blocks are in, and the next with it."""
+    g.add(k["fetch_weights"], after=[early(after)], whole=whole, whole_rows=whole_rows, part=part, part_rows=part_rows,
+          part_bytes=part_bytes)
 
 
 def language_model(g, k: dict, b: dict, w: dict, dims: dict, start, taps):
-    """16 layers on the token rows; the first three add a DeepStack merger's
-    rows (nodes ``taps``). Leaves the last residual's row statistics."""
+    """16 layers on the token rows, behind the nodes ``start``; the first three
+    add a DeepStack merger's rows (nodes ``taps``). Leaves the last residual's row statistics."""
     codes, scales, qkv, tokens = b["t_codes"], b["t_scales"], b["t_qkv"], dims["tokens"]
     residual = (b["t_residual"], tokens)
 
@@ -371,7 +400,7 @@ def language_model(g, k: dict, b: dict, w: dict, dims: dict, start, taps):
     def head_sums(layer):
         return b["head_sums"] + layer % 2 * TOKENS * HEAD_SUMS_ROW
 
-    last = g.add(k["llm_first_norm"], after=[early(start)], rows=tokens, input=b["t_residual"],
+    last = g.add(k["llm_first_norm"], after=[early(node) for node in start], rows=tokens, input=b["t_residual"],
                  next_norm_weight=w["llm"][0]["norm1"], output=codes[0], output_scale=scales[0],
                  output_stats=stats(0), clear_stats=stats(2), clear_end_stats=b["t_end_stats"])
     for li, layer in enumerate(w["llm"]):
@@ -379,12 +408,15 @@ def language_model(g, k: dict, b: dict, w: dict, dims: dict, start, taps):
         last = g.add(k["llm_qkv"], after=[early(last)], input=codes[0], input_scale=scales[0], input_stats=stats(norm),
                      eps=EPS_LANGUAGE, rope=dims["t_rope"], output=qkv, head_sums=head_sums(li),
                      clear_head_sums=head_sums(li + 1), **layer["qkv"])
+        _fetch(g, k, last, whole=layer["o"]["weight"], whole_rows=L_WIDTH,
+               part=layer["ffn_up"]["weight"], part_rows=2 * L_FFN, part_bytes=L_FETCHED)
         last = g.add(k["llm_attention"], after=[early(last)], keys_values=qkv, query=qkv, rows=tokens,
                      head_sums=head_sums(li), eps=EPS_LANGUAGE, query_scale=L_HEAD ** -0.5 * LOG2E,
                      output=codes[1], output_scale=scales[1])
         last = g.add(k["llm_attention_output"], after=[early(last)], input=codes[1], input_scale=scales[1],
                      residual=residual, output=codes[2], output_scale=scales[2], output_stats=stats(norm + 1),
                      clear_stats=stats(norm + 3), next_norm_weight=layer["norm2"], **layer["o"])
+        _fetch(g, k, last, part=layer["ffn_down"]["weight"], part_rows=L_FFN, part_bytes=L_FETCHED)
         last = g.add(k["llm_ffn_up"], after=[early(last)], input=codes[2], input_scale=scales[2],
                      input_stats=stats(norm + 1), eps=EPS_LANGUAGE, output=codes[3], output_scale=scales[3],
                      **layer["ffn_up"])
@@ -419,6 +451,8 @@ def vl_self_attention(g, k: dict, b: dict, w: dict, dims: dict, start):
         norm = 2 * li
         last = g.add(k["vlsa_qkv"], after=[early(last)], input=codes[0], input_scale=scales[0],
                      input_stats=stats(norm), eps=EPS_SELF, output=qkv, **layer["qkv"])
+        _fetch(g, k, last, whole=layer["o"]["weight"], whole_rows=L_WIDTH,
+               part=layer["ffn_up"]["weight"], part_rows=S_FFN, part_bytes=S_FETCHED)
         last = g.add(k["vlsa_attention"], after=[early(last)], keys_values=qkv, query=qkv, rows=tokens,
                      query_scale=S_HEAD ** -0.5 * LOG2E, output=codes[1], output_scale=scales[1])
         last = g.add(k["llm_attention_output"], after=[early(last)], input=codes[1], input_scale=scales[1],
@@ -548,10 +582,12 @@ def action_step(g, k: dict, b: dict, w: dict, dims: dict, *, step: int, after: t
             last = g.add(k["dit_cross_attention_kv64" if rows <= 64 else "dit_cross_attention_kv128"],
                          after=[early(last), *wait], rows=ACTION_ROWS, key=kv, value=kv + A_WIDTH * 2, kv_rows=rows,
                          kv_stride=CROSS_VALUES, query_scale=ACTION_QUERY_SCALE, output=b["a_attention"],
+                         ffn_weight=w["ff_up"][li]["weight"], ffn_bytes=A_FETCHED_CROSS,
                          **scales_apart, **site(w["q"][block]), **normed(before_attention, constants))
         else:
             last = g.add(k["dit_self_qkv"], after=[early(last)], out_features=3 * A_WIDTH,
                          query_scale=ACTION_QUERY_SCALE, output=b["a_qkv"],
+                         ffn_weight=w["ff_up"][li]["weight"], ffn_bytes=A_FETCHED_SELF,
                          **scales_apart, **site(w["qkv"][li // 2]), **normed(before_attention, constants))
             last = g.add(k["dit_self_attention"], after=[early(last)], rows=ACTION_ROWS, input=b["a_qkv"],
                          output=b["a_attention"])

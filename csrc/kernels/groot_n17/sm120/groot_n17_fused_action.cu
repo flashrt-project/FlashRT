@@ -15,8 +15,8 @@ struct Query : Nvfp4Defaults {
     static constexpr Operand OPERAND = Operand::kRows;
     static constexpr bool SCALES_SHARED_OUT = true;
 };
-struct SelfQkv : Nvfp4Defaults {
-    static constexpr int N = 3 * WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 48, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
+struct SelfQkv : Nvfp4Defaults {                              // 72 blocks: they and FfnDown's 96 are on the device together
+    static constexpr int N = 3 * WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 64, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
     static constexpr bool SUMS_OVER_OPERAND = true;
@@ -87,12 +87,22 @@ FUSED_FN void add_to_residual(Nvfp4Product<S>& p, const float* input_gs, const f
               [&] { if (blockIdx.x == 0 && blockIdx.z == 0) clear_rows(clear_stats, ACTION_ROWS); });
 }
 
+// FFN up reads 4.7 MB of weights and would wait for them. So the launch a layer begins with, when it has asked for its own, sends
+// for the first `bytes` of every FFN_PIECE of them. Its first blocks share that out: they are in long before the launch in
+// front has ended, and a block that sends for much holds its own copies up.
+constexpr int FFN_PIECES = 2048, FFN_PIECE = FFN / 8 * (WIDTH / 128) * 512 / FFN_PIECES, FFN_FETCHERS = 64;
+FUSED_FN void fetch_ffn_weight(const char* weight, uint32_t bytes) {
+    const uint32_t block = blockIdx.z * gridDim.x + blockIdx.x, piece = threadIdx.x * FFN_FETCHERS + block;
+    if (block < FFN_FETCHERS && piece < FFN_PIECES) fetch_into_cache(weight + static_cast<uint64_t>(piece) * FFN_PIECE, bytes);
+}
+
 // Queries of a head from the normalized residual; keys and values are made before the first step.
 template <int KEYS>
 FUSED_FN void cross_attention(const char* weight, const char* weight_sf, uint32_t kv_rows, uint32_t rows, uint32_t kv_stride,
                               const char* key, const char* value, const char* input, const char* input_sf, const float* norm_c1,
                               const float* norm_c2, const char* input_stats, float eps, const float* input_gs,
-                              const float* weight_gs, float query_scale, char* output) {
+                              const float* weight_gs, float query_scale, char* output, const char* ffn_weight,
+                              uint32_t ffn_bytes) {
     using Attention = SplitAttention<KEYS>;
     static __shared__ typename Attention::Shared attention;
     static __shared__ __align__(16) char memory[Nvfp4Product<Query>::SHARED_BYTES];
@@ -114,6 +124,7 @@ FUSED_FN void cross_attention(const char* weight, const char* weight_sf, uint32_
     uint32_t row[2];
     FUSED_FOR_HALVES(h) { row[h] = p.row0 + p.q + 8 * h; if (row[h] >= rows) row[h] = 0; }
     p.load_weights();
+    fetch_ffn_weight(ffn_weight, ffn_bytes);
     const InHalves to{output};
     Attention a(attention, head, p.row0, rows, to);
     FUSED_KEEP_ABOVE([&] {
@@ -220,26 +231,30 @@ FUSED_KERNEL(cross_text_kv, Nvfp4Product<TextKv>::THREADS,
 FUSED_KERNEL(dit_cross_attention_kv64, 128,
              const char* weight, const char* weight_sf, uint32_t kv_rows, uint32_t rows, uint32_t kv_stride, const char* key,
              const char* value, const char* input, const char* input_sf, const float* norm_c1, const float* norm_c2,
-             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output) {
+             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output,
+             const char* ffn_weight, uint32_t ffn_bytes) {
     cross_attention<64>(weight, weight_sf, kv_rows, rows, kv_stride, key, value, input, input_sf, norm_c1, norm_c2, input_stats,
-                        eps, input_gs, weight_gs, query_scale, output);
+                        eps, input_gs, weight_gs, query_scale, output, ffn_weight, ffn_bytes);
 }
 FUSED_KERNEL(dit_cross_attention_kv128, 128,
              const char* weight, const char* weight_sf, uint32_t kv_rows, uint32_t rows, uint32_t kv_stride, const char* key,
              const char* value, const char* input, const char* input_sf, const float* norm_c1, const float* norm_c2,
-             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output) {
+             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output,
+             const char* ffn_weight, uint32_t ffn_bytes) {
     cross_attention<128>(weight, weight_sf, kv_rows, rows, kv_stride, key, value, input, input_sf, norm_c1, norm_c2, input_stats,
-                         eps, input_gs, weight_gs, query_scale, output);
+                         eps, input_gs, weight_gs, query_scale, output, ffn_weight, ffn_bytes);
 }
 FUSED_KERNEL(dit_self_qkv, Nvfp4Product<SelfQkv>::THREADS,
              const char* weight, const char* weight_sf, const char* input, const char* input_sf,
              uint32_t out_features, char* output, const float* input_gs, const float* weight_gs, float query_scale,
-             const char* input_stats, float eps, const float* norm_c1, const float* norm_c2) {
+             const char* input_stats, float eps, const float* norm_c1, const float* norm_c2, const char* ffn_weight,
+             uint32_t ffn_bytes) {
     static __shared__ __align__(16) char memory[Nvfp4Product<SelfQkv>::SHARED_BYTES];
     let_successor_start();
     Nvfp4Product<SelfQkv> p(memory, weight, weight_sf, input, input_sf);
     run_layer(p, NormedProjection<WIDTH>{Gain(input_gs, weight_gs), p.col0 < uint32_t(WIDTH) ? query_scale : 1.f, output, out_features,
-                                         {input_stats, eps, norm_c1, norm_c2}});
+                                         {input_stats, eps, norm_c1, norm_c2}},
+              Nothing(), [&] { fetch_ffn_weight(ffn_weight, ffn_bytes); });
 }
 FUSED_KERNEL(dit_self_attention, 128, uint32_t rows, const char* input, char* output) {
     using Attention = SplitAttention<64>;

@@ -70,8 +70,9 @@ struct Int8Product {
     bool copies, computes;                                    // this thread issues the copies; belongs to a computing warp
     uint32_t row0, col0;                                      // the tile's first output
     uint32_t piece_row, piece_col;                            // this warp's first piece in the tile
-    // By tiles, for feed_by_tiles(): the words it waits for, the boxes it sends for, the row sums it makes norms of
-    const char* words; const TensorMap* box_of[S::BOXES + 1];
+    const TensorMap* box_of[S::BOXES + 1];                    // the boxes to send for
+    // By tiles, for feed_by_tiles(): the words it waits for, the row sums it makes norms of
+    const char* words;
     const char* norm_stats; float norm_eps;
     float sum[PIECES_M][PIECES_N][4];                         // of rows row(r, 0), row(r, 1) and columns column(c), + 1
 
@@ -114,27 +115,20 @@ struct Int8Product {
     // ---- the product
     // Waits for the operand and sends for its first stages; whatever else is read behind the wait comes after this, so that
     // no load holds the copying warp up. boxes: the FP16 tensors whose box at the block's outputs is wanted, too (box(i, ..),
-    // once boxes_wait() is over).
+    // once boxes_wait() is over); they are sent for behind the last stage, by tiles with the first.
     template <class... Boxes>
     FUSED_FN void wait(const char* words_in, const TensorMap& input, const TensorMap& input_scale, const Boxes&... boxes) {
         static_assert(sizeof...(boxes) == S::BOXES, "as many boxes as the shape says");
-        if constexpr (BY_TILES) {                             // feed_by_tiles() waits, step by step
-            words = words_in;
-            if constexpr (S::BOXES > 0) {
-                const TensorMap* all[] = {&boxes...};
+        if constexpr (S::BOXES > 0) {
+            const TensorMap* all[] = {&boxes...};
 #pragma unroll
-                for (int i = 0; i < S::BOXES; ++i) box_of[i] = all[i];
-            }
-            return;
+            for (int i = 0; i < S::BOXES; ++i) box_of[i] = all[i];
         }
+        if constexpr (BY_TILES) { words = words_in; return; }  // feed_by_tiles() waits, step by step
         wait_for_predecessor();
         if (!copies) return;
 #pragma unroll
         for (int s = 0; s < S::STAGES - 1; ++s) copy_input(s, s, input, input_scale);
-        if constexpr (S::BOXES > 0) {
-            const TensorMap* all[] = {&boxes...};
-            copy_boxes_in(all);
-        }
     }
     FUSED_FN void run(const TensorMap& input, const TensorMap& input_scale, const TensorMap& weight) {
         const uint32_t steps = S::PARTS == 1 ? STEPS : first_step(part + 1) - first_step(part);
@@ -146,7 +140,10 @@ struct Int8Product {
                 for (int i = 0; i < 4; ++i) sum[r][c][i] = 0.f;
         block_barrier();                                      // the copy barriers exist
         if constexpr (BY_TILES) { if (warp == WARPS) feed_by_tiles(steps, input, input_scale, weight); }
-        else if (copies) feed(steps, input, input_scale, weight);
+        else if (copies) {
+            feed(steps, input, input_scale, weight);
+            if constexpr (S::BOXES > 0) copy_boxes_in(box_of);
+        }
         if (computes) { if constexpr (S::AHEAD) multiply_ahead(steps); else multiply(steps); }
         block_barrier();
     }

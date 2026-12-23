@@ -84,6 +84,35 @@ def test_the_launch_table_has_every_kernel():
         assert not threads.isdigit() or int(threads) == block, name
 
 
+def test_the_blocks_of_a_product_cover_its_outputs_and_rows():
+    def cover(blocks, size, whole):                        # all of it, and no block too many
+        return (blocks - 1) * size < whole <= blocks * size
+    products = 0
+    for name, (grid, _block, _shared, tensors) in P.KERNELS.items():
+        if "weight" in tensors:                            # INT8: a block's box of the weight is its outputs, of the operand its rows
+            launches = P.TAP_PIECES if name.startswith("tap_") else 1
+            pictures = P.VIEWS if re.match("vit_(?!patch)|merger_", name) else 1
+            assert cover(grid[0] * launches, tensors["weight"].box[1], tensors["weight"].rows), name
+            assert cover(grid[1] * pictures, tensors["input"].box[1], tensors["input"].rows), name
+            products += 1
+    text = (SOURCES / "groot_n17_fused_action.cu").read_text()                          # NVFP4: the shapes in the source
+    numbers = {"kActionWidth": P.A_WIDTH, "kActionHead": P.A_HEAD}
+    for line in re.findall(r"^constexpr int (.*?);", text, re.M):
+        for number, value in re.findall(r"(\w+) = ([\w *]+)(?:, |$)", line):
+            numbers[number] = eval(value, {}, numbers)
+    shapes = {shape: {n: eval(value, {}, numbers) for n, value in re.findall(r"\b([A-Z_]+) = ([\w *]+)[,;]", body)
+                      if n in ("N", "TILE_M", "TILE_N", "WARPS", "ROWS")}
+              for shape, body in re.findall(r"^struct (\w+) : Nvfp4Defaults \{(.*?)^\};", text, re.S | re.M)}
+    kernels = dict(re.findall(r"^FUSED_KERNEL\((\w+), Nvfp4Product<(\w+)>::THREADS", text, re.M))
+    kernels.update(dit_cross_attention_kv64="Query", dit_cross_attention_kv128="Query")
+    for name, shape in kernels.items():
+        (across, _, down), block, s = *P.KERNELS[name][:2], shapes[shape]
+        assert cover(across, s["TILE_N"], s["N"]) and cover(down, s["TILE_M"], s["ROWS"]), name
+        assert block == s["WARPS"] * 32, name
+        products += 1
+    assert products == 19 + 8
+
+
 def test_the_library_has_the_kernels_of_the_sources():
     fvk = pytest.importorskip("flash_rt.flash_rt_kernels")
     if not hasattr(fvk, "groot_n17_fused_kernels"):
@@ -218,6 +247,7 @@ def test_a_call_launches_every_part_once(steps, source):
     got = collections.Counter(name for name, _, _ in nodes)
     assert got["vit_attention"] == 2 * 24 and got["vit_qkv"] == 2 * 23 and got["vit_qkv_first"] == 2      # two pictures
     assert got["tap_norm"] == 2 * 3 and got["tap_fc1"] == got["tap_fc2"] == P.TAP_PIECES * 3
+    assert got["merger_norm"] == got["merger_fc1"] == got["merger_fc2"] == 2 and got["fetch_weights"] == 2 * 16 + 4
     assert got["llm_attention"] == 16 and got["vlsa_attention"] == 4 and got["llm_ffn_down_deepstack"] == 3
     assert got["dit_ffn_up"] == 32 * steps and got["dit_self_attention"] == 16 * steps
     assert got["dit_cross_attention_kv64"] == got["dit_cross_attention_kv128"] == 8 * steps
@@ -247,7 +277,14 @@ def test_nothing_is_read_before_the_side_branches_have_written_it(source):
 
     def behind(reader, *writers):
         assert set(writers) <= done[reader], nodes[reader][0]
-    behind(by["merger_fc2"][0], by["embed_tokens"][0])
+    for view in range(2):                                  # a picture's rows of the prompt, behind its own chain
+        norm, fc1, fc2 = (by[f"merger_{name}"][view] for name in ("norm", "fc1", "fc2"))
+        behind(norm, by["vit_ffn_down"][-2 + view])
+        behind(fc1, norm)
+        behind(fc2, fc1, by["embed_tokens"][0])
+        assert nodes[fc2][2]["row0"] == nodes[fc2][2]["row1"] == [5, 72][view]
+        assert nodes[norm][2]["residual"] == b["v_residual"] + view * 256 * 1024 * 2
+    behind(by["llm_first_norm"][0], *by["merger_fc2"])
     for t in range(3):
         norms, *products = (by[name][n * t:n * (t + 1)] for name, n in (("tap_norm", 2), ("tap_fc1", 4), ("tap_fc2", 4)))
         behind(by["llm_ffn_down_deepstack"][t], *norms, *products[0], *products[1])
@@ -258,7 +295,6 @@ def test_nothing_is_read_before_the_side_branches_have_written_it(source):
             assert nodes[again][2]["residual"] == nodes[norms[view]][2]["residual"]
             behind(again, norms[view])
     assert len({nodes[i][2]["output"] for i in by["tap_norm"]}) == 6
-    behind(by["merger_norm"][0], *by["vit_ffn_down"][-2:])
     for view in range(2):
         behind(by["vit_qkv_first"][view], by["clear_tile_words"][0], by["vit_patch_embed"][0])
     if source == "host":
@@ -274,7 +310,9 @@ def test_nothing_is_read_before_the_side_branches_have_written_it(source):
     for j in range(8):
         behind(by["dit_cross_attention_kv64"][j], by["cross_text_kv"][j])
         behind(by["dit_cross_attention_kv128"][j], by["image_kv"][0])
-    assert len(done[-1]) == len(nodes) - 1                 # the actions leave behind everything
+    # the actions leave behind everything but the weights on their way into the cache, which nothing waits for
+    assert set(range(len(nodes) - 1)) - done[-1] == set(by["fetch_weights"])
+    assert not set(by["fetch_weights"]) & set().union(*done)
     # a kernel that may start early waits itself before it reads
     starts_early = {name for name, after, _ in nodes if any(is_early for _, is_early in after)}
     assert len(starts_early) > 30 and starts_early <= _waiting_kernels()
@@ -313,7 +351,7 @@ def test_statistics_are_cleared_before_written_and_left_alone_while_read(steps):
         at = (address - bases[name]) // (rows[name[0]] * P.STATS_STRIDE)
         if name[0] != "v":
             return [(name, 0, 0 if "end" in name else at)]
-        return [(name, view, at // 2) for view in ((0, 1) if kernel in ("vit_patch_embed", "merger_norm") else (at % 2,))]
+        return [(name, view, at // 2) for view in ((0, 1) if kernel == "vit_patch_embed" else (at % 2,))]
     clean, written, last_read = {slot for n in bases for i in range(1 if "end" in n else 5 if n[0] == "a" else 4)
                                  for slot in slots(b[n] + i * rows[n[0]] * (1 + (n[0] == "v")) * P.STATS_STRIDE,
                                                    "vit_patch_embed")}, set(), {}
@@ -373,6 +411,28 @@ def test_every_action_layer_gets_its_own_weights_constants_and_keys():
         assert got["weight"] == site["weight"] + j * 3072 * 1024 and got["weight_gs"] == site["weight_gs"]
         assert got["weight_sf"] == site["weight_sf"] + j * 3072 * 128 and got["out_features"] == 8 * 3072
     assert len(products) == 8
+
+
+def test_what_is_fetched_ahead_are_the_weights_the_next_launches_read():
+    nodes, *_ = _record(2)
+    sizes = {"llm_attention_output": 2048 * 2048, "llm_ffn_up": 12288 * 2048, "llm_ffn_down": 2048 * 6144,
+             "llm_ffn_down_deepstack": 2048 * 6144, "vlsa_ffn_up": 8192 * 2048}
+    seen = collections.Counter()
+    for i, (name, _, arguments) in enumerate(nodes):
+        coming = [(kernel, got) for kernel, _, got in nodes[i + 1:i + 6]]
+        if name == "fetch_weights":
+            for what, size in (("whole", 2048), ("part", arguments["part_bytes"])):
+                rows = arguments[f"{what}_rows"]
+                if rows:                                   # all rows of a matrix that is read within the layer
+                    reader = next(kernel for kernel, got in coming if got.get("weight") == arguments[what])
+                    assert rows * 2048 == sizes[reader] and 0 < size <= 2048 and size % 128 == 0
+                    seen[reader] += 1
+        elif "ffn_weight" in arguments:
+            assert next(got for kernel, got in coming if kernel == "dit_ffn_up")["weight"] == arguments["ffn_weight"]
+            assert 0 < arguments["ffn_bytes"] <= 2304 and arguments["ffn_bytes"] % 64 == 0
+            seen["dit_ffn_up"] += 1
+    assert seen == {"llm_attention_output": 16 + 4, "llm_ffn_up": 16, "llm_ffn_down": 13, "llm_ffn_down_deepstack": 3,
+                    "vlsa_ffn_up": 4, "dit_ffn_up": 2 * 32}
 
 
 def test_every_part_gets_its_own_epsilon_and_softmax_scale():

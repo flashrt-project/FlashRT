@@ -102,7 +102,7 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
                       const float* head_norm_weight, TensorMap const& output, const char* input_stats, float eps,
                       char* clear_head_sums, char* head_sums, const float2* rope) {
     using P = Int8Product<S>;
-    constexpr int kSharing = 64 / (8 * P::PIECES_N);          // warps a block of 64 columns, half a head, is shared by
+    constexpr int kGroups = P::PIECES_N / 2, kSums = S::WARPS_N * kGroups;      // squares are added up by 16 columns: a warp's, a row's
     P p;
     p.start(weight);
     p.keep_constants(weight_scale, head_norm_weight);
@@ -116,18 +116,25 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
     Piece y[P::OUT_PIECES][P::PIECES_N];
     FUSED_FOR_PIECES(P, r, c) y[r][c] = norm(p, r, c);
     const uint32_t warp_n = p.piece_col / (P::PIECES_N * 8), head = (p.col0 + p.piece_col) / HEAD;
-    const auto place = [&](int r, int h, int w) { return p.output_at(P::OUTPUT_BYTES) + (p.row(r, h) * S::WARPS_N + w) * 4; };
-    static_assert(S::TILE_N == 64 && S::WARPS_N == kSharing, "a block of threads has 64 columns");
+    const auto place = [&](int r, int h, int w) { return p.output_at(P::OUTPUT_BYTES) + (p.row(r, h) * kSums + w) * 4; };
+    static_assert(S::TILE_N == 64 && kSums == 4, "a block of threads has 64 columns, half a head");
 #pragma unroll
     for (int r = 0; r < P::OUT_PIECES; ++r)
         FUSED_FOR_HALVES(h) {
-            float s = 0.f;
+            float s[kGroups];
 #pragma unroll
-            for (int c = 0; c < P::PIECES_N; ++c) {
-                s = fmaf(y[r][c].half[h].x, y[r][c].half[h].x, s); s = fmaf(y[r][c].half[h].y, y[r][c].half[h].y, s);
+            for (int g = 0; g < kGroups; ++g) {
+                s[g] = 0.f;
+#pragma unroll
+                for (int c = 2 * g; c < 2 * g + 2; ++c) {
+                    const float2 v = y[r][c].half[h];
+                    s[g] = fmaf(v.x, v.x, s[g]); s[g] = fmaf(v.y, v.y, s[g]);
+                }
+                s[g] = s[g] + lane_xor(s[g], 1); s[g] = s[g] + lane_xor(s[g], 2);
             }
-            s = s + lane_xor(s, 1); s = s + lane_xor(s, 2);
-            if (p.computes && (p.lane & 3) == 0) store_shared(place(r, h, warp_n), s);
+#pragma unroll
+            for (int g = 0; g < kGroups; ++g)
+                if (p.computes && (p.lane & 3) == 0) store_shared(place(r, h, warp_n * kGroups + g), s[g]);
         }
     block_barrier();
     int64_t squares[P::OUT_PIECES][2];                        // first all of them, so that the conversions overlap
@@ -136,14 +143,14 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
         FUSED_FOR_HALVES(h) {
             float s = load_shared(place(r, h, 0));
 #pragma unroll
-            for (int w = 1; w < kSharing; ++w) s = s + load_shared(place(r, h, w));
+            for (int w = 1; w < kSums; ++w) s = s + load_shared(place(r, h, w));
             squares[r][h] = round_to_int64(s * kFixed);
         }
     const bool adds = p.computes && (p.lane & 3) == 0 && head < QUERY_HEADS + KEY_HEADS;
 #pragma unroll
     for (int r = 0; r < P::OUT_PIECES; ++r)                   // the warps that share the head take turns
         FUSED_FOR_HALVES(h)
-            add_to_counter_if(adds && warp_n == uint32_t(2 * r + h) % kSharing,
+            add_to_counter_if(adds && warp_n == uint32_t(2 * r + h) % S::WARPS_N,
                               head_sums + static_cast<uint64_t>(head * S::M + p.row0 + p.row(r, h)) * 8, squares[r][h]);
     Pairs<P> out;
     FUSED_FOR_PIECES(P, r, c) {
