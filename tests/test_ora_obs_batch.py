@@ -328,6 +328,46 @@ def test_shared_tails_back_to_back(model, sessions, solo):
         _back(m, sessions, solo, group)
 
 
+@pytest.mark.parametrize("group", [[0, 1, 2, 3], [3, 1]])
+def test_tails_of_a_group_beyond_the_graph_table(model, sessions, solo, group, monkeypatch):
+    """A group that finds the table of group graphs full (more groups than OBS_BATCH_GRAPHS: from eleven robots on)
+    gets no graph of its own and is not launched kernel by kernel either: act_finish_batch runs each session's own
+    tail graph. The states are those of act_finish_parked, on every card."""
+    import flash_rt.models.ora.program_rtx as program
+    m = model
+    if "tail" not in m.graphs:
+        pytest.skip("the program runs without its CUDA graphs")
+    if len(m.batch_graphs) == 0:
+        m.capture_action_batches([m.new_session(seed=50 + i) for i in range(N)])
+    monkeypatch.setattr(program, "OBS_BATCH_GRAPHS", 0)
+    held = dict(m.__dict__.get("_tail_batch_g", {}))
+    m.__dict__["_tail_batch_g"] = {}
+    ss, left = [sessions[i] for i in group], []
+    try:
+        for tail in ("each", "together", "together"):
+            for i in group:
+                m.activate(sessions[i])
+                assert m.L.is_action(m.observe(_frames(500 + i), _state(500 + i)))
+            m.deactivate()
+            out = m.act_batch(ss)
+            if tail == "each":
+                for s in ss:
+                    m.act_finish_parked(s)
+            else:
+                m.act_finish_batch(ss)
+            torch.cuda.synchronize()
+            left.append(([list(o.tokens) for o in out], [_parked(sessions[i]) for i in group]))
+            _back(m, sessions, solo, group)
+        assert m.__dict__["_tail_batch_g"] == {}
+        for toks, states in left[1:]:
+            assert toks == left[0][0]
+            for j, i in enumerate(group):
+                assert _same(left[0][1][j], states[j]), (group, i)
+    finally:
+        m.__dict__["_tail_batch_g"] = held
+        _back(m, sessions, solo, group)
+
+
 def test_torch_graphs_keep_their_blas_workspace(model, sessions):
     """The FSQ decode and the vision tower are CUDA graphs of torch operations on cuBLAS. PyTorch gives cuBLAS a
     workspace per stream (its streams are a pool of 32, handed out in turn) and frees a stream's when a graph

@@ -22,6 +22,7 @@ used) and ``pos`` (rotary position of the next text row).
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
@@ -304,6 +305,17 @@ class HybridDecoderRtx:
         """The WY workspace region of one run of R rows (runs side by side each take one)."""
         return (int(hy.lib().frt_hy_gdn_wy_ws_bytes(R, self.g.lin_v_heads)) + 255) // 256 * 256
 
+    @contextlib.contextmanager
+    def serial_runs(self):
+        """Programs made inside run a shared pass's runs one after another, whatever the options say (the same
+        values): for a pass that is launched kernel by kernel, and for a CUDA graph captured while a server's other
+        threads use the device (it then takes no other stream in)."""
+        self._serial_runs = True
+        try:
+            yield
+        finally:
+            self._serial_runs = False
+
     def runs_idle(self):
         """Before a CUDA graph is captured of a pass whose runs go side by side: wait for what their streams still
         run. A capture takes those streams in, and a kernel still in flight there (launched before the capture, the
@@ -423,8 +435,9 @@ class HybridDecoderRtx:
             raise ValueError("PEEK rows are verification rows (<= 16)")
         calls = []
         s_of = lambda: torch.cuda.current_stream()
-        par = segs is not None and len(segs) > 1 and o.seg_parallel                  # the runs side by side
-        par_b = bound is not None and len(bound) > 1 and o.bound_parallel            # ... the bound sequences
+        fork = not getattr(self, "_serial_runs", False)
+        par = fork and segs is not None and len(segs) > 1 and o.seg_parallel         # the runs side by side
+        par_b = fork and bound is not None and len(bound) > 1 and o.bound_parallel   # ... the bound sequences
         qkvz_n = self.qkvz_n
         attn_n = g.attn_q + 2 * g.attn_kv
         abo = g.lin_qkv + g.lin_v            # a / b columns inside the fused projection output
