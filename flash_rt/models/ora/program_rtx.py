@@ -34,7 +34,7 @@ import numpy as np
 import torch
 
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
-from flash_rt.models.ora.fsq import FsqDecoder
+from flash_rt.models.ora.fsq import FsqDecoder, drop_blas_workspaces
 from flash_rt.models.ora.image_rtx import CameraPrep, smart_resize
 from flash_rt.models.ora.layout import OraLayout
 from flash_rt.models.ora.vision_rtx import VisionTowerRtx
@@ -488,6 +488,7 @@ class OraRtx:
         with torch.cuda.stream(s):
             self._vision()
             g = torch.cuda.CUDAGraph()
+            drop_blas_workspaces()                     # (the tower's torch products)
             with torch.cuda.graph(g, stream=s):
                 self._vision()
         torch.cuda.current_stream().wait_stream(s)
@@ -871,6 +872,7 @@ class OraRtx:
                 st.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(st):
                     vb["graph"] = torch.cuda.CUDAGraph()
+                    drop_blas_workspaces()
                     with torch.cuda.graph(vb["graph"], stream=st, capture_error_mode=LAZY_CAPTURE):
                         vb["run"]()
                 torch.cuda.current_stream().wait_stream(st)
@@ -971,6 +973,7 @@ class OraRtx:
                     st.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(st):
                         vb["graph"] = torch.cuda.CUDAGraph()
+                        drop_blas_workspaces()
                         with torch.cuda.graph(vb["graph"], stream=st):
                             vb["run"]()
                     torch.cuda.current_stream().wait_stream(st)

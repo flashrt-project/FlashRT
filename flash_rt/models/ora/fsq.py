@@ -14,6 +14,19 @@ import torch
 from torch import nn
 
 
+def drop_blas_workspaces():
+    """Right before a CUDA graph is captured of torch operations that run on cuBLAS (nn.Linear, addmm). Where
+    PyTorch hands cuBLAS a workspace from its allocator it keeps one per stream -- its streams are a pool of 32, so
+    a capture's stream is an earlier capture's too -- and frees it when a graph captured on that stream is
+    destroyed. A graph captured on a stream that has one already (a run before the capture made it, in ordinary
+    memory) keeps that address: once it is freed and another tensor's, every replay writes its scratch there. With
+    none left, the capture allocates the workspace itself, in the graph's own pool, which is the graph's for as
+    long as it lives."""
+    clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if clear is not None:
+        clear()
+
+
 class _Block(nn.Module):
     def __init__(self, width: int, heads: int):
         super().__init__()
@@ -83,6 +96,7 @@ class FsqDecoder(nn.Module):
         with torch.cuda.stream(s):
             self._decode()
             g = torch.cuda.CUDAGraph()
+            drop_blas_workspaces()
             with torch.cuda.graph(g, stream=s):
                 self._decode()
         torch.cuda.current_stream().wait_stream(s)

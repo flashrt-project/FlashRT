@@ -328,6 +328,38 @@ def test_shared_tails_back_to_back(model, sessions, solo):
         _back(m, sessions, solo, group)
 
 
+def test_torch_graphs_keep_their_blas_workspace(model, sessions):
+    """The FSQ decode and the vision tower are CUDA graphs of torch operations on cuBLAS. PyTorch gives cuBLAS a
+    workspace per stream (its streams are a pool of 32, handed out in turn) and frees a stream's when a graph
+    captured on it is destroyed. A graph that held the address of a workspace from ordinary memory would go on
+    writing its scratch there. Here graphs are captured on every stream of the pool and destroyed, and memory is
+    then allocated on those streams (the allocator hands a stream's freed blocks back to that stream first): it
+    stays as written while the model's graphs replay."""
+    m = model
+    x = torch.zeros(8, device=m.dev)
+    streams = [torch.cuda.Stream(device=m.dev) for _ in range(40)]
+    graphs = []
+    for st in streams:
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=st):
+            x.add_(1)
+        graphs.append(g)
+    torch.cuda.synchronize()
+    del graphs, g
+    soak = []
+    for st in streams:
+        with torch.cuda.stream(st):        # (cuBLAS workspaces: 32 MiB by default, 128 KiB in the small setting)
+            soak += [torch.zeros(n, dtype=torch.uint8, device=m.dev) for n in (32 << 20, 128 << 10)]
+    torch.cuda.synchronize()
+    m.deactivate()
+    for _ in range(3):
+        m.fsq.tokens.copy_(sessions[0].model["tokens"])
+        m.fsq.decode()
+        m.graphs["vision"].replay()
+    torch.cuda.synchronize()
+    assert not any(bool(t.any()) for t in soak)
+
+
 def test_text_route_after_a_batch_equals_solo(model):
     """Two sessions with the same history; one observes alone, the other in a batch, both are sent down the text
     route: the same text and the same turn after it (the batch handed the session its rows' features)."""
