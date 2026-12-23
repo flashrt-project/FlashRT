@@ -1,0 +1,555 @@
+"""GR00T N1.7 from camera pictures to actions as one graph of fused kernels (RTX SM120).
+
+The other RTX pipelines run a layer as eight to twenty launches: a GEMM, then
+kernels that add its bias, normalize, rotate, activate and quantize the next
+operand. At these row counts (512 patches, up to 160 tokens, 41 action rows)
+such a layer is bound by its hand-overs. Here a kernel holds a product with
+what precedes and follows it:
+
+    vision, 24 layers     norm + QKV + rotary | attention | O + residual | norm + FFN up + GELU | FFN down + residual
+    language, 16 layers   the same five; the FFN's gate and up are one product with SiLU(gate) x up behind it
+    VL self-attention, 4  the same five
+    action, 4 x 32        self-attention layers the same five; cross-attention layers four (Q projection + attention)
+
+Precision. The backbone runs on INT8: weights with one scale per output,
+operands with one scale per row and 64 (or 32) columns, measured by the kernel
+that writes the operand, so nothing is calibrated. Residuals are FP16 / BF16
+as in the other pipelines, attention is BF16. The action transformer and its
+cross-attention keys and values run on NVFP4, its encoders and decoder on BF16.
+
+Norms. A norm needs its row's mean and deviation before the first column can be
+normalized. Here it is applied behind the product: the kernel that writes the
+residual ``r`` quantizes ``r w`` (``w`` the norm's weight, or ``1 + scale`` of
+an AdaLN) and adds up the row's sum and sum of squares, and
+
+    W ((r - mean) / dev * w + t) + b = (W (r w)) / dev - mean / dev * (W w) + (W t + b)
+
+where ``W w`` and ``W t + b`` are constants of the layer (``norm_c1`` /
+``norm_c2``). The row statistics are 64-bit integers, so no order enters them.
+
+The graph. The main line is a chain with early starts. Beside it run the state
+encoder and the first step's action encoder, the token embedding, the three
+DeepStack mergers (from the layer they tap to the language layer that adds
+them) and the keys and values of the image tokens. Inside the vision tower a
+block does not wait for the launch in front of it but for the rows it reads
+(``rows_ready_in`` / ``rows_ready_out``: counters in device memory).
+
+The kernels are in ``csrc/kernels/groot_n17/sm120`` and built with
+``-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON``. They are made for one sample of two
+256 x 256 views (128 image tokens), up to 32 text tokens and 40 actions
+(:func:`check_shapes`).
+"""
+
+from __future__ import annotations
+
+import math
+
+from flash_rt.runtime.kernel_graph import early
+from flash_rt.runtime.kernel_launch import Tensor
+
+VIEWS, SIDE = 2, 256  # camera pictures: two, 256 x 256 RGB
+PATCHES, PATCH_VALUES = 512, 1536  # of both views; values a patch has (its 768 twice)
+V_WIDTH, V_HEADS, V_HEAD, V_FFN, V_LAYERS = 1024, 16, 64, 4096, 24
+TAPS = (5, 11, 17)  # vision layers a DeepStack merger reads
+IMAGE_TOKENS, MERGED = PATCHES // 4, 4 * V_WIDTH
+L_WIDTH, L_HEADS, L_KV_HEADS, L_HEAD, L_FFN, L_LAYERS = 2048, 16, 8, 128, 6144, 16
+S_HEADS, S_HEAD, S_FFN, S_LAYERS = 32, 64, 8192, 4  # VL self-attention, as wide as the language model
+TOKENS = 160  # rows the language kernels are laid out for
+MAX_TEXT = 32
+A_WIDTH, A_FFN, A_LAYERS, A_HEAD = 1536, 6144, 32, 48
+HORIZON, ACTION_VALUES = 40, 132
+ACTION_ROWS = HORIZON + 1  # the state's row, then the actions'
+CROSS_BLOCKS = A_LAYERS // 4  # that attend to text, and as many to the image
+CROSS_VALUES = CROSS_BLOCKS * 2 * A_WIDTH  # keys and values of those, side by side
+
+EPS_VISION, EPS_LANGUAGE, EPS_SELF, EPS_ACTION = 1e-6, 1e-6, 1e-5, 1e-5
+LOG2E = 1.4426950408889634  # attention kernels take the softmax to base 2
+ACTION_QUERY_SCALE = 0.20823508501052856  # A_HEAD ** -0.5 * LOG2E in fp32
+
+STATS_STRIDE = 128  # bytes per row of a norm's statistics (a cache line each)
+STATS_SLOTS = 4  # norms of the backbone take turns ...
+ACTION_STATS_SLOTS = 5  # ... and those of a step (65: a multiple)
+ACTION_NORMS = 2 * A_LAYERS + 1  # per step: before attention and FFN, and the output norm
+HEAD_SUMS_STRIDE = 256  # bytes per row: a 64-bit sum per query and per key head
+COUNTER_STRIDE, COUNTERS_PER_LAUNCH = 128, 8  # of the vision tower's rows
+
+ACTION_ROWS_PADDED = 48  # action operands are laid out for whole tiles of 16 rows
+OPERAND_COPIES = 3  # of an A_WIDTH-wide operand; its many reading blocks share them out
+OPERAND_BYTES = ACTION_ROWS_PADDED * A_WIDTH * 9 // 16  # one copy: codes and scales
+OPERAND_SCALES = ACTION_ROWS_PADDED * A_WIDTH // 2  # where a copy's scales begin when they lie apart
+
+PICTURE_BYTES = VIEWS * SIDE * SIDE * 3
+STATE_BYTES, ACTION_BYTES = ACTION_VALUES * 2, HORIZON * ACTION_VALUES * 2
+
+
+# ── Kernels ──────────────────────────────────────────────────────────────
+
+def _codes(width, rows, box, swizzle=0):
+    return Tensor(1, width, rows, width, box, swizzle)  # INT8
+
+
+def _scales(rows, blocks, box):
+    return Tensor(4, rows, blocks, 4 * rows, box)                    # fp32 [block of columns][row]
+
+
+def _halves(width, rows, box):
+    return Tensor(4, width // 2, rows, 2 * width, box)               # 16-bit values, copied in pairs
+
+
+def _product(rows, k, n, box_rows, box_columns, *, stage=128, scale_columns=64, parts=1):
+    """The operand, its scales and the weight of an INT8 product whose blocks
+    take ``box_rows`` rows, ``box_columns`` outputs and ``stage`` of K at a time."""
+    return {"input": _codes(k, rows, (stage, box_rows), stage),
+            "input_scale": _scales(rows, k // scale_columns, (box_rows, stage // scale_columns)),
+            "weight": _codes(k, n, (stage, box_columns), stage)}
+
+
+_V, _T = PATCHES, TOKENS
+_v_residual, _t_residual = _halves(V_WIDTH, _V, (32, 64)), _halves(L_WIDTH, _T, (32, 32))
+_v_qkv = {**_product(_V, V_WIDTH, 3 * V_WIDTH, 128, 80), "output": _halves(3 * V_WIDTH, _V, (40, 128))}
+_ffn_down_t = {"residual": _t_residual, "output": _codes(L_WIDTH, _T, (64, 32))}
+
+# Launch shape of every kernel: grid, threads per block, the shared memory
+# (bytes) a launch provides beyond the kernel's own, the form of its tensors.
+# For the action kernels, which declare their own, those bytes only set how
+# many blocks share a multiprocessor.
+KERNELS = {
+    "clear_counters": ((4, 1, 1), 256, 0, {}),
+    "copy": ((1, 1, 1), 256, 0, {}),                                 # grid: by the bytes to copy
+    "pixels": ((128, 1, 1), 256, 0, {}),
+    "pixel_values": ((384, 1, 1), 256, 0, {}),
+    "check_token_ids": ((1, 1, 1), 256, 0, {}),
+    "state_to_bf16": ((1, 1, 1), 256, 0, {}),
+    "vit_patch_embed": ((16, 8, 1), 160, 79872, {
+        **_product(_V, PATCH_VALUES, V_WIDTH, 64, 64), "position": _v_residual, "residual": _v_residual,
+        "output": _codes(V_WIDTH, _V, (64, 64))}),
+    "vit_qkv_first": ((39, 4, 1), 288, 84992, _v_qkv),
+    "vit_qkv": ((39, 4, 1), 288, 84992, _v_qkv),
+    "vit_attention": ((4, 16, 2), 128, 77824, {"output": _codes(V_WIDTH, _V, (64, 64))}),
+    "vit_attention_output": ((16, 8, 1), 160, 79872, {
+        **_product(_V, V_WIDTH, V_WIDTH, 64, 64), "residual": _v_residual, "output": _codes(V_WIDTH, _V, (64, 64))}),
+    "vit_ffn_up": ((32, 4, 1), 544, 72704, {
+        **_product(_V, V_WIDTH, V_FFN, 128, 128, stage=64), "output": _codes(V_FFN, _V, (128, 128))}),
+    "vit_ffn_down": ((8, 8, 2), 288, 88064, {
+        **_product(_V, V_FFN, V_WIDTH, 64, 128), "residual": _halves(V_WIDTH, _V, (64, 32)),
+        "output": _codes(V_WIDTH, _V, (128, 32))}),
+    "tap_norm": ((32, 1, 1), 1024, 0, {}),
+    "tap_fc1": ((32, 1, 1), 288, 70656, {
+        **_product(IMAGE_TOKENS, MERGED, MERGED, 128, 128), "output": _codes(MERGED, IMAGE_TOKENS, (128, 128))}),
+    "tap_fc2": ((32, 1, 1), 160, 78848, {
+        **_product(IMAGE_TOKENS, MERGED, L_WIDTH, 128, 64), "output": _halves(L_WIDTH, _T, (32, 64))}),
+    "merger_norm": ((128, 1, 1), 256, 0, {}),
+    "merger_fc1": ((64, 2, 1), 288, 54272, {
+        **_product(IMAGE_TOKENS, MERGED, MERGED, 64, 64), "output": _codes(MERGED, IMAGE_TOKENS, (64, 64))}),
+    "merger_fc2": ((64, 2, 1), 160, 54272, {
+        **_product(IMAGE_TOKENS, MERGED, L_WIDTH, 64, 32), "output": _halves(L_WIDTH, _T, (16, 64))}),
+    "llm_first_norm": ((80, 1, 1), 256, 0, {}),
+    "llm_qkv": ((64, 2, 1), 160, 79872, {
+        **_product(_T, L_WIDTH, 2 * L_WIDTH, 80, 64), "output": _halves(2 * L_WIDTH, _T, (32, 80))}),
+    "llm_attention": ((10, 16, 1), 128, 90112, {
+        "keys_values": _codes(4 * L_WIDTH, _T, (128, 32), 128), "query": _codes(4 * L_WIDTH, _T, (128, 16), 128),
+        "output": _codes(L_WIDTH, _T, (128, 16))}),
+    "llm_attention_output": ((32, 5, 1), 160, 59392, {**_product(_T, L_WIDTH, L_WIDTH, 32, 64), **_ffn_down_t}),
+    "llm_ffn_up": ((64, 2, 1), 512, 72704, {
+        **_product(_T, L_WIDTH, 2 * L_FFN, 80, 192), "output": _codes(L_FFN, _T, (96, 80))}),
+    "llm_ffn_down": ((32, 1, 5), 288, 101376, {
+        **_product(_T, L_FFN, L_WIDTH, 160, 64, scale_columns=32), **_ffn_down_t}),
+    "llm_ffn_down_deepstack": ((32, 1, 5), 288, 73728, {
+        **_product(_T, L_FFN, L_WIDTH, 160, 64, scale_columns=32), **_ffn_down_t, "injected": _t_residual}),
+    "vlsa_first_norm": ((80, 1, 1), 256, 0, {}),
+    "vlsa_qkv": ((64, 2, 1), 160, 72704, {
+        **_product(_T, L_WIDTH, 3 * L_WIDTH, 80, 96), "output": _halves(3 * L_WIDTH, _T, (48, 80))}),
+    "vlsa_attention": ((5, 32, 1), 64, 48128, {
+        "keys_values": _codes(6 * L_WIDTH, _T, (128, 32), 128), "query": _codes(6 * L_WIDTH, _T, (128, 32), 128),
+        "output": _codes(L_WIDTH, _T, (64, 32))}),
+    "vlsa_ffn_up": ((64, 2, 1), 288, 86016, {
+        **_product(_T, L_WIDTH, S_FFN, 80, 128), "output": _codes(S_FFN, _T, (128, 80))}),
+    "vlsa_ffn_down": ((32, 1, 5), 288, 67584, {**_product(_T, S_FFN, L_WIDTH, 160, 64), **_ffn_down_t}),
+    "vlsa_ffn_down_last": ((32, 1, 5), 288, 67584, {
+        **_product(_T, S_FFN, L_WIDTH, 160, 64), "residual": _t_residual}),
+    "cross_text_rows": ((2, 1, 1), 256, 0, {}),                      # grid: 2 per row
+    "cross_text_kv": ((256, 1, 1), 256, 0, {}),
+    "cross_image_rows": ((256, 1, 1), 256, 0, {}),
+    "dit_cross_attention_kv64": ((32, 1, 3), 128, 36864, {}),
+    "dit_cross_attention_kv128": ((32, 1, 3), 128, 0, {}),
+    "dit_self_qkv": ((96, 1, 1), 128, 8192, {}),
+    "dit_self_attention": ((32, 1, 3), 128, 16384, {}),
+    "dit_attention_output": ((48, 1, 1), 128, 24576, {}),
+    "dit_ffn_up": ((64, 1, 1), 256, 22528, {}),
+    "dit_ffn_down": ((32, 1, 3), 256, 0, {}),
+    "dit_ffn_down_last": ((32, 1, 3), 256, 0, {}),
+    "action_decode_in": ((32, 1, 3), 256, 0, {}),
+    "action_decode_out": ((5, 1, 3), 256, 0, {}),
+    "action_encode_in": ((24, 1, 3), 256, 0, {}),
+    "action_encode_out": ((48, 1, 3), 256, 0, {}),
+    "actions_to_host": ((1, 1, 1), 256, 0, {}),
+    "actions_to_fp32": ((6, 1, 1), 256, 0, {}),
+}
+BUILD = "a flash_rt_kernels built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON"
+
+
+def load_kernels() -> dict:
+    """{name: kernel} of :data:`KERNELS`, in the current CUDA context."""
+    from flash_rt import flash_rt_kernels as fvk
+    from flash_rt.runtime.kernel_launch import load_kernel
+    registered = fvk.groot_n17_fused_kernels() if hasattr(fvk, "groot_n17_fused_kernels") else {}
+    missing = KERNELS.keys() - registered.keys()
+    if missing:
+        raise RuntimeError(f"the fused GR00T N1.7 pipeline needs {BUILD}; this one has no {', '.join(sorted(missing))}")
+    return {name: load_kernel(name, *registered[name], handle=fvk.groot_n17_fused_kernel_handle, grid=grid, block=block,
+                              shared_bytes=shared, tensors=tensors)
+            for name, (grid, block, shared, tensors) in KERNELS.items()}
+
+
+def check_shapes(*, views=None, image_tokens=None, text_tokens=None, horizon=None) -> None:
+    """Refuse what the kernels are not made for, before anything is launched."""
+    if views is not None and [tuple(v) for v in views] != [(1, 16, 16)] * VIEWS:
+        raise ValueError(f"the fused GR00T N1.7 pipeline takes {VIEWS} views of {SIDE} x {SIDE} pixels "
+                         f"(grid_thw (1, 16, 16) each), got grid_thw {[tuple(v) for v in views]}")
+    if image_tokens is not None and image_tokens != IMAGE_TOKENS:
+        raise ValueError(f"the fused GR00T N1.7 pipeline takes {IMAGE_TOKENS} image tokens, got {image_tokens}")
+    if text_tokens is not None and not 0 < text_tokens <= MAX_TEXT:
+        raise ValueError(f"the fused GR00T N1.7 pipeline takes prompts of 1 to {MAX_TEXT} text tokens, "
+                         f"got {text_tokens}")
+    if horizon is not None and horizon != HORIZON:
+        raise ValueError(f"the fused GR00T N1.7 pipeline is made for {HORIZON} actions, got {horizon}")
+
+
+def pixel_taps() -> list:
+    """What the ``pixels`` kernel resizes with, per output index: the first of
+    two source indices, and the second one's weight (of 2048) in the upper half
+    word. Source: the centre 243 of 256 pixels; the policy's evaluation
+    transform (95% crop, then OpenCV's INTER_AREA back to 256)."""
+    crop = 243
+    first = (SIDE - crop) // 2
+    taps = []
+    for i in range(SIDE):
+        at = i * crop // SIDE
+        weight = i + 1 - (at + 1) * (SIDE / crop)
+        weight = 0.0 if weight <= 0 or at >= crop - 1 else weight - math.floor(weight)
+        taps.append((first + min(at, crop - 1)) | round(weight * 2048) << 16)
+    return taps
+
+
+# ── The backbone ─────────────────────────────────────────────────────────
+
+def _slot(base: int, norm: int, rows: int, slots: int = STATS_SLOTS) -> int:
+    """Where a norm's row statistics lie. Norms take turns; who writes one
+    norm's also clears those of the norm after the next one."""
+    return base + norm % slots * rows * STATS_STRIDE
+
+
+def vision_tower(g, k: dict, b: dict, w: dict, dims: dict, start, cleared) -> tuple:
+    """24 layers on the operand the patch embedding (node ``start``) left.
+    Returns (the last node, the nodes of the three DeepStack mergers)."""
+    codes, scales = b["v_codes"], b["v_scales"]
+    parts = {"partials": b["v_partials"], "partial_flags": b["v_partial_flags"]}
+
+    def stats(norm):
+        return _slot(b["v_stats"], norm, PATCHES)
+
+    def rows_ready(launch):
+        return b["v_counters"] + launch * COUNTERS_PER_LAUNCH * COUNTER_STRIDE
+
+    last, held, taps = start, None, []
+    for li, layer in enumerate(w["vit"]):
+        launch, norm = 5 * li, 2 * li
+        qkv = b["v_qkv"][li % 2]      # two in turn: a block may be a layer ahead of another row's attention
+        normed = {"input_stats": stats(norm), "eps": EPS_VISION, "rope": w["vit_rope"], "output": qkv,
+                  "rows_ready_out": rows_ready(launch), "input": codes[0], "input_scale": scales[0], **layer["qkv"]}
+        if li == 0:
+            last = g.add(k["vit_qkv_first"], after=[early(last), cleared], **normed)
+        else:
+            last = g.add(k["vit_qkv"], after=[early(last)], rows_ready_in=rows_ready(launch - 1), **normed)
+        last = g.add(k["vit_attention"], after=[early(last)], query=qkv, key=qkv + 2 * V_WIDTH,
+                     value=qkv + 4 * V_WIDTH, stride=3 * V_WIDTH, query_scale=V_HEAD ** -0.5 * LOG2E, rows=PATCHES,
+                     output=codes[1], output_scale=scales[1], rows_ready_in=rows_ready(launch),
+                     rows_ready_out=rows_ready(launch + 1))
+        # The residual a merger reads is written again here: behind that merger's first kernel.
+        last = g.add(k["vit_attention_output"], after=[early(last)] + ([held] if held is not None else []),
+                     input=codes[1], input_scale=scales[1], residual=b["v_residual"], output=codes[2],
+                     output_scale=scales[2], output_stats=stats(norm + 1), clear_stats=stats(norm + 3),
+                     next_norm_weight=layer["norm2"], rows_ready_in=rows_ready(launch + 1),
+                     rows_ready_out=rows_ready(launch + 2), **layer["o"])
+        held = None
+        last = g.add(k["vit_ffn_up"], after=[early(last)], input=codes[2], input_scale=scales[2], output=codes[3],
+                     output_scale=scales[3], input_stats=stats(norm + 1), eps=EPS_VISION,
+                     rows_ready_in=rows_ready(launch + 2), rows_ready_out=rows_ready(launch + 3), **layer["ffn_up"])
+        final = li == V_LAYERS - 1    # behind it only the row statistics are used
+        last = g.add(k["vit_ffn_down"], after=[early(last)], input=codes[3], input_scale=scales[3],
+                     residual=b["v_residual"], output=codes[0], output_scale=scales[0],
+                     output_stats=b["v_end_stats"] if final else stats(norm + 2),
+                     clear_stats=stats(norm + 2) if final else stats(norm + 4),
+                     next_norm_weight=w["vit"][(li + 1) % V_LAYERS]["norm1"], rows_ready_in=rows_ready(launch + 3),
+                     rows_ready_out=rows_ready(launch + 4), **parts, **layer["ffn_down"])
+        if li in TAPS:
+            t = len(taps)
+            held, end = _merger(g, k, b, w, dims, "tap", t, [early(last)], stats(norm + 2), b["injected"][t])
+            taps.append(end)
+    return last, taps
+
+
+def _merger(g, k, b, w, dims, name, index, after, stats, output, behind=()) -> tuple:
+    """2 x 2 patches of the vision residual -> a row of the language model:
+    norm, fc1 + GELU, fc2 into the image rows of ``output``. Returns its first
+    and last node."""
+    m, own = w["mergers"][index], b["mergers"][index]
+    first = g.add(k[f"{name}_norm"], after=after, residual=b["v_residual"], input_stats=stats, eps=EPS_VISION,
+                  output=own["codes"][0], output_scale=own["scales"][0], **m["norm"])
+    last = g.add(k[f"{name}_fc1"], after=[early(first)], input=own["codes"][0], input_scale=own["scales"][0],
+                 output=own["codes"][1], output_scale=own["scales"][1], **m["fc1"])
+    last = g.add(k[f"{name}_fc2"], after=[early(last), *behind], input=own["codes"][1], input_scale=own["scales"][1],
+                 output=(output, dims["tokens"]), row0=dims["image_runs"][0], row1=dims["image_runs"][1], **m["fc2"])
+    return first, last
+
+
+def language_model(g, k: dict, b: dict, w: dict, dims: dict, start, taps):
+    """16 layers on the token rows; the first three add a DeepStack merger's
+    rows (nodes ``taps``). Leaves the last residual's row statistics."""
+    codes, scales, qkv, tokens = b["t_codes"], b["t_scales"], b["t_qkv"], dims["tokens"]
+    residual = (b["t_residual"], tokens)
+
+    def stats(norm):
+        return _slot(b["t_stats"], norm, TOKENS)
+
+    def head_sums(layer):
+        return b["head_sums"] + layer % 2 * TOKENS * HEAD_SUMS_STRIDE
+
+    last = g.add(k["llm_first_norm"], after=[early(start)], rows=tokens, input=b["t_residual"],
+                 next_norm_weight=w["llm"][0]["norm1"], output=codes[0], output_scale=scales[0],
+                 output_stats=stats(0), clear_stats=stats(2), clear_end_stats=b["t_end_stats"])
+    for li, layer in enumerate(w["llm"]):
+        norm, final = 2 * li, li == L_LAYERS - 1
+        last = g.add(k["llm_qkv"], after=[early(last)], input=codes[0], input_scale=scales[0], input_stats=stats(norm),
+                     eps=EPS_LANGUAGE, rope=dims["t_rope"], output=qkv, head_sums=head_sums(li),
+                     clear_head_sums=head_sums(li + 1), **layer["qkv"])
+        last = g.add(k["llm_attention"], after=[early(last)], keys_values=qkv, query=qkv, rows=tokens,
+                     head_sums=head_sums(li), eps=EPS_LANGUAGE, query_scale=L_HEAD ** -0.5 * LOG2E,
+                     output=codes[1], output_scale=scales[1])
+        last = g.add(k["llm_attention_output"], after=[early(last)], input=codes[1], input_scale=scales[1],
+                     residual=residual, output=codes[2], output_scale=scales[2], output_stats=stats(norm + 1),
+                     clear_stats=stats(norm + 3), next_norm_weight=layer["norm2"], **layer["o"])
+        last = g.add(k["llm_ffn_up"], after=[early(last)], input=codes[2], input_scale=scales[2],
+                     input_stats=stats(norm + 1), eps=EPS_LANGUAGE, output=codes[3], output_scale=scales[3],
+                     **layer["ffn_up"])
+        down = dict(input=codes[3], input_scale=scales[3], residual=residual, output=codes[0], output_scale=scales[0],
+                    output_stats=b["t_end_stats"] if final else stats(norm + 2),
+                    clear_stats=stats(norm + 2) if final else stats(norm + 4),
+                    next_norm_weight=w["llm"][(li + 1) % L_LAYERS]["norm1"], partials=b["t_partials"],
+                    partial_flags=b["t_partial_flags"], **layer["ffn_down"])
+        if li < len(taps):
+            last = g.add(k["llm_ffn_down_deepstack"], after=[early(last), taps[li]],
+                         injected=(b["injected"][li], tokens), **down)
+        else:
+            last = g.add(k["llm_ffn_down"], after=[early(last)], **down)
+    return last
+
+
+def vl_self_attention(g, k: dict, b: dict, w: dict, dims: dict, start):
+    """LayerNorm of the language model's output, then four layers; their
+    residual (``features``) is the backbone's output."""
+    codes, scales, qkv, tokens = b["t_codes"], b["t_scales"], b["t_qkv"], dims["tokens"]
+    residual, layers = (b["features"], tokens), w["vlsa"]
+    parts = {"partials": b["t_partials"], "partial_flags": b["t_partial_flags"]}
+
+    def stats(norm):
+        return _slot(b["s_stats"], norm, TOKENS)
+
+    last = g.add(k["vlsa_first_norm"], after=[early(start)], rows=tokens, input=b["t_residual"],
+                 input_stats=b["t_end_stats"], eps=EPS_SELF, residual=b["features"],
+                 next_norm_weight=layers[0]["norm1"], output=codes[0], output_scale=scales[0], output_stats=stats(0),
+                 clear_stats=stats(2), **w["vlln"])
+    for li, layer in enumerate(layers):
+        norm = 2 * li
+        last = g.add(k["vlsa_qkv"], after=[early(last)], input=codes[0], input_scale=scales[0],
+                     input_stats=stats(norm), eps=EPS_SELF, output=qkv, **layer["qkv"])
+        last = g.add(k["vlsa_attention"], after=[early(last)], keys_values=qkv, query=qkv, rows=tokens,
+                     query_scale=S_HEAD ** -0.5 * LOG2E, output=codes[1], output_scale=scales[1])
+        last = g.add(k["llm_attention_output"], after=[early(last)], input=codes[1], input_scale=scales[1],
+                     residual=residual, output=codes[2], output_scale=scales[2], output_stats=stats(norm + 1),
+                     clear_stats=stats(norm + 3), next_norm_weight=layer["norm2"], **layer["o"])
+        last = g.add(k["vlsa_ffn_up"], after=[early(last)], input=codes[2], input_scale=scales[2],
+                     input_stats=stats(norm + 1), eps=EPS_SELF, output=codes[3], output_scale=scales[3],
+                     **layer["ffn_up"])
+        down = dict(input=codes[3], input_scale=scales[3], residual=residual, **parts, **layer["ffn_down"])
+        if li < S_LAYERS - 1:
+            last = g.add(k["vlsa_ffn_down"], after=[early(last)], output=codes[0], output_scale=scales[0],
+                         output_stats=stats(norm + 2), clear_stats=stats(norm + 4),
+                         next_norm_weight=layers[li + 1]["norm1"], **down)
+        else:
+            last = g.add(k["vlsa_ffn_down_last"], after=[early(last)], **down)
+    return last
+
+
+def backbone(g, k: dict, b: dict, w: dict, dims: dict, *, embed_tokens, stream: int, pictures: "int | None" = None,
+             frame: bool = False):
+    """Pictures and token ids -> the backbone's features. ``pictures``: where
+    two uint8 [256, 256, 3] pictures lie in page-locked host memory. ``frame``:
+    the caller's pixel values (``pixel_values``, fp32) and token ids
+    (``token_ids_in``) lie on the device. Neither: the ``patches`` of the call
+    before. Without ``frame``, ``token_ids`` have been checked."""
+    cleared = g.add(k["clear_counters"], counters=b["v_counters"], count=5 * V_LAYERS * COUNTERS_PER_LAUNCH)
+    after, ids = [], []
+    if frame:
+        ids = [g.add(k["check_token_ids"], count=dims["tokens"], vocabulary=dims["vocabulary"],
+                     placeholder=dims["placeholder"], row0=dims["image_runs"][0], row1=dims["image_runs"][1],
+                     input=b["token_ids_in"], output=b["token_ids"], refused=b["refused"])]
+        after = [early(g.add(k["pixel_values"], input=b["pixel_values"], output=b["patches"]))]
+    if pictures is not None:
+        last = copy_from_host(g, k, pictures, b["pictures"], PICTURE_BYTES)
+        last = g.add(k["pixels"], after=[early(last)], pictures=b["pictures"], taps=w["pixel_taps"],
+                     output=b["patches"])
+        after = [early(last)]
+    last = g.add(k["vit_patch_embed"], after=after, input=b["patches"], input_scale=w["patch_scales"],
+                 position=w["position"], next_norm_weight=w["vit"][0]["norm1"], residual=b["v_residual"],
+                 output=b["v_codes"][0], output_scale=b["v_scales"][0], output_stats=_slot(b["v_stats"], 0, PATCHES),
+                 clear_stats=_slot(b["v_stats"], 2, PATCHES), clear_end_stats=b["v_end_stats"], **w["patch_embed"])
+    text = g.add_captured(embed_tokens, stream=stream, after=ids)    # every row; the merger writes over the image's
+    last, taps = vision_tower(g, k, b, w, dims, last, cleared)
+    _, last = _merger(g, k, b, w, dims, "merger", len(TAPS), [early(last)], b["v_end_stats"], b["t_residual"],
+                      behind=[text])
+    last = language_model(g, k, b, w, dims, last, taps)
+    return vl_self_attention(g, k, b, w, dims, last)
+
+
+# ── The action head ──────────────────────────────────────────────────────
+
+def copy_from_host(g, k: dict, source: int, target: int, size: int):
+    """``size`` bytes, rounded up to 16, from page-locked host memory."""
+    count, kernel = -(-size // 16), k["copy"]
+    return g.add(kernel, grid=(-(-count // kernel.block), 1, 1), count=count, input=source, output=target)
+
+
+def cross_keys_values(g, k: dict, b: dict, w: dict, dims: dict, features, *, image_product, stream: int) -> tuple:
+    """Keys and values of the cross layers from the features (node
+    ``features``): (the text layers' node, the image layers')."""
+    rows = {"input": b["features"]}
+    last = g.add(k["cross_text_rows"], after=[features], grid=(2 * dims["text_tokens"], 1, 1), rows=dims["text_tokens"],
+                 row_index=dims["text_rows"], input_gs=w["text_gs"], output=b["text_operand"],
+                 output_sf=b["text_operand_sf"], **rows)
+    text = g.add(k["cross_text_kv"], after=[early(last)], input=b["text_operand"], input_sf=b["text_operand_sf"],
+                 input_gs=w["text_gs"], out_features=CROSS_VALUES, scale=1.0, output=b["text_kv"],
+                 **w["text_kv"])
+    last = g.add(k["cross_image_rows"], after=[features], rows=IMAGE_TOKENS, row_index=dims["image_rows"],
+                 input_gs=w["image_gs"], output=b["image_operand"], output_sf=b["image_operand_sf"], **rows)
+    return text, g.add_captured(image_product, stream=stream, after=[last])
+
+
+def action_step(g, k: dict, b: dict, w: dict, dims: dict, *, step: int, after: tuple, text_kv=None, image_kv=None):
+    """One denoising step: action encoder, 32 layers, decoder and the Euler
+    step on ``actions`` in place.
+
+    ``after``: for the first step (the node that wrote the actions, the one
+    that wrote the encoded state), either None if it is not in the graph; for
+    the others the last node of the step before. The first step's cross layers
+    wait for ``text_kv`` / ``image_kv``.
+    """
+    first = step * ACTION_NORMS
+    one, residual, operand = b["one"], b["a_residual"], b["a_operand"]
+    scales_apart = {"input": operand, "input_sf": operand + OPERAND_SCALES}
+
+    def stats(norm):
+        return _slot(b["a_stats"], norm, ACTION_ROWS, ACTION_STATS_SLOTS)
+
+    def writes(norm):
+        return {"output_stats": stats(norm), "clear_stats": stats(norm + 2)}
+
+    def normed(norm, constants, row=0):
+        return {"input_stats": stats(norm) + row * STATS_STRIDE, "eps": EPS_ACTION, **constants}
+
+    def site(entry):
+        return {"weight": entry["weight"], "weight_sf": entry["weight_sf"], "weight_gs": entry["weight_gs"],
+                "input_gs": one}
+
+    scale = w["scale_msa"][step]
+    if step == 0:
+        noise, state = after
+        behind, state = [noise] if noise is not None else [], [state] if state is not None else []
+    else:
+        behind, state = [early(after)], []
+    last = g.add(k["action_encode_in"], after=behind, rows=HORIZON, input=b["actions"], weight=w["encode_in"],
+                 bias=w["encode_in_bias"][step], output=b["encoder_hidden"])
+    last = g.add(k["action_encode_out"], after=[early(last), *state], rows=HORIZON, input=b["encoder_hidden"],
+                 weight=w["encode_out"], bias=w["encode_out_bias"], state=b["state_features"], residual=residual,
+                 output_scale=scale[0], output=operand, output_sf=operand + OPERAND_SCALES, **writes(first))
+    for li in range(A_LAYERS):
+        before_attention, before_ffn = first + 2 * li, first + 2 * li + 1
+        constants = w["attention_norm"][step][li]
+        if li % 2 == 0:
+            block, on_image = li // 2, li % 4 == 2
+            rows = IMAGE_TOKENS if on_image else dims["text_tokens"]
+            kv = b["image_kv" if on_image else "text_kv"] + block // 2 * 2 * A_WIDTH * 2
+            wait = [n for n in ((text_kv,) if li == 0 else (image_kv,) if li == 2 else ()) if n is not None]
+            last = g.add(k["dit_cross_attention_kv64" if rows <= 64 else "dit_cross_attention_kv128"],
+                         after=[early(last), *wait], rows=ACTION_ROWS, key=kv, value=kv + A_WIDTH * 2, kv_rows=rows,
+                         kv_stride=CROSS_VALUES, query_scale=ACTION_QUERY_SCALE, output=b["a_attention"],
+                         **scales_apart, **site(w["q"][block]), **normed(before_attention, constants))
+        else:
+            last = g.add(k["dit_self_qkv"], after=[early(last)], out_features=3 * A_WIDTH,
+                         query_scale=ACTION_QUERY_SCALE, output=b["a_qkv"],
+                         **scales_apart, **site(w["qkv"][li // 2]), **normed(before_attention, constants))
+            last = g.add(k["dit_self_attention"], after=[early(last)], rows=ACTION_ROWS, input=b["a_qkv"],
+                         output=b["a_attention"])
+        last = g.add(k["dit_attention_output"], after=[early(last)], input=b["a_attention"],
+                     bias=w["o"][li]["bias"], residual=residual, output_scale=b["zeros"], output=operand,
+                     **site(w["o"][li]), **writes(before_ffn))
+        last = g.add(k["dit_ffn_up"], after=[early(last)], input=operand, output=b["a_ffn"],
+                     **site(w["ff_up"][li]), **normed(before_ffn, w["ffn_norm"][li]))
+        down = dict(after=[early(last)], input=b["a_ffn"], bias=w["ff_down"][li]["bias"],
+                    residual=residual, **site(w["ff_down"][li]), **writes(before_ffn + 1))
+        if li < A_LAYERS - 1:
+            last = g.add(k["dit_ffn_down"], output_scale=scale[li + 1], output=operand,
+                         output_sf=operand + OPERAND_SCALES, **down)
+        else:
+            last = g.add(k["dit_ffn_down_last"], **down)
+    last = g.add(k["action_decode_in"], after=[early(last)], rows=HORIZON, input=residual + 2 * A_WIDTH,
+                 weight=w["decode_in"][step], output=b["decoder_hidden"],
+                 **normed(first + 2 * A_LAYERS, w["decode_in_norm"][step], row=1))
+    return g.add(k["action_decode_out"], after=[early(last)], rows=HORIZON, input=b["decoder_hidden"],
+                 weight=w["decode_out"], bias=w["decode_out_bias"], actions=b["actions"], dt=1.0 / dims["steps"])
+
+
+# ── The whole call ───────────────────────────────────────────────────────
+
+def policy(g, k: dict, b: dict, w: dict, dims: dict, captured: dict, *, stream: int, host: "dict | None" = None,
+           frame: bool = False):
+    """Observation to actions.
+
+    Args:
+        g: a :class:`~flash_rt.runtime.kernel_graph.KernelGraph` (or
+            ``StreamLaunches``).
+        k: :func:`load_kernels`.
+        b, w: addresses of the buffers and weights
+            (``frontends/torch/_groot_n17_fused_weights.py``).
+        dims: ``tokens``, ``text_tokens``, ``image_runs`` (first rows of the
+            two runs of 64 image tokens), ``steps``; addresses of what the
+            prompt's layout fixes: ``t_rope``, ``text_rows``, ``image_rows``;
+            ``vocabulary`` and ``placeholder``, the id at the image positions.
+        captured: launches of ``flash_rt_kernels``, ``f(stream)`` each:
+            ``embed_tokens``, ``encode_state``, ``image_kv``.
+        host: addresses in page-locked host memory: ``pictures``, ``state``,
+            ``noise`` (both BF16), ``actions`` and ``done`` (a 32-bit word set
+            to 1 behind them, 2 if the token ids had been refused). None: the
+            state (``state_in``, fp32) and the noise (in ``actions``, BF16) are
+            on the device and the actions stay there (``actions_out``, fp32;
+            NaN if the token ids had been refused).
+        frame: without ``host``: see :func:`backbone`.
+    """
+    last = backbone(g, k, b, w, dims, embed_tokens=captured["embed_tokens"], stream=stream,
+                    pictures=host["pictures"] if host else None, frame=frame)
+    text_kv, image_kv = cross_keys_values(g, k, b, w, dims, last, image_product=captured["image_kv"], stream=stream)
+    if host:
+        state = copy_from_host(g, k, host["state"], b["state"], STATE_BYTES)
+        noise = copy_from_host(g, k, host["noise"], b["actions"], ACTION_BYTES)
+    else:
+        state = g.add(k["state_to_bf16"], count=ACTION_VALUES, input=b["state_in"], output=b["state"])
+        noise = None
+    state = g.add_captured(captured["encode_state"], stream=stream, after=[state])
+    last = action_step(g, k, b, w, dims, step=0, after=(noise, state), text_kv=text_kv, image_kv=image_kv)
+    for step in range(1, dims["steps"]):
+        last = action_step(g, k, b, w, dims, step=step, after=last)
+    if host:
+        return g.add(k["actions_to_host"], after=[last], count=ACTION_BYTES // 16, input=b["actions"],
+                     output=host["actions"], refused=b["refused"], done=host["done"])
+    return g.add(k["actions_to_fp32"], after=[last], count=HORIZON * ACTION_VALUES // 4, input=b["actions"],
+                 refused=b["refused"], output=b["actions_out"])

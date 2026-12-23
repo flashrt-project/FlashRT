@@ -1043,6 +1043,38 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
   )
 endif()
 
+# ── GR00T N1.7 fused pipeline (sm_120a) ──
+# A product with the norm, activation, residual and quantization around it in
+# one launch, for the shapes of this model only. Off by default: no other
+# model uses them. --fmad=false: a fused multiply-add is where the source
+# says fmaf.
+option(FLASHRT_ENABLE_GROOT_N17_FUSED "Build the fused GR00T N1.7 kernels (SM120)" OFF)
+if(FLASHRT_ENABLE_GROOT_N17_FUSED AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_GROOT_N17_FUSED requires GPU_ARCH=120 (current: ${GPU_ARCH})")
+endif()
+if(FLASHRT_ENABLE_GROOT_N17_FUSED)
+  message(STATUS "GR00T N1.7 fused kernels: ENABLED (SM120)")
+  add_library(groot_n17_fused_sm120_obj OBJECT
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_transfers.cu
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_vision.cu
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_language.cu
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_action.cu)
+  set_target_properties(groot_n17_fused_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_compile_options(groot_n17_fused_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --fmad=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "GR00T N1.7 fused kernels: DISABLED")
+endif()
+
 # ── SM120a NVFP4 development probes ──
 # These are tuning/proof kernels, not runtime dependencies. Keep them behind an
 # explicit developer option so the public pybind module does not grow research
@@ -3011,6 +3043,13 @@ if(FLASHRT_ENABLE_MOLMOACT2)
     $<TARGET_OBJECTS:molmo_vit_attn_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_HAVE_MOLMOACT2=1)
+endif()
+
+if(FLASHRT_ENABLE_GROOT_N17_FUSED)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:groot_n17_fused_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_GROOT_N17_FUSED=1)
 endif()
 
 if(FLASHRT_ENABLE_VLA_JEPA)

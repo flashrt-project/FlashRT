@@ -1125,7 +1125,18 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 "GROOT N1.7 on RTX defaults to FP8; there is no separate "
                 "non-FP16 BF16 fallback. For the non-quantized full-FP16 "
                 "reference pass use_fp16=True, use_fp8=False.")
-        if arch == "rtx_sm120" and use_fp4:
+        groot_kernels = os.environ.get("FLASHRT_GROOT_N17_KERNEL_MODE") or "skinny"
+        if arch == "rtx_sm120" and use_fp4 and groot_kernels not in ("skinny", "fused"):
+            raise ValueError(
+                "FLASHRT_GROOT_N17_KERNEL_MODE must be skinny or fused, got "
+                f"{groot_kernels!r}")
+        if arch == "rtx_sm120" and use_fp4 and groot_kernels == "fused":
+            # The whole call on fused kernels (INT8 backbone, NVFP4 DiT).
+            from flash_rt.frontends.torch.groot_n17_rtx_fused import (
+                GrootN17TorchFrontendRtxFused,
+            )
+            pipe_cls = GrootN17TorchFrontendRtxFused
+        elif arch == "rtx_sm120" and use_fp4:
             # NVFP4 DiT action head on the skinny W4A4 family (FP8 backbone).
             from flash_rt.frontends.torch.groot_n17_rtx_fp4 import (
                 GrootN17TorchFrontendRtxFP4,

@@ -51,6 +51,171 @@ activation global scales, so 4-bit is limited to the action head.
 `FLASHRT_GROOT_N17_BB_NVFP4=vit,llm,vlsa` builds the NVFP4 backbone stages for
 experiments only.
 
+## The fused pipeline: camera pictures to actions in one graph
+
+`FLASHRT_GROOT_N17_KERNEL_MODE=fused` (default `skinny`: everything else on this
+page) runs the whole policy on kernels that hold each matrix product of the
+transformer layers together with the norm, bias, activation, residual and
+quantization around it. The
+backbone is on INT8 and needs no calibration, the action head keeps the NVFP4
+weights of the tier above, and the call is one CUDA graph of 839 nodes.
+
+```python
+from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused
+
+policy = GrootN17TorchFrontendRtxFused("/path/to/checkpoint", num_views=2,
+                                       embodiment_tag="libero_sim")
+policy.set_prompt(aux=aux)            # pixel_values, input_ids, grid_thw,
+                                      # visual_pos_masks, rope_cos, rope_sin
+
+# host memory to host memory: two uint8 [256, 256, 3] camera pictures and the
+# normalized state in, the normalized actions [1, 40, 132] out
+actions = policy.infer_pictures(pictures, state_normalized)
+
+# or the arguments of the other RTX frontends with image_embeds_from_pixels=True
+actions = policy.infer(state_normalized, aux=aux, initial_noise=noise)
+```
+
+The kernels are an option of the build, off by default; other builds do not
+compile them, and the frontend's error names the option when they are missing:
+
+```bash
+cmake -B build -S . -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON
+```
+
+`flash_rt.load_model(..., use_fp4=True)` builds the same frontend when the
+variable is set. `infer_pictures` crops and resizes as the policy's processor
+does at evaluation (the centre 95%, then OpenCV's `INTER_AREA`), so both entries
+give the same bits for the same pictures. Another prompt of the same length and
+image positions needs only its token ids (`infer_pictures(..., input_ids=...)`,
+or `infer`'s `aux`).
+
+`infer` copies its arguments into the graph's buffers, launches the graph and
+returns: with arguments on the device it does not wait for it (copying one from
+host memory waits for the call before). The actions are ready in the order of the
+caller's current stream, like the result of any PyTorch operation, and
+`latency_records` has no entry for the call. Only the first call with `aux` and
+the first without wait, because they make their graph.
+
+Token ids have to be within the vocabulary and have the image placeholder where
+the prepared prompt has it. Those in host memory are checked before the launch
+(`ValueError`), those on the device by the graph, without a read back: it never
+looks up an id outside the vocabulary, and the actions of ids it refuses are NaN.
+
+### What runs where
+
+| stage | operands | launches |
+|---|---|---|
+| upload, crop and resize, patch embedding | uint8 to INT8 | 3: the graph reads page-locked host memory itself |
+| ViT, 24 layers | INT8 | 5 per layer: LayerNorm + QKV + rotary embedding; attention; O + residual; LayerNorm + FFN up + GELU; FFN down + residual |
+| DeepStack mergers and the final merger | INT8 | 3 each; the DeepStack ones run beside the ViT |
+| LLM, 16 layers | INT8 | 5 per layer: RMSNorm + QKV + head norms' sums + rotary embedding; attention; O + residual; RMSNorm + both FFN factors + SiLU; FFN down + residual (+ DeepStack) |
+| VL self-attention, 4 layers | INT8 | 5 per layer |
+| cross K/V | NVFP4 | 4 |
+| DiT, 32 layers x 4 steps | NVFP4 | 4 per cross-attention layer (the query projection is part of the attention), 5 per self-attention layer |
+| encoder, decoder and Euler step | BF16 | 4 per step: products with nothing nonlinear between them are one matrix |
+
+- **Norms behind the product.** A norm needs the mean and deviation of a whole
+  row before the product behind it can start. Here the kernel that writes the
+  residual also adds up each row's sum and sum of squares, and the norm is
+  applied to the product's result, with `W w` and `W t + b` as per-layer
+  constants. Kernels therefore quantize the residual times the norm's weight,
+  where the other tiers quantize the normalized operand.
+- **INT8 without calibration.** Weights have one scale per output. An
+  activation has one scale per row and 64 columns (32 behind the language
+  model's FFN), measured by the kernel that writes it. The only numbers kept
+  from the `set_prompt` frame are the two global scales of the NVFP4
+  cross-attention operands.
+- **Early starts.** 828 of the graph's 845 edges are programmatic dependent
+  launches: a kernel is already on the device when the one before it finishes.
+- **Where the code is.** The 49 kernels are CUDA C++ in
+  `csrc/kernels/groot_n17/sm120` and part of `flash_rt_kernels` when it is built
+  with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`.
+  `flash_rt/runtime/kernel_launch.py` launches them by name,
+  `flash_rt/runtime/kernel_graph.py` puts the graph together, and
+  `flash_rt/models/groot_n17/pipeline_rtx_fused.py` is the pipeline.
+
+### Latency
+
+RTX 5090, driver 580.159.03, CUDA 13.0, GR00T N1.7 LIBERO-10 checkpoint, two
+256 x 256 views, batch size 1, four denoising steps. Median / p95 of 200 calls
+after 50 warm-up calls, each row in its own process on an idle card (the fused
+rows: the median of five such processes):
+
+| pipeline | input and output | prompt tokens | latency |
+|---|---|---:|---:|
+| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.88 / 3.89 ms** |
+| fused | the same | 155 | **3.89 / 3.90 ms** |
+| fused | `infer(aux=...)`, pixel values on the device | 149 | 3.89 / 3.90 ms |
+| NVFP4 tier above | `infer(aux=...)`, pixel values on the device | 149 | 9.42 / 9.45 ms |
+
+`infer` is timed with a `torch.cuda.synchronize()` before and after it. State
+normalization and action decoding are not included. Under continuous load
+the card lowers its clock as it warms up; thousands of calls in a row settled at
+3.93 ms. Peak GPU memory is 4.2 GB, against 8.1 GB for the NVFP4 tier.
+
+```bash
+python tools/bench_groot_n17_rtx.py --checkpoint <checkpoint> --frames <frames.pt> \
+    --pipeline fused          # then nvfp4; --tokens 155 for the second row
+```
+
+### Accuracy
+
+Decoded 16 x 7 actions against the official policy in FP32 with the same noise:
+20 LIBERO-10 observations (prompts of 145 to 156 tokens) with 8 noises each.
+Relative error is the norm of the difference over the norm of the reference.
+
+| | median | 90th percentile | worst | above 5% |
+|---|---:|---:|---:|---:|
+| official policy in BF16 | 0.0065 | 0.025 | 0.18 | 4 of 160 |
+| NVFP4 tier above | 0.0200 | 0.069 | 0.30 | 24 of 160 |
+| fused | 0.0176 | 0.045 | 0.72 | 14 of 160 |
+
+The fused pipeline's error is 0.96 ± 0.12 times that of the NVFP4 tier
+(geometric mean over observations, standard error). The worst values of all three
+rows come from one observation, on which the official policy in BF16 is itself
+more than 5% off for four of the eight noises. The official policy ran in the
+Isaac GR00T package, which is not a dependency of this repository, so this table
+and the next have no command here;
+`tests/test_groot_n17_rtx_fused.py` compares the backbone's features, the
+cross-attention keys and values and the actions with an FP32 implementation on
+random weights (the actions on the quantized weights).
+
+### Closed loop
+
+LIBERO-10, all ten tasks from each of the 50 fixed initial states of the
+benchmark, 500 episodes per policy, with the LIBERO-10 checkpoint:
+
+| | successes | rate | 95% interval |
+|---|---:|---:|---:|
+| fused, `infer_pictures` | 448 of 500 | **89.6%** | 86.6–92.0% |
+| official policy in BF16 | 435 of 500 | 87.0% | 83.8–89.7% |
+
+Both policies started every episode from the same state and got the same noise at
+every query. The fused pipeline alone succeeded in 40 episodes and the official
+policy alone in 27: a difference of 2.6 points with a 95% interval of -0.6 to 5.8,
+so this run does not tell the two apart. Successes per task, in LIBERO's order:
+
+| task | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| fused | 48 | 47 | 46 | 49 | 39 | 47 | 46 | 46 | 36 | 44 |
+| official policy in BF16 | 45 | 47 | 46 | 43 | 41 | 48 | 44 | 47 | 36 | 38 |
+
+Protocol: eight of the 16 predicted actions per query, at most 720 simulator steps
+(within 520 steps: 442 and 432 successes), no waiting steps at the start,
+observations and gripper commands as in NVIDIA's LIBERO evaluation, a new
+environment per episode seeded with 1000 x task + episode, two 256 x 256 cameras
+with software rendering, MuJoCo 3.1.6 and robosuite 1.4.1.
+
+### Shapes
+
+One sample, two views of 256 x 256 pixels (128 image tokens, each view's in one
+run), 1 to 32 text tokens and 40 actions; `set_prompt` and `infer` refuse
+anything else with a `ValueError`. The number of denoising steps is fixed by
+`set_prompt(num_inference_timesteps=...)`. The mergers' GELU is the tanh form,
+as in the FP8 tier's DeepStack mergers. Linux only. The LeRobot runtime keeps
+the FP8 and NVFP4 tiers.
+
 ## Numbers
 
 RTX 5090, 12 real DROID 2-view observations (`infer(aux=...)`: backbone graph
@@ -79,6 +244,7 @@ why the FP16 frontend's minimum is the lowest.
 
 | variable | effect |
 |---|---|
+| `FLASHRT_GROOT_N17_KERNEL_MODE=fused` | `load_model(use_fp4=True)` builds the fused pipeline (default `skinny`) |
 | `FLASHRT_GROOT_N17_BB_FUSED=0` | unfused FP8 backbone sequence |
 | `FLASHRT_GROOT_N17_CK_NVFP4=0` | BF16 cross K/V projections |
 | `FLASHRT_GROOT_N17_DIT_FP4_MSE=<n>` | block-scale search steps of the DiT weights (default 4) |
