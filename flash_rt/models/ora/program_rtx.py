@@ -87,7 +87,8 @@ def ora_options() -> DecoderOptions:
         linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
         prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,
         fp4_fused_ops=on("FRT_ORA_FP4_FUSED_OPS"), gu_norm=on("FRT_ORA_GU_NORM"), prefetch=False, rmsnorm="strided",
-        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"), seg_parallel=bool(int(env("FRT_ORA_SEG_PARALLEL", "0"))))
+        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"), seg_parallel=bool(int(env("FRT_ORA_SEG_PARALLEL", "0"))),
+        bound_parallel=bool(int(env("FRT_ORA_BOUND_PARALLEL", "0"))))
 
 
 @dataclass
