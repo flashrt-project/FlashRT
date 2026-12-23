@@ -56,6 +56,11 @@ class OraSm100(OraThor):
     # a verify round's fold in one launch beside the drafter (5.00 -> 4.78 ms a round, same bytes)
     spec_side_fold = bool(int(os.environ.get("FRT_SM100_SIDE_FOLD", "1")))
     drafter_linear_cls = hybrid_sm100.Linear   # the drafter's 16-row calls keep the long-row path too
+    # shared observations (OraRtx.observe_batch): the sessions' cameras through the tower in one pass (3.7 ms a
+    # session alone, 2.75 ms each for four). Here a session's bits are those of its own observe(): the long-row GEMMs
+    # (CUTLASS tiles, cuBLASLt without split-K) and FA4 give a row the same bits at any row count
+    batch_vision = bool(int(os.environ.get("FRT_SM100_BATCH_VISION", "1")))
+    observe_batch_exact = True
 
     def __init__(self, *args, **kwargs):
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported
