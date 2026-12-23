@@ -53,6 +53,9 @@ class OraSm100(OraThor):
     # vision: FA4's own tiles with two Q tiles per CTA (4.74 ms against 5.13 with Thor's 128 x 64 on a B200, the three
     # cameras of the real preset); prefill keeps 128 x 96 (9.79 against 9.88 ms)
     vision_fa4 = {"q_stage": 2}
+    # a verify round's fold in one launch beside the drafter (5.00 -> 4.78 ms a round, same bytes)
+    spec_side_fold = bool(int(os.environ.get("FRT_SM100_SIDE_FOLD", "1")))
+    drafter_linear_cls = hybrid_sm100.Linear   # the drafter's 16-row calls keep the long-row path too
 
     def __init__(self, *args, **kwargs):
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported

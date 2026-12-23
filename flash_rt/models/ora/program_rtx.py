@@ -107,6 +107,10 @@ class OraRtx:
     # the hardware parts: a program for another target subclasses OraRtx and makes its own (models/ora/pipeline_thor.py)
     options = staticmethod(ora_options)
     backend = "sm120"       # the hybrid library its kernels are bound to (one architecture per process: hy.claim)
+    # verify rounds: the DeltaNet states of the kept rows in one launch on a second stream, beside the drafter's
+    # context and next drafts (same bytes as the per-layer fold in line; joined before the round ends)
+    spec_side_fold = False
+    drafter_linear_cls = None   # the drafter's Linear (None: hy.Linear); a target may route its rows calls
 
     def _make_decoder(self, w, max_seq: int, device):
         return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
@@ -226,7 +230,8 @@ class OraRtx:
             self.drafter = DFlash2DrafterRtx(drafter_dir, self.w.embed, None, self.g.vocab, device=device,
                                              scratch=self.dec.scratch, max_ctx_rows=self.dec.Rm, max_seq=max_seq,
                                              target_head=head_bf16, lin_opt=self.opt.linear,
-                                             fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm)
+                                             fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm,
+                                             linear_cls=self.drafter_linear_cls)
             B = self.drafter.B
             self.spec_B = B
             self.spec_stat = torch.zeros(4 + B, dtype=I64, device=self.dev)     # kept, accepted, finish, bonus, drafts
@@ -235,6 +240,7 @@ class OraRtx:
             self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
             self.ar = torch.arange(B, device=self.dev, dtype=I64)
             self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
+            self.spec_side = torch.cuda.Stream(device=self.dev) if self.spec_side_fold else None
             self.cert = (hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2,
                                      opt=self.opt.linear) if CERT_HEAD else None)
         self.reset()
@@ -1174,11 +1180,20 @@ class OraRtx:
         if FUSED_ACCEPT:
             hy.call("frt_hy_df_round_accept", _p(am), _p(drafts), B, im_end, done, _p(self.n_commit),
                     _p(self.spec_stat), _p(D.anchor), _p(d.kv_len), _p(self.old_len), sh, 1)
-            d.run(d.fold(self.n_commit))
+            side, cur = self.spec_side, torch.cuda.current_stream()
+            if side is not None:
+                side.wait_stream(cur)
+                with torch.cuda.stream(side):
+                    vh = d.g.lin_v_heads                     # two blocks a layer where the head count allows
+                    d.run(d.fold_layers(self.n_commit, hpb=vh // 2 if vh % 2 == 0 else vh))
+            else:
+                d.run(d.fold(self.n_commit))
             D.context(self.feats, B, self.old_len)
             hy.call("frt_hy_df_round_advance", _p(d.kv_len), _p(d.pos), _p(self.n_commit), _p(D.anchor_pos), sh, 1)
             self.spec_host.copy_(self.spec_stat, non_blocking=True)
             D.draft()
+            if side is not None:
+                cur.wait_stream(side)
             return
         acc = torch.cumprod((drafts == am[: B - 1]).to(I64), 0)          # accepted drafts prefix
         a = acc.sum()
