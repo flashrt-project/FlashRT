@@ -127,8 +127,9 @@ class OraRtx:
     def observe_batch_exact(self) -> bool:
         """Does observe_batch give each session the bits of its own observe()? The program's structure does (every
         state kernel runs per session on its own state); what remains is whether the long-row GEMMs and the tower
-        give a row the same bits whatever the row count: not with cuBLASLt's split-K (its split depends on the
-        rows), nor with the SM 12.0 tower over several observations."""
+        give a row the same bits whatever the row count. Here: only where the long rows take cuBLASLt's plain result
+        (lt_split_k 0: split-K's split follows the rows, and the other settings have not been measured) and the
+        tower runs per session. A target that has measured its own build says so on its class (OraSm100)."""
         return not self.opt.linear.lt_split_k and not self.batch_vision
 
     def _make_decoder(self, w, max_seq: int, device):
