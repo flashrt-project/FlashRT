@@ -126,6 +126,9 @@ class OraRtx:
     # act_finish_batch gives each session the state its own tail leaves: the target's short-row kernels give a row
     # the same bits in a call of 3 rows and in one of 3 rows per session. A target that has measured it says so
     tail_batch_exact = False
+    # think() (serial text, no drafter): a token's kernels from a CUDA graph instead of launched one by one from the
+    # host (same values; the token still comes back to the host each step)
+    text_step_graph = bool(int(os.environ.get("FRT_ORA_TEXT_GRAPH", "0")))
 
     @property
     def observe_batch_exact(self) -> bool:
@@ -255,6 +258,7 @@ class OraRtx:
         self._text = None
         self._vision_any = None            # the tower for uploaded media of any size (vision_embed), made on first use
         # text head mask (ids >= text_vocab except done)
+        self.text_host = torch.zeros(1, dtype=I64, pin_memory=True)       # think(): the step graph's token
         self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
         self.text_mask[L.text_vocab:] = True
         self.text_mask[L.done] = False
@@ -1107,14 +1111,18 @@ class OraRtx:
         self.fsq.capture()
 
     def capture_all(self):
-        """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), and the
-        DFlash 2 verify round (greedy, and with the text sampler). Device state is restored after each capture."""
+        """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), the
+        DFlash 2 verify round (greedy, and with the text sampler) and, where text_step_graph is set, the serial text
+        step. Device state is restored after each capture."""
         torch.cuda.synchronize()
         self.capture_vision()
         self.capture_action()
         if self.drafter is not None:
             self.capture_spec()
             self.capture_spec(sample=True)
+        if self.text_step_graph:
+            self.capture_text_step()
+            self.capture_text_step(sample=True)
         self._prefill_graphs = True       # the steady observation's rows: captured when that turn first comes
         torch.cuda.synchronize()
 
@@ -1513,6 +1521,35 @@ class OraRtx:
         self._taps_fresh = False
         self._finish(preserve=True)
 
+    def _text_step(self, sample: bool = False):
+        """One serial text token (device only): the row of dec.ids[0] appended, the head, the token after it --
+        greedy: the masked argmax of the BF16-rounded scores; sample: frt_hy_text_sample on the device's settings and
+        uniforms (_text_set) -- written to dec.ids[0] for the next step and sent to text_host."""
+        d = self.dec
+        self._append_rows(1)
+        self._final_norm_row(0)
+        d.head(d.hn, d.logits, 1, hy.EPI_F32)
+        nxt = self._text_tokens(1)[:1] if sample else self._masked_argmax(1)
+        d.ids[:1].copy_(nxt.to(I32))
+        self.text_host.copy_(nxt, non_blocking=True)
+
+    def capture_text_step(self, sample: bool = False):
+        """Capture the serial text step (state restored afterwards): graph "text1", with the sampler "text1_s"."""
+        if sample:
+            self._text_sampler()
+        snap = self._snapshot()
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            self.dec.ids[:1].fill_(int(self.L.newline))
+            self._text_step(sample)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                self._text_step(sample)
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap)
+        self.graphs["text1_s" if sample else "text1"] = g
+
     @torch.no_grad()
     def think(self, on_tokens=None, timing: dict | None = None, temperature: float | None = None,
               top_k: int | None = None, keep_done: bool = True) -> TurnResult:
@@ -1526,19 +1563,30 @@ class OraRtx:
         out = [int(self.route_tok)]
         cur = out[0]
         n = d.host_len                   # cache rows (through this turn's observation)
+        step = self.graphs.get("text1" if mode is None else "text1_s") if self.text_step_graph else None
         while True:
             self._room(n, 1)
-            d.ids[:1].fill_(cur)
-            self._append_rows(1)
-            n += 1
-            self._final_norm_row(0)
-            d.head(d.hn, d.logits, 1, hy.EPI_F32)
-            if mode is None:
-                lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
-                nxt = int(lg.argmax())
+            if step is not None:         # the token's kernels from their graph (the previous token is in dec.ids[0])
+                if len(out) == 1:
+                    d.ids[:1].fill_(cur)
+                if mode is not None:
+                    self._text_set(mode)
+                step.replay()
+                n += 1
+                torch.cuda.current_stream().synchronize()
+                nxt = int(self.text_host[0])
             else:
-                self._text_set(mode)
-                nxt = int(self._text_tokens(1)[0])
+                d.ids[:1].fill_(cur)
+                self._append_rows(1)
+                n += 1
+                self._final_norm_row(0)
+                d.head(d.hn, d.logits, 1, hy.EPI_F32)
+                if mode is None:
+                    lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+                    nxt = int(lg.argmax())
+                else:
+                    self._text_set(mode)
+                    nxt = int(self._text_tokens(1)[0])
             out.append(nxt)
             if on_tokens:
                 on_tokens([nxt])

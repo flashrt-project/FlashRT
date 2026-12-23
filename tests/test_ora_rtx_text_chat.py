@@ -135,6 +135,34 @@ def test_serial_text_at_a_temperature(model):
     assert m.think(temperature=0.0, top_k=25).tokens == greedy
 
 
+def test_serial_text_from_its_step_graph_is_the_launched_text(model):
+    """think() with a token's kernels from a CUDA graph (text_step_graph): the tokens and the state of the text
+    launched kernel by kernel, greedy and at a temperature."""
+    m = model
+    had = m.text_step_graph
+    out = {}
+    try:
+        for graph in (False, True):
+            m.text_step_graph = graph
+            if graph and "text1" not in m.graphs:
+                m.capture_text_step()
+                m.capture_text_step(sample=True)
+            for name, kw in (("greedy", {}), ("sampled", dict(temperature=0.7, top_k=10))):
+                _opening(m, 3)
+                r = m.think(**kw)
+                torch.cuda.synchronize()
+                d = m.dec
+                n = int(d.kv_len.item())
+                out[graph, name] = (list(r.tokens), d.rec_state.clone(), d.conv_state.clone(), n,
+                                    d.k_cache[:, :n].clone(), d.v_cache[:, :n].clone())
+    finally:
+        m.text_step_graph = had
+    for name in ("greedy", "sampled"):
+        a, b = out[False, name], out[True, name]
+        assert a[0] == b[0] and a[3] == b[3] and len(a[0]) > 3
+        assert all(torch.equal(x, y) for x, y in zip(a[1:3] + a[4:], b[1:3] + b[4:]))
+
+
 def test_text_options_are_checked(model):
     m = model
     with pytest.raises(ValueError):

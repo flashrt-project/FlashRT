@@ -27,6 +27,13 @@ FP4_ROWS = int(os.environ.get("FRT_SM100_FP4_ROWS", "0"))
 FP8_ROWS = int(os.environ.get("FRT_SM100_FP8_ROWS", "0"))
 
 
+# shared passes (several sessions' rows in one decoder pass): each session's state kernels on a stream of its own,
+# beside the other sessions' -- the long rows of a shared observation (SEG) and the rows of a shared action turn and
+# of the shared tails (BOUND). Same values
+SEG_PARALLEL = int(os.environ.get("FRT_SM100_SEG_PARALLEL", "0"))
+BOUND_PARALLEL = int(os.environ.get("FRT_SM100_BOUND_PARALLEL", "0"))
+
+
 class HybridDecoderSm100(HybridDecoderThor):
     ROWS_FP4 = True
     linear_cls = hybrid_sm100.Linear
@@ -37,7 +44,9 @@ def ora_sm100_options():
     """The tcgen05 paths of the Thor program; FRT_SM100_OPT (JSON: DecoderOptions fields, "linear.<field>" for
     LinearOptions) overrides fields for experiments."""
     o = ora_thor_options()
-    o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS))
+    o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS),
+                            seg_parallel=o.seg_parallel or bool(SEG_PARALLEL),
+                            bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL))
     ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
     lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
     top = {k: (tuple(v) if isinstance(v, list) else v) for k, v in ov.items() if not k.startswith("linear.")}
@@ -58,10 +67,12 @@ class OraSm100(OraThor):
     drafter_linear_cls = hybrid_sm100.Linear   # the drafter's 16-row calls keep the long-row path too
     # shared observations (OraRtx.observe_batch): the sessions' cameras through the tower in one pass (3.7 ms a
     # session alone, 2.75 ms each for four). Here a session's bits are those of its own observe(): the long-row GEMMs
-    # (CUTLASS tiles, cuBLASLt without split-K) and FA4 give a row the same bits at any row count
+    # (CUTLASS tiles, cuBLASLt) and FA4 were measured to give a row the same bits at the rows of one to four sessions
     batch_vision = bool(int(os.environ.get("FRT_SM100_BATCH_VISION", "1")))
     observe_batch_exact = True
+    # the tails of a shared action turn in one pass: the short-row kernels at 3 rows and at 3 rows per session
     tail_batch_exact = True
+    text_step_graph = bool(int(os.environ.get("FRT_SM100_TEXT_GRAPH", "0")))
 
     def __init__(self, *args, **kwargs):
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported
