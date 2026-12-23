@@ -120,6 +120,16 @@ FUSED_FN void store_shared2(uint32_t at, float2 x) {
 }
 FUSED_FN void store_shared(uint32_t at, uint32_t x) { asm volatile("st.shared.u32 [%0], %1;" :: "r"(at), "r"(x) : "memory"); }
 FUSED_FN void store_shared(uint32_t at, uint16_t x) { asm volatile("st.shared.u16 [%0], %1;" :: "r"(at), "h"(x) : "memory"); }
+// Only the lanes with ok store, without a branch for each store.
+#define FUSED_STORE_SHARED_IF(TYPE, PTX, LETTER)                                                   \
+    FUSED_FN void store_shared_if(bool ok, uint32_t at, TYPE x) {                                  \
+        asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.shared." PTX " [%0], %1; }"  \
+                     :: "r"(at), LETTER(x), "r"(uint32_t(ok)) : "memory");                         \
+    }
+FUSED_STORE_SHARED_IF(float, "f32", "f")
+FUSED_STORE_SHARED_IF(uint32_t, "u32", "r")
+FUSED_STORE_SHARED_IF(uint16_t, "u16", "h")
+#undef FUSED_STORE_SHARED_IF
 
 // How a block's box of an output lies in shared memory. A warp's lanes store to eight rows at once. Rows of 64 or 128 bytes have
 // their 16-byte pieces exchanged by the row's number, which puts the eight into different banks: the store takes one cycle, not
@@ -158,6 +168,8 @@ FUSED_FN uint32_t tile_word(const char* words, uint32_t which) {
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(words + static_cast<uint64_t>(which * 4)) : "memory");
     return n;
 }
+// The word of a tile, by its first row and its place among the tiles beside it: 64 rows have a cache line of their own.
+FUSED_FN uint32_t tile_at(uint32_t row, uint32_t beside) { return row / 2 + beside; }
 FUSED_FN void tile_done(char* words, uint32_t which) {        // behind stores_seen()
     asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(words + static_cast<uint64_t>(which * 4)), "r"(1u) : "memory");
 }
@@ -282,6 +294,11 @@ FUSED_FN void load_two_matrices_transposed(uint32_t (&r)[2], uint32_t at) {
 // number / 4) and columns 2 j, 2 j + 1 (j: its number % 4): (q, 2 j), (q, 2 j + 1), (q + 8, 2 j), (q + 8, 2 j + 1).
 FUSED_FN void mma_int8(uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};" : "+r"(sum[0]), "+r"(sum[1]), "+r"(sum[2]), "+r"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+FUSED_FN void mma_uint8_int8(uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {               // a: unsigned
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                  "{%0, %1, %2, %3};" : "+r"(sum[0]), "+r"(sum[1]), "+r"(sum[2]), "+r"(sum[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }

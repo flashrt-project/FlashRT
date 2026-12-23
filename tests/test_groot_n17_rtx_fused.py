@@ -227,7 +227,8 @@ def _record(steps=4, text=21, source="host"):
         "scale_msa": many(steps, many(32)), "attention_norm": many(steps, many(32, pair)), "ffn_norm": many(32, pair),
         "encode_in_bias": many(steps), "decode_in": many(steps), "decode_in_norm": many(steps, pair)})
     b = _Addresses(count, {
-        **{f"{x}_{kind}": many(4) for x in "vt" for kind in ("codes", "scales")}, "v_qkv": many(2), "injected": many(3),
+        **{f"{x}_{kind}": many(4) for x in "vt" for kind in ("codes", "scales")}, "injected": many(3),
+        **{name: many(2) for name in ("v_qkv", "v_values", "v_qkv_scales")},
         "v_partials": many(2), "v_partial_flags": many(2),
         "mergers": many(4, lambda: {"codes": many(2)(), "scales": many(2)()})})
     dims = {"tokens": 128 + text, "text_tokens": text, "image_runs": [5, 72], "steps": steps, "t_rope": new(),
@@ -335,6 +336,13 @@ def test_every_launch_of_the_tower_gets_the_words_of_the_one_in_front():
         # what they read and write is the picture's
         rows = {arguments["residual"] - b["v_residual"] for _, _, arguments in chain if "residual" in arguments}
         assert rows == {view * 256 * 1024 * 2}
+        projections, attentions = chain[::5], chain[1::5]
+        for i, ((_, _, qkv), (_, _, attention)) in enumerate(zip(projections, attentions)):
+            assert [attention[n] for n in ("query", "key", "value", "input_scale")] \
+                == [qkv[n] for n in ("output", "output", "values", "output_scale")]
+            # two sets in turn: a block may be a layer ahead of another. Rows of 2048 codes, columns of values, scales of 16 rows
+            assert [qkv["output"] - b["v_qkv"][i % 2], qkv["values"] - b["v_values"][i % 2],
+                    qkv["output_scale"] - b["v_qkv_scales"][i % 2]] == [view * 256 * 2048, view * 256, view * 16 * 4]
         for name in ("partials", "partial_flags"):         # shared ones would let one picture's blocks take the other's
             assert {arguments[name] for _, _, arguments in chain if name in arguments} == {b[f"v_{name}"][view]}
     end = b["v_tile_words"] + next(a for name, _, a in nodes if name == "clear_tile_words")["count"] * 128
@@ -933,6 +941,31 @@ def test_the_backbone_follows_the_reference(policy):
         assert error < 0.06                                # INT8 on both sides of 100 products, Gaussian weights
         for change in ({"joined": True}, {"causal": False}, {"deepstack": False}):
             assert _error(features, _reference_features(get, fe, frame, **change)) > 1.6 * error, change
+
+
+def test_the_attention_of_the_vision_tower_is_that_of_its_operands(policy):
+    """The last layer's are still there behind a call."""
+    _, fe, frame = policy
+    _call(fe, frame)
+    b = fe._buffers
+    scales = b["v_qkv_scales1"].view(3, 16, 2, 16).permute(0, 2, 1, 3)                      # [q, k, v][picture][head][16 rows]
+    order = torch.tensor([2 * j + i for j in range(4) for i in (0, 8, 1, 9)], device="cuda")          # of 16 rows of values
+    codes = torch.empty(3, 512, 1024, dtype=torch.int8, device="cuda")
+    codes[0], codes[1] = b["v_qkv1"].split(1024, 1)
+    codes[2].view(32, 16, 1024)[:, order] = b["v_values1"].T.reshape(32, 16, 1024)
+    codes = codes.view(3, 2, 256, 16, 64).transpose(2, 3).float()                            # [..][picture][head][row][64]
+    assert (codes.unflatten(3, (16, 16)).abs().amax((4, 5)) == 127).all()                    # each scale is its group's own
+    got = (b["v_codes1"].view(512, 16, 64) * b["v_scales1"].T[..., None]).view(2, 256, 16, 64).transpose(1, 2)
+
+    def error(scales):
+        q, k, v = codes * scales.repeat_interleave(16, 3)[..., None]
+        return _error(got, torch.softmax(q @ k.transpose(2, 3) / 8, -1) @ v)
+    own = error(scales)
+    assert own < 0.01                                      # probabilities and results of 8 bits
+    for i in range(3):                                     # a block has the scales of four groups: none stands for the others
+        first = scales.clone()
+        first[i] = scales[i, :, :, ::4].repeat_interleave(4, 2)
+        assert own < error(first), "qkv"[i]
 
 
 @torch.no_grad()

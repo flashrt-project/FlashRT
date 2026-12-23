@@ -87,8 +87,7 @@ FUSED_KERNEL(llm_ffn_down_deepstack, Int8Product<FfnDownDeepstack>::THREADS,
 FUSED_KERNEL(vlsa_qkv, Int8Product<VlQkv>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, const float* weight_scale, const float* norm_c1,
              const float* norm_c2, TENSOR output, const char* input_stats, float eps) {
-    norm_qkv<VlQkv, 0>(input, input_scale, weight, nullptr, weight_scale, norm_c1, norm_c2, output, input_stats, eps, nullptr,
-                       nullptr);
+    norm_qkv<VlQkv>(input, input_scale, weight, weight_scale, norm_c1, norm_c2, output, input_stats, eps);
 }
 FUSED_KERNEL(vlsa_ffn_up, Int8Product<VlFfnUp>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, const float* weight_scale, const float* norm_c1,

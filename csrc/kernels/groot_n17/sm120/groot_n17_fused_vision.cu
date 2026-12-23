@@ -66,16 +66,17 @@ FUSED_KERNEL(vit_patch_embed, Int8Product<PatchEmbed>::THREADS,
 // Behind the patch embedding: waits for that whole launch.
 FUSED_KERNEL(vit_qkv_first, Int8Product<QkvFirst>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, const float* weight_scale, const float* norm_c1,
-             const float* norm_c2, TENSOR output, const char* input_stats, float eps, const float2* rope, char* tiles_ready_out) {
-    norm_qkv<QkvFirst, HEAD>(input, input_scale, weight, nullptr, weight_scale, norm_c1, norm_c2, output, input_stats, eps,
-                             rope, tiles_ready_out);
+             const float* norm_c2, TENSOR output, TENSOR values, float* output_scale, const char* input_stats, float eps,
+             const float2* rope, char* tiles_ready_out) {
+    norm_qkv_int8<QkvFirst, HEAD>(input, input_scale, weight, nullptr, weight_scale, norm_c1, norm_c2, output, values,
+                                  output_scale, input_stats, eps, rope, tiles_ready_out);
 }
 FUSED_KERNEL(vit_qkv, Int8Product<Qkv>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, const char* tiles_ready_in, const float* weight_scale,
-             const float* norm_c1, const float* norm_c2, TENSOR output, const char* input_stats, float eps, const float2* rope,
-             char* tiles_ready_out) {
-    norm_qkv<Qkv, HEAD>(input, input_scale, weight, tiles_ready_in, weight_scale, norm_c1, norm_c2, output, input_stats, eps,
-                        rope, tiles_ready_out);
+             const float* norm_c1, const float* norm_c2, TENSOR output, TENSOR values, float* output_scale,
+             const char* input_stats, float eps, const float2* rope, char* tiles_ready_out) {
+    norm_qkv_int8<Qkv, HEAD>(input, input_scale, weight, tiles_ready_in, weight_scale, norm_c1, norm_c2, output, values,
+                             output_scale, input_stats, eps, rope, tiles_ready_out);
 }
 FUSED_KERNEL(vit_attention_output, Int8Product<AttentionOutput>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, TENSOR residual, const char* tiles_ready_in,
@@ -166,19 +167,22 @@ FUSED_KERNEL(merger_fc2, Int8Product<MergerFc2>::THREADS,
     project_rows<MergerFc2>(input, input_scale, weight, weight_scale, bias, output, row0, row1);
 }
 
-// Self-attention of a view's 256 patches. Block: one head, 64 query rows. Four warps compute; a fifth sends for the queries and
-// for 64 keys and values at a time, each as soon as the tiles they lie in are written.
+// Self-attention of a picture's 256 patches. Block: one head, 64 query rows. Four warps compute; a fifth sends for the queries
+// and for 64 keys and values at a time, each as soon as the tiles they lie in are written.
 FUSED_KERNEL(vit_attention, 160,
-             const char* tiles_ready_in, uint32_t stride, float query_scale, TENSOR query, TENSOR key,
-             TENSOR value, TENSOR output, uint32_t rows, float* output_scale, char* tiles_ready_out) {
-    constexpr int KEYS = PATCHES / 2, ROWS = ATTENTION_ROWS, CHUNK = 64, CHUNKS = KEYS / CHUNK;
-    constexpr int BOX_BYTES = CHUNK * SwizzledRows::STRIDE, CHUNKS_AT = 1024, QUERY_AT = CHUNKS_AT + CHUNKS * 2 * BOX_BYTES,
-                  OUTPUT_AT = QUERY_AT + ROWS * SwizzledRows::STRIDE;
-    static_assert(CHUNK == QkvFirst::TILE_M && ROWS <= QkvFirst::TILE_M, "the queries, and a chunk, lie in one row of tiles");
+             const char* tiles_ready_in, float query_scale, TENSOR query, TENSOR key, TENSOR value, const float* input_scale,
+             TENSOR output, uint32_t rows, float* output_scale, char* tiles_ready_out) {
+    constexpr int KEYS = PATCHES / 2, ROWS = ATTENTION_ROWS, CHUNK = RunningAttentionInt8::KEYS, CHUNKS = KEYS / CHUNK;
+    constexpr int BOX_BYTES = CHUNK * HEAD, SCALES_BYTES = CHUNK / 16 * 4;
+    constexpr int SCALES_AT = 128, CHUNKS_AT = 1024, QUERY_AT = CHUNKS_AT + CHUNKS * 2 * BOX_BYTES,
+                  OUTPUT_AT = QUERY_AT + ROWS * HEAD;
+    static_assert(CHUNK == QkvFirst::TILE_M && ROWS == QkvFirst::TILE_M, "the queries, and a chunk, are a row of tiles");
     let_successor_start();
-    const uint32_t tid = threadIdx.x, lane = tid & 31, shared = shared_address(stages), view = blockIdx.z * KEYS, head = blockIdx.y;
-    const uint32_t first_row = view + blockIdx.x * ROWS;
+    const uint32_t tid = threadIdx.x, lane = tid & 31, shared = shared_address(stages), head = blockIdx.y;
+    const uint32_t first_row = blockIdx.x * ROWS;
     const uint32_t query_here = shared, chunk_here = shared + 8;                // copy barriers: the queries', a chunk's each
+    // The scales of the queries, and of each chunk's keys and values
+    const uint32_t query_scales = shared + SCALES_AT, chunk_scales = query_scales + SCALES_BYTES;
     const bool sends = tid >= 128;
     if (tid == 128) {
 #pragma unroll
@@ -186,52 +190,47 @@ FUSED_KERNEL(vit_attention, 160,
         barrier_init_fence();
     }
     block_barrier();
-    RunningAttention<CHUNK, SwizzledRows> attention;
+    RunningAttentionInt8 attention;
     if (sends) {
-        // Waits for the tiles with this head's queries (kind 0), or keys and values (1), in the view's tiles' row `row`.
+        // Waits for the tiles with this head's queries (kind 0), or keys and values (1), of the rows from `row` on.
         const auto await = [&](int kind, uint32_t row) {
-            constexpr int ACROSS = QkvFirst::N / QkvFirst::TILE_N;
             const uint32_t which = kind + (kind ? lane / 2 % 2 : 0);
-            const uint32_t word = (blockIdx.z * CHUNKS + row) * ACROSS
-                                  + (which * WIDTH + head * HEAD + (lane & 1) * (HEAD - 1)) / QkvFirst::TILE_N;
+            const uint32_t word = tile_at(row, (which * WIDTH + head * HEAD + (lane & 1) * (HEAD - 1)) / QkvFirst::TILE_N);
             while (lanes_that(tile_word(tiles_ready_in, word) != 0) != 0xffffffffu) {}
             warp_barrier();
             copies_see_loads();
         };
-        await(0, blockIdx.x * ROWS / QkvFirst::TILE_M);
+        // Their scales: of the queries (kind 0), keys (1), values (2)
+        const auto scales = [&](int kind, uint32_t row) {
+            return input_scale + (kind * (WIDTH / HEAD) + head) * (PATCHES / 16) + row / 16;
+        };
+        await(0, first_row);
         if (lane == 0) {
-            barrier_expect(query_here, ROWS * SwizzledRows::STRIDE);
-            copy_box_in(shared + QUERY_AT, query, head * (HEAD / 2), first_row, query_here);
+            barrier_expect(query_here, ROWS * HEAD + SCALES_BYTES);
+            copy_box_in(shared + QUERY_AT, query, head * HEAD, first_row, query_here);
+            copy_in(query_scales, scales(0, first_row), SCALES_BYTES, query_here);
         }
 #pragma unroll
         for (int i = 0; i < CHUNKS; ++i) {
-            await(1, i);
+            await(1, i * CHUNK);
             if (lane == 0) {
-                const uint32_t to = shared + CHUNKS_AT + i * 2 * BOX_BYTES;
-                barrier_expect(chunk_here + 8 * i, 2 * BOX_BYTES);
-                copy_box_in(to, key, head * (HEAD / 2), view + i * CHUNK, chunk_here + 8 * i);
-                copy_box_in(to + BOX_BYTES, value, head * (HEAD / 2), view + i * CHUNK, chunk_here + 8 * i);
+                const uint32_t to = shared + CHUNKS_AT + i * 2 * BOX_BYTES, here = chunk_here + 8 * i;
+                const uint32_t scales_to = chunk_scales + i * 2 * SCALES_BYTES;
+                barrier_expect(here, 2 * (BOX_BYTES + SCALES_BYTES));
+                copy_box_in(to, key, WIDTH + head * HEAD, i * CHUNK, here);
+                copy_box_in(to + BOX_BYTES, value, i * CHUNK, head * HEAD, here);
+                copy_in(scales_to, scales(1, i * CHUNK), SCALES_BYTES, here);
+                copy_in(scales_to + SCALES_BYTES, scales(2, i * CHUNK), SCALES_BYTES, here);
             }
         }
     } else {
-        const uint32_t quarter = lane >> 3;
         barrier_wait(query_here, 0);
-#pragma unroll
-        for (int d = 0; d < HEAD / 16; ++d) {
-            uint32_t q[4];
-            load_matrices(q, shared + QUERY_AT + SwizzledRows::at((tid >> 5) * 16 + (lane & 7) + ((quarter & 1) << 3),
-                                                                  2 * d + (quarter >> 1)));
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 v = from_bf16(q[i]);
-                attention.query[d][i] = to_bf16(v.x * query_scale, v.y * query_scale);
-            }
-        }
+        attention.take_queries(shared + QUERY_AT, query_scales, query_scale);
 #pragma unroll
         for (int i = 0; i < CHUNKS; ++i) {
-            const uint32_t at = shared + CHUNKS_AT + i * 2 * BOX_BYTES;
+            const uint32_t at = shared + CHUNKS_AT + i * 2 * BOX_BYTES, scales_at = chunk_scales + i * 2 * SCALES_BYTES;
             barrier_wait(chunk_here + 8 * i, 0);
-            attention.take(at, at + BOX_BYTES, [](int, uint32_t, float s) { return s; });
+            attention.take(at, at + BOX_BYTES, scales_at, scales_at + SCALES_BYTES);
         }
         attention.put(shared + OUTPUT_AT, output_scale + static_cast<uint64_t>(head) * rows, first_row);
     }
@@ -241,7 +240,7 @@ FUSED_KERNEL(vit_attention, 160,
         copy_box_out(output, head * HEAD, first_row, shared + OUTPUT_AT);
         copies_out_wait();
         stores_seen();                                        // the copies have only been sent off when the wait returns
-        tile_done(tiles_ready_out, (blockIdx.z * CHUNKS + blockIdx.x) * (WIDTH / HEAD) + head);
+        tile_done(tiles_ready_out, tile_at(first_row, head));
     }
     wait_for_predecessor();
 }

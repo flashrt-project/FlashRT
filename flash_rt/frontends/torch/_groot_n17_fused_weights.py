@@ -305,7 +305,6 @@ class FusedBuffers:
         b["patches"] = add("patches", V, P.PATCH_VALUES, dtype=i8)
         b["v_residual"] = add("v_residual", V, P.V_WIDTH, dtype=fp16)
         b["v_codes"], b["v_scales"] = operands("v", V, (P.V_WIDTH, P.V_WIDTH, P.V_WIDTH, P.V_FFN))
-        b["v_qkv"] = [add(f"v_qkv{i}", V, 3 * P.V_WIDTH, dtype=bf16) for i in range(2)]
         b["v_stats"] = add("v_stats", P.STATS_SLOTS * V * P.STATS_STRIDE, dtype=u8)
         b["v_end_stats"] = add("v_end_stats", V * P.STATS_STRIDE, dtype=u8)
         b["v_tile_words"] = add("v_tile_words", 5 * P.V_LAYERS * P.VIEWS * P.TILE_WORDS, dtype=u8)
@@ -354,6 +353,10 @@ class FusedBuffers:
         b["actions_out"] = add("actions_out", 1, P.HORIZON, P.ACTION_VALUES, dtype=fp32)
         b["token_ids"] = add("token_ids", T + 1, dtype=i64)
         b["refused"] = b["token_ids"] + 8 * T                      # behind them: whether one was outside the vocabulary
+        # Last on purpose: in front of the others these make a call a few microseconds slower.
+        b["v_qkv"] = [add(f"v_qkv{i}", V, 2 * P.V_WIDTH, dtype=i8) for i in range(2)]             # queries, keys
+        b["v_values"] = [add(f"v_values{i}", P.V_WIDTH, V, dtype=i8) for i in range(2)]
+        b["v_qkv_scales"] = [add(f"v_qkv_scales{i}", 3 * P.V_WIDTH // P.V_HEAD, V // 16, dtype=fp32) for i in range(2)]
         self.tensors["one"] = torch.ones(1, dtype=torch.float32, device=device)
         b["one"] = self.tensors["one"].data_ptr()
 

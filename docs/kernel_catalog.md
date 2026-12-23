@@ -287,7 +287,7 @@ graph, waits for its word and returns its output, all without the interpreter
 | Patch embedding, helper | `vit_patch_embed`, `clear_tile_words` | INT8 patches to the first residual and operand; the words that say which tiles are written to zero |
 | Products behind a norm | `vit_qkv_first`, `vit_qkv`, `vit_ffn_up`, `llm_qkv`, `llm_ffn_up`, `vlsa_qkv`, `vlsa_ffn_up` | INT8 GEMM with the norm applied to its result, + rotary embedding, or activation and INT8 output |
 | Products into the residual | `vit_attention_output`, `vit_ffn_down`, `llm_attention_output`, `llm_ffn_down`, `llm_ffn_down_deepstack`, `vlsa_ffn_down`, `vlsa_ffn_down_last` | INT8 GEMM + bias + residual, the next INT8 operand and the row statistics of its norm |
-| Attention | `vit_attention`, `llm_attention`, `vlsa_attention` | Per view, causal with grouped keys, and full attention; INT8 output |
+| Attention | `vit_attention`, `llm_attention`, `vlsa_attention` | Per view on INT8 queries, keys and values, causal with grouped keys and full attention on BF16 ones; INT8 output |
 | Norms at stage borders | `llm_first_norm`, `vlsa_first_norm` | First operand and row statistics of a stage |
 | Mergers | `tap_norm`, `tap_fc1`, `tap_fc2`, `merger_norm`, `merger_fc1`, `merger_fc2` | 2 x 2 patches to a language model row; DeepStack taps (a quarter of a product per launch) and the final merger |
 | Cross-attention keys and values | `cross_text_rows`, `cross_image_rows`, `cross_text_kv` | NVFP4 operands from the features' text and image rows, the text rows' product |

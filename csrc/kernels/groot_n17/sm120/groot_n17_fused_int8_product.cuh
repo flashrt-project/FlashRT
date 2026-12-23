@@ -173,7 +173,7 @@ struct Int8Product {
     // ---- the output: pairs of columns to shared memory, and the block's boxes from there
     FUSED_FN uint32_t output_at(int bytes_in_front = 0) const { return shared + STAGES_AT + bytes_in_front; }
     FUSED_FN void put(int r, int h, int c, uint32_t pair) const {
-        if (computes) store_shared(output_at() + of_pair(r, h, c), pair);
+        store_shared_if(computes, output_at() + of_pair(r, h, c), pair);
     }
     FUSED_FN void copy_pairs_out(const TensorMap& to) const {  // what put() has left, a tensor of pairs of columns
 #pragma unroll
@@ -187,7 +187,7 @@ struct Int8Product {
             copies_out_wait();
             if constexpr (S::SETS_WORDS) {                    // the copies have only been sent off when the wait returns
                 stores_seen();
-                tile_done(words_out, (blockIdx.y * S::PARTS + part) * gridDim.x + blockIdx.x);
+                tile_done(words_out, tile_at(row0, blockIdx.x));     // row0: of the rows this part finishes
             }
         }
         if constexpr (BY_TILES) wait_for_predecessor();       // so that this launch ends behind the one in front
@@ -237,6 +237,7 @@ private:
     // ---- the same by tiles: a step is sent for as soon as the blocks that write its operand (FROM_M x FROM_N each) have said
     // so. Each lane of the copying warp looks at a column of those tiles, from the block's first one on, over all of its rows.
     static constexpr int FROM_ROWS = (S::TILE_M + S::FROM_M - 1) / S::FROM_M, FROM_ALL = (S::K + S::FROM_N - 1) / S::FROM_N;
+    static_assert(!S::SETS_WORDS || (S::N + S::TILE_N - 1) / S::TILE_N <= OUT_M / 2, "a row of tiles has a word for two rows");
     static_assert(!BY_TILES || (S::PARTS == 1 ? FROM_ALL : (S::K / S::PARTS + S::STAGE) / S::FROM_N + 1) <= 32, "a column a lane");
     FUSED_FN uint32_t from_first() const { return step0() * S::STAGE / S::FROM_N; }
     FUSED_FN uint32_t tiles_of(uint32_t step) const {
@@ -250,7 +251,8 @@ private:
         if (column < FROM_ALL) {
             uint32_t v[FROM_ROWS];
 #pragma unroll
-            for (int r = 0; r < FROM_ROWS; ++r) v[r] = tile_word(words, min(row0 / S::FROM_M + r, last) * FROM_ALL + column);
+            for (int r = 0; r < FROM_ROWS; ++r)
+                v[r] = tile_word(words, tile_at(min(row0 / S::FROM_M + r, last) * S::FROM_M, column));
 #pragma unroll
             for (int r = 0; r < FROM_ROWS; ++r) n &= v[r];
         }
@@ -589,9 +591,12 @@ FUSED_FN void put_operand(const P& p, const float (&x)[P::OUT_PIECES][2][N], uin
 #pragma unroll
         for (int i = 0; i < P::OUT_PIECES * 2; ++i) {
             const uint32_t at = place(i, warp_n % kSharing);
-            if (!p.computes || (p.lane & 3) != 0) continue;
-            store_shared(at, largest[i / 2][i % 2]);
-            if (sums) { store_shared(at + 4, moments[i / 2][i % 2].x); store_shared(at + 8, moments[i / 2][i % 2].y); }
+            const bool tells = p.computes && (p.lane & 3) == 0;
+            store_shared_if(tells, at, largest[i / 2][i % 2]);
+            if (sums) {
+                store_shared_if(tells, at + 4, moments[i / 2][i % 2].x);
+                store_shared_if(tells, at + 8, moments[i / 2][i % 2].y);
+            }
         }
         block_barrier();
 #pragma unroll
@@ -617,10 +622,10 @@ FUSED_FN void put_operand(const P& p, const float (&x)[P::OUT_PIECES][2][N], uin
             const uint16_t two = static_cast<uint16_t>(q.codes(x[i / 2][i % 2][2 * c], x[i / 2][i % 2][2 * c + 1]));
             if constexpr (exchanged(PITCH)) {
                 const uint32_t row8 = p.lane >> 2, at = first_col + 8 * c;
-                if (p.computes)
-                    store_shared(to + computed_here(in_box<PITCH, P::OUT_M>(p.piece_row + row8, row8, at >> 4) + (at & 15) + pair)
-                                     + (i / 2 * 16 * S::WARPS_M + 8 * (i % 2)) * PITCH, two);
-            } else if (p.computes) store_shared(to + row * PITCH + first_col + pair + 8 * c, two);
+                store_shared_if(p.computes,
+                                to + computed_here(in_box<PITCH, P::OUT_M>(p.piece_row + row8, row8, at >> 4) + (at & 15) + pair)
+                                    + (i / 2 * 16 * S::WARPS_M + 8 * (i % 2)) * PITCH, two);
+            } else store_shared_if(p.computes, to + row * PITCH + first_col + pair + 8 * c, two);
         }
         if (leads) {
             const uint32_t block = (p.col0 / S::FACTORS + first_col) / BLOCK;

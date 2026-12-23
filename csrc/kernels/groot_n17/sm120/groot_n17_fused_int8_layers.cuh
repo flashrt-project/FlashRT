@@ -14,7 +14,7 @@ struct Pairs {
     FUSED_FN void put(const P& p) const { FUSED_FOR_PIECES(P, r, c) FUSED_FOR_HALVES(h) p.put(r, h, c, of[r][c][h]); }
 };
 
-// The rotary embedding of a lane's outputs, read in front of the wait; HEAD == 0: none. A head's columns 2 i and 2 i + 1 are its
+// The rotary embedding of a lane's outputs, read in front of the wait. A head's columns 2 i and 2 i + 1 are its
 // dimensions i and i + HEAD / 2 (the weight's rows are ordered so). rope [row][i]: (cosine, sine), and a row M with (1, 0) for
 // the values, the columns from `values` on.
 template <class P, int HEAD>
@@ -34,24 +34,43 @@ struct Angles {
         FUSED_FOR_PIECES(P, r, c) FUSED_FOR_HALVES(h) x ^= bits(of[r][c][h].x) ^ bits(of[r][c][h].y);
         return x;
     }
-    FUSED_FN uint32_t turn(float2 v, int r, int c, int h) const {
+    FUSED_FN float2 turned(float2 v, int r, int c, int h) const {
         const float2 t = of[r][c][h];
-        return to_bf16(fmaf(v.x, t.x, -(v.y * t.y)), fmaf(v.y, t.x, v.x * t.y));
+        return {fmaf(v.x, t.x, -(v.y * t.y)), fmaf(v.y, t.x, v.x * t.y)};
     }
 };
-template <class P>
-struct Angles<P, 0> {
-    FUSED_FN Angles(const P&, const float2*, uint32_t) {}
-    FUSED_FN uint64_t seen() const { return 0; }
-    FUSED_FN uint32_t turn(float2 v, int, int, int) const { return to_bf16(v.x, v.y); }
-};
-
-// LayerNorm + Q/K/V projection + bias, BF16 output. HEAD > 0: queries and keys rotated by position.
-template <class S, int HEAD>
-FUSED_FN void norm_qkv(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight, const char* tiles_ready_in,
-                       const float* weight_scale, const float* norm_c1, const float* norm_c2, TensorMap const& output,
-                       const char* input_stats, float eps, const float2* rope, char* tiles_ready_out) {
+// LayerNorm + Q/K/V projection + bias, BF16 output
+template <class S>
+FUSED_FN void norm_qkv(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight, const float* weight_scale,
+                       const float* norm_c1, const float* norm_c2, TensorMap const& output, const char* input_stats, float eps) {
     using P = Int8Product<S>;
+    P p;
+    p.start(weight);
+    p.keep_constants(weight_scale, norm_c1, norm_c2);
+    FUSED_KEEP_LOADS_ABOVE();
+    p.wait(nullptr, input, input_scale);
+    BlockNorm<P> norm(p, input_stats, eps);
+    p.run(input, input_scale, weight);
+    norm.behind(p);
+    Pairs<P> out;
+    FUSED_FOR_PIECES(P, r, c) {
+        const Piece y = norm(p, r, c);
+        FUSED_FOR_HALVES(h) out.of[r][c][h] = to_bf16(y.half[h].x, y.half[h].y);
+    }
+    out.put(p);
+    p.finish(nullptr, [&] { p.copy_pairs_out(output); });
+}
+
+// The same with queries and keys rotated by position and INT8 output for RunningAttentionInt8: a scale per 16 rows and head,
+// scales [head of the queries, keys, values][16 rows]. Queries and keys go to output [row][column], the values to
+// values [column][row], the rows of each 16 in the order 2 j, 2 j + 8, 2 j + 1, 2 j + 9 (j: 0 .. 3).
+template <class S, int HEAD>
+FUSED_FN void norm_qkv_int8(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight,
+                            const char* tiles_ready_in, const float* weight_scale, const float* norm_c1, const float* norm_c2,
+                            TensorMap const& output, TensorMap const& values, float* scales, const char* input_stats, float eps,
+                            const float2* rope, char* tiles_ready_out) {
+    using P = Int8Product<S>;
+    static_assert(P::OUT_PIECES == 1 && 8 * P::PIECES_N == HEAD, "a warp has 16 rows of a head");
     P p;
     p.start(weight);
     p.keep_constants(weight_scale, norm_c1, norm_c2);
@@ -61,13 +80,43 @@ FUSED_FN void norm_qkv(TensorMap const& input, TensorMap const& input_scale, Ten
     BlockNorm<P> norm(p, input_stats, eps);
     p.run(input, input_scale, weight);
     norm.behind(p);
-    Pairs<P> out;
-    FUSED_FOR_PIECES(P, r, c) {
-        const Piece y = norm(p, r, c);
-        FUSED_FOR_HALVES(h) out.of[r][c][h] = angles.turn(y.half[h], r, c, h);
+    float x[2][2 * P::PIECES_N];                              // of the lane's rows q, q + 8
+#pragma unroll
+    for (int c = 0; c < P::PIECES_N; ++c) {
+        const Piece y = norm(p, 0, c);
+        FUSED_FOR_HALVES(h) {
+            const float2 v = angles.turned(y.half[h], 0, c, h);
+            x[h][2 * c] = v.x; x[h][2 * c + 1] = v.y;
+        }
     }
-    out.put(p);
-    p.finish(tiles_ready_out, [&] { p.copy_pairs_out(output); });
+    float largest = fmaxf(own_largest(x[0]), own_largest(x[1]));
+#pragma unroll
+    for (int o = 1; o < 32; o *= 2) largest = fmaxf(largest, lane_xor(largest, o));
+    const Quantizer quantizer(largest);
+    const uint32_t q = p.lane >> 2, j = p.lane & 3, group = p.piece_row >> 4;
+    const bool is_value = p.col0 >= 2 * S::K;
+    if (p.computes) {                                         // (a branch around all of the stores: not one for each)
+        if (is_value) {
+            const uint32_t to = p.output_at() + (p.piece_col + 2 * j) * 64 + ((group ^ j) << 4) + 4 * (q >> 1) + 2 * (q & 1);
+#pragma unroll
+            for (int c = 0; c < 2 * P::PIECES_N; ++c)
+                store_shared(to + (c / 2 * 8 + c % 2) * 64, static_cast<uint16_t>(quantizer.codes(x[0][c], x[1][c])));
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2 * P::PIECES_N; ++i) {
+                const int h = i / P::PIECES_N, c = i % P::PIECES_N;
+                const uint32_t at = p.piece_col + 8 * c;
+                store_shared(p.output_at() + in_box<S::TILE_N, P::OUT_M>(p.piece_row + q, q, at >> 4) + (at & 15) + 2 * j
+                                 + 8 * h * S::TILE_N,
+                             static_cast<uint16_t>(quantizer.codes(x[h][2 * c], x[h][2 * c + 1])));
+            }
+        }
+        if (p.lane == 0) scales[(p.col0 + p.piece_col) / HEAD * (S::M / 16) + p.row0 / 16 + group] = quantizer.scale;
+    }
+    p.finish(tiles_ready_out, [&] {
+        if (is_value) copy_box_out(values, p.row0, p.col0 - 2 * S::K, p.output_at());
+        else copy_box_out(output, p.col0, p.row0, p.output_at());
+    });
 }
 
 // LayerNorm + FFN up projection + bias + tanh-GELU, INT8 output.
@@ -134,7 +183,7 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
             }
 #pragma unroll
             for (int g = 0; g < kGroups; ++g)
-                if (p.computes && (p.lane & 3) == 0) store_shared(place(r, h, warp_n * kGroups + g), s[g]);
+                store_shared_if(p.computes && (p.lane & 3) == 0, place(r, h, warp_n * kGroups + g), s[g]);
         }
     block_barrier();
     int64_t squares[P::OUT_PIECES][2];                        // first all of them, so that the conversions overlap
@@ -155,7 +204,10 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
     Pairs<P> out;
     FUSED_FOR_PIECES(P, r, c) {
         const float2 w = p.constant(1, c);
-        FUSED_FOR_HALVES(h) out.of[r][c][h] = angles.turn({y[r][c].half[h].x * w.x, y[r][c].half[h].y * w.y}, r, c, h);
+        FUSED_FOR_HALVES(h) {
+            const float2 v = angles.turned({y[r][c].half[h].x * w.x, y[r][c].half[h].y * w.y}, r, c, h);
+            out.of[r][c][h] = to_bf16(v.x, v.y);
+        }
     }
     out.put(p);
     p.finish(nullptr, [&] { copy_box_out(output, p.col0 >> 1, p.row0, p.output_at()); });

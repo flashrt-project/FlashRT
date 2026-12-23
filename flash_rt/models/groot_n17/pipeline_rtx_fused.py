@@ -131,8 +131,11 @@ def _product(rows, k, n, box_rows, box_columns, *, stage=128, scale_columns=64, 
 
 _V, _T = PATCHES, TOKENS
 _v_residual, _t_residual = _halves(V_WIDTH, _V, (32, 64)), _halves(L_WIDTH, _T, (32, 32))
-_v_qkv = {**_product(_V, V_WIDTH, 3 * V_WIDTH, 64, 128), "output": _halves(3 * V_WIDTH, _V, (32, 64))}
-_v_heads = _halves(V_WIDTH, _V, (32, 64), pitch=3 * V_WIDTH)  # queries, keys or values among the three
+# Queries and keys lie [row][column], values [column][row].
+_v_qkv = {**_product(_V, V_WIDTH, 3 * V_WIDTH, 64, 128), "output": _codes(2 * V_WIDTH, _V, (128, 64)),
+          "values": _codes(_V, V_WIDTH, (64, 128))}
+_v_heads = {"query": _codes(2 * V_WIDTH, _V, (64, 64)), "key": _codes(2 * V_WIDTH, _V, (64, 64)),
+            "value": _codes(_V, V_WIDTH, (64, 64))}
 _ffn_down_t = {"residual": _t_residual, "output": _codes(L_WIDTH, _T, (64, 32))}
 
 # Launch shape of every kernel: grid, threads per block, the shared memory
@@ -152,8 +155,7 @@ KERNELS = {
         "output": _codes(V_WIDTH, _V, (64, 64))}),
     "vit_qkv_first": ((24, 4, 1), 288, 79872, _v_qkv),
     "vit_qkv": ((24, 4, 1), 288, 79872, _v_qkv),
-    "vit_attention": ((4, 16, 1), 160, 78848, {
-        "query": _v_heads, "key": _v_heads, "value": _v_heads, "output": _codes(V_WIDTH, _V, (64, 64))}),
+    "vit_attention": ((4, 16, 1), 160, 78848, {**_v_heads, "output": _codes(V_WIDTH, _V, (64, 64))}),
     "vit_attention_output": ((16, 4, 1), 160, 79872, {
         **_product(_V, V_WIDTH, V_WIDTH, 64, 64), "residual": _v_residual, "output": _codes(V_WIDTH, _V, (64, 64))}),
     "vit_ffn_up": ((22, 4, 1), 416, 73728, {
@@ -291,16 +293,19 @@ def vision_tower(g, k: dict, b: dict, w: dict, dims: dict, start, after: list) -
         held = []
         for li, layer in enumerate(w["vit"]):
             launch, norm, final = 5 * li, 2 * li, li == V_LAYERS - 1
-            qkv = b["v_qkv"][li % 2] + first * 3 * V_WIDTH * 2  # two in turn: a block may be a layer ahead of another
+            # two in turn: a block may be a layer ahead of another
+            qkv = b["v_qkv"][li % 2] + first * 2 * V_WIDTH
+            values, qkv_scale = b["v_values"][li % 2] + first, b["v_qkv_scales"][li % 2] + first // 16 * 4
             normed = {"input_stats": stats(norm), "eps": EPS_VISION, "rope": w["vit_rope"], "output": qkv,
-                      "tiles_ready_out": tiles(launch), "input": codes[0], "input_scale": scales[0], **layer["qkv"]}
+                      "values": values, "output_scale": qkv_scale, "tiles_ready_out": tiles(launch),
+                      "input": codes[0], "input_scale": scales[0], **layer["qkv"]}
             if li == 0:
                 last = g.add(k["vit_qkv_first"], after=[last, *after], **normed)
             else:
                 last = g.add(k["vit_qkv"], after=[early(last)], tiles_ready_in=tiles(launch - 1), **normed)
             yield
-            last = g.add(k["vit_attention"], after=[early(last)], query=qkv, key=qkv + 2 * V_WIDTH,
-                         value=qkv + 4 * V_WIDTH, stride=3 * V_WIDTH, query_scale=V_HEAD ** -0.5 * LOG2E, rows=PATCHES,
+            last = g.add(k["vit_attention"], after=[early(last)], query=qkv, key=qkv, value=values,
+                         input_scale=qkv_scale, query_scale=V_HEAD ** -0.5 * LOG2E, rows=PATCHES,
                          output=codes[1], output_scale=scales[1], tiles_ready_in=tiles(launch),
                          tiles_ready_out=tiles(launch + 1))
             yield
