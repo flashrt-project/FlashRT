@@ -103,6 +103,7 @@ class JpegRgb:
         self.dcdiff = torch.zeros(images * blocks, dtype=i32, device=dev)
         self.dcs = torch.zeros(images * blocks, dtype=i32, device=dev)
         self.flags = torch.zeros(8, dtype=i32, device=dev)    # per image: pieces disagree | outside the exact bounds
+        self.h_flags = torch.zeros(8, dtype=i32).pin_memory()
         self.changed = torch.zeros(1, dtype=i32, device=dev)
         self.coef = [torch.empty(self.cap, dtype=i16, device=dev) for _ in range(images)]
         self.planes = [torch.empty(self.cap, dtype=u8, device=dev) for _ in range(images)]
@@ -207,8 +208,11 @@ class JpegRgb:
                     dcs, flags = self.dcs.data_ptr(), self.flags.data_ptr()
                     for q in todo:
                         out[dev_imgs[q]] = self._rgb(dev_imgs[q], dcs, jobs[q].dc0, flags + 4 * (4 + q))
+                    # read back on this decoder's stream: on the caller's (the default stream, where a model's graphs
+                    # may be running) the copy would wait for whatever is in flight there
+                    self.h_flags.copy_(self.flags, non_blocking=True)
                 self.stream.synchronize()
-                f = self.flags.tolist()
+                f = self.h_flags.tolist()
                 again = []
                 for q in todo:
                     i = dev_imgs[q]
