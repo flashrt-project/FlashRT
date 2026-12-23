@@ -4,11 +4,13 @@
 // front of the wait and keeps them in registers, and takes all of K, so that nobody has to write and add partial sums.
 //
 // Weights lie as the tensor cores read them: for every 8 columns and 128 of K 512 bytes of E2M1 codes (16 a lane) and 64 of
-// UE4M3 scales (one for 16 of K). Operands lie in one of two ways:
+// UE4M3 scales (one for 16 of K). Operands lie in one of three ways:
 //   rows    codes [row][K / 2] and scales [row][K / 16];
 //   units   of 16 rows x 256 of K: 128 bytes of codes a row, its eight 16-byte pieces exchanged by the row's number (the rows a
 //           tensor-core step reads then meet no bank of shared memory twice), then 2 x 16 rows of 8 bytes of scales. With K
-//           in parts the first 256 of every part lie together, then the next of every part: a step's units, which come at once.
+//           in parts the first 256 of every part lie together, then the next of every part: a step's units, which come at once;
+//   sheets  for blocks of 48 rows: 48 rows x 256 of K, first the scales of its three units, then their codes row by row. A
+//           copy ends behind the last row there is, and the empty rows stay where they are.
 // A hundred blocks want the same operand at the same time and the L2 cache serves a line to one after the other, so its
 // writer leaves several copies and the readers share them out.
 #pragma once
@@ -43,6 +45,7 @@ struct BlockScale {
 };
 
 constexpr int kUnitBytes = 2304, kUnitScales = 2048;
+constexpr int kSheetBytes = 3 * kUnitBytes, kSheetCodes = 768;
 constexpr int kActionWidth = 1536;
 constexpr int kOperandBytes = 48 * kActionWidth * 9 / 16;     // one copy of an operand 1536 wide: 48 rows of it either way
 
@@ -69,12 +72,14 @@ struct InSteps {
                        row & 15, block & 15);
     }
 };
-// For a reader with 48 rows and K = 1536 in two halves: columns 0, 768, 256, 1024, 512, 1280, all rows of each together
-struct InHalves {
-    char* units;
+// For a reader with 48 rows and K = 1536 in two halves: the sheets of columns 0, 768, 256, 1024, 512, 1280
+struct InSheets {
+    char* sheets;
     FUSED_FN Place operator()(uint32_t row, uint32_t block) const {
-        const uint32_t columns = block >> 4, run = columns < 3 ? columns * 2 : columns * 2 - 5;
-        return in_unit(units + static_cast<uint64_t>(run * 3 + (row >> 4)) * kUnitBytes, row & 15, block & 15);
+        const uint32_t columns = block >> 4, run = columns < 3 ? columns * 2 : columns * 2 - 5, b = block & 15;
+        char* sheet = sheets + static_cast<uint64_t>(run) * kSheetBytes;
+        return {sheet + (kSheetCodes + (row << 7) + (((b >> 1) ^ (row & 7)) << 4) + ((b & 1) << 3)),
+                sheet + (((row >> 4) << 8) + ((b >> 3) << 7) + ((row & 15) << 3) + (b & 7))};
     }
 };
 // Four neighbouring lanes' part of 16 values of a row, from the piece's column on, in COPIES copies. to: the place of the 16
@@ -134,6 +139,12 @@ struct Nvfp4Layout {
     // A run: what one bulk copy brings, a step's units or an even share of them
     static constexpr int RUNS = S::RUNS, RUN_BYTES = CHUNKS / 2 / (RUNS > 0 ? RUNS : 1) * TILES_M * kUnitBytes;
     static constexpr int STEPS = MINE / 2, RUNS_A_STEP = RUNS / STEPS;
+    // A run is a sheet if the block has 48 rows. In shared memory, too: where a unit's codes and scales begin, and how far
+    // apart those of the next 16 rows are
+    static constexpr bool SHEETS = UNITS && S::TILE_M == 48;
+    static constexpr int COPIED_BYTES = SHEETS ? kSheetCodes + S::ROWS * 128 : RUN_BYTES;
+    static constexpr int UNIT_CODES_AT = SHEETS ? kSheetCodes : 0, UNIT_SCALES_AT = SHEETS ? 0 : kUnitScales;
+    static constexpr int UNIT_CODES_SPACING = SHEETS ? 2048 : kUnitBytes, UNIT_SCALES_SPACING = SHEETS ? 256 : kUnitBytes;
     static constexpr int SCALES_AT = S::TILE_M * CODES_SPACING;                      // (rows)
     static constexpr int OPERAND_BYTES = UNITS ? RUNS * RUN_BYTES : SCALES_AT + S::TILE_M * SCALES_SPACING;
     static constexpr int SUMS_PITCH = S::TILE_N * 4 + S::SUMS_GAP, SUMS_BYTES = S::PARTS * S::TILE_M * SUMS_PITCH;
@@ -142,6 +153,7 @@ struct Nvfp4Layout {
     static constexpr int NORMS_AT = LANDED_AT + (UNITS ? 8 * RUNS : 0), SHARED_BYTES = NORMS_AT + S::TILE_M * 8;
     static_assert(S::TILE_N % (8 * GROUPS) == 0 && MINE % 2 == 0, "the warps must divide the tile evenly");
     static_assert(RUNS % STEPS == 0, "whole runs in a step");
+    static_assert(!SHEETS || (RUN_BYTES == kSheetBytes && S::ROWS <= S::TILE_M), "a run brings one sheet, of all rows");
 };
 
 // The operand on its way to shared memory
@@ -167,8 +179,8 @@ struct Sender<Shape, Operand::kUnits> : Nvfp4Layout<Shape> {
     }
     FUSED_FN uint64_t seen() const { return as_word(from) ^ run; }
     FUSED_FN void send(uint32_t i) const {
-        barrier_expect(landed + 8 * i, L::RUN_BYTES);
-        copy_in(to + i * L::RUN_BYTES, from + static_cast<uint64_t>(i) * L::RUN_BYTES, L::RUN_BYTES, landed + 8 * i);
+        barrier_expect(landed + 8 * i, L::COPIED_BYTES);
+        copy_in(to + i * L::RUN_BYTES, from + static_cast<uint64_t>(i) * L::RUN_BYTES, L::COPIED_BYTES, landed + 8 * i);
     }
     FUSED_FN void start() const {
         if constexpr (Shape::SEND != Send::kApart) {
@@ -312,11 +324,12 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
                 for (int m = 0; m < TILES_M; ++m) {
                     uint32_t a[4], a_scale;
                     if constexpr (UNITS) {
-                        const int unit = (c / 2 * S::PARTS * TILES_M + m) * kUnitBytes;
+                        const int step = c / 2 * S::PARTS * TILES_M * kUnitBytes;
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
-                            a[i] = load_shared_word(codes_at[c % 2 * 4 + half * 2 + i / 2] + unit + i % 2 * 1024);
-                        a_scale = load_shared_word(scales_at + unit + c % 2 * 128 + half * 4);
+                            a[i] = load_shared_word(codes_at[c % 2 * 4 + half * 2 + i / 2] + step + m * L::UNIT_CODES_SPACING
+                                                    + i % 2 * 1024);
+                        a_scale = load_shared_word(scales_at + step + m * L::UNIT_SCALES_SPACING + c % 2 * 128 + half * 4);
                     } else {
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
@@ -369,8 +382,9 @@ private:
         if constexpr (UNITS) {
             const uint32_t mine = shared + part * TILES_M * kUnitBytes;
 #pragma unroll
-            for (uint32_t i = 0; i < 8; ++i) codes_at[i] = computed_here(mine + (q << 7) + ((i ^ q) << 4) + (j << 2));
-            scales_at = computed_here(mine + ((((lane & 1) << 3) + q) << 3) + kUnitScales);
+            for (uint32_t i = 0; i < 8; ++i)
+                codes_at[i] = computed_here(mine + L::UNIT_CODES_AT + (q << 7) + ((i ^ q) << 4) + (j << 2));
+            scales_at = computed_here(mine + ((((lane & 1) << 3) + q) << 3) + L::UNIT_SCALES_AT);
         } else {
             codes_at[0] = computed_here(shared + q * CODES_SPACING + (j << 2) + part * (S::K / 2 / S::PARTS));
             scales_at = computed_here(shared + SCALES_AT + (((lane & 1) << 3) + q) * SCALES_SPACING

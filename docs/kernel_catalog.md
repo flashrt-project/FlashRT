@@ -270,7 +270,7 @@ explicitly on the Torch RTX frontend.
 
 ### GR00T N1.7 fused pipeline kernels (`-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`, `GPU_ARCH=120`)
 
-49 model-shaped kernels in `flash_rt_kernels` (default OFF), in
+50 model-shaped kernels in `flash_rt_kernels` (default OFF), in
 `csrc/kernels/groot_n17/sm120`. They are registered by name instead of bound one
 by one: `groot_n17_fused_kernels()` lists them with their parameters,
 `groot_n17_fused_kernel_handle(name)` gives the kernel, and
@@ -284,7 +284,7 @@ graph, waits for its word and returns its output, all without the interpreter
 |---|---|---|
 | Input / output | `copy`, `pixels`, `actions_to_host` | Page-locked host memory to the device and back, crop and resize |
 | Input / output on the device | `pixel_values`, `check_token_ids`, `state_to_bf16`, `actions_to_fp32` | FP32 pixel values to INT8 patches, token ids checked, FP32 state to BF16 and actions back |
-| Patch embedding, helper | `vit_patch_embed`, `clear_tile_words` | INT8 patches to the first residual and operand; the words that say which tiles are written to zero |
+| Patch embedding, helpers | `vit_patch_embed`, `clear_tile_words`, `fetch_weights` | INT8 patches to the first residual and operand; the words that say which tiles are written to zero; weights into the L2 cache ahead of their launch |
 | Products behind a norm | `vit_qkv_first`, `vit_qkv`, `vit_ffn_up`, `llm_qkv`, `llm_ffn_up`, `vlsa_qkv`, `vlsa_ffn_up` | INT8 GEMM with the norm applied to its result, + rotary embedding, or activation and INT8 output |
 | Products into the residual | `vit_attention_output`, `vit_ffn_down`, `llm_attention_output`, `llm_ffn_down`, `llm_ffn_down_deepstack`, `vlsa_ffn_down`, `vlsa_ffn_down_last` | INT8 GEMM + bias + residual, the next INT8 operand and the row statistics of its norm |
 | Attention | `vit_attention`, `llm_attention`, `vlsa_attention` | Per view on INT8 queries, keys and values, causal with grouped keys and full attention on BF16 ones; INT8 output |

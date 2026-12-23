@@ -150,6 +150,11 @@ millisecond. It is off unless asked for.
   brought into the L2 cache while the device memory has little to do: in the LLM
   and the VL self-attention by small launches at the side that nothing waits
   for, in the DiT by the first launch of each layer.
+- **Operand bytes in the DiT.** A DiT block reads its weights in front of its
+  wait and its operand behind it, so only the operand's bytes delay it. The
+  attention's output projection therefore has blocks of 16 rows, which get a
+  third of the bytes a block of 48 rows would, and the FFN's operand is laid out
+  so that a block copies the 41 rows there are and not the 48 it has room for.
 - **Where the code is.** The 50 kernels are CUDA C++ in
   `csrc/kernels/groot_n17/sm120` and part of `flash_rt_kernels` when it is built
   with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`.
@@ -166,14 +171,14 @@ rows: the median of five such processes):
 
 | pipeline | input and output | prompt tokens | latency |
 |---|---|---:|---:|
-| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.50 / 3.52 ms** |
-| fused | the same | 155 | **3.50 / 3.52 ms** |
+| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.50 / 3.51 ms** |
+| fused | the same | 155 | **3.50 / 3.51 ms** |
 | fused | `infer(aux=...)`, pixel values on the device | 149 | 3.54 / 3.55 ms |
 | NVFP4 tier above | `infer(aux=...)`, pixel values on the device | 149 | 9.43 / 9.45 ms |
 
 `infer` is timed with a `torch.cuda.synchronize()` before and after it. State
 normalization and action decoding are not included. The median of 5000 calls in
-a row was 3.52 ms. Peak GPU memory is 4.2 GB, against 8.1 GB for the NVFP4 tier.
+a row was 3.49 ms. Peak GPU memory is 4.2 GB, against 8.1 GB for the NVFP4 tier.
 
 At the pace of a control loop, sleeping between the calls (`infer_pictures`, 149
 tokens, median / p95 of 100 calls, the median of three processes; Core Ultra 9
@@ -181,8 +186,8 @@ tokens, median / p95 of 100 calls, the median of three processes; Core Ultra 9
 
 | a call every | as it is | under `stay_awake()` |
 |---|---:|---:|
-| 33 ms | 3.61 / 3.72 ms | 3.49 / 3.52 ms |
-| 100 ms | 3.72 / 3.76 ms | 3.50 / 3.52 ms |
+| 33 ms | 3.67 / 3.72 ms | 3.47 / 3.50 ms |
+| 100 ms | 3.69 / 3.72 ms | 3.47 / 3.50 ms |
 
 ```bash
 python tools/bench_groot_n17_rtx.py --checkpoint <checkpoint> --frames <frames.pt> \

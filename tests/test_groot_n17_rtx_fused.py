@@ -968,6 +968,39 @@ def test_the_attention_of_the_vision_tower_is_that_of_its_operands(policy):
         assert own < error(first), "qkv"[i]
 
 
+def _nvfp4(codes, scales):
+    """fp32 [row, K] values of [row, K / 256, 128] bytes of codes and [row, K / 256, 16] of scales, a row's eight
+    16-byte pieces exchanged by its number."""
+    pieces = torch.arange(len(codes), device="cuda")[:, None] % 8 ^ torch.arange(8, device="cuda")
+    codes = codes.unflatten(2, (8, 16)).gather(2, pieces[:, None, :, None].expand(-1, codes.shape[1], -1, 16))
+    codes, scales = codes.flatten(1).long(), scales.flatten(1).int()
+    size = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    size, exponent, mantissa = torch.cat([size, -size]), scales >> 3, (scales & 7) / 8
+    scale = torch.where(exponent == 0, mantissa / 64, (1 + mantissa) * torch.exp2(exponent - 7.0))
+    return torch.stack([size[codes & 15], size[codes >> 4]], -1).flatten(1) * scale.repeat_interleave(16, 1)
+
+
+@torch.no_grad()
+def test_the_last_ffn_of_the_actions_is_that_of_its_operand(policy):
+    """Operand and result of its first product are still there behind a call."""
+    get, fe, frame = policy
+    _call(fe, frame)
+    b, rows = fe._buffers, P.ACTION_ROWS
+    copies = b["a_operand"].view(3, 6, 6912)               # [copy][256 columns]: scales [16 rows][128 columns], then codes
+    assert (copies[:, :, 768:768 + 128 * rows] == copies[0, :, 768:768 + 128 * rows]).all()
+    sheets = copies[0][[0, 2, 4, 1, 3, 5]]                 # both halves' first 256 lie together
+    x = _nvfp4(sheets[:, 768:].view(6, 48, 128).transpose(0, 1),
+               sheets[:, :768].view(6, 3, 2, 16, 8).permute(1, 3, 0, 2, 4).reshape(48, 6, 16))[:rows]
+    units = b["a_ffn"].view(3, 3, 8, 2304).transpose(1, 2).flatten(1, 2)                     # [16 rows][256 columns]
+    y = _nvfp4(units[..., :2048].reshape(3, 24, 16, 128).transpose(1, 2).flatten(0, 1),
+               units[..., 2048:].reshape(3, 24, 2, 16, 8).permute(0, 3, 1, 2, 4).reshape(48, 24, 16))[:rows]
+    up, up_bias, down, down_bias = (get[f"action_head.model.transformer_blocks.31.ff.net.{name}"].float()
+                                    for name in ("0.proj.weight", "0.proj.bias", "2.weight", "2.bias"))
+    want = F.gelu(F.layer_norm(x, (1536,), eps=1e-5) @ up.T + up_bias, approximate="tanh")
+    assert _error(y, want) < 0.15                          # NVFP4 weights and results; a row not copied: 0.22
+    assert _error(b["a_residual"], x + want @ down.T + down_bias) < 0.12
+
+
 @torch.no_grad()
 def test_keys_values_and_actions_follow_the_reference(policy):
     get, fe, frame = policy
