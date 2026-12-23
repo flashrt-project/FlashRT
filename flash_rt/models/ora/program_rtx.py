@@ -125,7 +125,8 @@ class OraRtx:
     batch_vision = bool(BATCH_VISION)    # observe_batch: the sessions' cameras through the tower in one pass
     # act_finish_batch gives each session the state its own tail leaves: the target's short-row kernels give a row
     # the same bits in a call of 3 rows and in one of 3 rows per session. A target that has measured it says so
-    tail_batch_exact = False
+    # (FRT_ORA_TAIL_BATCH=1: declared for an experiment)
+    tail_batch_exact = bool(int(os.environ.get("FRT_ORA_TAIL_BATCH", "0")))
     # think() (serial text, no drafter): a token's kernels from a CUDA graph instead of launched one by one from the
     # host (same values; the token still comes back to the host each step)
     text_step_graph = bool(int(os.environ.get("FRT_ORA_TEXT_GRAPH", "0")))
