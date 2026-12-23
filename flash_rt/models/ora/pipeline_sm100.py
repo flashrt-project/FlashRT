@@ -61,6 +61,7 @@ class OraSm100(OraThor):
     # (CUTLASS tiles, cuBLASLt without split-K) and FA4 give a row the same bits at any row count
     batch_vision = bool(int(os.environ.get("FRT_SM100_BATCH_VISION", "1")))
     observe_batch_exact = True
+    tail_batch_exact = True
 
     def __init__(self, *args, **kwargs):
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported

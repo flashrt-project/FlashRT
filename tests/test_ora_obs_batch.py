@@ -24,17 +24,25 @@ POLICY = os.environ.get("FRT_TEST_ORA_POLICY", "")
 DRAFTER = os.environ.get("FRT_TEST_ORA_DRAFTER", "")
 CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 pytestmark = pytest.mark.skipif(
-    not (POLICY and DRAFTER and CAP in ((12, 0), (10, 0))),
-    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0 or SM 10.0 GPU")
+    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (10, 0))),
+    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0 or SM 10.0 GPU")
 
 CAMS = ((450, 600),) * 3
 N = 4
+REPEATS = int(os.environ.get("FRT_TEST_OBS_BATCH_REPEATS", "3"))
 
 
 def _program():
     if CAP == (10, 0):
         from flash_rt.models.ora.pipeline_sm100 import OraSm100 as Program
         return Program
+    if CAP == (11, 0):               # the SM 10.0 program's kernels, built for sm_110a: what this file measures here
+        from flash_rt.models.ora.pipeline_thor import OraThor
+
+        class Measured(OraThor):
+            observe_batch_exact = True
+            tail_batch_exact = True
+        return Measured
     from flash_rt.models.ora.program_rtx import OraRtx
 
     class NoSplitK(OraRtx):          # the long-row GEMMs without cuBLASLt's split-K: a row's bits at any row count
@@ -154,6 +162,27 @@ def test_batch_equals_solo(model, sessions, solo, group):
         _back(m, sessions, solo, group)
 
 
+@pytest.mark.parametrize("group", [[0, 1, 2, 3], [3, 1, 0], [1, 2]])
+def test_batch_repeated_equals_solo(model, sessions, solo, group):
+    """The same batch again and again (its graph replayed; with DecoderOptions.seg_parallel the runs' state kernels
+    side by side): every time each session's own turn. FRT_TEST_OBS_BATCH_REPEATS=200 is the stress run for a change
+    of the pass's structure."""
+    m = model
+    ss = [sessions[i] for i in group]
+    order = sorted(range(len(group)), key=lambda j: ss[j].index)
+    for rep in range(REPEATS):
+        try:
+            routes = m.observe_batch(ss, [_frames(500 + i) for i in group], [_state(500 + i) for i in group])
+            torch.cuda.synchronize()
+            for j, i in enumerate(group):
+                _, r, sc, st = solo[i]
+                assert int(routes[j]) == r, (rep, group, i)
+                assert torch.equal(m.batch_route[order.index(j), : m.n_route], sc), (rep, group, i)
+                assert _same(st, _parked(sessions[i])), (rep, group, i)
+        finally:
+            _back(m, sessions, solo, group)
+
+
 def test_action_turn_after_a_batch_equals_solo(model, sessions, solo):
     """observe_batch, then each session's own act(): the tokens and actions of observe() + act()."""
     m, group = model, [0, 1]
@@ -176,12 +205,16 @@ def test_action_turn_after_a_batch_equals_solo(model, sessions, solo):
         _back(m, sessions, solo, group)
 
 
+@pytest.mark.parametrize("tail", ["each", "together"])
 @pytest.mark.parametrize("group", [[0, 1], [3, 1, 2], [0, 1, 2, 3]])
-def test_shared_step_on_parked_sessions_equals_solo(model, sessions, solo, group):
-    """A whole robot step without binding a session -- observe_batch, act_batch, each session's tail on its own
-    buffers (act_finish_parked) -- against observe() + act(): the tokens, the actions and the state it leaves; and
-    again, so that the per-session tail graphs are replayed too."""
+def test_shared_step_on_parked_sessions_equals_solo(model, sessions, solo, group, tail):
+    """A whole robot step without binding a session -- observe_batch, act_batch, then the sessions' tails, each on
+    its own buffers (act_finish_parked) or all in one pass (act_finish_batch, where the program's short rows give
+    a row the same bits at both row counts) -- against observe() + act(): the tokens, the actions and the state it
+    leaves; and again, so that the tail graphs are replayed too."""
     m = model
+    if tail == "together" and not m.tail_batch_exact:
+        pytest.skip("this build's short rows give a row bits that depend on the row count (tail_batch_exact)")
     if len(m.batch_graphs) == 0:
         m.capture_action_batches([m.new_session(seed=50 + i) for i in range(N)])
     ref = []
@@ -197,11 +230,14 @@ def test_shared_step_on_parked_sessions_equals_solo(model, sessions, solo, group
     m.deactivate()
     ss = [sessions[i] for i in group]
     try:
-        for _ in range(2):
+        for _ in range(3):
             m.observe_batch(ss, [_frames(500 + i) for i in group], [_state(500 + i) for i in group])
             out = m.act_batch(ss)
-            for s in ss:
-                m.act_finish_parked(s)
+            if tail == "together":
+                m.act_finish_batch(ss)
+            else:
+                for s in ss:
+                    m.act_finish_parked(s)
             torch.cuda.synchronize()
             assert m.active is None
             for j, i in enumerate(group):

@@ -87,7 +87,7 @@ def ora_options() -> DecoderOptions:
         linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
         prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,
         fp4_fused_ops=on("FRT_ORA_FP4_FUSED_OPS"), gu_norm=on("FRT_ORA_GU_NORM"), prefetch=False, rmsnorm="strided",
-        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"))
+        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"), seg_parallel=bool(int(env("FRT_ORA_SEG_PARALLEL", "0"))))
 
 
 @dataclass
@@ -122,6 +122,9 @@ class OraRtx:
     spec_side_fold = False
     drafter_linear_cls = None   # the drafter's Linear (None: hy.Linear); a target may route its rows calls
     batch_vision = bool(BATCH_VISION)    # observe_batch: the sessions' cameras through the tower in one pass
+    # act_finish_batch gives each session the state its own tail leaves: the target's short-row kernels give a row
+    # the same bits in a call of 3 rows and in one of 3 rows per session. A target that has measured it says so
+    tail_batch_exact = False
 
     @property
     def observe_batch_exact(self) -> bool:
@@ -626,6 +629,25 @@ class OraRtx:
         bits of a 1-row call; the per-row sampler is the fused one act() runs.)"""
         return 2 <= n <= 4 and self._fused_sampler_ok()
 
+    def tail_batch_ok(self, n: int) -> bool:
+        """Can n sessions' tails after a shared action turn run in one pass? (2..4 sessions, three rows each.)"""
+        return 2 <= n <= 4
+
+    def _act_batch_tail(self, sessions):
+        """The tail rows [token 4, <|im_end|>, \\n] of several parked sessions in one pass (device only): the GEMMs
+        read their weights once for all the rows, the state kernels run per session over its three rows, as in
+        _action_tail."""
+        d = self.dec
+        refs = [s.refs for s in sessions]
+        for i, s in enumerate(sessions):
+            d.ids[3 * i:3 * i + 1].copy_(s.model["tokens"][-1:].to(I32))
+            d.ids[3 * i + 1:3 * i + 3].copy_(self.tail_ids)
+        self._embed(3 * len(sessions))
+        d.run(d.rows(3 * len(sessions), hy.COMMIT, bound=refs, run=3))
+        for b in refs:
+            b.kv_len.add_(3)
+            b.pos.add_(3)
+
     def _check_draws(self, sessions):
         """The sampler reads k draws per slot from each session's buffer: the buffers must be sized for the model's k."""
         for s in sessions:
@@ -1019,6 +1041,10 @@ class OraRtx:
         else:
             with self._on_session(s):
                 self._action_tail()
+        self._finish_parked(s)
+
+    def _finish_parked(self, s):
+        """After a parked session's tail rows: its adaptive temperature and guard slot, eviction."""
         m, h, H = s.model, s.host, self.L.horizon
         m["temp"].copy_(torch.where(m["triggered"], (m["temp"] + 0.1).clamp(max=1.0),
                                     (m["temp"] - 0.1).clamp(min=h["t_base"])))
@@ -1027,6 +1053,38 @@ class OraRtx:
         m["prev"].copy_(m["tokens"])
         s.refs.kv_len.fill_(h["preserved_len"])        # the action turn's rows leave the cache
         s.host_len = s.rows = h["preserved_len"]
+
+    @torch.no_grad()
+    def act_finish_batch(self, sessions):
+        """act_finish_parked() for several sessions after their act_batch(): their tail rows in one pass
+        (_act_batch_tail; from a CUDA graph per group of sessions where the action graphs are in use, captured the
+        second time a group comes), then each session's adaptive temperature, guard slot and eviction. No session
+        is bound. Whether a session's state is bit for bit its own tail's: tail_batch_exact."""
+        if not self.tail_batch_ok(len(sessions)):
+            raise ValueError("act_finish_batch: 2..4 sessions")
+        if any(self.active is s for s in sessions):
+            raise ValueError("act_finish_batch: a session is the active one (act_finish())")
+        order = sorted(sessions, key=lambda s: s.index)
+        key = tuple(s.index for s in order)
+        held = self.__dict__.setdefault("_tail_batch_g", {})
+        warm = self.__dict__.setdefault("_tail_batch_warm", set())
+        g = held.get(key)
+        if g is None and "tail" in self.graphs and len(key) in warm and len(held) < OBS_BATCH_GRAPHS:
+            st = torch.cuda.Stream(device=self.dev)
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
+                    self._act_batch_tail(order)
+            torch.cuda.current_stream().wait_stream(st)
+            held[key] = g
+        if g is not None:
+            g.replay()
+        else:
+            self._act_batch_tail(order)
+            warm.add(len(key))
+        for s in order:
+            self._finish_parked(s)
 
     def capture_action(self):
         s = torch.cuda.Stream(device=self.dev)
