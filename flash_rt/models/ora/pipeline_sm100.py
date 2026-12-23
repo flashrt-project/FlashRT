@@ -28,10 +28,11 @@ FP8_ROWS = int(os.environ.get("FRT_SM100_FP8_ROWS", "0"))
 
 
 # shared passes (several sessions' rows in one decoder pass): each session's state kernels on a stream of its own,
-# beside the other sessions' -- the long rows of a shared observation (SEG) and the rows of a shared action turn and
-# of the shared tails (BOUND). Same values
-SEG_PARALLEL = int(os.environ.get("FRT_SM100_SEG_PARALLEL", "0"))
-BOUND_PARALLEL = int(os.environ.get("FRT_SM100_BOUND_PARALLEL", "0"))
+# beside the other sessions' -- the long rows of a shared observation (SEG: 7.9 -> 6.3 ms a session's observation
+# rows in a group of four) and the rows of a shared action turn and of the shared tails (BOUND: 4.3 -> 3.5 ms a
+# session's action turn). Same values; 0: one session after another
+SEG_PARALLEL = int(os.environ.get("FRT_SM100_SEG_PARALLEL", "1"))
+BOUND_PARALLEL = int(os.environ.get("FRT_SM100_BOUND_PARALLEL", "1"))
 
 
 class HybridDecoderSm100(HybridDecoderThor):
@@ -72,7 +73,8 @@ class OraSm100(OraThor):
     observe_batch_exact = True
     # the tails of a shared action turn in one pass: the short-row kernels at 3 rows and at 3 rows per session
     tail_batch_exact = True
-    text_step_graph = bool(int(os.environ.get("FRT_SM100_TEXT_GRAPH", "0")))
+    # the serial text step (no drafter) from its graph: 3.63 -> 3.18 ms a token
+    text_step_graph = bool(int(os.environ.get("FRT_SM100_TEXT_GRAPH", "1")))
 
     def __init__(self, *args, **kwargs):
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported
