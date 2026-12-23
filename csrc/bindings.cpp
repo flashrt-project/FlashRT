@@ -116,6 +116,9 @@
 #include "kernels/fp8_prefill_fp16.cuh"
 #include "kernels/fused_qkv_attention.cuh"
 #endif
+#ifdef FLASHRT_HAVE_GROOT_N17_FUSED
+#include "kernels/groot_n17/sm120/groot_n17_fused_registry.h"
+#endif
 #if defined(ENABLE_CUTLASS_SM120_NVFP4_W4A16) || defined(ENABLE_CUTLASS_SM100_NVFP4_W4A16)
 #include "quantize/nvfp4_sf_reshape_sm120.cuh"
 #endif
@@ -14165,4 +14168,24 @@ m.def("hyvla_vit_add_layer_norm_to_fp8_block128_bf16",
           }, py::arg("input"), py::arg("output_fp8"), py::arg("output_scale"),
              py::arg("M"), py::arg("K"), py::arg("stream") = 0);
 #endif  // ENABLE_CUTLASS_SM120_NVFP4_W4A16 + FLASHRT_BUILD_XVLA
+
+#ifdef FLASHRT_HAVE_GROOT_N17_FUSED
+    m.def("groot_n17_fused_kernels", [] {
+        py::dict kernels;
+        for (auto* k = flash_rt::groot_n17_fused::KernelEntry::first; k; k = k->next)
+            kernels[k->name] = py::make_tuple(k->parameters, k->threads);
+        return kernels;
+    }, "{name: (parameter list, threads per block)} of the fused GR00T N1.7 kernels.");
+    m.def("groot_n17_fused_kernel_handle", [](const std::string& name) {
+        for (auto* k = flash_rt::groot_n17_fused::KernelEntry::first; k; k = k->next)
+            if (name == k->name) {
+                cudaKernel_t kernel = nullptr;
+                const cudaError_t status = cudaGetKernel(&kernel, k->stub);
+                if (status != cudaSuccess)
+                    throw std::runtime_error("cudaGetKernel(" + name + "): " + cudaGetErrorString(status));
+                return reinterpret_cast<uintptr_t>(kernel);
+            }
+        throw py::key_error(name);
+    }, py::arg("name"), "The CUkernel of a fused GR00T N1.7 kernel, as an integer.");
+#endif
 }

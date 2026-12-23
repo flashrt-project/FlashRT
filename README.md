@@ -209,9 +209,10 @@ over 10 seeds (5000 episodes; [protocol](docs/pi05_prefix_nvfp4.md#libero-10-clo
 | Jetson AGX Thor | FP8, DROID 2-view feature graph | **48.94 ms** | **20.4 Hz** | — |
 | RTX 5090 | FP8, 2-view base, full graph | **14.0 ms** | **71 Hz** | [GROOT N1.7 API](#groot-n17-rtx) |
 | RTX 5090 | NVFP4 action head + fused FP8 backbone, 2-view, full graph | **8.64 ms** | **116 Hz** | [GROOT N1.7 NVFP4](docs/groot_n17_rtx_nvfp4.md) |
+| RTX 5090 | INT8 backbone + NVFP4 action head on fused kernels, LIBERO-10, 2 cameras, pictures to actions | **3.88 ms** | **257 Hz** | [Fused pipeline](docs/groot_n17_rtx_nvfp4.md#the-fused-pipeline-camera-pictures-to-actions-in-one-graph) |
 | AMD Instinct MI350X | FP8 backbone + BF16 DiT, full frame | **16.0 ms** | **62 Hz** | [AMD deployment](docs/deployment_amd.md) |
 
-The LIBERO row uses four denoising steps, batch 1 and two CPU threads. Latency
+The Thor LIBERO row uses four denoising steps, batch 1 and two CPU threads. Latency
 includes input transfer, backbone and action head, measured as native medians.
 The older DROID feature-graph rows exclude image/text embedding generation and
 physical decoding.

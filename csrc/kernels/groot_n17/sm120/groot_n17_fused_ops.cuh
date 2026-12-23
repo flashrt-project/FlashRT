@@ -1,0 +1,345 @@
+// The instructions the fused kernels are written with (sm_120a), one name for each that C++ has no spelling for, and the
+// way launches follow each other. Units are compiled with --ftz=true --fmad=false: a fused multiply-add is where the
+// source says fmaf.
+#pragma once
+#include <cstdint>
+
+#include "groot_n17_fused_registry.h"
+
+// A kernel, on the list of groot_n17_fused_registry.h
+#define FUSED_KERNEL(NAME, THREADS, ...)                                                                      \
+    __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__);                                             \
+    static const KernelEntry NAME##_entry(#NAME, #__VA_ARGS__, THREADS, reinterpret_cast<const void*>(NAME)); \
+    __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__)
+#define FUSED_FN __device__ __forceinline__
+#define FUSED_FOR_HALVES(h) _Pragma("unroll") for (int h = 0; h < 2; ++h)      // the lane's two rows, eight apart
+
+namespace flash_rt {
+namespace groot_n17_fused {
+
+struct alignas(64) TensorMap { char opaque[128]; };          // CUtensorMap
+#define TENSOR const __grid_constant__ TensorMap
+
+extern __shared__ __align__(1024) char stages[];              // the shared memory a launch provides
+
+// ── Arithmetic ──────────────────────────────────────────────────────────
+FUSED_FN uint32_t bits(float x) { return __float_as_uint(x); }
+FUSED_FN uint64_t as_word(const void* p) { return reinterpret_cast<uint64_t>(p); }
+FUSED_FN float as_float(uint32_t x) { return __uint_as_float(x); }
+FUSED_FN float rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+FUSED_FN float rsqrt_approx(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+FUSED_FN float exp2_approx(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+FUSED_FN float tanh_approx(float x) { float y; asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+FUSED_FN float lane_xor(float x, int mask) { return __shfl_xor_sync(0xffffffffu, x, mask); }
+FUSED_FN int64_t round_to_int64(float x) { int64_t y; asm("cvt.rni.s64.f32 %0, %1;" : "=l"(y) : "f"(x)); return y; }
+
+// x (1 + tanh(x (a + b x^2))) / 2, and x / (1 + exp(-x)) in the same form
+FUSED_FN float gelu(float x) {
+    const float h = x * 0.5f;
+    return fmaf(h, tanh_approx(x * fmaf(x * x, 0.044715f * 0.7978845608028654f, 0.7978845608028654f)), h);
+}
+FUSED_FN float silu(float x) { const float h = x * 0.5f; return fmaf(h, tanh_approx(h), h); }
+
+// Pairs of 16-bit numbers in a word, the first in its low half
+FUSED_FN uint32_t to_bf16(float lo, float hi) {
+    uint32_t y; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(y) : "f"(hi), "f"(lo)); return y;
+}
+FUSED_FN uint32_t to_fp16(float lo, float hi) {
+    uint32_t y; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(y) : "f"(hi), "f"(lo)); return y;
+}
+FUSED_FN float2 from_bf16(uint32_t w) { return {as_float(w << 16), as_float(w & 0xffff0000u)}; }
+FUSED_FN float from_fp16(uint16_t x) { float y; asm("cvt.f32.f16 %0, %1;" : "=f"(y) : "h"(x)); return y; }
+FUSED_FN float2 from_fp16(uint32_t w) {
+    return {from_fp16(static_cast<uint16_t>(w)), from_fp16(static_cast<uint16_t>(w >> 16))};
+}
+
+// x, computed here: without this the compiler works addresses out again in every round of a loop.
+FUSED_FN uint32_t computed_here(uint32_t x) { asm volatile("" : "+r"(x)); return x; }
+
+// ── Memory ──────────────────────────────────────────────────────────────
+template <class T> FUSED_FN T load(const void* at, uint64_t bytes = 0) {
+    return *reinterpret_cast<const T*>(static_cast<const char*>(at) + bytes);
+}
+template <class T> FUSED_FN void store(void* at, uint64_t bytes, T value) {
+    *reinterpret_cast<T*>(static_cast<char*>(at) + bytes) = value;
+}
+// Constants read once: past the L1 cache
+FUSED_FN uint32_t load_uncached(const void* at, int bytes) {
+    uint32_t x;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(x) : "l"(static_cast<const char*>(at) + bytes));
+    return x;
+}
+FUSED_FN void load_uncached(uint32_t (&x)[2], const void* at, int bytes) {
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(x[0]), "=r"(x[1]) : "l"(static_cast<const char*>(at) + bytes));
+}
+FUSED_FN void load_uncached(uint32_t (&x)[4], const void* at, int bytes) {
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "l"(static_cast<const char*>(at) + bytes));
+}
+// Stores where `ok`, by predicate: a branch would hold up what the compiler has to leave behind it
+FUSED_FN void store_if(bool ok, char* at, const uint2& x) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p st.global.v2.u32 [%0], {%1, %2}; }"
+                 :: "l"(at), "r"(x.x), "r"(x.y), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void store_if(bool ok, char* at, uint16_t x) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.global.u16 [%0], %1; }"
+                 :: "l"(at), "h"(x), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void store_byte_if(bool ok, char* at, uint32_t x) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.global.u8 [%0], %1; }"
+                 :: "l"(at), "r"(x), "r"(uint32_t(ok)) : "memory");
+}
+// 32-bit addresses of shared memory
+FUSED_FN uint32_t shared_address(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+FUSED_FN float load_shared(uint32_t at) {
+    float x; asm volatile("ld.shared.f32 %0, [%1];" : "=f"(x) : "r"(at) : "memory"); return x;
+}
+FUSED_FN float2 load_shared2(uint32_t at) {
+    float2 x; asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(x.x), "=f"(x.y) : "r"(at) : "memory"); return x;
+}
+FUSED_FN float4 load_shared4(uint32_t at) {
+    float4 x;
+    asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(x.x), "=f"(x.y), "=f"(x.z), "=f"(x.w) : "r"(at) : "memory");
+    return x;
+}
+FUSED_FN uint32_t load_shared_word(uint32_t at) {
+    uint32_t x; asm volatile("ld.shared.u32 %0, [%1];" : "=r"(x) : "r"(at) : "memory"); return x;
+}
+FUSED_FN void store_shared(uint32_t at, float x) { asm volatile("st.shared.f32 [%0], %1;" :: "r"(at), "f"(x) : "memory"); }
+FUSED_FN void store_shared2(uint32_t at, float2 x) {
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};" :: "r"(at), "f"(x.x), "f"(x.y) : "memory");
+}
+FUSED_FN void store_shared(uint32_t at, uint32_t x) { asm volatile("st.shared.u32 [%0], %1;" :: "r"(at), "r"(x) : "memory"); }
+FUSED_FN void store_shared(uint32_t at, uint16_t x) { asm volatile("st.shared.u16 [%0], %1;" :: "r"(at), "h"(x) : "memory"); }
+
+// ── Order ───────────────────────────────────────────────────────────────
+FUSED_FN void block_barrier() { asm volatile("bar.sync 0;" ::: "memory"); }
+FUSED_FN void warp_barrier() { asm volatile("bar.warp.sync 0xffffffff;" ::: "memory"); }
+// Launches overlap: the next one's blocks come onto the device once every block of this one is there, and wait themselves
+// before they read what this one writes.
+FUSED_FN void let_successor_start() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+FUSED_FN void wait_for_predecessor() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+// A branch no thread takes. The assembler moves loads and address arithmetic down to their first use, but not past the end of
+// a basic block, nor away from a path that uses them: what has been prepared so far stays in front of the wait behind this,
+// and what is due behind the wait starts at once. SEEN: a word made of all that stays in registers. It is worked out on that
+// path only; on the main one it would wait for every load.
+#define FUSED_KEEP_ABOVE(SEEN)                                \
+    do {                                                      \
+        uint32_t tid_;                                        \
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid_));    \
+        if (tid_ == 0x7fffffffu) { const uint64_t x_ = (SEEN); store_shared(0u, uint32_t(x_ ^ x_ >> 32)); return; } \
+    } while (0)
+#define FUSED_KEEP_LOADS_ABOVE() FUSED_KEEP_ABOVE(0)
+
+// Rows counted between launches: a block starts when the rows it reads are finished, not when the whole launch in front
+// of it is. A counter is a line of memory; it holds the number of blocks that have finished its rows.
+constexpr int kCounterStride = 128;
+FUSED_FN void await_rows(const char* counters, uint32_t first, int count, uint32_t blocks) {
+    const char* at = counters + static_cast<uint64_t>(first * kCounterStride);
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+        uint32_t n;
+        do {
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(at + i * kCounterStride) : "memory");
+        } while (n != blocks);
+    }
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+FUSED_FN void count_rows(char* counters, uint32_t which) {
+    asm volatile("fence.acq_rel.gpu;\n red.relaxed.gpu.global.add.u32 [%0], %1;"
+                 :: "l"(counters + static_cast<uint64_t>(which * kCounterStride)), "r"(1u) : "memory");
+}
+
+// ── Bulk copies ─────────────────────────────────────────────────────────
+// A copy barrier: 8 bytes of shared memory that turn over when what they expect has arrived.
+FUSED_FN void barrier_init(uint32_t at, uint32_t arrivals) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(at), "r"(arrivals) : "memory");
+}
+FUSED_FN void barrier_init_fence() { asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory"); }
+FUSED_FN void barrier_expect(uint32_t at, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" :: "r"(at), "r"(bytes) : "memory");
+}
+FUSED_FN void barrier_arrive(uint32_t at) {
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(at) : "memory");
+}
+FUSED_FN void barrier_wait(uint32_t at, uint32_t parity) {
+    uint32_t done;
+    do {
+        asm volatile("{ .reg .pred p;\n mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%1], %2, %3;\n"
+                     " selp.u32 %0, 1, 0, p; }" : "=r"(done) : "r"(at), "r"(parity), "r"(1000000u) : "memory");
+    } while (!done);
+}
+FUSED_FN void copy_in(uint32_t to, const void* from, uint32_t bytes, uint32_t barrier) {
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :: "r"(to), "l"(from), "r"(bytes), "r"(barrier) : "memory");
+}
+// The tensor's box whose first element is (x, y), to and from shared memory
+FUSED_FN void copy_box_in(uint32_t to, const TensorMap& tensor, uint32_t x, uint32_t y, uint32_t barrier) {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 :: "r"(to), "l"(&tensor), "r"(x), "r"(y), "r"(barrier) : "memory");
+}
+FUSED_FN void copy_box_out(const TensorMap& tensor, uint32_t x, uint32_t y, uint32_t from) {
+    asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];"
+                 :: "l"(&tensor), "r"(x), "r"(y), "r"(from) : "memory");
+}
+FUSED_FN void copies_out_wait() {
+    asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group 0;" ::: "memory");
+}
+FUSED_FN void shared_to_copy_fence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+
+// 16 bytes, by every thread that wants some
+FUSED_FN void copy16_in(uint32_t to, const void* from) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(to), "l"(from) : "memory");
+}
+struct Copy16 {                                               // one prepared in front of the wait
+    uint32_t to; const char* from; uint32_t bytes, mine;      // bytes: 16, or 0 for zeros; mine: whether this thread makes it
+    FUSED_FN void prepare(uint32_t to_, const char* from_, bool real, bool mine_) {
+        to = to_; from = from_; bytes = real ? 16 : 0; mine = mine_;
+    }
+    FUSED_FN uint64_t seen() const { return as_word(from) ^ to ^ bytes ^ mine; }
+    FUSED_FN void start(int further = 0, bool now = true) const {                  // by predicate, as store_if
+        asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p cp.async.ca.shared.global [%0], [%1], 16, %2; }"
+                     :: "r"(to + further), "l"(from + further), "r"(bytes), "r"(now ? mine : 0u) : "memory");
+    }
+};
+FUSED_FN void copies16_in_end() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+FUSED_FN void copies16_in_wait(int behind) {                  // for all groups but the last `behind` (a constant)
+    switch (behind) {
+        case 0: asm volatile("cp.async.wait_group 0;" ::: "memory"); break;
+        case 1: asm volatile("cp.async.wait_group 1;" ::: "memory"); break;
+        case 2: asm volatile("cp.async.wait_group 2;" ::: "memory"); break;
+        case 3: asm volatile("cp.async.wait_group 3;" ::: "memory"); break;
+    }
+}
+
+// ROWS rows of ACROSS x 16 bytes, from row `first` of a matrix with `pitch` bytes a row on, to shared memory, `spacing` bytes
+// apart; rows at or past `limit` become zeros. The copies are dealt over the THREADS of a block.
+template <int THREADS, int ROWS, int ACROSS>
+struct RowsIn {
+    static constexpr int COPIES = (ROWS * ACROSS + THREADS - 1) / THREADS;
+    Copy16 copy[COPIES];
+    FUSED_FN void prepare(uint32_t to, int spacing, const char* from, uint64_t pitch, uint32_t first, uint32_t limit) {
+#pragma unroll
+        for (int n = 0; n < COPIES; ++n) {
+            const uint32_t i = threadIdx.x + n * THREADS, row = i / ACROSS, at = i % ACROSS * 16;
+            const bool inside = first + row < limit;
+            copy[n].prepare(to + row * spacing + at, from + (inside ? first + row : 0) * pitch + at, inside,
+                            (n + 1) * THREADS <= ROWS * ACROSS || static_cast<int>(i) < ROWS * ACROSS);
+        }
+    }
+    FUSED_FN uint64_t seen() const {
+        uint64_t x = 0;
+#pragma unroll
+        for (int n = 0; n < COPIES; ++n) x ^= copy[n].seen();
+        return x;
+    }
+    FUSED_FN void start() const {
+#pragma unroll
+        for (int n = 0; n < COPIES; ++n) copy[n].start();
+    }
+};
+// Four consecutive columns of a row: what a thread works on behind a product
+struct Quad { uint32_t row, col; bool ok; };
+
+// ── Tensor cores ────────────────────────────────────────────────────────
+// Four (two) 8 x 8 matrices of 16-bit numbers, eight lanes a row of each
+FUSED_FN void load_matrices(uint32_t (&r)[4], uint32_t at) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at) : "memory");
+}
+FUSED_FN void load_two_matrices(uint32_t (&r)[4], uint32_t at) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(at) : "memory");
+}
+FUSED_FN void load_matrices_transposed(uint32_t (&r)[4], uint32_t at) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at) : "memory");
+}
+FUSED_FN void load_two_matrices_transposed(uint32_t (&r)[2], uint32_t at) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(at) : "memory");
+}
+// sum (16 rows x 8 columns) += a . b over 32 of K in INT8, 16 of K in BF16. A lane holds the sums of rows q, q + 8 (q: its
+// number / 4) and columns 2 j, 2 j + 1 (j: its number % 4): (q, 2 j), (q, 2 j + 1), (q + 8, 2 j), (q + 8, 2 j + 1).
+FUSED_FN void mma_int8(uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};" : "+r"(sum[0]), "+r"(sum[1]), "+r"(sum[2]), "+r"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+FUSED_FN void mma_bf16(float (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};" : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// ── Norms ───────────────────────────────────────────────────────────────
+// A norm is applied behind the product that reads its output:
+//     W ((r - mean) / dev * w + t) + b = (W (r w)) / dev - mean / dev * (W w) + (W t + b)
+// Who writes the residual r quantizes r w and adds each row's sum of r and of r^2 to two 64-bit integers (20 fraction bits;
+// whole numbers, so the order of the blocks does not matter); the product reads them.
+constexpr int kStatsStride = 128;
+constexpr float kFixed = 1048576.f;
+
+struct RowNorm { float mean, scale; };                        // mean / deviation, 1 / deviation
+FUSED_FN float2 row_moments(const longlong2& s, int width) {
+    const float unit = 1.f / (static_cast<float>(width) * kFixed);
+    return {static_cast<float>(s.x) * unit, static_cast<float>(s.y) * unit};
+}
+FUSED_FN float2 row_moments(const char* stats, uint32_t row, int width) {
+    return row_moments(load<longlong2>(stats, row * kStatsStride), width);
+}
+FUSED_FN RowNorm row_norm(float2 moments, float eps) {
+    const float scale = rsqrt_approx(fmaf(-moments.x, moments.x, moments.y) + eps);
+    return {moments.x * scale, scale};
+}
+FUSED_FN float row_rms_scale(const char* stats, uint32_t row, int width, float eps) {      // 1 / sqrt(mean of squares)
+    const int64_t s = load<long long>(stats, row * kStatsStride + 8);
+    return rsqrt_approx(fmaf(static_cast<float>(s), 1.f / (static_cast<float>(width) * kFixed), eps));
+}
+FUSED_FN void add_to_counter(char* at, int64_t x) {
+    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" :: "l"(at), "l"(x) : "memory");
+}
+FUSED_FN void add_to_counter_if(bool ok, char* at, int64_t x) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p red.relaxed.gpu.global.add.u64 [%0], %1; }"
+                 :: "l"(at), "l"(x), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void add_row_sums(char* stats, uint32_t row, float sum, float squares) {
+    char* at = stats + static_cast<uint64_t>(row * kStatsStride);
+    add_to_counter(at, round_to_int64(sum * kFixed));
+    add_to_counter(at + 8, round_to_int64(squares * kFixed));
+}
+// Norms take turns with a few slots of statistics; the slot after the next one is cleared for its writer.
+FUSED_FN void clear_row_sums(char* stats, uint32_t row) {
+    store<longlong2>(stats, row * kStatsStride, longlong2{0, 0});
+}
+
+// ── INT8 operands ───────────────────────────────────────────────────────
+constexpr float kRound = 12582912.f;                          // 1.5 * 2^23: a sum with it ends in the bits of an integer
+constexpr uint32_t kRoundBits = 0x4B400000u;
+
+template <int N> FUSED_FN float largest_magnitude(const float (&x)[N]) {       // over this lane's group of four, too
+    float m = fabsf(x[0]);
+#pragma unroll
+    for (int i = 1; i < N; ++i) m = fmaxf(m, fabsf(x[i]));
+    m = fmaxf(m, lane_xor(m, 1));
+    return fmaxf(m, lane_xor(m, 2));
+}
+template <int N> FUSED_FN float2 sum_and_squares(const float (&x)[N]) {
+    float s = x[0], q = x[0] * x[0];
+#pragma unroll
+    for (int i = 1; i < N; ++i) { s = s + x[i]; q = fmaf(x[i], x[i], q); }
+#pragma unroll
+    for (int o = 1; o < 4; o *= 2) { s = s + lane_xor(s, o); q = q + lane_xor(q, o); }
+    return {s, q};
+}
+struct Quantizer {                                            // values up to `largest` -> -127 .. 127
+    float scale, inverse;
+    FUSED_FN explicit Quantizer(float largest) {
+        largest = fmaxf(largest, 1e-30f);
+        inverse = rcp_approx(largest) * 127.f; scale = largest * (1.f / 127.f);
+    }
+    FUSED_FN uint32_t code(float x) const { return bits(fmaf(x, inverse, kRound)) & 255u; }
+    FUSED_FN uint32_t codes(float x, float y) const { return code(x) | code(y) << 8; }
+};
+
+}  // namespace groot_n17_fused
+}  // namespace flash_rt

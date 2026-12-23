@@ -627,7 +627,11 @@ On `rtx_sm120`, the FP8 backbone runs with fused producers (bias, residual,
 norm, RoPE and activation folded into the kernels that emit the next FP8
 operand; `FLASHRT_GROOT_N17_BB_FUSED=0` keeps the unfused sequence), and
 `use_fp4=True` selects the NVFP4 tier: the DiT and its cross-attention K/V
-projections run on NVFP4 while the backbone stays FP8. See
+projections run on NVFP4 while the backbone stays FP8. With it,
+`FLASHRT_GROOT_N17_KERNEL_MODE=fused` runs the whole policy, from camera
+pictures to actions, as one graph of fused kernels (INT8 backbone, no
+calibration; two 256 x 256 views, up to 32 text tokens, 40 actions); it needs
+a build with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`. See
 [`docs/groot_n17_rtx_nvfp4.md`](docs/groot_n17_rtx_nvfp4.md) for the kernels,
 numbers and switches.
 
