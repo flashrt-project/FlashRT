@@ -126,6 +126,12 @@ def rows_umma(pw, y: torch.Tensor, R: int, epi: int, stream, mode: int, x: torch
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
+# The tcgen05 rows GEMMs take calls of at most this many rows: the action turn's (one row; 2..4 when sessions share
+# it). Above, the calls keep the long-row path (cuBLASLt W4A4).
+UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "8"))
+# ... and make the operand inside the kernel up to this many rows: with more, a block spends more on the rows'
+# operand than the kernel before it would (a 16-row verification round: 9.2 ms against 5.0 ms on the long-row path)
+INLINE_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_INLINE_MAX_ROWS", "8"))
 
 
 class Linear(hy.Linear):
@@ -133,9 +139,15 @@ class Linear(hy.Linear):
     checkpoint's static scales, LinearOptions.fp8_rows) are one kernel each, with the operand -- and the RMSNorm or
     SwiGLU before it -- made by the GEMM's blocks for the columns they multiply (frt_hy_rows_umma)."""
 
+    def _fp4_rows(self, pw, R: int) -> bool:
+        return R <= UMMA_MAX_ROWS and super()._fp4_rows(pw, R)
+
+    def _fp8_rows(self, pw, R: int) -> bool:
+        return R <= UMMA_MAX_ROWS and super()._fp8_rows(pw, R)
+
     def _inline(self, R: int) -> bool:
-        return INLINE and all(self._fp8_rows(p.w, R) or (self._fp4_rows(p.w, R) and self._static(p.w))
-                              for p in self.parts)
+        return INLINE and R <= INLINE_MAX_ROWS and all(
+            self._fp8_rows(p.w, R) or (self._fp4_rows(p.w, R) and self._static(p.w)) for p in self.parts)
 
     def _each(self, y, R, epi, stream, mode, **kw):
         s = stream or torch.cuda.current_stream()
