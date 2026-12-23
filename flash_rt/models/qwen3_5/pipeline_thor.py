@@ -174,12 +174,12 @@ class HybridDecoderThor(HybridDecoderRtx):
             return None
         return lin.parts[0].w.row_scale.data_ptr() + 4 * col
 
-    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None):
+    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None, segs=None):
         if snaps and R > hy.Linear.ROWS_MAX and any(gm.get("qkvz") is not None and gm["qkvz"].defer_rowscale
                                                     for gm in self.gemms):
             raise ValueError("long rows with state snapshots read the projection outside the scaling readers")
         return super().rows(R, mode, pos3=pos3, parity=parity, pending=pending, snaps=snaps,
-                            last_row_out=last_row_out, bound=bound)
+                            last_row_out=last_row_out, bound=bound, segs=segs)
 
     def _attn_prep(self, lin, R, *args):
         if R > hy.Linear.ROWS_MAX:
@@ -226,7 +226,20 @@ class HybridDecoderThor(HybridDecoderRtx):
         else:
             hy.call("frt_hy_attn_gate_rs", o, qg, ldq, rs, out, R_, heads, D, sh, 1)
 
-    def _prefill_attn(self, j, R, T, sh):
+    def _prefill_attn(self, j, R, T, sh, seg=None):
+        if seg is not None:                                   # a run of rows on its sequence's caches
+            r0, b, si = seg
+            rows = (r0, b.k_cache, b.v_cache)
+            if not self.dynamic_prefill:
+                self.attn.run("prefill", j, R, kv_seq=T, stream=sh, rows=rows)
+                return
+            lens = self.__dict__.setdefault("attn_lens", {})
+            if si not in lens:
+                lens[si] = torch.zeros(1, dtype=torch.int32, device=self.h.device)
+            if j == 0:
+                torch.add(b.kv_len, R, out=lens[si])
+            self.attn.run("prefill", j, R, stream=sh, seqused=lens[si], rows=rows)
+            return
         if not self.dynamic_prefill:
             self.attn.run("prefill", j, R, kv_seq=T, stream=sh)
             return
