@@ -292,6 +292,42 @@ def test_tails_in_one_pass_equal_each_on_its_own(model, sessions, solo, group):
         _back(m, sessions, solo, group)
 
 
+def test_shared_tails_back_to_back(model, sessions, solo):
+    """Two groups' tails one right after the other, nothing waited for in between: the second group's graph is
+    captured while the first group's kernels may still run on the streams its sessions' state kernels share
+    (DecoderOptions.bound_parallel). The states are those of each session's own tail, again and again."""
+    m = model
+    if not m.tail_batch_exact:
+        pytest.skip("this build's short rows give a row bits that depend on the row count (tail_batch_exact)")
+    if len(m.batch_graphs) == 0:
+        m.capture_action_batches([m.new_session(seed=50 + i) for i in range(N)])
+    group, left = [0, 1, 2, 3], []
+    pairs = ([sessions[0], sessions[1]], [sessions[2], sessions[3]])
+    try:
+        for tail in ("each", "together", "together", "together", "together"):
+            for i in group:
+                m.activate(sessions[i])
+                assert m.L.is_action(m.observe(_frames(500 + i), _state(500 + i)))
+            m.deactivate()
+            for ss in pairs:
+                m.act_batch(ss)
+            if tail == "each":
+                for s in sessions:
+                    m.act_finish_parked(s)
+            else:
+                m.__dict__.pop("_tail_batch_g", None)        # (each round captures both groups anew)
+                for ss in pairs:
+                    m.act_finish_batch(ss)
+            torch.cuda.synchronize()
+            left.append([_parked(sessions[i]) for i in group])
+            _back(m, sessions, solo, group)
+        for states in left[1:]:
+            for j, i in enumerate(group):
+                assert _same(left[0][j], states[j]), i
+    finally:
+        _back(m, sessions, solo, group)
+
+
 def test_text_route_after_a_batch_equals_solo(model):
     """Two sessions with the same history; one observes alone, the other in a batch, both are sent down the text
     route: the same text and the same turn after it (the batch handed the session its rows' features)."""

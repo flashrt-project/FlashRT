@@ -304,6 +304,13 @@ class HybridDecoderRtx:
         """The WY workspace region of one run of R rows (runs side by side each take one)."""
         return (int(hy.lib().frt_hy_gdn_wy_ws_bytes(R, self.g.lin_v_heads)) + 255) // 256 * 256
 
+    def runs_idle(self):
+        """Before a CUDA graph is captured of a pass whose runs go side by side: wait for what their streams still
+        run. A capture takes those streams in, and a kernel still in flight there (launched before the capture, the
+        one the first captured kernel of that stream would depend on) is outside it: the capture is then invalid."""
+        for st in self.seg_streams or ():
+            st.synchronize()
+
     def _fork_runs(self, s, n: int, body):
         """body(i, stream) for runs 0 .. n - 1 of rows(segs=...): run 0 on the current stream s, the others each on
         a stream of its own. They start when s's work so far is done, and s goes on when they are (in a CUDA graph:

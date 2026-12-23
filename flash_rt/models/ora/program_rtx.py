@@ -62,7 +62,7 @@ FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "1"))
 # drafter: top-k + selector walk in the fast form (the same drafts, fewer serial steps)
 FAST_SELECT = int(os.environ.get("FRT_ORA_FAST_SELECT", "1"))
 # shared observations: the most groups of sessions that keep a CUDA graph of their own (further groups are launched)
-OBS_BATCH_GRAPHS = int(os.environ.get("FRT_ORA_OBS_BATCH_GRAPHS", "256"))
+OBS_BATCH_GRAPHS = int(os.environ.get("FRT_ORA_OBS_BATCH_GRAPHS", "512"))
 # graphs captured while turns are served (a turn's first occurrence): only the capturing thread is held to the
 # capture's rules -- a server's other threads (decoding the next request's frames) go on using the device
 LAZY_CAPTURE = "thread_local"
@@ -675,6 +675,7 @@ class OraRtx:
                 st.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(st):
                     self._act_batch_slots(grp)
+                    self.dec.runs_idle()
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, stream=st):
                         self._act_batch_slots(grp)
@@ -796,14 +797,17 @@ class OraRtx:
     def _observe_batch_run(self, sessions, R: int, image_rows, cached):
         """_observe_batch_rows, from a CUDA graph where the decoder's long rows do not depend on host values
         (dec.dynamic_prefill) and the program's graphs are in use: one graph per group of sessions (it addresses
-        their buffers), captured the second time a group size comes (the first time its kernels are launched, which
-        also makes every plan of that row count)."""
+        their buffers), captured before serving (capture_observe_batches) or, where the pass's runs do not go side
+        by side, the second time a group size comes (the first time its kernels are launched, which also makes every
+        plan of that row count). A pass whose runs fork onto their own streams is not captured while turns are
+        served (such a capture was invalid next to a server's other threads): a group without a graph is launched."""
         key = (tuple(s.index for s in sessions), R, tuple(image_rows))
         held = self.__dict__.setdefault("_obs_batch_g", {})
         warm = self.__dict__.setdefault("_obs_batch_warm", set())
         g = held.get(key)
         if g is None and self._prefill_graphs and getattr(self.dec, "dynamic_prefill", False) \
-                and (len(sessions), R) in warm and len(held) < OBS_BATCH_GRAPHS:
+                and (len(sessions), R) in warm and len(held) < OBS_BATCH_GRAPHS and not self.dec.opt.seg_parallel:
+            self.dec.runs_idle()
             st = torch.cuda.Stream(device=self.dev)
             st.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(st):
@@ -942,8 +946,9 @@ class OraRtx:
     def capture_observe_batches(self, sessions, sizes=(2, 3, 4)):
         """Before turns are served, for shared observations of the given (fresh, parked) sessions: what would
         otherwise be made at a first use -- the tower over each group size's cameras and its graph, the long rows'
-        plans at each size, the graph of every group (as long as OBS_BATCH_GRAPHS allows: further groups are
-        captured when they first come back), each session's tail graph. The sessions' state is cleared afterwards."""
+        plans at each size, the graph of every group and of every group's tails in one pass (as long as
+        OBS_BATCH_GRAPHS allows: further groups are launched, or captured when they first come back where their runs
+        do not fork), each session's tail graph. The sessions' state is cleared afterwards."""
         import itertools
         self.deactivate()
         d, L = self.dec, self.L
@@ -973,11 +978,28 @@ class OraRtx:
                 d.pos3[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.pos3.astype(np.int32)))
             self._observe_batch_rows(sessions[:S], R, tpl.image_rows, [0] * S)     # launched once: every plan
             warm.add((S, R))
+            if "tail" in self.graphs and self.tail_batch_exact and self.tail_batch_ok(S):
+                tb = self.__dict__.setdefault("_tail_batch_g", {})     # the groups' tails in one pass
+                self._act_batch_tail(sessions[:S])
+                self.__dict__.setdefault("_tail_batch_warm", set()).add(S)
+                for grp in itertools.combinations(sessions, S):
+                    if len(tb) >= OBS_BATCH_GRAPHS:
+                        break
+                    d.runs_idle()
+                    st = torch.cuda.Stream(device=self.dev)
+                    st.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(st):
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=st):
+                            self._act_batch_tail(grp)
+                    torch.cuda.current_stream().wait_stream(st)
+                    tb[tuple(s.index for s in grp)] = g
             if not dyn:
                 continue
             for grp in itertools.combinations(sessions, S):
                 if len(held) >= OBS_BATCH_GRAPHS:
                     break
+                d.runs_idle()
                 st = torch.cuda.Stream(device=self.dev)
                 st.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(st):
@@ -1062,9 +1084,10 @@ class OraRtx:
     @torch.no_grad()
     def act_finish_batch(self, sessions):
         """act_finish_parked() for several sessions after their act_batch(): their tail rows in one pass
-        (_act_batch_tail; from a CUDA graph per group of sessions where the action graphs are in use, captured the
-        second time a group comes), then each session's adaptive temperature, guard slot and eviction. No session
-        is bound. Whether a session's state is bit for bit its own tail's: tail_batch_exact."""
+        (_act_batch_tail; from the group's CUDA graph where the action graphs are in use: captured before serving,
+        capture_observe_batches, else launched -- or captured the second time a group comes where the sessions' state
+        kernels do not fork), then each session's adaptive temperature, guard slot and eviction. No session is
+        bound. Whether a session's state is bit for bit its own tail's: tail_batch_exact."""
         if not self.tail_batch_ok(len(sessions)):
             raise ValueError("act_finish_batch: 2..4 sessions")
         if any(self.active is s for s in sessions):
@@ -1074,7 +1097,9 @@ class OraRtx:
         held = self.__dict__.setdefault("_tail_batch_g", {})
         warm = self.__dict__.setdefault("_tail_batch_warm", set())
         g = held.get(key)
-        if g is None and "tail" in self.graphs and len(key) in warm and len(held) < OBS_BATCH_GRAPHS:
+        if g is None and "tail" in self.graphs and len(key) in warm and len(held) < OBS_BATCH_GRAPHS \
+                and not self.dec.opt.bound_parallel:
+            self.dec.runs_idle()
             st = torch.cuda.Stream(device=self.dev)
             st.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(st):
