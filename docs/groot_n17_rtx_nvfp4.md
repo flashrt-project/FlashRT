@@ -58,7 +58,7 @@ page) runs the whole policy on kernels that hold each matrix product of the
 transformer layers together with the norm, bias, activation, residual and
 quantization around it. The
 backbone is on INT8 and needs no calibration, the action head keeps the NVFP4
-weights of the tier above, and the call is one CUDA graph of 839 nodes.
+weights of the tier above, and the call is one CUDA graph of 987 nodes.
 
 ```python
 from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused
@@ -102,16 +102,23 @@ the prepared prompt has it. Those in host memory are checked before the launch
 (`ValueError`), those on the device by the graph, without a read back: it never
 looks up an id outside the vocabulary, and the actions of ids it refuses are NaN.
 
+A control loop sleeps between two calls, and behind a sleep the CPU's core is slow
+and its caches are cold. `infer_pictures` therefore copies, launches and waits in
+one C++ function (`csrc/runtime/graph_host_call.h`). `policy.stay_awake()` hands
+that to a thread that does not sleep, until `policy.sleep()`: it takes a whole CPU
+core (`stay_awake(core=...)` says which) and gives the GPU an empty launch every
+millisecond. It is off unless asked for.
+
 ### What runs where
 
 | stage | operands | launches |
 |---|---|---|
 | upload, crop and resize, patch embedding | uint8 to INT8 | 3: the graph reads page-locked host memory itself |
-| ViT, 24 layers | INT8 | 5 per layer: LayerNorm + QKV + rotary embedding; attention; O + residual; LayerNorm + FFN up + GELU; FFN down + residual |
-| DeepStack mergers and the final merger | INT8 | 3 each; the DeepStack ones run beside the ViT |
+| ViT, 24 layers | INT8 | 5 per layer and picture: LayerNorm + QKV + rotary embedding; attention; O + residual; LayerNorm + FFN up + GELU; FFN down + residual |
+| DeepStack mergers and the final merger | INT8 | 10 for each DeepStack one, small ones that run beside the ViT; 3 for the final one |
 | LLM, 16 layers | INT8 | 5 per layer: RMSNorm + QKV + head norms' sums + rotary embedding; attention; O + residual; RMSNorm + both FFN factors + SiLU; FFN down + residual (+ DeepStack) |
 | VL self-attention, 4 layers | INT8 | 5 per layer |
-| cross K/V | NVFP4 | 4 |
+| cross K/V | NVFP4 | 11: the image's in one GEMM; the text's one per cross layer, beside the action layers in front of it |
 | DiT, 32 layers x 4 steps | NVFP4 | 4 per cross-attention layer (the query projection is part of the attention), 5 per self-attention layer |
 | encoder, decoder and Euler step | BF16 | 4 per step: products with nothing nonlinear between them are one matrix |
 
@@ -126,8 +133,14 @@ looks up an id outside the vocabulary, and the actions of ids it refuses are NaN
   model's FFN), measured by the kernel that writes it. The only numbers kept
   from the `set_prompt` frame are the two global scales of the NVFP4
   cross-attention operands.
-- **Early starts.** 828 of the graph's 845 edges are programmatic dependent
+- **Early starts.** 943 of the graph's 1009 edges are programmatic dependent
   launches: a kernel is already on the device when the one before it finishes.
+- **Tiles instead of launches in the ViT.** The pictures attend only to
+  themselves, so each has its own chain of launches, side by side. Within a
+  chain a block does not wait until the whole launch in front has finished:
+  every output tile has a word in device memory that is set once the tile is
+  written, and a block fetches each part of its operand as soon as the tiles in
+  it are there.
 - **Where the code is.** The 49 kernels are CUDA C++ in
   `csrc/kernels/groot_n17/sm120` and part of `flash_rt_kernels` when it is built
   with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`.
@@ -144,19 +157,28 @@ rows: the median of five such processes):
 
 | pipeline | input and output | prompt tokens | latency |
 |---|---|---:|---:|
-| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.88 / 3.89 ms** |
-| fused | the same | 155 | **3.89 / 3.90 ms** |
-| fused | `infer(aux=...)`, pixel values on the device | 149 | 3.89 / 3.90 ms |
+| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.66 / 3.67 ms** |
+| fused | the same | 155 | **3.66 / 3.67 ms** |
+| fused | `infer(aux=...)`, pixel values on the device | 149 | 3.69 / 3.70 ms |
 | NVFP4 tier above | `infer(aux=...)`, pixel values on the device | 149 | 9.42 / 9.45 ms |
 
 `infer` is timed with a `torch.cuda.synchronize()` before and after it. State
-normalization and action decoding are not included. Under continuous load
-the card lowers its clock as it warms up; thousands of calls in a row settled at
-3.93 ms. Peak GPU memory is 4.2 GB, against 8.1 GB for the NVFP4 tier.
+normalization and action decoding are not included. After 5000 calls in a row
+the median was still 3.66 ms. Peak GPU memory is 4.2 GB, against 8.1 GB for the NVFP4 tier.
+
+At the pace of a control loop, sleeping between the calls (`infer_pictures`, 149
+tokens, median / p95 of 100 calls, the median of three processes; Core Ultra 9
+285K):
+
+| a call every | as it is | under `stay_awake()` |
+|---|---:|---:|
+| 33 ms | 3.75 / 3.87 ms | 3.64 / 3.67 ms |
+| 100 ms | 3.86 / 3.88 ms | 3.65 / 3.67 ms |
 
 ```bash
 python tools/bench_groot_n17_rtx.py --checkpoint <checkpoint> --frames <frames.pt> \
-    --pipeline fused          # then nvfp4; --tokens 155 for the second row
+    --pipeline fused          # then nvfp4; --tokens 155 for the second row;
+                              # --every 33 and --stay-awake for the second table
 ```
 
 ### Accuracy

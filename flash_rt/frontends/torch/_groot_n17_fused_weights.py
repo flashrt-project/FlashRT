@@ -308,8 +308,8 @@ class FusedBuffers:
         b["v_qkv"] = [add(f"v_qkv{i}", V, 3 * P.V_WIDTH, dtype=bf16) for i in range(2)]
         b["v_stats"] = add("v_stats", P.STATS_SLOTS * V * P.STATS_STRIDE, dtype=u8)
         b["v_end_stats"] = add("v_end_stats", V * P.STATS_STRIDE, dtype=u8)
-        b["v_counters"] = add("v_counters", 5 * P.V_LAYERS * P.COUNTERS_PER_LAUNCH * P.COUNTER_STRIDE, dtype=u8)
-        b["v_partials"], b["v_partial_flags"] = exchange("v", 8 * 8, 64, 128, 2, 8)
+        b["v_tile_words"] = add("v_tile_words", 5 * P.V_LAYERS * P.VIEWS * P.TILE_WORDS, dtype=u8)
+        b["v_partials"], b["v_partial_flags"] = zip(*(exchange(f"v{i}", 8 * 4, 64, 128, 2, 8) for i in range(P.VIEWS)))
         b["mergers"] = []
         for i in range(len(P.TAPS) + 1):
             codes, scales = operands(f"merger{i}", M, (P.MERGED, P.MERGED))
@@ -323,7 +323,7 @@ class FusedBuffers:
         b["t_stats"] = add("t_stats", P.STATS_SLOTS * T * P.STATS_STRIDE, dtype=u8)
         b["s_stats"] = add("s_stats", P.STATS_SLOTS * T * P.STATS_STRIDE, dtype=u8)
         b["t_end_stats"] = add("t_end_stats", T * P.STATS_STRIDE, dtype=u8)
-        b["head_sums"] = add("head_sums", 2 * T * P.HEAD_SUMS_STRIDE, dtype=u8)
+        b["head_sums"] = add("head_sums", 2 * T * P.HEAD_SUMS_ROW, dtype=u8)
         b["t_partials"], b["t_partial_flags"] = exchange("t", 32, 160, 64, 5, 8)
 
         b["text_operand"] = add("text_operand", P.MAX_TEXT, P.L_WIDTH // 2, dtype=u8)

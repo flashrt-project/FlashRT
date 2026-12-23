@@ -6,65 +6,97 @@
 namespace flash_rt {
 namespace groot_n17_fused {
 
-// LayerNorm + Q/K/V projection + bias, BF16 output. HEAD > 0: queries and keys rotated by position; a head's columns 2 i and
-// 2 i + 1 are its dimensions i and i + HEAD / 2 (the weight's rows are ordered so). rope [row][i]: (cosine, sine), and a
-// row M with (1, 0) for the values.
+// The BF16 pairs a lane puts out. They are stored behind the last load: a load from shared memory cannot pass a store in front
+// of it, and piece by piece every one would be waited for.
+template <class P>
+struct Pairs {
+    uint32_t of[P::OUT_PIECES][P::PIECES_N][2];
+    FUSED_FN void put(const P& p) const { FUSED_FOR_PIECES(P, r, c) FUSED_FOR_HALVES(h) p.put(r, h, c, of[r][c][h]); }
+};
+
+// The rotary embedding of a lane's outputs, read in front of the wait; HEAD == 0: none. A head's columns 2 i and 2 i + 1 are its
+// dimensions i and i + HEAD / 2 (the weight's rows are ordered so). rope [row][i]: (cosine, sine), and a row M with (1, 0) for
+// the values, the columns from `values` on.
+template <class P, int HEAD>
+struct Angles {
+    float2 of[P::OUT_PIECES][P::PIECES_N][2];
+    FUSED_FN Angles(const P& p, const float2* rope, uint32_t values) {
+        FUSED_FOR_PIECES(P, r, c) {
+            const uint32_t col = p.col0 + p.column(c), i = col >= values ? 0 : (col & (HEAD - 1)) >> 1;
+            FUSED_FOR_HALVES(h) {
+                const uint32_t row = p.row0 + p.row(r, h);
+                of[r][c][h] = rope[(col >= values || row >= P::S::M ? P::S::M : row) * (HEAD / 2) + i];
+            }
+        }
+    }
+    FUSED_FN uint64_t seen() const {
+        uint64_t x = 0;
+        FUSED_FOR_PIECES(P, r, c) FUSED_FOR_HALVES(h) x ^= bits(of[r][c][h].x) ^ bits(of[r][c][h].y);
+        return x;
+    }
+    FUSED_FN uint32_t turn(float2 v, int r, int c, int h) const {
+        const float2 t = of[r][c][h];
+        return to_bf16(fmaf(v.x, t.x, -(v.y * t.y)), fmaf(v.y, t.x, v.x * t.y));
+    }
+};
+template <class P>
+struct Angles<P, 0> {
+    FUSED_FN Angles(const P&, const float2*, uint32_t) {}
+    FUSED_FN uint64_t seen() const { return 0; }
+    FUSED_FN uint32_t turn(float2 v, int, int, int) const { return to_bf16(v.x, v.y); }
+};
+
+// LayerNorm + Q/K/V projection + bias, BF16 output. HEAD > 0: queries and keys rotated by position.
 template <class S, int HEAD>
-FUSED_FN void norm_qkv(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight, const char* rows_ready_in,
+FUSED_FN void norm_qkv(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight, const char* tiles_ready_in,
                        const float* weight_scale, const float* norm_c1, const float* norm_c2, TensorMap const& output,
-                       const char* input_stats, float eps, const float2* rope, char* rows_ready_out) {
+                       const char* input_stats, float eps, const float2* rope, char* tiles_ready_out) {
     using P = Int8Product<S>;
     P p;
     p.start(weight);
     p.keep_constants(weight_scale, norm_c1, norm_c2);
-    FUSED_KEEP_LOADS_ABOVE();
-    p.wait(rows_ready_in, input, input_scale);
-    const BlockNorm<P> norm(p, input_stats, eps);
+    const Angles<P, HEAD> angles(p, rope, 2 * S::K);
+    FUSED_KEEP_ABOVE(angles.seen());
+    p.wait(tiles_ready_in, input, input_scale);
+    BlockNorm<P> norm(p, input_stats, eps);
     p.run(input, input_scale, weight);
+    norm.behind(p);
+    Pairs<P> out;
     FUSED_FOR_PIECES(P, r, c) {
         const Piece y = norm(p, r, c);
-        const uint32_t col = p.col0 + p.column(c);
-        const bool value = col >= 2 * S::K;
-        FUSED_FOR_HALVES(h) {
-            if constexpr (HEAD > 0) {
-                const uint32_t row = p.row0 + p.row(r, h);
-                const uint32_t angle = (value || row >= S::M ? S::M : row) * (HEAD / 2) + (value ? 0 : (col & (HEAD - 1)) >> 1);
-                p.put(r, h, c, rotated(y.half[h], rope[angle]));
-            } else {
-                p.put(r, h, c, to_bf16(y.half[h].x, y.half[h].y));
-            }
-        }
+        FUSED_FOR_HALVES(h) out.of[r][c][h] = angles.turn(y.half[h], r, c, h);
     }
-    p.finish(rows_ready_out, [&] { copy_box_out(output, p.col0 >> 1, p.row0, p.output_at()); });
+    out.put(p);
+    p.finish(tiles_ready_out, [&] { p.copy_pairs_out(output); });
 }
 
 // LayerNorm + FFN up projection + bias + tanh-GELU, INT8 output.
 template <class S>
 FUSED_FN void norm_ffn_up(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight,
-                          const char* rows_ready_in, const float* weight_scale, const float* norm_c1, const float* norm_c2,
+                          const char* tiles_ready_in, const float* weight_scale, const float* norm_c1, const float* norm_c2,
                           TensorMap const& output, const char* input_stats, float eps, float* output_scale,
-                          char* rows_ready_out) {
+                          char* tiles_ready_out) {
     using P = Int8Product<S>;
     P p;
     p.start(weight);
     p.keep_constants(weight_scale, norm_c1, norm_c2);
     FUSED_KEEP_LOADS_ABOVE();
-    p.wait(rows_ready_in, input, input_scale);
-    const BlockNorm<P> norm(p, input_stats, eps);
+    p.wait(tiles_ready_in, input, input_scale);
+    BlockNorm<P> norm(p, input_stats, eps);
     p.run(input, input_scale, weight);
+    norm.behind(p);
     float x[P::OUT_PIECES][2][2 * P::PIECES_N];
     FUSED_FOR_PIECES(P, r, c) {
         const Piece y = norm(p, r, c);
         FUSED_FOR_HALVES(h) { x[r][h][2 * c] = gelu(y.half[h].x); x[r][h][2 * c + 1] = gelu(y.half[h].y); }
     }
-    put_operand<64>(p, x, p.output_at(), S::TILE_N, output_scale);
-    p.finish(rows_ready_out, [&] { copy_box_out(output, p.col0, p.row0, p.output_at()); });
+    put_operand<64, S::TILE_N>(p, x, p.output_at(), output_scale);
+    p.finish(tiles_ready_out, [&] { copy_box_out(output, p.col0, p.row0, p.output_at()); });
 }
 
 // RMSNorm + Q/K/V projection + the head norms' weights + rotary embedding, BF16 output; no bias. The RMSNorm of queries and
-// keys is deferred, too: head_sums [row][head] takes the sum of squares of every query and key head, and the attention
+// keys is deferred, too: head_sums [head][row] takes the sum of squares of every query and key head, and the attention
 // scales its scores. clear_head_sums: the next layer's.
-constexpr int kHeadSumsStride = 256;                          // bytes a row
 template <class S, int HEAD, int QUERY_HEADS, int KEY_HEADS>
 FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight, const float* weight_scale,
                       const float* head_norm_weight, TensorMap const& output, const char* input_stats, float eps,
@@ -74,10 +106,11 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
     P p;
     p.start(weight);
     p.keep_constants(weight_scale, head_norm_weight);
-    FUSED_KEEP_LOADS_ABOVE();
+    const Angles<P, HEAD> angles(p, rope, (QUERY_HEADS + KEY_HEADS) * HEAD);
+    FUSED_KEEP_ABOVE(angles.seen());
     p.wait(nullptr, input, input_scale);
     const uint32_t which = (blockIdx.y * gridDim.x + blockIdx.x) * P::THREADS + p.tid;
-    if (which < S::M * kHeadSumsStride / 16) store<longlong2>(clear_head_sums, which * 16, longlong2{0, 0});
+    if (which < (QUERY_HEADS + KEY_HEADS) * S::M / 2) store<longlong2>(clear_head_sums, which * 16, longlong2{0, 0});
     const BlockRms<P> norm(p, input_stats, eps);
     p.run(input, input_scale, weight);
     Piece y[P::OUT_PIECES][P::PIECES_N];
@@ -97,25 +130,27 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
             if (p.computes && (p.lane & 3) == 0) store_shared(place(r, h, warp_n), s);
         }
     block_barrier();
+    int64_t squares[P::OUT_PIECES][2];                        // first all of them, so that the conversions overlap
 #pragma unroll
     for (int r = 0; r < P::OUT_PIECES; ++r)
         FUSED_FOR_HALVES(h) {
             float s = load_shared(place(r, h, 0));
 #pragma unroll
             for (int w = 1; w < kSharing; ++w) s = s + load_shared(place(r, h, w));
-            if (p.computes && (p.lane & 3) == 0 && warp_n == 0 && head < QUERY_HEADS + KEY_HEADS)
-                add_to_counter(head_sums + static_cast<uint64_t>((p.row0 + p.row(r, h)) * kHeadSumsStride + head * 8),
-                               round_to_int64(s * kFixed));
+            squares[r][h] = round_to_int64(s * kFixed);
         }
+    const bool adds = p.computes && (p.lane & 3) == 0 && head < QUERY_HEADS + KEY_HEADS;
+#pragma unroll
+    for (int r = 0; r < P::OUT_PIECES; ++r)                   // the warps that share the head take turns
+        FUSED_FOR_HALVES(h)
+            add_to_counter_if(adds && warp_n == uint32_t(2 * r + h) % kSharing,
+                              head_sums + static_cast<uint64_t>(head * S::M + p.row0 + p.row(r, h)) * 8, squares[r][h]);
+    Pairs<P> out;
     FUSED_FOR_PIECES(P, r, c) {
-        const uint32_t col = p.col0 + p.column(c);
-        const bool value = col >= (QUERY_HEADS + KEY_HEADS) * HEAD;
         const float2 w = p.constant(1, c);
-        FUSED_FOR_HALVES(h) {
-            const uint32_t angle = (value ? S::M : p.row0 + p.row(r, h)) * (HEAD / 2) + (value ? 0 : (col & (HEAD - 1)) >> 1);
-            p.put(r, h, c, rotated({y[r][c].half[h].x * w.x, y[r][c].half[h].y * w.y}, rope[angle]));
-        }
+        FUSED_FOR_HALVES(h) out.of[r][c][h] = angles.turn({y[r][c].half[h].x * w.x, y[r][c].half[h].y * w.y}, r, c, h);
     }
+    out.put(p);
     p.finish(nullptr, [&] { copy_box_out(output, p.col0 >> 1, p.row0, p.output_at()); });
 }
 
@@ -144,7 +179,7 @@ FUSED_FN void rms_ffn_gate_up(TensorMap const& input, TensorMap const& input_sca
                 x[r][h][c] = up.half[h].x * silu(gate.half[h].x); x[r][h][c + 1] = up.half[h].y * silu(gate.half[h].y);
             }
         }
-    put_operand<32>(p, x, p.output_at(), S::TILE_N / 2, output_scale);
+    put_operand<32, S::TILE_N / 2>(p, x, p.output_at(), output_scale);
     p.finish(nullptr, [&] { copy_box_out(output, p.col0 >> 1, p.row0, p.output_at()); });
 }
 
@@ -160,24 +195,25 @@ struct ResidualOut {
 };
 template <class S, bool LAST = false>
 FUSED_FN void add_to_residual(TensorMap const& input, TensorMap const& input_scale, TensorMap const& weight,
-                              const char* rows_ready_in, const float* weight_scale, const float* bias, const ResidualOut out,
-                              char* rows_ready_out) {
+                              const char* tiles_ready_in, const float* weight_scale, const float* bias, const ResidualOut out,
+                              char* tiles_ready_out) {
     using P = Int8Product<S>;
     P p;
     p.start(weight);
     if constexpr (LAST) p.keep_constants(weight_scale, bias);
     else p.keep_constants(weight_scale, bias, out.next_norm_weight);
     FUSED_KEEP_LOADS_ABOVE();
-    if constexpr (S::BOXES == 2) p.wait(rows_ready_in, input, input_scale, *out.from, *out.injected);
-    else p.wait(rows_ready_in, input, input_scale, *out.from);
-    if constexpr (!LAST) {                                    // its own rows: every reader of the slot is in front of it by rows
+    if constexpr (S::BOXES == 2) p.wait(tiles_ready_in, input, input_scale, *out.from, *out.injected);
+    else p.wait(tiles_ready_in, input, input_scale, *out.from);
+    if constexpr (P::BY_TILES) p.run(input, input_scale, weight);              // behind it every reader of the slot is through
+    if constexpr (!LAST) {
         if (blockIdx.x == 0 && p.part == 0 && p.tid < S::TILE_M && p.row0 + p.tid < S::M)
             clear_row_sums(out.clear_stats, p.row0 + p.tid);
         if (out.clear_end_stats != nullptr && blockIdx.x == 1 && blockIdx.y == 0)
 #pragma unroll
             for (uint32_t row = p.tid; row < S::M; row += P::THREADS) clear_row_sums(out.clear_end_stats, row);
     }
-    p.run(input, input_scale, weight);
+    if constexpr (!P::BY_TILES) p.run(input, input_scale, weight);
     if constexpr (S::PARTS > 1) p.add_parts(out.partials, out.partial_flags);
     p.boxes_wait();
     float residual[P::OUT_PIECES][2][2 * P::PIECES_N], x[P::OUT_PIECES][2][2 * P::PIECES_N];
@@ -195,9 +231,9 @@ FUSED_FN void add_to_residual(TensorMap const& input, TensorMap const& input_sca
         }
     }
     if constexpr (!LAST)
-        put_operand<64>(p, x, p.output_at(P::BOX_BYTES), S::TILE_N, out.output_scale, residual, out.output_stats);
-    p.finish(rows_ready_out, [&] {
-        copy_box_out(*out.residual, p.col0 >> 1, p.row0, p.output_at());
+        put_operand<64, S::TILE_N>(p, x, p.output_at(P::BOX_BYTES), out.output_scale, residual, out.output_stats);
+    p.finish(tiles_ready_out, [&] {
+        p.copy_pairs_out(*out.residual);
         if constexpr (!LAST) copy_box_out(*out.output, p.col0, p.row0, p.output_at(P::BOX_BYTES));
     });
 }
@@ -218,7 +254,7 @@ FUSED_FN void project_gelu(TensorMap const& input, TensorMap const& input_scale,
         const Piece y = with_bias(p, r, c);
         FUSED_FOR_HALVES(h) { x[r][h][2 * c] = gelu(y.half[h].x); x[r][h][2 * c + 1] = gelu(y.half[h].y); }
     }
-    put_operand<64>(p, x, p.output_at(), S::TILE_N, output_scale);
+    put_operand<64, S::TILE_N>(p, x, p.output_at(), output_scale);
     p.finish(nullptr, [&] { copy_box_out(output, p.col0, p.row0, p.output_at()); });
 }
 

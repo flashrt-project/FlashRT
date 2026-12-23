@@ -85,7 +85,7 @@ struct RunningAttention {
             }
         }
     }
-    // INT8 codes [row in the block][HEAD] at `to` in shared memory; the rows' scales to scales[first_row + row]
+    // INT8 codes at `to` in shared memory, a box of rows of HEAD bytes (in_box); the rows' scales to scales[first_row + row]
     FUSED_FN void put(uint32_t to, float* scales, uint32_t first_row) const {
         FUSED_FOR_HALVES(h) {
             float sum = total[h], x[HEAD / 4];
@@ -97,7 +97,7 @@ struct RunningAttention {
             if ((lane & 3) == 0) scales[first_row + row(h)] = q.scale;
 #pragma unroll
             for (int i = 0; i < HEAD / 8; ++i)
-                store_shared(to + row(h) * HEAD + ((lane & 3) << 1) + 8 * i,
+                store_shared(to + in_box<HEAD, 1>(row(h), row(h) & 7, i / 2) + 8 * (i % 2) + ((lane & 3) << 1),
                              static_cast<uint16_t>(q.codes(x[2 * i], x[2 * i + 1])));
         }
     }

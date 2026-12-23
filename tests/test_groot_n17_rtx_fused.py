@@ -2,16 +2,17 @@
 
 Without a GPU: the kernel sources and the launch table agree, and a built library has what the sources say; the graph of
 a call launches every kernel with exactly its parameters, clears a norm's statistics before they are written and leaves
-them alone while they are read; the resize table is the evaluation transform's; shapes the kernels are not made for are
-refused before anything is made; the option selects the frontend; no other build compiles the kernels.
+them alone while they are read, and hands every launch of the vision tower the tile words of the one in front; the resize
+table is the evaluation transform's; shapes the kernels are not made for are refused before anything is made; the option
+selects the frontend; no other build compiles the kernels.
 
 On SM120 (built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON), with random weights made as they are read: the
 backbone's features, the cross layers' keys and values and the actions against an FP32 implementation written from the
 checkpoint's names, and the measures see what they should (a view that sees the other one, no causal mask, no DeepStack,
 another step's constants, a key too few); the picture entry equals the ``pixel_values`` one bit for bit, as do graph
-replays and launches one at a time; ``infer`` only copies and does not wait for the device; token ids outside the
-vocabulary are not looked up, and those of another layout give no actions; and with every buffer at the end of a mapping
-of its own no kernel goes past one.
+replays, launches one at a time and calls of the thread that stays awake; ``infer`` only copies and does not wait for the
+device; token ids outside the vocabulary are not looked up, and those of another layout give no actions; values from host
+memory become BF16 as PyTorch makes them; and with every buffer at the end of a mapping of its own no kernel goes past one.
 
 With FLASHRT_GROOT_N17_CHECKPOINT and GROOT_N17_FRAMES (see test_groot_n17_image_embeds_from_pixels.py): close to the
 NVFP4 frontend on real frames.
@@ -27,6 +28,8 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
+import weakref
 import zlib
 from unittest.mock import patch
 
@@ -124,7 +127,7 @@ def test_only_a_build_that_asks_for_them_compiles_the_kernels():
         assert cmake.count(str(path.relative_to(ROOT))) == 1, path.name
     bindings = (ROOT / "csrc/bindings.cpp").read_text()
     for part in re.split(r"#ifdef FLASHRT_HAVE_GROOT_N17_FUSED\n.*?\n#endif", bindings, flags=re.S):
-        assert "groot_n17_fused" not in part
+        assert "groot_n17_fused" not in part and "GraphHostCall" not in part
 
 
 def test_parameter_lists():
@@ -196,6 +199,7 @@ def _record(steps=4, text=21, source="host"):
         "encode_in_bias": many(steps), "decode_in": many(steps), "decode_in_norm": many(steps, pair)})
     b = _Addresses(count, {
         **{f"{x}_{kind}": many(4) for x in "vt" for kind in ("codes", "scales")}, "v_qkv": many(2), "injected": many(3),
+        "v_partials": many(2), "v_partial_flags": many(2),
         "mergers": many(4, lambda: {"codes": many(2)(), "scales": many(2)()})})
     dims = {"tokens": 128 + text, "text_tokens": text, "image_runs": [5, 72], "steps": steps, "t_rope": new(),
             "text_rows": new(), "image_rows": new(), "vocabulary": _VOCABULARY, "placeholder": 7}
@@ -212,12 +216,13 @@ def _record(steps=4, text=21, source="host"):
 def test_a_call_launches_every_part_once(steps, source):
     nodes, _, _, _ = _record(steps, source=source)
     got = collections.Counter(name for name, _, _ in nodes)
-    assert got["vit_attention"] == 24 and got["vit_qkv"] == 23 and got["llm_attention"] == 16
-    assert got["vlsa_attention"] == 4 and got["llm_ffn_down_deepstack"] == got["tap_fc2"] == 3
+    assert got["vit_attention"] == 2 * 24 and got["vit_qkv"] == 2 * 23 and got["vit_qkv_first"] == 2      # two pictures
+    assert got["tap_norm"] == 2 * 3 and got["tap_fc1"] == got["tap_fc2"] == P.TAP_PIECES * 3
+    assert got["llm_attention"] == 16 and got["vlsa_attention"] == 4 and got["llm_ffn_down_deepstack"] == 3
     assert got["dit_ffn_up"] == 32 * steps and got["dit_self_attention"] == 16 * steps
     assert got["dit_cross_attention_kv64"] == got["dit_cross_attention_kv128"] == 8 * steps
-    assert got["copy"] == 3 * (source == "host")
-    assert all(got[name] == 1 for name in ("embed_tokens", "encode_state", "image_kv", "clear_counters"))
+    assert got["cross_text_kv"] == 8 and got["copy"] == 3 * (source == "host")
+    assert all(got[name] == 1 for name in ("embed_tokens", "encode_state", "image_kv", "clear_tile_words"))
     ends = {"host": {"copy", "pixels", "actions_to_host"}, "again": {"state_to_bf16", "actions_to_fp32"}}
     ends["device"] = ends["again"] | {"pixel_values", "check_token_ids"}
     assert set(P.KERNELS) - set(got) == set().union(*ends.values()) - ends[source]
@@ -244,11 +249,18 @@ def test_nothing_is_read_before_the_side_branches_have_written_it(source):
         assert set(writers) <= done[reader], nodes[reader][0]
     behind(by["merger_fc2"][0], by["embed_tokens"][0])
     for t in range(3):
-        behind(by["llm_ffn_down_deepstack"][t], by["tap_fc2"][t])
-        # the vision layer behind a tap writes the residual again
-        behind(by["vit_attention_output"][P.TAPS[t] + 1], by["tap_norm"][t])
-        assert nodes[by["tap_norm"][t]][2]["output"] != nodes[by["tap_norm"][t - 1]][2]["output"]
-    behind(by["vit_qkv_first"][0], by["clear_counters"][0])
+        norms, *products = (by[name][n * t:n * (t + 1)] for name, n in (("tap_norm", 2), ("tap_fc1", 4), ("tap_fc2", 4)))
+        behind(by["llm_ffn_down_deepstack"][t], *norms, *products[0], *products[1])
+        behind(products[0][0], *norms)
+        behind(products[1][0], *products[0])
+        for view in range(2):                              # the vision layer behind a tap writes the residual again
+            again = by["vit_attention_output"][2 * (P.TAPS[t] + 1) + view]
+            assert nodes[again][2]["residual"] == nodes[norms[view]][2]["residual"]
+            behind(again, norms[view])
+    assert len({nodes[i][2]["output"] for i in by["tap_norm"]}) == 6
+    behind(by["merger_norm"][0], *by["vit_ffn_down"][-2:])
+    for view in range(2):
+        behind(by["vit_qkv_first"][view], by["clear_tile_words"][0], by["vit_patch_embed"][0])
     if source == "host":
         behind(by["vit_patch_embed"][0], by["copy"][0], by["pixels"][0])
         behind(by["encode_state"][0], by["copy"][1])
@@ -259,42 +271,67 @@ def test_nothing_is_read_before_the_side_branches_have_written_it(source):
         behind(by["vit_patch_embed"][0], by["pixel_values"][0])
         behind(by["embed_tokens"][0], by["check_token_ids"][0])
     behind(by["action_encode_out"][0], by["encode_state"][0])
-    behind(by["dit_cross_attention_kv64"][0], by["cross_text_kv"][0])
-    behind(by["dit_cross_attention_kv128"][0], by["image_kv"][0])
+    for j in range(8):
+        behind(by["dit_cross_attention_kv64"][j], by["cross_text_kv"][j])
+        behind(by["dit_cross_attention_kv128"][j], by["image_kv"][0])
     assert len(done[-1]) == len(nodes) - 1                 # the actions leave behind everything
     # a kernel that may start early waits itself before it reads
     starts_early = {name for name, after, _ in nodes if any(is_early for _, is_early in after)}
     assert len(starts_early) > 30 and starts_early <= _waiting_kernels()
 
 
+def test_every_launch_of_the_tower_gets_the_words_of_the_one_in_front():
+    nodes, b, _, _ = _record()
+    chains, words = collections.defaultdict(list), set()
+    for name, after, arguments in nodes:
+        if "tiles_ready_out" in arguments:
+            chains[(arguments["tiles_ready_out"] - b["v_tile_words"]) // P.TILE_WORDS % 2].append((name, after, arguments))
+    layer = ["vit_attention", "vit_attention_output", "vit_ffn_up", "vit_ffn_down"]
+    for view, chain in chains.items():
+        assert [name for name, _, _ in chain] == ["vit_qkv_first", *layer, *["vit_qkv", *layer] * 23]
+        assert "tiles_ready_in" not in chain[0][2]         # it waits for the whole launch in front
+        for (_, _, front), (_, after, arguments) in zip(chain, chain[1:]):
+            assert arguments["tiles_ready_in"] == front["tiles_ready_out"]
+            assert nodes[after[0][0]][2] is front and after[0][1]
+        words |= {arguments["tiles_ready_out"] for _, _, arguments in chain}
+        # what they read and write is the picture's
+        rows = {arguments["residual"] - b["v_residual"] for _, _, arguments in chain if "residual" in arguments}
+        assert rows == {view * 256 * 1024 * 2}
+        for name in ("partials", "partial_flags"):         # shared ones would let one picture's blocks take the other's
+            assert {arguments[name] for _, _, arguments in chain if name in arguments} == {b[f"v_{name}"][view]}
+    end = b["v_tile_words"] + next(a for name, _, a in nodes if name == "clear_tile_words")["count"] * 128
+    assert words == set(range(b["v_tile_words"], end, P.TILE_WORDS)) and len(words) == 2 * 5 * 24
+
+
 @pytest.mark.parametrize("steps", [1, 2, 3, 4, 7])
 def test_statistics_are_cleared_before_written_and_left_alone_while_read(steps):
     nodes, b, _, bases = _record(steps)
-    rows = {"v": P.PATCHES, "t": P.TOKENS, "s": P.TOKENS, "a": P.ACTION_ROWS}
+    rows = {"v": P.VIEW_PATCHES, "t": P.TOKENS, "s": P.TOKENS, "a": P.ACTION_ROWS}      # vision: a picture's
 
-    def slot(address):
-        name = max((n for n, base in bases.items() if base <= address), key=bases.get)
-        return name, 0 if "end" in name else (address - bases[name]) // (rows[name[0]] * P.STATS_STRIDE)
-    clean, written, last_read = {slot(b[n] + i * rows[n[0]] * P.STATS_STRIDE) for n in bases
-                                 for i in range(1 if "end" in n else 5 if n[0] == "a" else 4)}, set(), {}
+    def slots(address, kernel=""):                         # (name, picture, number) of the norm; vision kernels outside the
+        name = max((n for n, base in bases.items() if base <= address), key=bases.get)        # tower take both pictures'
+        at = (address - bases[name]) // (rows[name[0]] * P.STATS_STRIDE)
+        if name[0] != "v":
+            return [(name, 0, 0 if "end" in name else at)]
+        return [(name, view, at // 2) for view in ((0, 1) if kernel in ("vit_patch_embed", "merger_norm") else (at % 2,))]
+    clean, written, last_read = {slot for n in bases for i in range(1 if "end" in n else 5 if n[0] == "a" else 4)
+                                 for slot in slots(b[n] + i * rows[n[0]] * (1 + (n[0] == "v")) * P.STATS_STRIDE,
+                                                   "vit_patch_embed")}, set(), {}
     for _ in range(2):                                     # a call, and the next one when it has ended
         last_read.clear()
         for name, _, arguments in nodes:
-            if "input_stats" in arguments:
-                read = slot(arguments["input_stats"])
+            for read in slots(arguments["input_stats"], name) if "input_stats" in arguments else ():
                 assert read in written, name
-                last_read[read[0][0]] = read
-            out = slot(arguments["output_stats"]) if "output_stats" in arguments else None
-            for key in ("clear_stats", "clear_end_stats"):
-                if key in arguments:
-                    clear = slot(arguments[key])
-                    assert clear != out and (clear not in written or clear != last_read.get(clear[0][0])), name
-                    clean.add(clear)
-                    written.discard(clear)
-            if out is not None:
-                assert out in clean, name
-                clean.discard(out)
-                written.add(out)
+                last_read[read[0][0], read[1]] = read
+            out = slots(arguments["output_stats"], name) if "output_stats" in arguments else []
+            for clear in [c for key in ("clear_stats", "clear_end_stats") if key in arguments
+                          for c in slots(arguments[key], name)]:
+                assert clear not in out and (clear not in written or clear != last_read.get((clear[0][0], clear[1]))), name
+                clean.add(clear)
+                written.discard(clear)
+            assert clean.issuperset(out), name
+            clean.difference_update(out)
+            written.update(out)
 
 
 def test_every_action_layer_gets_its_own_weights_constants_and_keys():
@@ -329,6 +366,13 @@ def test_every_action_layer_gets_its_own_weights_constants_and_keys():
                input=b["a_residual"] + 2 * 1536)
         expect("action_decode_out", actions=b["actions"], dt=1 / 3)
     assert next(launches, None) is None
+    # keys and values of the text layers: 3072 outputs each of one product, whose codes have half a byte, scales a 16th
+    site, products = w["text_kv"], [arguments for name, _, arguments in nodes if name == "cross_text_kv"]
+    for j, got in enumerate(products):
+        assert got["output"] == b["text_kv"] + j * 3072 * 2 and got["bias"] == site["bias"] + j * 3072 * 2
+        assert got["weight"] == site["weight"] + j * 3072 * 1024 and got["weight_gs"] == site["weight_gs"]
+        assert got["weight_sf"] == site["weight_sf"] + j * 3072 * 128 and got["out_features"] == 8 * 3072
+    assert len(products) == 8
 
 
 def test_every_part_gets_its_own_epsilon_and_softmax_scale():
@@ -429,7 +473,7 @@ def test_a_failed_preparation_is_not_picked_up_again():
 def test_calls_refuse_another_horizon_and_number_of_steps():
     state = torch.zeros(1, 1, 132)
     for call in (lambda fe: fe.infer(state), lambda fe: fe.infer_pictures([], state), lambda fe: fe.backbone_features,
-                 lambda fe: fe.set_token_ids([1])):
+                 lambda fe: fe.set_token_ids([1]), lambda fe: fe.stay_awake(), lambda fe: fe.sleep()):
         with pytest.raises(RuntimeError, match="set_prompt first"):
             call(_frontend())
     with pytest.raises(NotImplementedError, match="backbone_features"):
@@ -765,7 +809,7 @@ def test_no_kernel_goes_past_a_buffer():
     run = subprocess.run([sys.executable, __file__], capture_output=True, text=True, timeout=600,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))})
     assert run.returncode == 0, (run.stdout + run.stderr)[-3000:]
-    assert "nothing went past" in run.stdout
+    assert "nothing went past" in run.stdout and "awake at exit: False" in run.stdout, run.stdout[-3000:]
 
 
 def _call_at_the_edge():
@@ -774,7 +818,8 @@ def _call_at_the_edge():
     from flash_rt.frontends.torch import _groot_n17_fused_weights as weights
     from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused
     from flash_rt.runtime.kernel_launch import check, driver
-    page, u64, size_t, count = 2 << 20, ctypes.c_uint64, ctypes.c_size_t, 0
+    page, u64, size_t, count, kept = 2 << 20, ctypes.c_uint64, ctypes.c_size_t, 0, []
+    weakref.finalize(weights, lambda: print("awake at exit:", kept[0]._host.awake))       # behind those made after it
     torch.cuda.init()
     torch.zeros(1).cuda()
     # CUmemAllocationProp (pinned, on device 0) and CUmemAccessDesc (device 0, read and write)
@@ -811,7 +856,10 @@ def _call_at_the_edge():
     fe.set_prompt(aux=frame, num_inference_timesteps=STEPS)
     _one_at_a_time(fe, frame)
     assert torch.equal(_call(fe, frame), fe._buffers["actions_out"])
-    assert _pictures(fe, frame).shape == (1, 40, 132)
+    want = _pictures(fe, frame)
+    fe.stay_awake()
+    assert want.shape == (1, 40, 132) and (_pictures(fe, frame) == want).all()
+    kept.append(fe)                                        # and the process ends with its thread running
     print(f"{count} tensors, nothing went past one")
 
 
@@ -902,7 +950,7 @@ def test_new_token_ids_do_not_reach_a_call_under_way(policy):
         assert torch.equal(got.cpu(), want)
 
 
-def test_calls_from_a_thread_and_after_an_interrupt(policy):
+def test_calls_from_another_thread_and_by_the_one_that_stays_awake(policy):
     import threading
     _, fe, frame = policy
     want, got = _pictures(fe, frame, input_ids=frame["input_ids"]), []
@@ -911,17 +959,120 @@ def test_calls_from_a_thread_and_after_an_interrupt(policy):
     thread.join()
     assert len(got) == 1 and (got[0] == want).all()
 
-    def interrupted():
-        raise KeyboardInterrupt
-    fe._await_done = interrupted
+    other = _aux(seed=1)
+    expected, values = _pictures(fe, other, input_ids=other["input_ids"]), _call(fe, other)
+    with pytest.raises(ValueError, match="may not use core 1000"):
+        fe.stay_awake(core=1000)
+    fe.stay_awake()
     try:
-        for seed in (1, 2, 3):
-            with pytest.raises(KeyboardInterrupt):
-                _pictures(fe, _aux(seed=seed))
-            assert fe._stream.query()                      # nothing is left running
+        with pytest.raises(RuntimeError, match="already awake"):
+            fe.stay_awake()
+        for i in range(40):
+            now = (frame, other)[i % 2]
+            assert (_pictures(fe, now, input_ids=now["input_ids"]) == (want, expected)[i % 2]).all(), i
+            assert torch.equal(_call(fe, other), values), i
+            if i % 10 == 0:
+                time.sleep(0.02)                           # some of its launches in between
     finally:
-        del fe._await_done
-    assert (_pictures(fe, frame) == want).all()
+        fe.sleep()
+    fe.sleep()
+    assert not fe._host.awake and (_pictures(fe, frame, input_ids=frame["input_ids"]) == want).all()
+
+
+def test_the_kinds_of_arrays_pictures_state_and_noise_come_in(policy):
+    import numpy as np
+    _, fe, frame = policy
+    pictures, state, noise = frame["pictures"], frame["state"].flatten(), frame["noise"].bfloat16()
+    want = _pictures(fe, frame, input_ids=frame["input_ids"])
+    apart = [np.asfortranarray(p) for p in pictures]       # not one row behind the other
+    for given in ((list(torch.from_numpy(pictures)), state.double().numpy(), noise),
+                  (apart, state.bfloat16().view(11, 12).T.contiguous().T, noise.float().numpy()),
+                  (pictures, state.tolist(), noise.cuda()), (tuple(pictures), state.requires_grad_(), noise.double())):
+        assert (fe.infer_pictures(given[0], given[1], initial_noise=given[2]) == want).all()
+    state = frame["state"].flatten()[:8]
+    want = fe.infer_pictures(pictures, torch.cat([state, torch.zeros(124)]), initial_noise=noise)
+    for short in (state, state.bfloat16(), state.numpy()):
+        assert (fe.infer_pictures(pictures, short, initial_noise=noise) == want).all()
+    for state, noise, says in ((np.zeros(133), noise, "132 state values, got 133"), (state, noise[:, 1:], "got 5148 values")):
+        with pytest.raises(ValueError, match=says):
+            fe.infer_pictures(pictures, state, initial_noise=noise)
+    with pytest.raises(ValueError, match="expected 2 pictures, got 1"):
+        fe.infer_pictures(pictures[:1], state)
+
+
+def test_the_same_token_ids_are_not_sent_again(policy, monkeypatch):
+    _, fe, frame = policy
+    ids, other, sent = frame["input_ids"], _aux(seed=1), []
+    want = _pictures(fe, frame, input_ids=ids)
+    send = fe.set_token_ids
+    monkeypatch.setattr(fe, "set_token_ids", lambda ids: (sent.append(1), send(ids)))
+    for same in (ids, ids.numpy(), ids[0], ids.numpy().copy()):
+        assert (_pictures(fe, frame, input_ids=same) == want).all()
+    assert not sent
+    assert not (_pictures(fe, frame, input_ids=other["input_ids"]) == want).all() and len(sent) == 1
+    assert (_pictures(fe, frame, input_ids=ids) == want).all() and len(sent) == 2
+    _call(fe, other)                                       # brings its own
+    assert (_pictures(fe, frame, input_ids=ids) == want).all() and len(sent) == 3
+    assert (_pictures(fe, frame, input_ids=ids.cuda()) == want).all() and len(sent) == 4          # not looked at
+
+
+def test_values_from_host_memory_become_bf16_as_in_pytorch(policy):
+    import numpy as np
+    from flash_rt.runtime.kernel_graph import KernelGraph
+    fvk, (_, fe, _) = _fvk(), policy
+    count = 5280
+    host = fvk.GraphHostCall([(count * 2, True), (48, False)], count)
+    middle, more = torch.zeros(count, dtype=torch.bfloat16, device="cuda"), torch.ones(48, dtype=torch.uint8, device="cuda")
+    refused = torch.zeros(1, dtype=torch.int32, device="cuda")
+    graph, half = KernelGraph(), KernelGraph()
+    for g in (graph, half):
+        nodes = [P.copy_from_host(g, fe._kernels, host.input_address(0), middle.data_ptr(), count * 2),
+                 P.copy_from_host(g, fe._kernels, host.input_address(1), more.data_ptr(), 48)]
+        if g is graph:
+            g.add(fe._kernels["actions_to_host"], after=nodes, count=count // 8, input=middle.data_ptr(),
+                  output=host.output_address, refused=refused.data_ptr(), done=host.done_address)
+    graph, half, stream = graph.build(), half.build(), torch.cuda.Stream()
+    torch.cuda.synchronize()
+    out, second = np.empty(count, np.float32), np.arange(48, dtype=np.uint8)
+
+    def call(first, more=second, to=out, graph=graph):
+        return host.call(graph.executable, stream.cuda_stream, (first, more), to)
+    bits = np.random.default_rng(0).integers(0, 1 << 32, count, dtype=np.uint32)          # NaN and infinity among them
+    bits[:2048] = bits[:2048] & 0xffff0000 | 0x8000        # half way between two
+    bits[:4] = 0x7f7fffff, 0x7f800000, 0x00007fff, 0x80008001
+    values = bits.view(np.float32)
+    for given in (count, 8, 1, 0):                         # the rest becomes 0
+        assert call(values[:given]) == 1
+        want = torch.zeros(count)
+        want[:given] = torch.from_numpy(values[:given].copy()).bfloat16().float()
+        assert torch.equal(torch.from_numpy(out).isnan(), want.isnan())
+        assert np.array_equal(np.nan_to_num(out), np.nan_to_num(want.numpy()))
+        assert not np.signbit(out[given:]).any()
+    assert more.tolist() == list(range(48))
+    halves = np.arange(count, dtype=np.uint16) * 12        # BF16 as it is, bit for bit
+    assert call(halves) == 1 and np.array_equal(out.view(np.uint32) >> 16, halves)
+    refused.fill_(1)
+    torch.cuda.synchronize()
+    assert call(values) == 2
+
+    # Wrong arguments launch nothing; a graph that ends without its word is no answer.
+    before = out.copy()
+    for wrong, says in (((np.zeros(count + 1, np.float32),), "input 0: expected 10560 bytes, or up to 5280 fp32"),
+                        ((halves[1:],), "input 0"), ((halves, second[1:]), "input 1: expected 48 bytes$"),
+                        ((halves, np.zeros(12, np.float32)), "input 1"), ((halves, second, out[1:]), "output of 5280"),
+                        ((halves, second, np.zeros(count)), "output of 5280")):
+        with pytest.raises(ValueError, match=says):
+            call(*wrong)
+    with pytest.raises((ValueError, BufferError)):
+        call(np.zeros((count, 2), np.uint16)[:, 0])        # not contiguous
+    with pytest.raises(ValueError, match="expected 2 inputs"):
+        host.call(graph.executable, stream.cuda_stream, (halves,), out)
+    assert np.array_equal(out.view(np.uint32), before.view(np.uint32))
+    with pytest.raises(RuntimeError, match="without setting its word"):
+        call(halves, graph=half)
+    refused.zero_()
+    torch.cuda.synchronize()
+    assert call(halves) == 1
 
 
 def test_a_frontend_made_under_inference_mode_works_outside(policy):
@@ -1081,7 +1232,7 @@ def test_token_ids_outside_the_vocabulary_are_not_looked_up(policy):
 def test_a_graph_keeps_the_kinds_of_its_edges(policy):
     from flash_rt.runtime.kernel_graph import KernelGraph
     _, fe, _ = policy
-    kernel, arguments = fe._kernels["clear_counters"], {"counters": fe._buffers.pointers["v_counters"], "count": 1}
+    kernel, arguments = fe._kernels["clear_tile_words"], {"words": fe._buffers.pointers["v_tile_words"], "count": 1}
     graph = KernelGraph()
     a, b = graph.add(kernel, **arguments), graph.add(kernel, **arguments)
     graph.add(kernel, after=[early(a), b], **arguments)

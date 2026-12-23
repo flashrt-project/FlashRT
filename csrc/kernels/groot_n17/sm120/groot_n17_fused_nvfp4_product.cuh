@@ -7,8 +7,8 @@
 // UE4M3 scales (one for 16 of K). Operands lie in one of two ways:
 //   rows    codes [row][K / 2] and scales [row][K / 16];
 //   units   of 16 rows x 256 of K: 128 bytes of codes a row, its eight 16-byte pieces exchanged by the row's number (the rows a
-//           tensor-core step reads then meet no bank of shared memory twice), then 2 x 16 rows of 8 bytes of scales. The units a
-//           warp needs next lie one behind the other, so they come as one bulk copy.
+//           tensor-core step reads then meet no bank of shared memory twice), then 2 x 16 rows of 8 bytes of scales. With K
+//           in parts the first 256 of every part lie together, then the next of every part: a step's units, which come at once.
 // A hundred blocks want the same operand at the same time and the L2 cache serves a line to one after the other, so its
 // writer leaves several copies and the readers share them out.
 #pragma once
@@ -59,14 +59,17 @@ struct InRows {                                               // codes and scale
                 scales + static_cast<uint64_t>(row) * (width / 16) + block};
     }
 };
-struct InUnits {                                              // a tile's units one behind the other along K
+// For a reader with 16 rows and K in PARTS parts: a tile's units step by step
+template <int PARTS>
+struct InSteps {
     char* units; int per_row_tile;
     FUSED_FN Place operator()(uint32_t row, uint32_t block) const {
-        return in_unit(units + static_cast<uint64_t>((row >> 4) * per_row_tile + (block >> 4)) * kUnitBytes, row & 15, block & 15);
+        const uint32_t unit = block >> 4, steps = per_row_tile / PARTS;
+        return in_unit(units + static_cast<uint64_t>((row >> 4) * per_row_tile + unit % steps * PARTS + unit / steps) * kUnitBytes,
+                       row & 15, block & 15);
     }
 };
-// For a reader with 48 rows and K = 1536 in two halves: columns 0, 768, 256, 1024, 512, 1280, all rows of each together, so
-// that a copy brings what both halves need next.
+// For a reader with 48 rows and K = 1536 in two halves: columns 0, 768, 256, 1024, 512, 1280, all rows of each together
 struct InHalves {
     char* units;
     FUSED_FN Place operator()(uint32_t row, uint32_t block) const {
@@ -74,17 +77,19 @@ struct InHalves {
         return in_unit(units + static_cast<uint64_t>(run * 3 + (row >> 4)) * kUnitBytes, row & 15, block & 15);
     }
 };
-// Four neighbouring lanes' values of a row, four each from the piece's column on -> NVFP4, in COPIES copies. to: the place of
-// the 16 columns
+// Four neighbouring lanes' part of 16 values of a row, from the piece's column on, in COPIES copies. to: the place of the 16
+template <int COPIES>
+FUSED_FN void put_nvfp4(uint32_t codes, uint32_t scale, const Quad& piece, const Place& to) {
+    char* at = to.codes + ((piece.col & 15) >> 1);
+#pragma unroll
+    for (int i = 0; i < COPIES; ++i) store_if(piece.ok, at + i * kOperandBytes, static_cast<uint16_t>(codes));
+#pragma unroll
+    for (int i = 0; i < COPIES; ++i) store_byte_if(piece.ok && (piece.col & 15) == 0, to.scale + i * kOperandBytes, scale);
+}
 template <int COPIES>
 FUSED_FN void store_nvfp4(const float (&x)[4], const Quad& piece, const Place& to) {
     const BlockScale scale(largest_magnitude(x));
-    const uint16_t codes = static_cast<uint16_t>(scale.codes(x[0], x[1], x[2], x[3]));
-    char* at = to.codes + ((piece.col & 15) >> 1);
-#pragma unroll
-    for (int i = 0; i < COPIES; ++i) store_if(piece.ok, at + i * kOperandBytes, codes);
-#pragma unroll
-    for (int i = 0; i < COPIES; ++i) store_byte_if(piece.ok && (piece.col & 15) == 0, to.scale + i * kOperandBytes, scale.code);
+    put_nvfp4<COPIES>(scale.codes(x[0], x[1], x[2], x[3]), scale.code, piece, to);
 }
 
 // ── The tensor-core step ────────────────────────────────────────────────
@@ -97,11 +102,22 @@ FUSED_FN void mma_nvfp4(float (&sum)[4], const uint32_t (&a)[4], const uint32_t*
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(a_scale), "r"(b_scale),
                    "h"(uint16_t(0)), "h"(b_scale_of));
 }
+struct Nothing { FUSED_FN void operator()() const {} };
+
 // ── The product ─────────────────────────────────────────────────────────
+// When the copies of an operand in units are sent for: all at once; a step's kApart cycles behind those of the step in front, so
+// that not all blocks ask for everything in the same moment; or the first step's, and the others' once those are there.
+enum class Send { kAtOnce, kApart, kFirstStepFirst };
+constexpr int kApart = 500;
+
 struct Nvfp4Defaults {
     static constexpr int COPIES = 1;                          // of the operand: block x takes the (x % COPIES)-th
     static constexpr bool SCALES_SHARED_OUT = false;          // a quad's lanes hold scales of different steps: fewer registers
     static constexpr bool SUMS_OVER_OPERAND = false;          // the sums go where the operand was
+    static constexpr Send SEND = Send::kAtOnce;
+    static constexpr int WEIGHTS_AFTER = 0;                   // cycles a block leaves the memory to the launch in front
+    static constexpr int SUMS_GAP = 0;                        // bytes between rows of the sums: a store's rows in different banks
+    static constexpr int NORMS_WARP = 0;                      // the first warp whose threads take a row's norm each (run_layer)
 };
 // All rows of the operand's TILE_M x K in a block (ROWS of them exist), TILE_N columns; PARTS groups of warps divide K and
 // put their sums side by side in shared memory, where sums() adds them.
@@ -115,15 +131,17 @@ struct Nvfp4Layout {
     static constexpr int CHUNKS = S::K / 128, MINE = CHUNKS / S::PARTS;               // of 128 of K: in all, of a warp
     static constexpr int CODES_SPACING = S::K / 2 + 16, SCALES_SPACING = S::K / 16 + 16;
     static constexpr bool UNITS = S::OPERAND == Operand::kUnits;
-    // A run: what one bulk copy brings. With all rows in a block the next 256 of K of every part, else some units of the tile
+    // A run: what one bulk copy brings, a step's units or an even share of them
     static constexpr int RUNS = S::RUNS, RUN_BYTES = CHUNKS / 2 / (RUNS > 0 ? RUNS : 1) * TILES_M * kUnitBytes;
+    static constexpr int STEPS = MINE / 2, RUNS_A_STEP = RUNS / STEPS;
     static constexpr int SCALES_AT = S::TILE_M * CODES_SPACING;                      // (rows)
     static constexpr int OPERAND_BYTES = UNITS ? RUNS * RUN_BYTES : SCALES_AT + S::TILE_M * SCALES_SPACING;
-    static constexpr int SUMS_BYTES = S::PARTS * S::TILE_M * S::TILE_N * 4;
+    static constexpr int SUMS_PITCH = S::TILE_N * 4 + S::SUMS_GAP, SUMS_BYTES = S::PARTS * S::TILE_M * SUMS_PITCH;
     static constexpr int SUMS_AT = S::SUMS_OVER_OPERAND ? 0 : OPERAND_BYTES;
     static constexpr int LANDED_AT = SUMS_AT + SUMS_BYTES > OPERAND_BYTES ? SUMS_AT + SUMS_BYTES : OPERAND_BYTES;
-    static constexpr int SHARED_BYTES = LANDED_AT + (UNITS ? 8 * RUNS : 0);
+    static constexpr int NORMS_AT = LANDED_AT + (UNITS ? 8 * RUNS : 0), SHARED_BYTES = NORMS_AT + S::TILE_M * 8;
     static_assert(S::TILE_N % (8 * GROUPS) == 0 && MINE % 2 == 0, "the warps must divide the tile evenly");
+    static_assert(RUNS % STEPS == 0, "whole runs in a step");
 };
 
 // The operand on its way to shared memory
@@ -133,11 +151,8 @@ struct Sender;
 template <class Shape>
 struct Sender<Shape, Operand::kUnits> : Nvfp4Layout<Shape> {
     using L = Nvfp4Layout<Shape>;
-    // The instruction holds its warp until the copy engine has taken the request. The few of a block with all rows: a thread
-    // each, all at once; else one thread, one after the other in the order they are needed, of the warp that needs its own last.
-    static constexpr bool AT_ONCE = Shape::TILE_M >= Shape::ROWS;
-    static constexpr int WARP = AT_ONCE ? 0 : Shape::WARPS - 1;
-    uint32_t to, landed, run; const char* from;               // run: which this thread sends for
+    static constexpr int STEPS = L::STEPS, A_STEP = L::RUNS_A_STEP;
+    uint32_t to, landed, run; const char* from;               // run: which this thread sends for, of a step or of all
 
     FUSED_FN void prepare(uint32_t shared, const char* units, const char*, uint32_t row0, uint32_t) {
         to = shared; landed = shared + L::LANDED_AT;
@@ -147,7 +162,7 @@ struct Sender<Shape, Operand::kUnits> : Nvfp4Layout<Shape> {
             barrier_init_fence();
         }
         block_barrier();
-        run = (threadIdx.x >> 5) == uint32_t(WARP) ? threadIdx.x & 31 : 1u << 20;
+        run = threadIdx.x;
         from = units + static_cast<uint64_t>(row0 >> 4) * (L::CHUNKS / 2 * kUnitBytes);
     }
     FUSED_FN uint64_t seen() const { return as_word(from) ^ run; }
@@ -156,15 +171,21 @@ struct Sender<Shape, Operand::kUnits> : Nvfp4Layout<Shape> {
         copy_in(to + i * L::RUN_BYTES, from + static_cast<uint64_t>(i) * L::RUN_BYTES, L::RUN_BYTES, landed + 8 * i);
     }
     FUSED_FN void start() const {
-        if constexpr (AT_ONCE) { if (run < uint32_t(L::RUNS)) send(run); }
-        else if (run == 0)
+        if constexpr (Shape::SEND != Send::kApart) {
+            if (run < uint32_t(Shape::SEND == Send::kAtOnce ? L::RUNS : A_STEP)) send(run);
+        } else if (run < 32) {
+            const uint32_t begin = clock_now();
 #pragma unroll
-            for (int i = 0; i < L::RUNS; ++i) send(i);
+            for (int s = 0; s < STEPS; ++s) {
+                if (s > 0) while (clock_now() - begin < uint32_t(s * kApart)) {}
+                if (run < uint32_t(A_STEP)) send(s * A_STEP + run);
+            }
+        }
     }
     // Before chunk c of a part's: until it is there
     FUSED_FN void wait_for(uint32_t part, int c) const {
-        constexpr int kChunks = AT_ONCE ? 2 : L::CHUNKS / L::RUNS;                   // of a part in a run
-        if (c % kChunks == 0) barrier_wait(landed + 8 * (AT_ONCE ? 0 : part * L::MINE / kChunks) + 8 * (c / kChunks), 0);
+        if (c % 2 == 0) barrier_wait(landed + 8 * (part * A_STEP / Shape::PARTS) + 8 * (c / 2 * A_STEP), 0);
+        if (Shape::SEND == Send::kFirstStepFirst && c == 0 && run < uint32_t(A_STEP * (STEPS - 1))) send(A_STEP + run);
     }
 };
 
@@ -216,17 +237,18 @@ template <class Shape>
 struct Nvfp4Product : Nvfp4Layout<Shape> {
     using S = Shape; using L = Nvfp4Layout<Shape>;
     using L::THREADS; using L::GROUPS; using L::TILES_M; using L::TILES_N; using L::CHUNKS; using L::MINE; using L::UNITS;
-    using L::CODES_SPACING; using L::SCALES_SPACING; using L::SCALES_AT; using L::SUMS_AT;
+    using L::CODES_SPACING; using L::SCALES_SPACING; using L::SCALES_AT; using L::SUMS_AT; using L::SUMS_PITCH;
     uint32_t tid, warp, lane, j, q, part, group, shared, row0, col0;
     uint32_t codes[TILES_N][MINE][4], scales[TILES_N][MINE][2];                      // the weights
     const char *weight, *weight_scales;
     float sum[TILES_M][TILES_N][4];
     Sender<Shape> sender;                                     // of the operand
-    uint32_t codes_at[8], scales_at, sums_to;                 // the lane's places in shared memory
+    uint32_t codes_at[8], scales_at, sums_to, started;        // the lane's places in shared memory; when the block came in
 
     // In front of the wait: prepares what follows it. The operand: units, or rows and their scales, of which there are `rows`.
     FUSED_FN Nvfp4Product(char* memory, const char* weight_, const char* weight_scales_, const char* input,
                           const char* input_scales, uint32_t rows = S::ROWS) {
+        if constexpr (S::WEIGHTS_AFTER > 0) started = clock_now();
         weight = weight_; weight_scales = weight_scales_;
         tid = threadIdx.x; warp = tid >> 5; lane = tid & 31; j = lane & 3; q = lane >> 2;
         part = warp / GROUPS; group = warp % GROUPS; shared = shared_address(memory);
@@ -234,7 +256,7 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
         const uint64_t turn = S::COPIES > 1 ? static_cast<uint64_t>(blockIdx.x % S::COPIES) * kOperandBytes : 0;
         sender.prepare(shared, input + turn, input_scales + turn, row0, rows);
         find_operand();
-        sums_to = shared + SUMS_AT + ((part * S::TILE_M + q) * S::TILE_N + group * TILES_N * 8 + (j << 1)) * 4;
+        sums_to = shared + SUMS_AT + (part * S::TILE_M + q) * SUMS_PITCH + (group * TILES_N * 8 + (j << 1)) * 4;
     }
     // Also in front of it
     FUSED_FN void load_weights() {
@@ -242,6 +264,7 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
         const char* w = weight + (first << 9) + (lane << 4);
         const char* s = weight_scales + (first << 6) + (q << 3)
                         + (S::SCALES_SHARED_OUT ? ((j & 1) << 2) + ((j >> 1) << 6) : 0);
+        if constexpr (S::WEIGHTS_AFTER > 0) while (clock_now() - started < uint32_t(S::WEIGHTS_AFTER)) {}
         // A region of its own: the assembler puts nothing else between these loads.
         if (computed_here(warp) < uint32_t(S::WARPS)) {
 #pragma unroll
@@ -275,11 +298,13 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
 
     // Behind the wait
     FUSED_FN void send() const { sender.start(); }
-    FUSED_FN void multiply() {
+    // between(): something short, behind the first step's products
+    template <class Between = Nothing> FUSED_FN void multiply(const Between& between = Between()) {
 #pragma unroll
         for (int i = 0; i < TILES_M * TILES_N * 4; ++i) sum[i / 4 / TILES_N][i / 4 % TILES_N][i % 4] = 0.f;
 #pragma unroll
         for (int c = 0; c < MINE; ++c) {
+            if (c == 2) between();
             sender.wait_for(part, c);
 #pragma unroll
             for (int half = 0; half < 2; ++half)
@@ -287,7 +312,7 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
                 for (int m = 0; m < TILES_M; ++m) {
                     uint32_t a[4], a_scale;
                     if constexpr (UNITS) {
-                        const int unit = (S::TILE_M >= S::ROWS ? c / 2 * S::PARTS * TILES_M + m : c / 2) * kUnitBytes;
+                        const int unit = (c / 2 * S::PARTS * TILES_M + m) * kUnitBytes;
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
                             a[i] = load_shared_word(codes_at[c % 2 * 4 + half * 2 + i / 2] + unit + i % 2 * 1024);
@@ -312,13 +337,13 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
 #pragma unroll
             for (int t = 0; t < TILES_N; ++t)
                 FUSED_FOR_HALVES(h)
-                    store_shared2(sums_to + ((m * 16 + h * 8) * S::TILE_N + t * 8) * 4,
+                    store_shared2(sums_to + (m * 16 + h * 8) * SUMS_PITCH + t * 32,
                                   {sum[m][t][2 * h], sum[m][t][2 * h + 1]});
         block_barrier();
     }
     // The sums of a part at a place of the block's tile
     FUSED_FN uint32_t sums_at(int of_part, uint32_t row, uint32_t col) const {
-        return shared + SUMS_AT + ((of_part * S::TILE_M + row) * S::TILE_N + col) * 4;
+        return shared + SUMS_AT + (of_part * S::TILE_M + row) * SUMS_PITCH + col * 4;
     }
     // The tile's pieces, dealt over the threads: a thread's i-th, and its sums.
     static constexpr int TILE_ROWS = S::TILE_M < S::ROWS ? S::TILE_M : S::ROWS, ACROSS = S::TILE_N / 4;
@@ -334,7 +359,7 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
     FUSED_FN void sums(float (&v)[4], uint32_t from) const {   // from: sums_of()
 #pragma unroll
         for (int p = 0; p < S::PARTS; ++p) {
-            const float4 x = load_shared4(from + p * (S::TILE_M * S::TILE_N * 4));
+            const float4 x = load_shared4(from + p * (S::TILE_M * SUMS_PITCH));
             v[0] = p ? v[0] + x.x : x.x; v[1] = p ? v[1] + x.y : x.y; v[2] = p ? v[2] + x.z : x.z; v[3] = p ? v[3] + x.w : x.w;
         }
     }
@@ -342,7 +367,7 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
 private:
     FUSED_FN void find_operand() {
         if constexpr (UNITS) {
-            const uint32_t mine = shared + part * (S::TILE_M >= S::ROWS ? TILES_M : MINE / 2) * kUnitBytes;
+            const uint32_t mine = shared + part * TILES_M * kUnitBytes;
 #pragma unroll
             for (uint32_t i = 0; i < 8; ++i) codes_at[i] = computed_here(mine + (q << 7) + ((i ^ q) << 4) + (j << 2));
             scales_at = computed_here(mine + ((((lane & 1) << 3) + q) << 3) + kUnitScales);

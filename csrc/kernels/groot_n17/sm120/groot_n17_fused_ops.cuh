@@ -31,7 +31,14 @@ FUSED_FN float rsqrt_approx(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1
 FUSED_FN float exp2_approx(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 FUSED_FN float tanh_approx(float x) { float y; asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 FUSED_FN float lane_xor(float x, int mask) { return __shfl_xor_sync(0xffffffffu, x, mask); }
-FUSED_FN int64_t round_to_int64(float x) { int64_t y; asm("cvt.rni.s64.f32 %0, %1;" : "=l"(y) : "f"(x)); return y; }
+// To the nearest whole number, ties to even, for |x| < 2^62: multiples of 2^31 and what is left of them. The instruction that does
+// it at once holds a quarter of the multiprocessor for 64 cycles.
+FUSED_FN int64_t round_to_int64(float x) {
+    int high, low;
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(high) : "f"(x * (1.f / 2147483648.f)));
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(low) : "f"(fmaf(static_cast<float>(high), -2147483648.f, x)));
+    return (static_cast<int64_t>(high) << 31) + low;
+}
 
 // x (1 + tanh(x (a + b x^2))) / 2, and x / (1 + exp(-x)) in the same form
 FUSED_FN float gelu(float x) {
@@ -53,6 +60,7 @@ FUSED_FN float2 from_fp16(uint32_t w) {
     return {from_fp16(static_cast<uint16_t>(w)), from_fp16(static_cast<uint16_t>(w >> 16))};
 }
 
+FUSED_FN uint32_t clock_now() { uint32_t t; asm volatile("mov.u32 %0, %%clock;" : "=r"(t) :: "memory"); return t; }
 // x, computed here: without this the compiler works addresses out again in every round of a loop.
 FUSED_FN uint32_t computed_here(uint32_t x) { asm volatile("" : "+r"(x)); return x; }
 
@@ -113,6 +121,17 @@ FUSED_FN void store_shared2(uint32_t at, float2 x) {
 FUSED_FN void store_shared(uint32_t at, uint32_t x) { asm volatile("st.shared.u32 [%0], %1;" :: "r"(at), "r"(x) : "memory"); }
 FUSED_FN void store_shared(uint32_t at, uint16_t x) { asm volatile("st.shared.u16 [%0], %1;" :: "r"(at), "h"(x) : "memory"); }
 
+// How a block's box of an output lies in shared memory. A warp's lanes store to eight rows at once. Rows of 64 or 128 bytes have
+// their 16-byte pieces exchanged by the row's number, which puts the eight into different banks: the store takes one cycle, not
+// eight. The copies out undo it. Wider rows lie as such columns of 128 bytes, one behind the other.
+FUSED_FN constexpr bool exchanged(int row_bytes) { return row_bytes == 64 || row_bytes % 128 == 0; }
+// The place of a row's 16-byte piece in a box of ROWS rows; row8: the row's number modulo 8
+template <int ROW_BYTES, int ROWS> FUSED_FN uint32_t in_box(uint32_t row, uint32_t row8, uint32_t piece) {
+    if constexpr (!exchanged(ROW_BYTES)) return row * ROW_BYTES + (piece << 4);
+    else if constexpr (ROW_BYTES == 64) return row * 64 + ((piece ^ (row8 >> 1)) << 4);
+    else return (piece >> 3) * (ROWS * 128) + row * 128 + (((piece & 7) ^ row8) << 4);
+}
+
 // ── Order ───────────────────────────────────────────────────────────────
 FUSED_FN void block_barrier() { asm volatile("bar.sync 0;" ::: "memory"); }
 FUSED_FN void warp_barrier() { asm volatile("bar.warp.sync 0xffffffff;" ::: "memory"); }
@@ -132,24 +151,21 @@ FUSED_FN void wait_for_predecessor() { asm volatile("griddepcontrol.wait;" ::: "
     } while (0)
 #define FUSED_KEEP_LOADS_ABOVE() FUSED_KEEP_ABOVE(0)
 
-// Rows counted between launches: a block starts when the rows it reads are finished, not when the whole launch in front
-// of it is. A counter is a line of memory; it holds the number of blocks that have finished its rows.
-constexpr int kCounterStride = 128;
-FUSED_FN void await_rows(const char* counters, uint32_t first, int count, uint32_t blocks) {
-    const char* at = counters + static_cast<uint64_t>(first * kCounterStride);
-#pragma unroll
-    for (int i = 0; i < count; ++i) {
-        uint32_t n;
-        do {
-            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(at + i * kCounterStride) : "memory");
-        } while (n != blocks);
-    }
-    asm volatile("fence.proxy.async.global;" ::: "memory");
+// Launches of the vision tower do not wait for the whole launch in front: every tile of an output has a word in device memory,
+// which the block that has written the tile sets, and a block waits for the words of the tiles it reads.
+FUSED_FN uint32_t tile_word(const char* words, uint32_t which) {
+    uint32_t n;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(words + static_cast<uint64_t>(which * 4)) : "memory");
+    return n;
 }
-FUSED_FN void count_rows(char* counters, uint32_t which) {
-    asm volatile("fence.acq_rel.gpu;\n red.relaxed.gpu.global.add.u32 [%0], %1;"
-                 :: "l"(counters + static_cast<uint64_t>(which * kCounterStride)), "r"(1u) : "memory");
+FUSED_FN void tile_done(char* words, uint32_t which) {        // behind stores_seen()
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(words + static_cast<uint64_t>(which * 4)), "r"(1u) : "memory");
 }
+// What this block has written, copies included, is there for whoever sees a word it sets from here on.
+FUSED_FN void stores_seen() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
+// Copies sent for from here on read what the words seen so far stand for.
+FUSED_FN void copies_see_loads() { asm volatile("fence.proxy.async.global;" ::: "memory"); }
+FUSED_FN uint32_t lanes_that(bool x) { return __ballot_sync(0xffffffffu, x); }
 
 // ── Bulk copies ─────────────────────────────────────────────────────────
 // A copy barrier: 8 bytes of shared memory that turn over when what they expect has arrived.
@@ -316,20 +332,29 @@ FUSED_FN void clear_row_sums(char* stats, uint32_t row) {
 constexpr float kRound = 12582912.f;                          // 1.5 * 2^23: a sum with it ends in the bits of an integer
 constexpr uint32_t kRoundBits = 0x4B400000u;
 
-template <int N> FUSED_FN float largest_magnitude(const float (&x)[N]) {       // over this lane's group of four, too
+// The largest magnitude of a lane's numbers, and their sum and that of their squares: its own, and over its group of four lanes
+template <int N> FUSED_FN float own_largest(const float (&x)[N]) {
     float m = fabsf(x[0]);
 #pragma unroll
     for (int i = 1; i < N; ++i) m = fmaxf(m, fabsf(x[i]));
+    return m;
+}
+template <int N> FUSED_FN float2 own_sums(const float (&x)[N]) {
+    float s = x[0], q = x[0] * x[0];
+#pragma unroll
+    for (int i = 1; i < N; ++i) { s = s + x[i]; q = fmaf(x[i], x[i], q); }
+    return {s, q};
+}
+template <int N> FUSED_FN float largest_magnitude(const float (&x)[N]) {
+    float m = own_largest(x);
     m = fmaxf(m, lane_xor(m, 1));
     return fmaxf(m, lane_xor(m, 2));
 }
 template <int N> FUSED_FN float2 sum_and_squares(const float (&x)[N]) {
-    float s = x[0], q = x[0] * x[0];
+    float2 s = own_sums(x);
 #pragma unroll
-    for (int i = 1; i < N; ++i) { s = s + x[i]; q = fmaf(x[i], x[i], q); }
-#pragma unroll
-    for (int o = 1; o < 4; o *= 2) { s = s + lane_xor(s, o); q = q + lane_xor(q, o); }
-    return {s, q};
+    for (int o = 1; o < 4; o *= 2) s = {s.x + lane_xor(s.x, o), s.y + lane_xor(s.y, o)};
+    return s;
 }
 struct Quantizer {                                            // values up to `largest` -> -127 .. 127
     float scale, inverse;

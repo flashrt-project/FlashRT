@@ -118,6 +118,8 @@
 #endif
 #ifdef FLASHRT_HAVE_GROOT_N17_FUSED
 #include "kernels/groot_n17/sm120/groot_n17_fused_registry.h"
+#include "runtime/graph_host_call.h"
+#include <memory>
 #endif
 #if defined(ENABLE_CUTLASS_SM120_NVFP4_W4A16) || defined(ENABLE_CUTLASS_SM100_NVFP4_W4A16)
 #include "quantize/nvfp4_sf_reshape_sm120.cuh"
@@ -14187,5 +14189,58 @@ m.def("hyvla_vit_add_layer_norm_to_fp8_block128_bf16",
             }
         throw py::key_error(name);
     }, py::arg("name"), "The CUkernel of a fused GR00T N1.7 kernel, as an integer.");
+
+    using flash_rt::GraphHostCall;
+    py::class_<GraphHostCall>(m, "GraphHostCall",
+        "Calls of a CUDA graph from host memory to host memory (csrc/runtime/graph_host_call.h).")
+        .def(py::init([](const std::vector<std::pair<std::size_t, bool>>& inputs, std::size_t outputs) {
+            std::vector<GraphHostCall::Input> all;
+            for (const auto& [bytes, bf16] : inputs) all.push_back({bytes, bf16});
+            return std::make_unique<GraphHostCall>(std::move(all), outputs);
+        }), py::arg("inputs"), py::arg("outputs"),
+            "Page-locked memory for inputs of (bytes, whether they are BF16 values), one behind the other, and an output of "
+            "so many BF16 values.")
+        .def("input_address", &GraphHostCall::input_address, py::arg("index"))
+        .def_property_readonly("output_address", &GraphHostCall::output_address)
+        .def_property_readonly("done_address", &GraphHostCall::done_address)
+        .def("call", [](GraphHostCall& self, uintptr_t graph, uintptr_t stream, py::tuple inputs, py::handle output) {
+            struct View {                                     // contiguous, or the buffer protocol raises
+                Py_buffer b{};
+                View(py::handle from, int flags) {
+                    if (PyObject_GetBuffer(from.ptr(), &b, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | flags)) throw py::error_already_set();
+                }
+                View(const View&) = delete;
+                ~View() { PyBuffer_Release(&b); }
+                bool fp32() const { return std::strcmp(b.format, "f") == 0; }
+            };
+            if (inputs.size() != self.inputs().size())
+                throw py::value_error("expected " + std::to_string(self.inputs().size()) + " inputs");
+            std::vector<std::unique_ptr<View>> views;
+            std::vector<GraphHostCall::Source> sources;
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                views.push_back(std::make_unique<View>(inputs[i], 0));
+                const View& v = *views.back();
+                const std::size_t bytes = v.b.len, size = self.inputs()[i].bytes;
+                const bool converts = self.inputs()[i].bf16 && v.fp32();
+                if (converts ? bytes > 2 * size : bytes != size || v.fp32())
+                    throw py::value_error("input " + std::to_string(i) + ": expected " + std::to_string(size) + " bytes"
+                                          + (self.inputs()[i].bf16 ? ", or up to " + std::to_string(size / 2) + " fp32 values" : ""));
+                sources.push_back({v.b.buf, bytes, converts});
+            }
+            const View out(output, PyBUF_WRITABLE);
+            if (!out.fp32() || static_cast<std::size_t>(out.b.len) != self.outputs() * 4)
+                throw py::value_error("expected an output of " + std::to_string(self.outputs()) + " fp32 values");
+            py::gil_scoped_release release;
+            return self.call(reinterpret_cast<cudaGraphExec_t>(graph), to_stream(stream), sources,
+                             static_cast<float*>(out.b.buf));
+        }, py::arg("graph"), py::arg("stream"), py::arg("inputs"), py::arg("output"),
+           "Copies the inputs (buffers: the bytes themselves, or fp32 values for a BF16 input, filled up with 0), launches "
+           "the graph, waits for its word and returns it, with the answer in ``output`` (fp32).")
+        .def("stay_awake", [](GraphHostCall& self, int core, uintptr_t idle_graph, uintptr_t stream, double microseconds) {
+            self.stay_awake(core, reinterpret_cast<cudaGraphExec_t>(idle_graph), to_stream(stream), microseconds);
+        }, py::arg("core") = -1, py::arg("idle_graph") = 0, py::arg("stream") = 0, py::arg("microseconds") = 1000.0,
+           "Calls are made by a thread that does not sleep, until sleep().")
+        .def("sleep", &GraphHostCall::sleep, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("awake", &GraphHostCall::awake);
 #endif
 }

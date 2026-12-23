@@ -23,20 +23,16 @@ buffers, so threads have to take turns. Linux only.
 
 from __future__ import annotations
 
-import ctypes
 import time
+import weakref
 
+import numpy as np
 import torch
 
 from flash_rt.frontends.torch.groot_n17_rtx_fp4 import GrootN17TorchFrontendRtxFP4
 from flash_rt.models.groot_n17 import pipeline_rtx_fused as P
 
-_NOT_READY = 600                             # CUDA_ERROR_NOT_READY
 _LAYOUT = ("grid_thw", "visual_pos_masks", "rope_cos", "rope_sin")
-
-
-def _line(size: int) -> int:
-    return -(-size // 256) * 256
 
 
 def _check_token_ids(input_ids, image: torch.Tensor, vocabulary: int, placeholder: "int | None" = None) -> tuple:
@@ -57,22 +53,13 @@ def _check_token_ids(input_ids, image: torch.Tensor, vocabulary: int, placeholde
     return ids, placeholder
 
 
-class _HostMemory:
-    """Page-locked memory a call goes through: what comes in, what goes out."""
-
-    def __init__(self):
-        state, noise = _line(P.PICTURE_BYTES), _line(P.PICTURE_BYTES) + _line(P.STATE_BYTES)
-        done = _line(P.ACTION_BYTES)
-        self._into = torch.zeros(noise + _line(P.ACTION_BYTES), dtype=torch.uint8).pin_memory()
-        self._out = torch.zeros(done + 256, dtype=torch.uint8).pin_memory()
-        self.pictures = self._into[:P.PICTURE_BYTES].numpy().reshape(P.VIEWS, P.SIDE, P.SIDE, 3)
-        self.state = self._into[state:state + P.STATE_BYTES].view(torch.bfloat16)
-        self.noise = self._into[noise:noise + P.ACTION_BYTES].view(torch.bfloat16)
-        self.actions = self._out[:P.ACTION_BYTES].view(torch.bfloat16)
-        self.done = self._out[done:].view(torch.int32).numpy()
-        base, back = self._into.data_ptr(), self._out.data_ptr()
-        self.pointers = {"pictures": base, "state": base + state, "noise": base + noise, "actions": back,
-                         "done": back + done}
+def _values(x):
+    """Numbers as contiguous numpy fp32; those that are, as they are. Few steps: behind a sleep each takes microseconds."""
+    if torch.is_tensor(x):
+        x = x.detach().float().cpu().numpy()
+    elif type(x) is not np.ndarray or x.dtype != np.float32:
+        x = np.asarray(x, np.float32)
+    return x if x.flags.c_contiguous else np.ascontiguousarray(x)
 
 
 class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
@@ -249,7 +236,11 @@ class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
         self._gemm = self._fvk.GemmRunner()
         self._kernels = P.load_kernels()
         self._make_weights(layout["pe_pos"], steps)
-        self._buffers, self._host = FusedBuffers(device), _HostMemory()
+        self._buffers, self._ids_in_use = FusedBuffers(device), None
+        self._host = self._fvk.GraphHostCall([*[(P.PICTURE_BYTES // P.VIEWS, False)] * P.VIEWS, (P.STATE_BYTES, True),
+                                              (P.ACTION_BYTES, True)], P.HORIZON * P.ACTION_VALUES)
+        # Its thread must not outlive the interpreter, whoever keeps this object: the process would end in a crash.
+        self._sleep = weakref.finalize(self, self._host.sleep)
         self._layout_tensors = [
             rope_table(layout["mrope_cos"], layout["mrope_sin"], P.TOKENS),
             *((mask.nonzero()[:, 0].to(torch.uint32).contiguous().to(device)) for mask in (~image, image))]
@@ -286,20 +277,25 @@ class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
             with torch.cuda.device(self.device):
                 graph, stream = KernelGraph(), self._stream.cuda_stream
                 P.policy(graph, self._kernels, self._buffers.pointers, self._weights, self._dims, self._captured(),
-                         stream=stream, host=self._host.pointers if source == "host" else None,
+                         stream=stream, host=self._host_addresses() if source == "host" else None,
                          frame=source == "device")
                 self._graphs[source] = graph.build()
                 self._prime()
                 torch.cuda.synchronize()
         return self._graphs[source]
 
+    def _host_addresses(self) -> dict:
+        host = self._host
+        return {"pictures": host.input_address(0), "state": host.input_address(P.VIEWS),
+                "noise": host.input_address(P.VIEWS + 1), "actions": host.output_address, "done": host.done_address}
+
     def _prime(self) -> None:
         """One early-start launch on the graphs' stream. Replays behind it have
         been measured to run their early-start edges tens of microseconds
         faster (driver 580); ordinary launches on the stream undo that, so
         nothing else is launched there."""
-        self._kernels["clear_counters"].launch(self._stream.cuda_stream, early_start=True,
-                                               counters=self._buffers.pointers["v_counters"], count=0)
+        self._kernels["clear_tile_words"].launch(self._stream.cuda_stream, early_start=True,
+                                                 words=self._buffers.pointers["v_tile_words"], count=0)
 
     # ── Calls ─────────────────────────────────────────────────────────────
 
@@ -308,8 +304,18 @@ class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
         self._check_prepared()
         row = torch.zeros(P.TOKENS + 1, dtype=torch.int64)       # behind the ids: that none of them was refused
         row[:self.Se] = self._checked_ids(input_ids)
+        self._ids_in_use = None
         torch.cuda.current_stream(self.device).wait_stream(self._stream)      # a call may still be reading them
         self._buffers["token_ids"].copy_(row)                    # from host memory: there when this returns
+        self._ids_in_use = row[:self.Se].numpy().tobytes()
+
+    def _in_use(self, input_ids) -> bool:
+        """Whether these are the token ids :meth:`set_token_ids` has set last,
+        and no :meth:`infer` has brought others since."""
+        if self._ids_in_use is None or torch.is_tensor(input_ids) and input_ids.is_cuda:
+            return False
+        ids = np.asarray(input_ids)
+        return ids.dtype == np.int64 and ids.tobytes() == self._ids_in_use
 
     def _checked_ids(self, input_ids) -> torch.Tensor:
         return _check_token_ids(input_ids, self._image, self._embed_tokens_w.shape[0], self._placeholder)[0]
@@ -317,7 +323,7 @@ class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
     def _stage(self, aux: dict) -> None:
         """The frame as it comes into the buffers the graph converts it from,
         on the caller's stream: copies, no arithmetic."""
-        b, ids = self._buffers, torch.as_tensor(aux["input_ids"])
+        b, ids, self._ids_in_use = self._buffers, torch.as_tensor(aux["input_ids"]), None
         if not ids.is_cuda:                  # those on the device the graph checks (check_token_ids)
             ids = self._checked_ids(ids)
         b["token_ids_in"][:self.Se].copy_(ids.reshape(-1))
@@ -367,59 +373,59 @@ class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
         Returns:
             fp32 numpy array [1, 40, 132], the normalized actions.
         """
-        import numpy as np
         self._check_prepared()
-        if input_ids is not None:
+        if input_ids is not None and not self._in_use(input_ids):
             self.set_token_ids(input_ids)
         start = time.perf_counter()
-        host = self._host
         if len(pictures) != P.VIEWS:
             raise ValueError(f"expected {P.VIEWS} pictures, got {len(pictures)}")
-        for view, picture in enumerate(pictures):
-            picture = np.asarray(picture)
+        inputs = []
+        for picture in pictures:
+            if type(picture) is not np.ndarray:
+                picture = np.asarray(picture)
             if picture.shape != (P.SIDE, P.SIDE, 3) or picture.dtype != np.uint8:
                 raise ValueError(f"expected uint8 pictures of [{P.SIDE}, {P.SIDE}, 3], got {picture.dtype} "
                                  f"{list(picture.shape)}")
-            host.pictures[view] = picture
-        state = torch.as_tensor(state_normalized).reshape(-1)
-        if state.numel() > P.ACTION_VALUES:
-            raise ValueError(f"expected up to {P.ACTION_VALUES} state values, got {state.numel()}")
-        host.state[:state.numel()].copy_(state)
-        host.state[state.numel():P.ACTION_VALUES].zero_()
+            inputs.append(picture if picture.flags.c_contiguous else np.ascontiguousarray(picture))
+        state = _values(state_normalized)
+        if state.size > P.ACTION_VALUES:
+            raise ValueError(f"expected up to {P.ACTION_VALUES} state values, got {state.size}")
         if initial_noise is None:
-            host.noise.normal_()
-        else:
-            host.noise.copy_(torch.as_tensor(initial_noise).reshape(P.HORIZON * P.ACTION_VALUES))
-        host.done[0] = 0
-        try:
-            self._graph("host").launch(self._stream.cuda_stream)
-            self._await_done()
-        except BaseException:                # an interrupt too: the graph may still use the host memory
-            self._stream.synchronize()
-            raise
-        if host.done[0] != 1:
+            initial_noise = torch.empty(P.HORIZON * P.ACTION_VALUES, dtype=torch.bfloat16).normal_()
+        noise = _values(initial_noise)
+        if noise.size != P.HORIZON * P.ACTION_VALUES:
+            raise ValueError(f"expected initial_noise of [{P.HORIZON}, {P.ACTION_VALUES}], got {noise.size} values")
+        actions = np.empty((1, P.HORIZON, P.ACTION_VALUES), np.float32)
+        graph = self._graph("host")
+        if self._host.call(graph.executable, self._stream.cuda_stream, (*inputs, state, noise), actions) != 1:
             raise ValueError("the token ids in use, those of the last infer(), were refused: outside the vocabulary of "
                              f"{self._embed_tokens_w.shape[0]}, or without the image placeholder ({self._placeholder}) "
                              "at the prepared image positions and nowhere else")
-        actions = host.actions.float().view(1, P.HORIZON, P.ACTION_VALUES).numpy()
         self.latency_records.append((time.perf_counter() - start) * 1000)
         return actions
 
-    def _await_done(self) -> None:
-        """Until the graph has set its word in host memory; looks at the
-        stream now and then, so that a failed launch raises."""
-        from flash_rt.runtime.kernel_launch import check, driver
-        done, stream = self._host.done, ctypes.c_void_p(self._stream.cuda_stream)
-        while True:
-            for _ in range(20000):
-                if done[0]:
-                    return
-            status = driver().cuStreamQuery(stream)
-            if status != _NOT_READY:
-                check(status, "the fused GR00T N1.7 graph")
-                if done[0]:
-                    return
-                raise RuntimeError("the fused GR00T N1.7 graph ended without actions")
+    def stay_awake(self, core: "int | None" = None) -> None:
+        """For a control loop that sleeps between its calls: until
+        :meth:`sleep`, a thread that does not sleep makes the calls of
+        :meth:`infer_pictures`, and keeps the GPU awake with an empty launch a
+        millisecond. Without it the first microseconds of a call go to a
+        slow core with cold caches. It takes a whole CPU core; ``core``: which
+        one, None: any."""
+        from flash_rt.runtime.kernel_graph import KernelGraph
+        self._check_prepared()
+        with torch.cuda.device(self.device):
+            if not hasattr(self, "_idle"):
+                graph = KernelGraph()
+                graph.add(self._kernels["clear_tile_words"], grid=(1, 1, 1),
+                          words=self._buffers.pointers["v_tile_words"], count=0)
+                self._idle = graph.build(), torch.cuda.Stream(self.device)
+            graph, stream = self._idle
+            self._host.stay_awake(-1 if core is None else int(core), graph.executable, stream.cuda_stream)
+
+    def sleep(self) -> None:
+        """Ends :meth:`stay_awake`."""
+        self._check_prepared()
+        self._host.sleep()
 
     def infer(self, state_normalized: torch.Tensor, *, aux: "dict | None" = None, initial_noise=None,
               num_inference_timesteps: "int | None" = None, action_horizon: int = 40, num_timestep_buckets: int = 1000,
@@ -468,6 +474,8 @@ class GrootN17TorchFrontendRtxFused(GrootN17TorchFrontendRtxFP4):
             return actions
 
     def __del__(self):
+        if hasattr(self, "_sleep"):
+            self._sleep()
         stream = getattr(self, "_stream", None)
         if stream is not None:               # a call that nothing waited for may still be using the buffers
             try:

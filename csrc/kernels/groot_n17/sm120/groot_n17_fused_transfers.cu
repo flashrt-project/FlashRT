@@ -8,11 +8,13 @@ namespace transfers {
 
 constexpr int SIDE = 256, CROP = 243, PATCH = 16, PATCH_VALUES = 3 * 2 * PATCH * PATCH;
 
-FUSED_KERNEL(clear_counters, 256, char* counters, uint32_t count) {
+FUSED_KERNEL(clear_tile_words, 256, char* words, uint32_t count) {                // count: of 128 bytes
     let_successor_start();
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     wait_for_predecessor();
-    if (i < count) store<uint32_t>(counters, static_cast<uint64_t>(i) * kCounterStride, 0u);
+#pragma unroll
+    for (int piece = 0; piece < 8; ++piece)
+        if (i < count) store<uint4>(words, i * 128ull + 16 * piece, uint4{0, 0, 0, 0});
 }
 FUSED_KERNEL(copy, 256, uint32_t count, const char* input, char* output) {      // count: of 16 bytes
     let_successor_start();

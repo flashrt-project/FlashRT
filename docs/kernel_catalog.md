@@ -274,19 +274,22 @@ explicitly on the Torch RTX frontend.
 `csrc/kernels/groot_n17/sm120`. They are registered by name instead of bound one
 by one: `groot_n17_fused_kernels()` lists them with their parameters,
 `groot_n17_fused_kernel_handle(name)` gives the kernel, and
-`flash_rt/runtime/kernel_launch.py` launches it. See
+`flash_rt/runtime/kernel_launch.py` launches it. The same option builds
+`GraphHostCall`, which copies a call's inputs to page-locked memory, launches a
+graph, waits for its word and returns its output, all without the interpreter
+(`csrc/runtime/graph_host_call.h`). See
 [GROOT N1.7 NVFP4](groot_n17_rtx_nvfp4.md).
 
 | Group | Kernels | What it is |
 |---|---|---|
 | Input / output | `copy`, `pixels`, `actions_to_host` | Page-locked host memory to the device and back, crop and resize |
 | Input / output on the device | `pixel_values`, `check_token_ids`, `state_to_bf16`, `actions_to_fp32` | FP32 pixel values to INT8 patches, token ids checked, FP32 state to BF16 and actions back |
-| Patch embedding, helper | `vit_patch_embed`, `clear_counters` | INT8 patches to the first residual and operand; counters to zero |
+| Patch embedding, helper | `vit_patch_embed`, `clear_tile_words` | INT8 patches to the first residual and operand; the words that say which tiles are written to zero |
 | Products behind a norm | `vit_qkv_first`, `vit_qkv`, `vit_ffn_up`, `llm_qkv`, `llm_ffn_up`, `vlsa_qkv`, `vlsa_ffn_up` | INT8 GEMM with the norm applied to its result, + rotary embedding, or activation and INT8 output |
 | Products into the residual | `vit_attention_output`, `vit_ffn_down`, `llm_attention_output`, `llm_ffn_down`, `llm_ffn_down_deepstack`, `vlsa_ffn_down`, `vlsa_ffn_down_last` | INT8 GEMM + bias + residual, the next INT8 operand and the row statistics of its norm |
 | Attention | `vit_attention`, `llm_attention`, `vlsa_attention` | Per view, causal with grouped keys, and full attention; INT8 output |
 | Norms at stage borders | `llm_first_norm`, `vlsa_first_norm` | First operand and row statistics of a stage |
-| Mergers | `tap_norm`, `tap_fc1`, `tap_fc2`, `merger_norm`, `merger_fc1`, `merger_fc2` | 2 x 2 patches to a language model row; DeepStack taps and the final merger |
+| Mergers | `tap_norm`, `tap_fc1`, `tap_fc2`, `merger_norm`, `merger_fc1`, `merger_fc2` | 2 x 2 patches to a language model row; DeepStack taps (a quarter of a product per launch) and the final merger |
 | Cross-attention keys and values | `cross_text_rows`, `cross_image_rows`, `cross_text_kv` | NVFP4 operands from the features' text and image rows, the text rows' product |
 | DiT | `dit_cross_attention_kv64`, `dit_cross_attention_kv128`, `dit_self_qkv`, `dit_self_attention`, `dit_attention_output`, `dit_ffn_up`, `dit_ffn_down`, `dit_ffn_down_last` | NVFP4 products with AdaLN / LayerNorm, attention, GELU, residual and the next operand |
 | Action encoder / decoder | `action_encode_in`, `action_encode_out`, `action_decode_in`, `action_decode_out` | BF16 products with norm, activation, Euler step and residual setup |

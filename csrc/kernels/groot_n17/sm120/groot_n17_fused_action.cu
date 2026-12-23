@@ -20,23 +20,29 @@ struct SelfQkv : Nvfp4Defaults {
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
     static constexpr bool SUMS_OVER_OPERAND = true;
+    static constexpr int SUMS_GAP = 32;
 };
 struct AttentionOutput : Nvfp4Defaults {
     static constexpr int N = WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 32, WARPS = 4, PARTS = 2, RUNS = 3, COPIES = 3;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kUnits;
+    static constexpr int SUMS_GAP = 32;
 };
 struct FfnUp : Nvfp4Defaults {
     static constexpr int N = FFN, K = WIDTH, TILE_M = 48, TILE_N = 96, WARPS = 8, PARTS = 2, RUNS = 3, COPIES = 3;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kUnits;
     static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr Send SEND = Send::kApart;
+    static constexpr int SUMS_GAP = 32, NORMS_WARP = 1;
 };
 struct FfnDown : Nvfp4Defaults {
-    static constexpr int N = WIDTH, K = FFN, TILE_M = 16, TILE_N = 48, WARPS = 8, PARTS = 8, RUNS = 8;
+    static constexpr int N = WIDTH, K = FFN, TILE_M = 16, TILE_N = 48, WARPS = 8, PARTS = 8, RUNS = 12;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kUnits;
     static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr Send SEND = Send::kFirstStepFirst;
+    static constexpr int WEIGHTS_AFTER = 2000;
 };
 struct TextKv : Nvfp4Defaults {
     static constexpr int N = 2 * WIDTH, K = FEATURES, TILE_M = 32, TILE_N = 96, WARPS = 8, PARTS = 4, RUNS = 0;
@@ -158,11 +164,11 @@ struct ToSequence {                                           // Action a is row
     }
     FUSED_FN uint64_t seen() const { return word(b) ^ next.seen(); }
     FUSED_FN void behind(const Quad& at) { s = load<uint2>(state, static_cast<uint64_t>(at.col) * 2); }
-    FUSED_FN void finish(const Quad& at, float (&v)[4]) const {
+    FUSED_FN void finish(const Quad& at, float (&v)[4]) {
         const uint2 x = {first ? s.x : to_bf16(v[0] + b.x, v[1] + b.y), first ? s.y : to_bf16(v[2] + b.z, v[3] + b.w)};
         const Quad row = to(at);
         store_if(row.ok, bf16_place(residual, WIDTH, row), x);
-        next.put(row, x);
+        next.work_out(row, x); next.put(row); next.count(row);
     }
 };
 struct NormedRelu {
@@ -277,7 +283,8 @@ FUSED_KERNEL(dit_ffn_up, Nvfp4Product<FfnUp>::THREADS,
     static __shared__ __align__(128) char memory[Nvfp4Product<FfnUp>::SHARED_BYTES];
     let_successor_start();
     Nvfp4Product<FfnUp> p(memory, weight, weight_sf, input, nullptr);
-    run_layer(p, NormedGelu<WIDTH, InUnits>{Gain(input_gs, weight_gs), {output, FFN / 256}, {input_stats, eps, norm_c1, norm_c2}});
+    run_layer(p, NormedGelu<WIDTH, InSteps<FfnDown::PARTS>>{Gain(input_gs, weight_gs), {output, FFN / 256},
+                                                            {input_stats, eps, norm_c1, norm_c2}});
 }
 FUSED_KERNEL(dit_ffn_down, Nvfp4Product<FfnDown>::THREADS,
              const char* weight, const char* weight_sf, const char* input, const float* input_gs,

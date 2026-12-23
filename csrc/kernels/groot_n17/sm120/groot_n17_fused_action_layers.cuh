@@ -7,7 +7,7 @@
 //   before(piece)      loads constants and works out addresses
 //   seen()             a word made of them (FUSED_KEEP_ABOVE)
 //   behind(piece)      loads what changes
-//   finish(piece, v)   takes the four sums
+//   finish(piece, v)   takes the four sums; or, for the pieces side by side, work_out(piece, v), put(piece) and count(piece)
 #pragma once
 #include "groot_n17_fused_bf16_product.cuh"
 #include "groot_n17_fused_nvfp4_product.cuh"
@@ -15,10 +15,15 @@
 namespace flash_rt {
 namespace groot_n17_fused {
 
-struct Nothing { FUSED_FN void operator()() const {} };
+// Whether a layer normalizes the product's rows (SharedNorm norm), and whether it finishes in steps
+template <class Layer> FUSED_FN constexpr bool normalizes(decltype(Layer::norm.at)) { return true; }
+template <class Layer> FUSED_FN constexpr bool normalizes(...) { return false; }
+template <class Layer> FUSED_FN constexpr bool in_steps(decltype(&Layer::work_out)) { return true; }
+template <class Layer> FUSED_FN constexpr bool in_steps(...) { return false; }
 
 template <class Product, class Layer, class Also = Nothing>
 FUSED_FN void run_layer(Product& product, const Layer& common, const Also& also_behind = Also()) {
+    constexpr bool kNorm = normalizes<Layer>(0);
     Layer layer[Product::QUADS];
     Quad piece[Product::QUADS];
     uint32_t sums[Product::QUADS];
@@ -26,10 +31,18 @@ FUSED_FN void run_layer(Product& product, const Layer& common, const Also& also_
     for (int i = 0; i < Product::QUADS; ++i) {
         layer[i] = common; piece[i] = product.piece(i); sums[i] = product.sums_of(piece[i]);
         layer[i].before(piece[i]);
+        if constexpr (kNorm) layer[i].norm.at = product.shared + Product::NORMS_AT + (piece[i].row - product.row0) * 8;
+    }
+    // The rows' norms: a thread works out one, which is in shared memory before the barrier the sums meet at.
+    const char* row_stats = nullptr;
+    uint32_t norm_row = 0;
+    if constexpr (kNorm) {
+        norm_row = product.tid - Product::S::NORMS_WARP * 32u;
+        row_stats = common.norm.stats + static_cast<uint64_t>(product.row0 + norm_row) * kStatsStride;
     }
     product.load_weights();
     FUSED_KEEP_ABOVE([&] {
-        uint64_t x = product.seen();
+        uint64_t x = product.seen() ^ as_word(row_stats);
 #pragma unroll
         for (int i = 0; i < Product::QUADS; ++i) x ^= sums[i] ^ layer[i].seen();
         return x;
@@ -39,12 +52,33 @@ FUSED_FN void run_layer(Product& product, const Layer& common, const Also& also_
     also_behind();
 #pragma unroll
     for (int i = 0; i < Product::QUADS; ++i) layer[i].behind(piece[i]);
-    product.multiply();
+    if constexpr (kNorm) {
+        const bool mine = norm_row < uint32_t(Product::TILE_ROWS) && product.row0 + norm_row < uint32_t(Product::S::ROWS);
+        longlong2 row_sums = {0, 0};
+        if (mine) row_sums = load<longlong2>(row_stats);
+        product.multiply([&] {
+            if (!mine) return;
+            const RowNorm n = row_norm(row_moments(row_sums, Product::S::K), common.norm.eps);
+            store_shared2(product.shared + Product::NORMS_AT + norm_row * 8, {n.mean, n.scale});
+        });
+    } else product.multiply();
+    if constexpr (in_steps<Layer>(0)) {
+        float v[Product::QUADS][4];
 #pragma unroll
-    for (int i = 0; i < Product::QUADS; ++i) {
-        float v[4];
-        product.sums(v, sums[i]);
-        layer[i].finish(piece[i], v);
+        for (int i = 0; i < Product::QUADS; ++i) product.sums(v[i], sums[i]);
+#pragma unroll
+        for (int i = 0; i < Product::QUADS; ++i) layer[i].work_out(piece[i], v[i]);
+#pragma unroll
+        for (int i = 0; i < Product::QUADS; ++i) layer[i].put(piece[i]);
+#pragma unroll
+        for (int i = 0; i < Product::QUADS; ++i) layer[i].count(piece[i]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < Product::QUADS; ++i) {
+            float v[4];
+            product.sums(v, sums[i]);
+            layer[i].finish(piece[i], v);
+        }
     }
 }
 FUSED_FN uint32_t word(const uint2& x) { return x.x ^ x.y; }
@@ -72,10 +106,26 @@ struct DeferredNorm {
     FUSED_FN uint64_t seen() const { return as_word(from) ^ word(a) ^ word(b); }
     FUSED_FN void behind(const Quad&) { row_sums = load<longlong2>(from); }
     FUSED_FN void apply(float (&v)[4], float alpha, int width) const {
-        const RowNorm norm = row_norm(row_moments(row_sums, width), eps);
+        apply(v, alpha, row_norm(row_moments(row_sums, width), eps));
+    }
+    FUSED_FN void apply(float (&v)[4], float alpha, const RowNorm& norm) const {
         const float scale = alpha * norm.scale;
         v[0] = fmaf(v[0], scale, fmaf(-norm.mean, a.x, b.x)); v[1] = fmaf(v[1], scale, fmaf(-norm.mean, a.y, b.y));
         v[2] = fmaf(v[2], scale, fmaf(-norm.mean, a.z, b.z)); v[3] = fmaf(v[3], scale, fmaf(-norm.mean, a.w, b.w));
+    }
+};
+// The same behind an NVFP4 product, where one thread works a row's norm out (run_layer): to turn a 64-bit whole number into a
+// float holds a quarter of the multiprocessor for 64 cycles.
+struct SharedNorm : DeferredNorm {
+    uint32_t at;                                              // the row's norm in shared memory
+    FUSED_FN SharedNorm() {}
+    FUSED_FN SharedNorm(const char* stats_, float eps_, const float* c1_, const float* c2_) : at(0) {
+        stats = stats_; eps = eps_; c1 = c1_; c2 = c2_;
+    }
+    FUSED_FN uint64_t seen() const { return DeferredNorm::seen() ^ at; }
+    FUSED_FN void apply(float (&v)[4], float alpha) const {
+        const float2 n = load_shared2(at);
+        DeferredNorm::apply(v, alpha, RowNorm{n.x, n.y});
     }
 };
 struct Bf16Bias {                                             // v alpha + bias, rounded to BF16 after each step
@@ -106,27 +156,33 @@ struct HandOn {
     const char* norm_scale;                                   // [width] BF16: the norm's weight is 1 + this
     char* stats; To to;
     uint2 w; Place place; char* counters;
+    uint32_t codes, scale; long long n1, n2;
     FUSED_FN void before(const Quad& at) {
         counters = stats + at.row * kStatsStride;
         if (COPIES == 0) return;
         w = load<uint2>(norm_scale, static_cast<uint64_t>(at.col) * 2); place = to(at.row, at.col >> 4);
     }
     FUSED_FN uint64_t seen() const { return as_word(counters) ^ (COPIES > 0 ? place.seen() ^ word(w) : 0); }
-    FUSED_FN void put(const Quad& at, const uint2& residual) const {
+    FUSED_FN void work_out(const Quad& at, const uint2& residual) {
         const float2 a = from_bf16(residual.x), b = from_bf16(residual.y);
         const float x[4] = {a.x, a.y, b.x, b.y};
         if constexpr (COPIES > 0) {
             const float2 u = from_bf16(w.x), v = from_bf16(w.y);
-            store_nvfp4<COPIES>({x[0] * (u.x + 1.f), x[1] * (u.y + 1.f), x[2] * (v.x + 1.f), x[3] * (v.y + 1.f)}, at, place);
+            const float y[4] = {x[0] * (u.x + 1.f), x[1] * (u.y + 1.f), x[2] * (v.x + 1.f), x[3] * (v.y + 1.f)};
+            const BlockScale s(largest_magnitude(y));
+            codes = s.codes(y[0], y[1], y[2], y[3]); scale = s.code;
         }
         float s = (x[0] + x[1]) + (x[2] + x[3]);
         float s2 = fmaf(x[3], x[3], fmaf(x[2], x[2], fmaf(x[1], x[1], x[0] * x[0])));
 #pragma unroll
         for (int o = 1; o < 4; o *= 2) { s = s + lane_xor(s, o); s2 = s2 + lane_xor(s2, o); }
-        long long n = round_to_int64(s * kFixed), n2 = round_to_int64(s2 * kFixed);
-        if (PAIRED) { n += __shfl_xor_sync(0xffffffffu, n, 4); n2 += __shfl_xor_sync(0xffffffffu, n2, 4); }
+        n1 = round_to_int64(s * kFixed); n2 = round_to_int64(s2 * kFixed);
+        if (PAIRED) { n1 += __shfl_xor_sync(0xffffffffu, n1, 4); n2 += __shfl_xor_sync(0xffffffffu, n2, 4); }
+    }
+    FUSED_FN void put(const Quad& at) const { if constexpr (COPIES > 0) put_nvfp4<COPIES>(codes, scale, at, place); }
+    FUSED_FN void count(const Quad& at) const {
         const bool mine = at.ok && (at.col & (PAIRED ? 31 : 15)) == 0;
-        add_to_counter_if(mine, counters, n); add_to_counter_if(mine, counters + 8, n2);
+        add_to_counter_if(mine, counters, n1); add_to_counter_if(mine, counters + 8, n2);
     }
 };
 FUSED_FN void clear_rows(char* stats, int rows) {             // by one block
@@ -136,16 +192,16 @@ FUSED_FN void clear_rows(char* stats, int rows) {             // by one block
 // ── Layers behind an NVFP4 product ──────────────────────────────────────
 template <int WIDTH>
 struct NormedProjection {                                     // to BF16, times a factor
-    Gain alpha; float factor; char* output; uint32_t out_features; DeferredNorm norm;
+    Gain alpha; float factor; char* output; uint32_t out_features; SharedNorm norm;
     char* place;
     FUSED_FN void before(const Quad& at) {
         place = bf16_place(output, out_features, at);
         norm.before(at);
     }
     FUSED_FN uint64_t seen() const { return norm.seen() ^ as_word(place) ^ alpha.seen() ^ bits(factor); }
-    FUSED_FN void behind(const Quad& at) { norm.behind(at); }
+    FUSED_FN void behind(const Quad&) {}
     FUSED_FN void finish(const Quad& at, float (&v)[4]) const {
-        norm.apply(v, alpha, WIDTH);
+        norm.apply(v, alpha);
         store_if(at.ok, place, to_bf16({v[0] * factor, v[1] * factor, v[2] * factor, v[3] * factor}));
     }
 };
@@ -166,16 +222,16 @@ struct Projection {                                           // with a bias
 };
 template <int WIDTH, class To>
 struct NormedGelu {                                           // to the operand of the next product
-    Gain alpha; To to; DeferredNorm norm;
+    Gain alpha; To to; SharedNorm norm;
     Place place;
     FUSED_FN void before(const Quad& at) {
         place = to(at.row, at.col >> 4);
         norm.before(at);
     }
     FUSED_FN uint64_t seen() const { return norm.seen() ^ place.seen() ^ alpha.seen(); }
-    FUSED_FN void behind(const Quad& at) { norm.behind(at); }
+    FUSED_FN void behind(const Quad&) {}
     FUSED_FN void finish(const Quad& at, float (&v)[4]) const {
-        norm.apply(v, alpha, WIDTH);
+        norm.apply(v, alpha);
         const float2 a = from_bf16(to_bf16(v[0], v[1])), b = from_bf16(to_bf16(v[2], v[3]));
         store_nvfp4<1>({gelu(a.x), gelu(a.y), gelu(b.x), gelu(b.y)}, at, place);
     }
@@ -183,20 +239,21 @@ struct NormedGelu {                                           // to the operand 
 template <int WIDTH, class Next>
 struct AddToResidual {
     Gain alpha; char* residual; Bf16Bias bias; Next next;
-    uint2 r; char* place;
+    uint2 r, sum; char* place;
     FUSED_FN void before(const Quad& at) {
         place = bf16_place(residual, WIDTH, at);
         bias.before(at); next.before(at);
     }
     FUSED_FN uint64_t seen() const { return as_word(place) ^ alpha.seen() ^ bias.seen() ^ next.seen(); }
     FUSED_FN void behind(const Quad&) { r = load<uint2>(place); }
-    FUSED_FN void finish(const Quad& at, float (&v)[4]) const {
+    FUSED_FN void work_out(const Quad& at, float (&v)[4]) {
         bias.add(v, alpha);
         const float2 a = from_bf16(r.x), b = from_bf16(r.y);
-        const uint2 sum = {to_bf16(a.x + v[0], a.y + v[1]), to_bf16(b.x + v[2], b.y + v[3])};
-        store_if(at.ok, place, sum);
-        next.put(at, sum);
+        sum = {to_bf16(a.x + v[0], a.y + v[1]), to_bf16(b.x + v[2], b.y + v[3])};
+        next.work_out(at, sum);
     }
+    FUSED_FN void put(const Quad& at) const { store_if(at.ok, place, sum); next.put(at); }
+    FUSED_FN void count(const Quad& at) const { next.count(at); }
 };
 
 // ── Attention ───────────────────────────────────────────────────────────
@@ -207,10 +264,11 @@ constexpr int kActionHead = 48, kRowSpacing = kActionHead * 2 + 16;
 template <int KEYS>
 struct SplitAttention {
     static constexpr int MINE = KEYS / 4, PIECES = MINE / 8, HEAD = kActionHead;
+    static constexpr int SUMS_SPACING = HEAD + 8;             // floats: the rows a warp stores at once lie in different banks
     struct Shared {
         alignas(16) char keys[KEYS * kRowSpacing];
         alignas(16) char values[KEYS * kRowSpacing];
-        alignas(16) float largest[4][16], total[4][16], sums[4][16][HEAD];
+        alignas(16) float largest[4][16], total[4][16], sums[4][16][SUMS_SPACING];
     };
     static constexpr int BLOCKS = HEAD / 16;                  // of 16 columns; a thread takes one of a row at the end
     uint32_t query[HEAD / 16][4];                             // the lane's part of the queries, scaled (log2(e) included)
@@ -284,7 +342,7 @@ struct SplitAttention {
             if (j == 0) store_shared(total_at + (warp * 16 + q + 8 * h) * 4, total[h]);
 #pragma unroll
             for (int d = 0; d < HEAD / 8; ++d)
-                store_shared2(sums_at + ((warp * 16 + q + 8 * h) * HEAD + (j << 1) + d * 8) * 4,
+                store_shared2(sums_at + ((warp * 16 + q + 8 * h) * SUMS_SPACING + (j << 1) + d * 8) * 4,
                               {out[d][2 * h], out[d][2 * h + 1]});
         }
         block_barrier();
@@ -298,7 +356,7 @@ struct SplitAttention {
             float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                const float4 y = load_shared4(sums_at + ((w * 16 + row) * HEAD + block * 16 + i * 4) * 4);
+                const float4 y = load_shared4(sums_at + ((w * 16 + row) * SUMS_SPACING + block * 16 + i * 4) * 4);
                 s[0] = s[0] + y.x; s[1] = s[1] + y.y; s[2] = s[2] + y.z; s[3] = s[3] + y.w;
             }
             const float2 a = from_bf16(to_bf16(s[0] * inverse, s[1] * inverse));
