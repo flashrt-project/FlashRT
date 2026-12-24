@@ -1075,6 +1075,40 @@ else()
   message(STATUS "GR00T N1.7 fused kernels: DISABLED")
 endif()
 
+# ── GR00T N1.7 and Pi0.5 fused pipelines (sm_89) ──
+# As above, for the RTX 4090: the whole call of either model in kernels made
+# for its shapes. Off by default.
+option(FLASHRT_ENABLE_FUSED_SM89 "Build the fused GR00T N1.7 and Pi0.5 kernels (SM89)" OFF)
+if(FLASHRT_ENABLE_FUSED_SM89 AND NOT GPU_ARCH STREQUAL "89")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_FUSED_SM89 requires GPU_ARCH=89 (current: ${GPU_ARCH})")
+endif()
+if(FLASHRT_ENABLE_FUSED_SM89)
+  message(STATUS "GR00T N1.7 and Pi0.5 fused kernels: ENABLED (SM89)")
+  add_library(fused_sm89_obj OBJECT
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_transfers.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_vision.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_language.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_cross.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_action.cu
+    csrc/kernels/pi05/sm89/pi05_sm89_vision.cu
+    csrc/kernels/pi05/sm89/pi05_sm89_language.cu
+    csrc/kernels/pi05/sm89/pi05_sm89_action.cu)
+  set_target_properties(fused_sm89_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_compile_options(fused_sm89_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --fmad=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "GR00T N1.7 and Pi0.5 fused kernels for SM89: DISABLED")
+endif()
+
 # ── SM120a NVFP4 development probes ──
 # These are tuning/proof kernels, not runtime dependencies. Keep them behind an
 # explicit developer option so the public pybind module does not grow research
@@ -3050,6 +3084,13 @@ if(FLASHRT_ENABLE_GROOT_N17_FUSED)
     $<TARGET_OBJECTS:groot_n17_fused_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_HAVE_GROOT_N17_FUSED=1)
+endif()
+
+if(FLASHRT_ENABLE_FUSED_SM89)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:fused_sm89_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_FUSED_SM89=1)
 endif()
 
 if(FLASHRT_ENABLE_VLA_JEPA)

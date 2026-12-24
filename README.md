@@ -158,6 +158,7 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 | Jetson AGX Thor | OpenPI NVFP4 + FA4, 2 cameras | **20.33 ms** | **49.2 Hz** | [Verified results](docs/thor/pi05.md#4-check-the-result) |
 | RTX 5090 | FP8, 2-view | **13.10 ms** | **76 Hz** | [Blackwell VLA](examples/blackwell/README.md#vla-latency-rtx-5090) |
 | RTX 5090 | FP4, 2-view | **8.75 ms** | **114 Hz** | [Pi0.5 NVFP4](docs/pi05_prefix_nvfp4.md#latest-verified-modes-2026-10-16) |
+| RTX 4090 | INT8 prefix + INT4 action expert on fused kernels, 2 cameras, pictures to actions | **9.59 ms** | **104 Hz** | [Fused pipelines on RTX 4090](docs/fused_sm89.md) |
 | AMD Instinct MI350X | FP8, CDNA4 | **16.4 ms** | **61 Hz** | [AMD Pi0.5](docs/deployment_amd_pi05.md) |
 | NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **23.8 ms** | **42 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
 | NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **19.0 ms** | **53 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
@@ -210,6 +211,7 @@ over 10 seeds (5000 episodes; [protocol](docs/pi05_prefix_nvfp4.md#libero-10-clo
 | RTX 5090 | FP8, 2-view base, full graph | **14.0 ms** | **71 Hz** | [GROOT N1.7 API](#groot-n17-rtx) |
 | RTX 5090 | NVFP4 action head + fused FP8 backbone, 2-view, full graph | **8.64 ms** | **116 Hz** | [GROOT N1.7 NVFP4](docs/groot_n17_rtx_nvfp4.md) |
 | RTX 5090 | INT8 backbone + NVFP4 action head on fused kernels, LIBERO-10, 2 cameras, pictures to actions | **3.88 ms** | **257 Hz** | [Fused pipeline](docs/groot_n17_rtx_nvfp4.md#the-fused-pipeline-camera-pictures-to-actions-in-one-graph) |
+| RTX 4090 | INT8 backbone + INT4 action head on fused kernels, LIBERO-10, 2 cameras, pictures to actions | **6.56 ms** | **152 Hz** | [Fused pipelines on RTX 4090](docs/fused_sm89.md) |
 | AMD Instinct MI350X | FP8 backbone + BF16 DiT, full frame | **16.0 ms** | **62 Hz** | [AMD deployment](docs/deployment_amd.md) |
 
 The Thor LIBERO row uses four denoising steps, batch 1 and two CPU threads. Latency
@@ -1020,6 +1022,7 @@ cmake -B build -S . -DGPU_ARCH=121   # DGX Spark / GB10   (FA2 sm_121 AOT, NVFP4
 cmake -B build -S . -DGPU_ARCH=120   # RTX 5090           (FA2 sm_120 AOT, NVFP4 ON)
 cmake -B build -S . -DGPU_ARCH=90    # H100               (FA2 sm_90a AOT)
 cmake -B build -S . -DGPU_ARCH=89    # RTX 4090           (FA2 sm_80 AOT natively runs on Ada)
+                                     #   + -DFLASHRT_ENABLE_FUSED_SM89=ON: fused Pi0.5 and GR00T N1.7 pipelines
 cmake -B build -S . -DGPU_ARCH=86    # RTX 3090 / A10     (FA2 sm_80 AOT)
 cmake -B build -S . -DGPU_ARCH=80    # A100               (FA2 sm_80 AOT)
 ```

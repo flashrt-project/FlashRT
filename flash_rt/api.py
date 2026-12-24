@@ -1126,7 +1126,7 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 "non-FP16 BF16 fallback. For the non-quantized full-FP16 "
                 "reference pass use_fp16=True, use_fp8=False.")
         groot_kernels = os.environ.get("FLASHRT_GROOT_N17_KERNEL_MODE") or "skinny"
-        if arch == "rtx_sm120" and use_fp4 and groot_kernels not in ("skinny", "fused"):
+        if (arch == "rtx_sm89" or use_fp4) and groot_kernels not in ("skinny", "fused"):
             raise ValueError(
                 "FLASHRT_GROOT_N17_KERNEL_MODE must be skinny or fused, got "
                 f"{groot_kernels!r}")
@@ -1136,6 +1136,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 GrootN17TorchFrontendRtxFused,
             )
             pipe_cls = GrootN17TorchFrontendRtxFused
+        elif arch == "rtx_sm89" and groot_kernels == "fused":
+            # The whole call on fused kernels (INT8 backbone, INT4 DiT weights).
+            from flash_rt.frontends.torch.groot_n17_rtx_fused_sm89 import (
+                GrootN17TorchFrontendRtxFusedSm89,
+            )
+            pipe_cls = GrootN17TorchFrontendRtxFusedSm89
+            use_fp4 = False  # it has its own precisions
         elif arch == "rtx_sm120" and use_fp4:
             # NVFP4 DiT action head on the skinny W4A4 family (FP8 backbone).
             from flash_rt.frontends.torch.groot_n17_rtx_fp4 import (
@@ -1147,6 +1154,26 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 GrootN17TorchFrontendRtxFP8,
             )
             pipe_cls = GrootN17TorchFrontendRtxFP8
+
+    # Pi0.5 on SM89, opt-in: the whole call on fused kernels (INT8 prefix,
+    # INT4 action expert weights).
+    if (config, framework, arch) == ("pi05", "torch", "rtx_sm89") and not use_fp16 \
+            and (os.environ.get("FLASHRT_PI05_KERNEL_MODE") or "").lower() == "fused":
+        from flash_rt.frontends.torch.pi05_rtx_fused_sm89 import (
+            Pi05TorchFrontendRtxFusedSm89,
+        )
+        no_counterpart = [name for name, given in (
+            ("use_fp8=False", not use_fp8),
+            ("cache_frames", cache_frames not in (None, 1)),
+            ("vision_pool_factor", vision_pool_factor not in (None, 1)),
+            ("vision_num_layers", vision_num_layers not in (None, 27)),
+            ("state_prompt_mode", state_prompt_mode != "exact")) if given]
+        if no_counterpart:
+            raise ValueError(
+                "FLASHRT_PI05_KERNEL_MODE=fused runs the whole model on every "
+                f"call; it does not take {', '.join(no_counterpart)}")
+        pipe_cls = Pi05TorchFrontendRtxFusedSm89
+        use_fp4 = False  # it has its own precisions
 
     # GROOT N1.7 on AMD CDNA4 defaults to the FP8-backbone frontend
     # (bf16 DiT), mirroring the RTX FP8 production tier; _PIPELINE_MAP

@@ -311,6 +311,29 @@ warmed_lengths = model.warm_state_prompt_buckets(
 print("prewarmed state prompt token lengths:", warmed_lengths)
 ```
 
+### Fused pipelines on RTX 4090 (Pi0.5 / GROOT N1.7)
+
+A build with `-DGPU_ARCH=89 -DFLASHRT_ENABLE_FUSED_SM89=ON` has kernels that run
+the whole call of either model, camera pictures to actions, as one graph: INT8
+vision tower and language model, INT4 weights in the action head, no calibration.
+They are opt-in, with one environment variable per model:
+
+```python
+import os
+
+import flash_rt
+
+os.environ["FLASHRT_PI05_KERNEL_MODE"] = "fused"         # or FLASHRT_GROOT_N17_KERNEL_MODE
+model = flash_rt.load_model("/path/to/pi05_libero", config="pi05", hardware="rtx_sm89")
+actions = model.predict([base_img, wrist_img], prompt="pick up the black bowl")
+```
+
+Pi0.5 takes two 224 x 224 uint8 pictures, prompts of 1 to 64 tokens and 10
+actions; GR00T N1.7 two 256 x 256 views, up to 32 text tokens and 40 actions.
+Other shapes raise a `ValueError`, and so does a robot state in Pi0.5's prompt,
+which takes more tokens than that. See [`docs/fused_sm89.md`](docs/fused_sm89.md)
+for the calls, numbers and limits.
+
 ### RTX full-FP16 path (Pi0.5 / GROOT)
 
 **Pi0.5, GROOT N1.6, and GROOT N1.7 all default to a quantized path on RTX**
@@ -634,6 +657,8 @@ calibration; two 256 x 256 views, up to 32 text tokens, 40 actions); it needs
 a build with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`. See
 [`docs/groot_n17_rtx_nvfp4.md`](docs/groot_n17_rtx_nvfp4.md) for the kernels,
 numbers and switches.
+On `rtx_sm89` the same variable selects the
+[pipeline for the RTX 4090](#fused-pipelines-on-rtx-4090-pi05--groot-n17).
 
 Activation scales follow the FlashRT calibration convention
 ([Calibration](#calibration)): weight scales are baked at load, activation

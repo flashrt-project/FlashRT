@@ -291,6 +291,28 @@ by one: `groot_n17_fused_kernels()` lists them with their parameters,
 | DiT | `dit_cross_attention_kv64`, `dit_cross_attention_kv128`, `dit_self_qkv`, `dit_self_attention`, `dit_attention_output`, `dit_ffn_up`, `dit_ffn_down`, `dit_ffn_down_last` | NVFP4 products with AdaLN / LayerNorm, attention, GELU, residual and the next operand |
 | Action encoder / decoder | `action_encode_in`, `action_encode_out`, `action_decode_in`, `action_decode_out` | BF16 products with norm, activation, Euler step and residual setup |
 
+### GR00T N1.7 and Pi0.5 fused pipeline kernels (`-DFLASHRT_ENABLE_FUSED_SM89=ON`, `GPU_ARCH=89`)
+
+60 model-shaped kernels in `flash_rt_kernels` (default OFF), in
+`csrc/kernels/groot_n17/sm89` and `csrc/kernels/pi05/sm89`. As the SM120 ones they
+are registered by name: `fused_sm89_kernels()` lists them with their parameters,
+`fused_sm89_kernel_handle(name)` gives the kernel. See
+[GR00T N1.7 and Pi0.5 on RTX 4090](fused_sm89.md).
+
+| Group | Kernels | What it is |
+|---|---|---|
+| Input / output | `copy`, `pixels`, `actions_to_host` | Page-locked host memory to the device and back, crop and resize (GR00T) |
+| Input / output on the device (GR00T) | `pixel_values`, `check_token_ids`, `embed_tokens`, `actions_out` | FP32 pixel values to INT8 patches, token ids checked and looked up, the actions' copy |
+| GR00T vision tower, a launch per picture behind the patch embedding | `vit_patch_embed`, `vit_qkv`, `vit_attention`, `vit_attention_output`, `vit_ffn_up`, `vit_ffn_down` | INT8 GEMM with the norm applied to its result, + rotary embedding, or activation, or residual and the next INT8 operand |
+| GR00T mergers | `tap_norm`, `merger_norm`, `merger_fc1`, `merger_fc2` | 2 x 2 patches to a language model row; DeepStack taps and the final merger |
+| GR00T language model, VL self-attention | `llm_first_norm`, `llm_qkv`, `llm_attention`, `llm_attention_output`, `llm_ffn_up`, `llm_ffn_down`, `llm_ffn_down_deepstack`, `vlsa_first_norm`, `vlsa_qkv`, `vlsa_attention`, `vlsa_ffn_up`, `vlsa_ffn_down`, `vlsa_ffn_down_last` | The same for the language layers: causal attention with grouped keys, gated FFN |
+| GR00T cross-attention keys and values | `cross_rows`, `cross_text_kv`, `cross_image_kv` | INT8 operands from the features' text and image rows, and their products |
+| GR00T action head | `action_step` | The DiT's 32 layers of a denoising step in one launch, INT4 weights |
+| GR00T state and action encoder, decoder | `state_encode_in`, `state_encode_out`, `action_encode_in`, `action_encode_out`, `action_decode_in`, `action_decode_out` | BF16 products with norm, activation, Euler step and residual setup |
+| Pi0.5 vision tower | `vision_patches`, `vision_patch_embed`, `vision_qkv`, `vision_attention`, `vision_attention_output`, `vision_ffn_up`, `vision_ffn_down`, `vision_project` | uint8 pictures to INT8 patches; INT8 GEMMs as above; projection to the language model's width |
+| Pi0.5 language model | `prefix_in`, `language_attention_9`; `language_qkv_*`, `language_attention_output_*`, `language_ffn_up_*`, `language_ffn_down_*` with `_11` and `_9` | INT8 GEMMs as above, on three tiles of 176 rows (`_11`, prompts of up to 16 tokens) or four of 144 (`_9`); the attention serves both |
+| Pi0.5 action expert | `action_prepare`, `action_steps` | All layers of all denoising steps in one launch, INT4 weights |
+
 ## 13. Flint (`flash_rt_flint`, `-DFLASHRT_ENABLE_FLINT=ON`, `GPU_ARCH=120`)
 
 A separate module for the Flint official NVFP4 GGUF (W4A16: NVFP4 weights,
