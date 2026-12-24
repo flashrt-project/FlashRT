@@ -463,5 +463,5 @@ def prompt_tables(layout: "P.Layout", device) -> dict:
     own = torch.zeros(P.HORIZON + 1, P.HEAD // 2, 2, dtype=torch.float32, device=device)      # the last row turns nothing
     own[..., 0] = 1
     own[:P.HORIZON] = torch.stack(rope(P.HORIZON, layout.rows, device), -1)
-    plan = torch.tensor(layout.up_plan(), dtype=torch.int64).to(torch.uint32)
+    plan = torch.tensor(layout.ffn_plan(), dtype=torch.int64).to(torch.uint32)
     return {"turns": _by_rows(turns).half().contiguous(), "rope": own, "plan": plan.to(device)}

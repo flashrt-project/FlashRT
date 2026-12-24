@@ -134,6 +134,11 @@ def _product(rows, k, n, box_rows, box_columns, *, stage=128, scale_columns=64, 
             "weight": _codes(k, n, (stage, box_columns))}
 
 
+def _wide(tensors):
+    """The same tensors in the boxes of a launch's other blocks, whose tiles are wider."""
+    return {f"wide_{name}": tensor for name, tensor in tensors.items()}
+
+
 _V, _T = PATCHES, TOKENS
 _v_residual, _t_residual = _halves(V_WIDTH, _V, (32, 64)), _halves(L_WIDTH, _T, (32, 32))
 # Queries and keys lie [row][column], values [column][row].
@@ -186,8 +191,9 @@ KERNELS = {
         "keys_values": _codes(4 * L_WIDTH, _T, (128, 32)), "query": _codes(4 * L_WIDTH, _T, (128, 16)),
         "output": _codes(L_WIDTH, _T, (128, 16), exchanged=False)}),
     "llm_attention_output": ((32, 5, 1), 160, 59392, {**_product(_T, L_WIDTH, L_WIDTH, 32, 64), **_ffn_down_t}),
-    "llm_ffn_up": ((64, 2, 1), 512, 72704, {
-        **_product(_T, L_WIDTH, 2 * L_FFN, 80, 192), "output": _codes(L_FFN, _T, (96, 80))}),
+    "llm_ffn_up": ((160, 1, 1), 416, 68608, {
+        **_product(_T, L_WIDTH, 2 * L_FFN, 96, 128), "output": _codes(L_FFN, _T, (64, 96)),
+        **_wide(_product(_T, L_WIDTH, 2 * L_FFN, 64, 192)), "wide_output": _codes(L_FFN, _T, (96, 64))}),
     "llm_ffn_down": ((32, 1, 5), 288, 101376, {
         **_product(_T, L_FFN, L_WIDTH, 160, 64, scale_columns=32), **_ffn_down_t}),
     "llm_ffn_down_deepstack": ((32, 1, 5), 288, 73728, {
@@ -427,9 +433,9 @@ def language_model(g, k: dict, b: dict, w: dict, dims: dict, start, taps):
                      residual=residual, output=codes[2], output_scale=scales[2], output_stats=stats(norm + 1),
                      clear_stats=stats(norm + 3), next_norm_weight=layer["norm2"], **layer["o"])
         _fetch(g, k, last, part=layer["ffn_down"]["weight"], part_rows=L_FFN, part_bytes=L_FETCHED)
-        last = g.add(k["llm_ffn_up"], after=[early(last)], input=codes[2], input_scale=scales[2],
-                     input_stats=stats(norm + 1), eps=EPS_LANGUAGE, output=codes[3], output_scale=scales[3],
-                     **layer["ffn_up"])
+        tensors = {"input": codes[2], "input_scale": scales[2], "output": codes[3], "weight": layer["ffn_up"]["weight"]}
+        last = g.add(k["llm_ffn_up"], after=[early(last)], **tensors, **_wide(tensors), input_stats=stats(norm + 1),
+                     eps=EPS_LANGUAGE, output_scale=scales[3], weight_scale=layer["ffn_up"]["weight_scale"])
         down = dict(input=codes[3], input_scale=scales[3], residual=residual, output=codes[0], output_scale=scales[0],
                     output_stats=b["t_end_stats"] if final else stats(norm + 2),
                     clear_stats=stats(norm + 2) if final else stats(norm + 4),

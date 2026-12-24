@@ -93,6 +93,11 @@ class Pi05TorchFrontendRtxFusedNvfp4:
             raise ValueError(f"num_steps must be positive, got {num_steps}")
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
             raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
+        # The blocks of an FFN of the language model wait for each other's results, so all have to be on the device at once
+        have, need = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count, P.FFN_BLOCKS
+        if have < need:
+            raise RuntimeError(f"the fused NVFP4 Pi0.5 pipeline needs a card with {need} multiprocessors or more (RTX 5090), "
+                               f"this one has {have}")
         self._lifecycle_lock, self._reload_failed = threading.RLock(), False      # of `serialized`
         self.num_views, self.chunk_size, self._num_steps = P.VIEWS, P.HORIZON, int(num_steps)
         self.latency_records: list = []

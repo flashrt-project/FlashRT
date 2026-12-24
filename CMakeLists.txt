@@ -1076,8 +1076,9 @@ else()
 endif()
 
 # ── Pi0.5 fused NVFP4 pipeline (sm_120a) ──
-# The same for this model: a layer of the vision tower or the language model is
-# five launches, one of the action expert six. Off by default, --fmad=false as above.
+# The same for this model: a layer of the vision tower is five launches, one of
+# the language model four, one of the action expert six. Off by default,
+# --fmad=false as above.
 option(FLASHRT_ENABLE_PI05_FUSED_NVFP4 "Build the fused NVFP4 Pi0.5 kernels (SM120)" OFF)
 if(FLASHRT_ENABLE_PI05_FUSED_NVFP4 AND NOT GPU_ARCH STREQUAL "120")
   message(FATAL_ERROR

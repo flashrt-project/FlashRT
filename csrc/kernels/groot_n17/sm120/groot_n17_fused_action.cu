@@ -15,13 +15,14 @@ struct Query : ActionProduct {
     static constexpr int N = WIDTH, K = WIDTH, TILE_M = 16, TILE_N = HEAD, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
-    static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr bool SCALES_SHARED_OUT = true, IN_TURNS = true;
+    static constexpr int SUMS_GAP = 32, NORMS_WARP = 1;
 };
 struct SelfQkv : ActionProduct {                              // 72 blocks: they and FfnDown's 96 are on the device together
     static constexpr int N = 3 * WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 64, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
-    static constexpr bool SUMS_OVER_OPERAND = true;
+    static constexpr bool SUMS_OVER_OPERAND = true, IN_TURNS = true;
     static constexpr int SUMS_GAP = 32;
 };
 struct AttentionOutput : ActionProduct {                      // 16 rows a block: the weights are read three times, but in front
@@ -36,7 +37,7 @@ struct FfnUp : ActionProduct {
     static constexpr int N = FFN, K = WIDTH, TILE_M = 48, TILE_N = 96, WARPS = 8, PARTS = 2, RUNS = 6, COPIES = 3;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kUnits;
-    static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr bool SCALES_SHARED_OUT = true, IN_TURNS = true;
     static constexpr Send SEND = Send::kApart;
     static constexpr int SUMS_GAP = 32, NORMS_WARP = 1;
 };
@@ -128,31 +129,31 @@ FUSED_FN void cross_attention(const char* weight, const char* weight_sf, uint32_
     for (int d = 0; d < HEAD / 8; ++d) {
         c1[d] = load<float2>(norm_c1 + p.col0 + 2 * p.j + 8 * d); c2[d] = load<float2>(norm_c2 + p.col0 + 2 * p.j + 8 * d);
     }
-    uint32_t row[2];
-    FUSED_FOR_HALVES(h) { row[h] = p.row0 + p.q + 8 * h; if (row[h] >= rows) row[h] = 0; }
+    RowNormsBeside<Nvfp4Product<Query>> norms(p, input_stats, eps, rows);
     p.load_weights();
     fetch_ffn_weight(ffn_weight, ffn_bytes);
     const InSteps<AttentionOutput::PARTS> to{output, WIDTH / 256};
     Attention a(attention, head, p.row0, rows, to);
     FUSED_KEEP_ABOVE([&] {
-        uint64_t x = p.seen() ^ a.seen() ^ alpha.seen() ^ row[0] ^ row[1];
+        uint64_t x = p.seen() ^ a.seen() ^ alpha.seen() ^ norms.seen();
 #pragma unroll
         for (int d = 0; d < HEAD / 8; ++d) x ^= bits(c1[d].x) ^ bits(c1[d].y) ^ bits(c2[d].x) ^ bits(c2[d].y);
         return x;
     }());
     wait_for_predecessor();
     p.send();
-    RowNorm norm[2];
-    FUSED_FOR_HALVES(h) norm[h] = row_norm(row_moments(input_stats, row[h], WIDTH), eps);
-    p.multiply();
+    norms.behind();
+    p.multiply(norms);
+    float2 norm[2];                                           // mean and scale of the lane's rows
+    FUSED_FOR_HALVES(h) norm[h] = load_shared2(norms.at(p, p.q + 8 * h));
 #pragma unroll
     for (int d = 0; d < HEAD / 8; ++d)
         FUSED_FOR_HALVES(h) {
             const float2 x = load_shared2(p.sums_at(0, p.q + 8 * h, 2 * p.j + 8 * d));
             const float2 y = load_shared2(p.sums_at(1, p.q + 8 * h, 2 * p.j + 8 * d));
-            const float scale = alpha * norm[h].scale;
-            const float lo = fmaf(x.x + y.x, scale, fmaf(-norm[h].mean, c1[d].x, c2[d].x));
-            const float hi = fmaf(x.y + y.y, scale, fmaf(-norm[h].mean, c1[d].y, c2[d].y));
+            const float scale = alpha * norm[h].y;
+            const float lo = fmaf(x.x + y.x, scale, fmaf(-norm[h].x, c1[d].x, c2[d].x));
+            const float hi = fmaf(x.y + y.y, scale, fmaf(-norm[h].x, c1[d].y, c2[d].y));
             a.query[d / 2][2 * (d % 2) + h] = to_bf16(lo * query_scale, hi * query_scale);
         }
     a.template run<AttentionOutput::COPIES>(kv_rows);

@@ -19,10 +19,18 @@ struct AttentionOutput : Int8Defaults {
     static constexpr int M = ROWS, N = WIDTH, K = WIDTH, TILE_M = 32, TILE_N = 64, WARPS_M = 2, WARPS_N = 2, STAGES = 4,
                          OUT_BYTES = 3, BOXES = 1;
 };
+// Two shapes in one launch, for no tile divides the rows such that all multiprocessors have the same to do: the first 96 rows in
+// tiles of 96 x 128, the others in tiles of 64 x 192. That is 160 blocks of the same size, each with three warps a tensor core.
 struct FfnGateUp : Int8Defaults {
-    static constexpr int M = ROWS, N = 2 * FFN, K = WIDTH, TILE_M = 80, TILE_N = 192, WARPS_M = 5, WARPS_N = 3, STAGES = 2,
+    static constexpr int M = ROWS, N = 2 * FFN, K = WIDTH, TILE_M = 96, TILE_N = 128, WARPS_M = 6, WARPS_N = 2, STAGES = 2,
                          FACTORS = 2, OUT_BYTES = 1, CONSTANTS = 1;
 };
+struct FfnGateUpWide : FfnGateUp {
+    static constexpr int TILE_M = 64, TILE_N = 192, WARPS_M = 4, WARPS_N = 3, FIRST_ROW = FfnGateUp::TILE_M,
+                         FIRST_BLOCK = FfnGateUp::N / FfnGateUp::TILE_N;
+};
+static_assert(FfnGateUpWide::FIRST_ROW + FfnGateUpWide::TILE_M == ROWS
+                  && Int8Product<FfnGateUpWide>::THREADS == Int8Product<FfnGateUp>::THREADS, "together they are all of the rows");
 struct FfnDown : Int8Defaults {
     static constexpr int M = ROWS, N = WIDTH, K = FFN, TILE_M = ROWS, TILE_N = 64, WARPS_M = 2, WARPS_N = 4, STAGES = 3,
                          SCALE_COLUMNS = 32, PARTS = 5, OUT_BYTES = 3, BOXES = 1;
@@ -63,9 +71,14 @@ FUSED_KERNEL(llm_attention_output, Int8Product<AttentionOutput>::THREADS,
                                       clear_stats, nullptr, nullptr, nullptr}, nullptr);
 }
 FUSED_KERNEL(llm_ffn_up, Int8Product<FfnGateUp>::THREADS,
-             TENSOR input, TENSOR input_scale, TENSOR weight, const float* weight_scale, TENSOR output, const char* input_stats,
-             float eps, float* output_scale) {
-    rms_ffn_gate_up<FfnGateUp>(input, input_scale, weight, weight_scale, output, input_stats, eps, output_scale);
+             TENSOR input, TENSOR input_scale, TENSOR weight, TENSOR output, TENSOR wide_input, TENSOR wide_input_scale,
+             TENSOR wide_weight, TENSOR wide_output, const float* weight_scale, const char* input_stats, float eps,
+             float* output_scale) {
+    if (blockIdx.x < FfnGateUpWide::FIRST_BLOCK)
+        rms_ffn_gate_up<FfnGateUp>(input, input_scale, weight, weight_scale, output, input_stats, eps, output_scale);
+    else
+        rms_ffn_gate_up<FfnGateUpWide>(wide_input, wide_input_scale, wide_weight, weight_scale, wide_output, input_stats, eps,
+                                       output_scale);
 }
 FUSED_KERNEL(llm_ffn_down, Int8Product<FfnDown>::THREADS,
              TENSOR input, TENSOR input_scale, TENSOR weight, TENSOR residual, char* partials, uint32_t* partial_flags,

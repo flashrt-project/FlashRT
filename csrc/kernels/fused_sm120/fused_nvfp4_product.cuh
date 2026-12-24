@@ -95,8 +95,11 @@ struct Nvfp4Defaults {
     static constexpr bool SUMS_OVER_OPERAND = false;          // the sums go where the operand was
     static constexpr Send SEND = Send::kAtOnce;
     static constexpr int WEIGHTS_AFTER = 0;                   // cycles a block leaves the memory to the launch in front
+    static constexpr bool IN_TURNS = false;                   // a block begins with another piece of K than its neighbours do
     static constexpr int SUMS_GAP = 0;                        // bytes between rows of the sums: a store's rows in different banks
-    static constexpr int NORMS_WARP = 0;                      // the first warp whose threads take a row's norm each (run_layer)
+    static constexpr int NORMS_WARP = 0;                      // the first warp whose threads take a row's norm each (run_layer);
+                                                              // the first of all sends the copies, and its loads queue behind them
+    static constexpr bool HOLDS = false;                      // the norms' parameters go into registers in front of the wait
 };
 // All rows of the operand's TILE_M x K in a block (ROWS of them exist), TILE_N columns; PARTS groups of warps divide K and
 // put their sums side by side in shared memory, where sums() adds them.
@@ -126,6 +129,21 @@ struct Nvfp4Layout {
     static constexpr int SUMS_AT = S::SUMS_OVER_OPERAND ? 0 : OPERAND_BYTES;
     static constexpr int LANDED_AT = SUMS_AT + SUMS_BYTES > OPERAND_BYTES ? SUMS_AT + SUMS_BYTES : OPERAND_BYTES;
     static constexpr int NORMS_AT = LANDED_AT + (UNITS ? 8 * RUNS : 0), SHARED_BYTES = NORMS_AT + S::TILE_M * 8;
+    // The operand comes in pieces, a step's one behind the other: runs, or of rows what a part has in a step. All blocks send for
+    // all of them at the same time, and the L2 cache serves the readers of a line one by one. IN_TURNS: a block's piece i is the
+    // (first + i)-th, with `first` going round from block to block, and its part's weights are those of that place in K. The order
+    // of the sums changes with it, and their last bit wherever FP32 does not hold them exactly, which is rare.
+    static constexpr int A_STEP = UNITS ? RUNS_A_STEP : S::PARTS, PIECES = STEPS * A_STEP;
+    static constexpr int PARTS_A_PIECE = S::PARTS / (A_STEP > 0 ? A_STEP : 1);
+    FUSED_FN static uint32_t first_piece() { return S::IN_TURNS ? (blockIdx.x / S::COPIES + blockIdx.z) % PIECES : 0; }
+    FUSED_FN static uint32_t piece_of(uint32_t i, uint32_t first) {
+        return !S::IN_TURNS ? i : first + i < uint32_t(PIECES) ? first + i : first + i - PIECES;
+    }
+    // Where a part's step begins, in chunks
+    FUSED_FN static uint32_t chunk_of(uint32_t part, uint32_t step, uint32_t first) {
+        const uint32_t piece = piece_of(step * A_STEP + part / PARTS_A_PIECE, first);
+        return (piece % A_STEP * PARTS_A_PIECE + part % PARTS_A_PIECE) * MINE + piece / A_STEP * 2;
+    }
     static_assert(S::TILE_N % (8 * GROUPS) == 0 && MINE % 2 == 0, "the warps must divide the tile evenly");
     static_assert(RUNS % STEPS == 0, "whole runs in a step");
     static_assert(!SHEETS || (RUN_BYTES == kSheetBytes && S::ROWS <= S::TILE_M), "a run brings one sheet, of all rows");
@@ -141,7 +159,7 @@ template <class Shape>
 struct Sender<Shape, Operand::kUnits> : Nvfp4Layout<Shape> {
     using L = Nvfp4Layout<Shape>;
     static constexpr int STEPS = L::STEPS, A_STEP = L::RUNS_A_STEP;
-    uint32_t to, landed, run; const char* from;               // run: which this thread sends for, of a step or of all
+    uint32_t to, landed, run, first; const char* from;        // run: which this thread sends for, of a step or of all
 
     FUSED_FN void prepare(uint32_t shared, const char* units, const char*, uint32_t row0, uint32_t) {
         to = shared; landed = shared + L::LANDED_AT;
@@ -151,13 +169,14 @@ struct Sender<Shape, Operand::kUnits> : Nvfp4Layout<Shape> {
             barrier_init_fence();
         }
         block_barrier();
-        run = threadIdx.x;
+        run = threadIdx.x; first = L::first_piece();
         from = units + static_cast<uint64_t>(row0 >> 4) * (L::CHUNKS / 2 * L::U::BYTES);
     }
-    FUSED_FN uint64_t seen() const { return as_word(from) ^ run; }
+    FUSED_FN uint64_t seen() const { return as_word(from) ^ run ^ first; }
     FUSED_FN void send(uint32_t i) const {
         barrier_expect(landed + 8 * i, L::COPIED_BYTES);
-        copy_in(to + i * L::RUN_BYTES, from + static_cast<uint64_t>(i) * L::RUN_BYTES, L::COPIED_BYTES, landed + 8 * i);
+        copy_in(to + i * L::RUN_BYTES, from + static_cast<uint64_t>(L::piece_of(i, first)) * L::RUN_BYTES, L::COPIED_BYTES,
+                landed + 8 * i);
     }
     FUSED_FN void start() const {
         if constexpr (Shape::SEND == Send::kAtOnce) {
@@ -191,6 +210,7 @@ struct Sender<Shape, Operand::kRows> : Nvfp4Layout<Shape> {
     static constexpr int SHARING = L::THREADS / 128;          // with more than 128 threads they divide the parts among them
     RowsIn<L::THREADS, Shape::TILE_M, Shape::K / 256> scales;
     Copy16 codes[L::TILES_M];
+    int turned[L::PIECES];                                    // IN_TURNS: which bytes of a row a piece is
 
     FUSED_FN void prepare(uint32_t shared, const char* input, const char* input_scales, uint32_t row0, uint32_t rows) {
         const uint32_t t = threadIdx.x & 127, along = ((t >> 6) << 6) + ((t & 3) << 4);
@@ -202,11 +222,16 @@ struct Sender<Shape, Operand::kRows> : Nvfp4Layout<Shape> {
                              input + static_cast<uint64_t>(inside ? row0 + row : 0) * (Shape::K / 2) + along, inside, true);
         }
         scales.prepare(shared + L::SCALES_AT, L::SCALES_SPACING, input_scales, Shape::K / 16, row0, rows);
+#pragma unroll
+        for (int i = 0; i < L::PIECES; ++i)
+            turned[i] = Shape::IN_TURNS ? L::chunk_of(i % Shape::PARTS, i / Shape::PARTS, L::first_piece()) * 64 : 0;
     }
     FUSED_FN uint64_t seen() const {
         uint64_t x = scales.seen();
 #pragma unroll
         for (int m = 0; m < L::TILES_M; ++m) x ^= codes[m].seen();
+#pragma unroll
+        for (int i = 0; i < L::PIECES; ++i) x ^= turned[i];
         return x;
     }
     FUSED_FN void start() const {
@@ -214,11 +239,13 @@ struct Sender<Shape, Operand::kRows> : Nvfp4Layout<Shape> {
 #pragma unroll
         for (int g = 0; g < L::MINE / 2; ++g) {
 #pragma unroll
-            for (int p = 0; p < Shape::PARTS; ++p)
+            for (int p = 0; p < Shape::PARTS; ++p) {
+                const int at = p * (Shape::K / 2 / Shape::PARTS) + g * 128;
 #pragma unroll
                 for (int m = 0; m < L::TILES_M; ++m)
-                    codes[m].start(p * (Shape::K / 2 / Shape::PARTS) + g * 128,
+                    codes[m].start(at, Shape::IN_TURNS ? turned[g * Shape::PARTS + p] : at,
                                    SHARING == 1 || (threadIdx.x >> 7) == uint32_t(p % SHARING));
+            }
             copies16_in_end();
         }
     }
@@ -237,7 +264,10 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
     const char *weight, *weight_scales;
     float sum[TILES_M][TILES_N][4];
     Sender<Shape> sender;                                     // of the operand
-    uint32_t codes_at[8], scales_at, sums_to, started;        // the lane's places in shared memory; when the block came in
+    // The lane's places in shared memory. Rows IN_TURNS have their scales where they belong in K: a place for each step
+    static constexpr int SCALE_PLACES = S::IN_TURNS && !UNITS ? L::STEPS : 1;
+    uint32_t codes_at[8], scales_at[SCALE_PLACES], sums_to;
+    uint32_t started;                                         // when the block came in
 
     // In front of the wait: prepares what follows it. The operand: units, or rows and their scales, of which there are `rows`.
     FUSED_FN Nvfp4Product(char* memory, const char* weight_, const char* weight_scales_, const char* input,
@@ -254,10 +284,18 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
     }
     // Also in front of it
     FUSED_FN void load_weights() {
-        const uint64_t first = static_cast<uint64_t>(blockIdx.x * (S::TILE_N / 8) + group * TILES_N) * CHUNKS + part * MINE;
-        const char* w = weight + (first << 9) + (lane << 4);
-        const char* s = weight_scales + (first << 6) + (q << 3)
-                        + (S::SCALES_SHARED_OUT ? ((j & 1) << 2) + ((j >> 1) << 6) : 0);
+        // A step's codes and scales begin at w[step], s[step], with its chunk of_step(c)
+        const uint64_t first = static_cast<uint64_t>(blockIdx.x * (S::TILE_N / 8) + group * TILES_N) * CHUNKS
+                               + (S::IN_TURNS ? 0 : part * MINE);
+        const auto of_step = [](int c) { return S::IN_TURNS ? c % 2 : c; };
+        const char *w[L::STEPS], *s[L::STEPS];
+#pragma unroll
+        for (int i = 0; i < L::STEPS; ++i) {
+            const uint64_t turned = S::IN_TURNS ? L::chunk_of(part, i, L::first_piece()) : 0;
+            w[i] = weight + (first << 9) + (lane << 4) + turned * 512;
+            s[i] = weight_scales + (first << 6) + (q << 3) + (S::SCALES_SHARED_OUT ? ((j & 1) << 2) + ((j >> 1) << 6) : 0)
+                   + turned * 64;
+        }
         const CacheHint<S::WEIGHTS> hint;
         if constexpr (S::WEIGHTS_AFTER > 0) while (clock_now() - started < uint32_t(S::WEIGHTS_AFTER)) {}
         // A region of its own: the assembler puts nothing else between these loads.
@@ -265,19 +303,20 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
 #pragma unroll
             for (int t = 0; t < TILES_N; ++t)
 #pragma unroll
-                for (int c = 0; c < MINE; ++c) hint.load(codes[t][c], w, (t * CHUNKS + c) * 512);
+                for (int c = 0; c < MINE; ++c) hint.load(codes[t][c], w[c / 2], (t * CHUNKS + of_step(c)) * 512);
 #pragma unroll
             for (int t = 0; t < TILES_N; ++t)
 #pragma unroll
                 for (int c = 0; c < MINE; ++c) {
-                    if (!S::SCALES_SHARED_OUT) hint.load(scales[t][c], s, (t * CHUNKS + c) * 64);
-                    else if (c % 2 == 0) scales[t][c][0] = load_uncached(s, (t * CHUNKS + c) * 64);
+                    const int at = (t * CHUNKS + of_step(c)) * 64;
+                    if (!S::SCALES_SHARED_OUT) hint.load(scales[t][c], s[c / 2], at);
+                    else if (c % 2 == 0) scales[t][c][0] = load_uncached(s[c / 2], at);
                 }
         }
     }
     // A word made of all this, for FUSED_KEEP_ABOVE
     FUSED_FN uint64_t seen() const {
-        uint64_t x = sender.seen() ^ sums_to ^ scales_at;
+        uint64_t x = sender.seen() ^ sums_to ^ scales_at[0];              // (the later steps' places have time)
 #pragma unroll
         for (int i = 0; i < (UNITS ? 8 : 1); ++i) x ^= codes_at[i];
 #pragma unroll
@@ -312,13 +351,14 @@ struct Nvfp4Product : Nvfp4Layout<Shape> {
                         for (int i = 0; i < 4; ++i)
                             a[i] = load_shared_word(codes_at[c % 2 * 4 + half * 2 + i / 2] + step + m * L::UNIT_CODES_SPACING
                                                     + i % 2 * 1024);
-                        a_scale = load_shared_word(scales_at + step + m * L::UNIT_SCALES_SPACING + c % 2 * 128 + half * 4);
+                        a_scale = load_shared_word(scales_at[0] + step + m * L::UNIT_SCALES_SPACING + c % 2 * 128 + half * 4);
                     } else {
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
                             a[i] = load_shared_word(codes_at[0] + c * 64 + half * 32 + i / 2 * 16
                                                     + (i % 2 * 8 + m * 16) * CODES_SPACING);
-                        a_scale = load_shared_word(scales_at + c * 8 + half * 4 + m * 16 * SCALES_SPACING);
+                        a_scale = load_shared_word((SCALE_PLACES > 1 ? scales_at[c / 2 % SCALE_PLACES] + c % 2 * 8 : scales_at[0] + c * 8)
+                                                   + half * 4 + m * 16 * SCALES_SPACING);
                     }
 #pragma unroll
                     for (int t = 0; t < TILES_N; ++t)
@@ -368,11 +408,13 @@ private:
 #pragma unroll
             for (uint32_t i = 0; i < 8; ++i)
                 codes_at[i] = computed_here(mine + L::UNIT_CODES_AT + (q << 7) + ((i ^ q) << 4) + (j << 2));
-            scales_at = computed_here(mine + ((((lane & 1) << 3) + q) << 3) + L::UNIT_SCALES_AT);
+            scales_at[0] = computed_here(mine + ((((lane & 1) << 3) + q) << 3) + L::UNIT_SCALES_AT);
         } else {
             codes_at[0] = computed_here(shared + q * CODES_SPACING + (j << 2) + part * (S::K / 2 / S::PARTS));
-            scales_at = computed_here(shared + SCALES_AT + (((lane & 1) << 3) + q) * SCALES_SPACING
-                                      + part * (S::K / 16 / S::PARTS));
+#pragma unroll
+            for (int i = 0; i < SCALE_PLACES; ++i)
+                scales_at[i] = computed_here(shared + SCALES_AT + (((lane & 1) << 3) + q) * SCALES_SPACING
+                                             + (S::IN_TURNS ? L::chunk_of(part, i, L::first_piece()) : part * MINE) * 8);
         }
     }
 };

@@ -297,7 +297,7 @@ graph, waits for its word and returns its output, all without the interpreter
 
 ### Pi0.5 fused NVFP4 pipeline kernels (`-DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON`, `GPU_ARCH=120`)
 
-41 model-shaped kernels in `flash_rt_kernels` (default OFF), in
+38 model-shaped kernels in `flash_rt_kernels` (default OFF), in
 `csrc/kernels/pi05/sm120`, on the same templates and registered in the same way:
 `pi05_fused_nvfp4_kernels()` and `pi05_fused_nvfp4_kernel_handle(name)`. The
 option builds `GraphHostCall` too. See
@@ -308,7 +308,7 @@ option builds `GraphHostCall` too. See
 | Input / output | `copy`, `actions_to_host` | Page-locked host memory to the device and back |
 | Embeddings | `vision_pictures`, `vision_patches`, `prefix_words` | Pictures to exact patch operands; patch embedding with 16-bit weights in two INT8 halves + position; BF16 token table rows, both with the first residual, operand and sums of squares |
 | Vision tower | `vision_qkv`, `vision_attention`, `vision_attention_output`, `vision_ffn_up`, `vision_ffn_down`, `vision_end` | NVFP4 products behind LayerNorms, 72-wide heads, GELU, residuals; the last norm with the projection to the language model's width |
-| Language model | `prefix_qkv_6x4`, `prefix_qkv_4x2`, `prefix_attention`, `prefix_attention_output_{4,5}x4`, `prefix_ffn_up_{14,16,17}`, `prefix_ffn_up_units`, `prefix_ffn_down_{11,12}x{3,4}` | NVFP4 products behind RMSNorms with rotary embedding, GeGLU and residuals; the numbers are tiles of 16 rows and blocks of 32 columns, chosen by the prompt's length |
+| Language model | `prefix_qkv_6x4`, `prefix_qkv_4x2`, `prefix_attention`, `prefix_attention_output_{4,5}x4`, `prefix_ffn_{11,12}x3`, `prefix_ffn_{10,11,12}x4` | NVFP4 products behind RMSNorms with rotary embedding, GeGLU and residuals, both products of the FFN in one launch; the numbers are tiles of 16 rows and blocks of 32 columns (of the FFN: tiles and how many such bands), chosen by the prompt's length |
 | Keys and values | `prefix_keys_values` | A layer's INT8 keys and values for the action expert |
 | Action expert | `expert_start`, `expert_encode`, `expert_qkv`, `expert_attention_weights`, `expert_attention_values_{17..23}`, `expert_attention_output`, `expert_ffn_up`, `expert_ffn_down`, `expert_ffn_down_last`, `expert_decode` | NVFP4 products behind AdaRMS norms, attention on INT8, FP32 residuals; the action encoder in FP32, the decoder in BF16 with the Euler step |
 

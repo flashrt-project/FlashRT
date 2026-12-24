@@ -3,9 +3,9 @@
 `Pi05TorchFrontendRtxFusedNvfp4` runs Pi0.5 from camera pictures in host memory
 to actions in host memory as one CUDA graph. Its kernels hold each matrix product
 of a layer together with the norm, rotary embedding, activation, residual and
-quantization around it, so a layer of the vision tower or the language model is
-five launches and one of the action expert six. With OpenPI's `pi05_libero`, two
-cameras and ten denoising steps a call takes **3.87 ms** on an RTX 5090.
+quantization around it, so a layer of the vision tower is five launches, one of
+the language model four and one of the action expert six. With OpenPI's `pi05_libero`, two
+cameras and ten denoising steps a call takes **3.55 ms** on an RTX 5090.
 
 It stands beside the other Pi0.5 modes on RTX and changes none of them. The
 [`skinny` and `mega` modes](pi05_prefix_nvfp4.md) of `Pi05TorchFrontendRtx` keep
@@ -67,7 +67,7 @@ a container has a CPU quota. It is off unless asked for.
 | upload, patch embedding | uint8, exact | 3: the graph reads page-locked host memory itself |
 | vision tower, 27 layers | NVFP4, attention values INT8 | 5 per layer and picture: LayerNorm + QKV; attention; O + residual; LayerNorm + FFN up + GELU; FFN down + residual |
 | last norm and projection, token embeddings | NVFP4, BF16 | 2 |
-| language model, 18 layers | NVFP4, attention values INT8 | 5 per layer: RMSNorm + QKV + rotary embedding; attention; O + residual; RMSNorm + both FFN factors + GELU; FFN down + residual. One more hands the keys and values to the expert. The last layer ends with its keys and values |
+| language model, 18 layers | NVFP4, attention values INT8 | 4 per layer: RMSNorm + QKV + rotary embedding; attention; O + residual; RMSNorm + both FFN factors + GELU + FFN down + residual. One more hands the keys and values to the expert. The last layer ends with its keys and values |
 | action expert, 18 layers x 10 steps | NVFP4, attention INT8 | 6 per layer: AdaRMS norm + QKV + rotary embedding; attention weights; attention values; O + residual; norm + FFN up + GELU; FFN down + residual |
 | action projections and Euler step | FP32 in, BF16 out | 2 per step |
 
@@ -89,9 +89,16 @@ a container has a CPU quota. It is off unless asked for.
   has its own chain of launches. A layer of the expert needs only the keys and values
   of the same layer of the language model, so the first denoising step runs beside
   the language model rather than behind it.
+- **Two products in one launch.** Nine in ten multiplications of the language model
+  are its FFN's. A block of its launch first makes a few pieces of the wide product
+  and then goes on to the one that leads back, whose stages it takes in the order in
+  which the other blocks have their inputs ready. The plan is worked out beforehand
+  (`flash_rt/models/pi05/fused_ffn_plan.py`), so that no block waits and all of them
+  end at the same time. The blocks need each other's results, so all 170 have to be
+  on the device at once: cards with fewer multiprocessors are refused.
 - **Shapes by prompt length.** The language model has 513 to 712 rows. Which tiles
   its products use, and how many blocks share a matrix, is chosen from the length.
-- **Where the code is.** The 41 kernels are CUDA C++ in `csrc/kernels/pi05/sm120`,
+- **Where the code is.** The 38 kernels are CUDA C++ in `csrc/kernels/pi05/sm120`,
   on templates in `csrc/kernels/fused_sm120` that the
   [fused GR00T N1.7 pipeline](groot_n17_rtx_nvfp4.md#the-fused-pipeline-camera-pictures-to-actions-in-one-graph)
   shares. `flash_rt/models/pi05/pipeline_rtx_fused_nvfp4.py` puts them together and
@@ -107,7 +114,7 @@ alone on an idle card:
 
 | `--kernel-mode` | prompt (13 tokens) | prompt with the state (147 to 150 tokens) |
 |---|---:|---:|
-| `fused` | **3.87 / 3.88 ms** | **4.43 / 4.44 ms** |
+| `fused` | **3.55 / 3.56 ms** | **4.15 / 4.16 ms** |
 | `mega` | 6.55 / 6.57 ms | 7.28 / 7.30 ms |
 | `skinny`, `--profile nvfp4-full` | 8.34 / 8.36 ms | 9.14 / 9.20 ms |
 
@@ -119,17 +126,17 @@ At the pace of a control loop, sleeping between the calls (100 calls; Core Ultra
 
 | a call every | prompt | as it is | under `stay_awake()` |
 |---|---|---:|---:|
-| 33 ms | 13 tokens | 4.27 / 4.37 ms | **3.82 / 3.83 ms** |
-| 33 ms | with the state | 4.99 / 5.48 ms | **4.37 / 4.40 ms** |
-| 100 ms | 13 tokens | 4.35 / 4.41 ms | **3.83 / 3.86 ms** |
-| 100 ms | with the state | 5.57 / 5.64 ms | **4.37 / 4.40 ms** |
+| 33 ms | 13 tokens | 4.01 / 4.10 ms | **3.51 / 3.52 ms** |
+| 33 ms | with the state | 4.90 / 5.28 ms | **4.08 / 4.12 ms** |
+| 100 ms | 13 tokens | 4.06 / 4.14 ms | **3.51 / 3.53 ms** |
+| 100 ms | with the state | 5.22 / 5.33 ms | **4.10 / 4.16 ms** |
 
 The time depends on the length of the prompt, in steps where a product takes one
 more tile. The graph alone, from its launch to its end:
 
 | tokens | 1–16 | 17–32 | 33–64 | 65–96 | 97–128 | 129–160 | 161–192 | 193–200 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| ms | 3.81 | 3.86 | 4.07 | 4.20 | 4.23 | 4.29 | 4.48 | 4.55 |
+| ms | 3.50 | 3.59 | 3.61 | 3.80 | 3.83 | 4.00 | 4.10 | 4.30 |
 
 ```bash
 python tools/bench_pi05_e2e.py --checkpoint <checkpoint> \
@@ -149,9 +156,9 @@ error is the norm of the difference over the norm of the reference.
 | OpenPI's policy in BF16 | 0.0023 | 0.0035 | 0.42 | 1 of 160 |
 | `skinny`, `nvfp4-full` | 0.0318 | 0.0524 | 0.57 | 22 of 160 |
 | `mega` | 0.0323 | 0.0534 | 0.57 | 22 of 160 |
-| `fused` | **0.0280** | **0.0387** | 0.62 | **7 of 160** |
+| `fused` | **0.0279** | **0.0408** | 0.63 | **13 of 160** |
 
-The error of `fused` is 0.85 ± 0.06 times that of either other mode (geometric mean
+The error of `fused` is 0.87 ± 0.07 times that of either other mode (geometric mean
 over observations, standard error). All three were calibrated on the eight packaged
 frames.
 
@@ -166,7 +173,7 @@ episodes, OpenPI's `pi05_libero` calibrated once on the eight packaged frames:
 
 | | successes | rate | 95% interval |
 |---|---:|---:|---:|
-| fused | 468 of 500 | **93.6%** | 91.1–95.4% |
+| fused | 475 of 500 | **95.0%** | 92.7–96.6% |
 
 For the same checkpoint and suite OpenPI
 [publishes 92.4%](https://github.com/Physical-Intelligence/openpi/tree/main/examples/libero).
@@ -175,7 +182,7 @@ comparison. Successes per task, in LIBERO's order, of 50:
 
 | task | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fused | 48 | 50 | 49 | 49 | 47 | 49 | 48 | 50 | 34 | 44 |
+| fused | 49 | 50 | 48 | 49 | 50 | 49 | 49 | 50 | 33 | 48 |
 
 Protocol, as in OpenPI's LIBERO example: ten waiting steps, then five of the ten
 predicted actions per query and at most 520 simulator steps; both 256 x 256 pictures
@@ -188,7 +195,8 @@ MuJoCo 3.1.6 and robosuite 1.4.1.
 One sample; two views of 224 x 224 pixels, uint8 RGB; prompts of 1 to 200 tokens;
 10 actions of 32 values, of which `infer` returns the first seven in the robot's
 units; any number of denoising steps (`num_steps`). Anything else is refused with
-a `ValueError`. Linux and sm_120a only.
+a `ValueError`. Linux and sm_120a only, on a card with
+170 multiprocessors or more.
 
 ## Tests
 

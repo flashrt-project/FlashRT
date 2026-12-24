@@ -57,60 +57,65 @@ template <int T> FUSED_FN void fill(float (&x)[T][2], float by) {
 }
 
 // ── Queries, keys and values: one product of 3 x 1152 columns ───────────────────────
-using Qkv = Shape<8, 3, 4, 256, 7>;
-FUSED_KERNEL(vision_qkv, 192,
+// Two tiles and three panels a warp
+struct Qkv : Shape<8, 3, 4, 256, 7> {
+    static constexpr int WARPS = 8, LOOK = 1;
+    static constexpr bool THREES = true;
+};
+FUSED_KERNEL(vision_qkv, 256,
              const char* input, const char* weight, float query_gain, float key_gain, float value_gain, const char* input_squares,
              float eps, const char* constants, char* queries, char* records, char* clear_sums_of, uint32_t first_tile,
              uint32_t tiles, uint32_t all_tiles) {
-    constexpr int ALL_GROUPS = 3 * WIDTH / 32, M = Qkv::TILES, PANELS = WIDTH / 16;
+    constexpr int ALL_GROUPS = 3 * WIDTH / 32, M = 2, ACROSS = 3, PANELS = WIDTH / 16;
     using R = Ring<Qkv, StripSource<ALL_GROUPS>>;
     const R ring(strip_of<Qkv, ALL_GROUPS>(input, weight, all_tiles, 0, first_tile, tiles));
-    const uint32_t warp = threadIdx.x >> 5, q = (threadIdx.x & 31) >> 2, j = threadIdx.x & 3;
-    const uint32_t panel = ring.source.group0 * 2 + warp, tile0 = ring.source.tile0;
+    const uint32_t warp = threadIdx.x >> 5, q = (threadIdx.x & 31) >> 2, j = threadIdx.x & 3, side = warp & 1;
+    const uint32_t panel = ring.source.group0 * 2 + side * ACROSS, first = warp / 2 * M, tile0 = ring.source.tile0;
     ring.prepare();
-    uint32_t more[1][4];
-    load_uncached(more[0], constants + panel * 64, j * 16);
+    uint32_t more[ACROSS][4];
+#pragma unroll
+    for (int p = 0; p < ACROSS; ++p) load_uncached(more[p], constants + (panel + p) * 64, j * 16);
     FUSED_KEEP_LOADS_ABOVE();
     wait_for_predecessor();
-    ring.start();
+    start_with_norms(ring, input_squares + tile0 * 128, WIDTH, eps);
     clear_squares(clear_sums_of, first_tile, tiles);
-    { const RowNorms<R> norms(input_squares + tile0 * 128); norms.keep(ring, WIDTH, eps); }
-    float sum[M][1][2][4], y[M][2][4], one[M][2];
+    float sum[M][ACROSS][2][4], y[M * ACROSS][2][4], one[M * ACROSS][2];
     clear_sums(sum);
-    Worker<R> w(ring, 0, warp >> 1, warp & 1);
-    w.multiply_half(sum, Qkv::STAGES);
-    w.look();
+    Worker<R> w(ring, first, side, side);
+    w.multiply(sum, Qkv::STAGES);
     barrier_wait(ring.extra_there(), 0);
-    const uint32_t kind = panel / PANELS, within = panel % PANELS, pair = within / PAIR_PANELS, part = within % PAIR_PANELS;
-    const uint32_t head = part >> 2, block = part & 3;
-    const bool key = kind == 1, last = part == 8;             // last: the last eight columns of both heads
-    normed(y, sum, ring, 0, (kind == 0 ? query_gain : key ? key_gain : value_gain) * (1.f / kNormUnit), more);
-    const auto record_of = [&](uint32_t tile) {
+    const uint32_t kind = panel / PANELS;                     // of all of a block's panels
+    const bool key = kind == 1;
+    normed(y, sum, ring, first, (kind == 0 ? query_gain : key ? key_gain : value_gain) * (1.f / kNormUnit), more);
+    const auto record_of = [&](uint32_t tile, uint32_t pair) {
         return records + static_cast<uint64_t>(((tile / PICTURE_TILES) * PAIRS + pair) * 8 + tile % PICTURE_TILES / 2) * kRecord;
     };
-    if (kind == 2) {
+    if (lanes_that(kind == 2) != 0) {                         // of the warp: a branch the compiler knows all lanes to take
 #pragma unroll
-        for (int p = 0; p < M / 2; ++p) {
+        for (int p = 0; p < ACROSS; ++p) {
+            const uint32_t within = (panel + p) % PANELS;
             float v[2][2][4];
 #pragma unroll
-            for (int i = 0; i < 16; ++i) v[i / 8][i / 4 % 2][i % 4] = y[2 * p + i / 8][i / 4 % 2][i % 4];
-            store_values(v, record_of(tile0 + 2 * p) + kValues, kValueScales - kValues, part);
+            for (int i = 0; i < 16; ++i) v[i / 8][i / 4 % 2][i % 4] = y[i / 8 * ACROSS + p][i / 4 % 2][i % 4];
+            store_values(v, record_of(tile0 + first, within / PAIR_PANELS) + kValues, kValueScales - kValues, within % PAIR_PANELS);
         }
         return;
     }
     fill(one, 1.f);
     const LanePlace rows = LanePlace::input(), columns = LanePlace::weight();
     const uint32_t last_code = key ? q * 16 + (j & 1) * 8 + (j >> 1) * 4 : q * 8 + (j >> 1) * 64 + (j & 1) * 4;
+    const uint32_t code_at = key ? columns.codes : rows.codes, scale_at = key ? columns.scale : rows.scale;
     store_blocks(y, one, [&](int m) {
-        const uint32_t tile = tile0 + m, second = tile & 1;
+        const uint32_t tile = tile0 + first + m / ACROSS, second = tile & 1, within = (panel + m % ACROSS) % PANELS;
+        const uint32_t pair = within / PAIR_PANELS, part = within % PAIR_PANELS, head = part >> 2, block = part & 3;
+        const bool last = part == 8;                          // the last eight columns of both heads
         char* a = queries + static_cast<uint64_t>(pair * all_tiles + tile) * kQueries;
-        char* b = record_of(tile) + head * kHeadKeys;
+        char* b = record_of(tile, pair) + head * kHeadKeys;
         const uint32_t a_codes = last ? 1024 : head * 512 + (block >> 1) * 256 + (block & 1) * 8;
         const uint32_t b_codes = last ? second * 128 : second * 512 + (block & 1) * 32 + (block >> 1) * 4;
-        return BlockPlace(key ? b + b_codes : a + a_codes,
-                          key ? b + (last ? 256 : 1024) + second * 8 + block : a + kQueryScales + head * 64 + block);
-    }, [&](int) { return true; },
-       LanePlace{last ? last_code : key ? columns.codes : rows.codes, key ? columns.scale : rows.scale});
+        return BlockPlace((key ? b + b_codes : a + a_codes) + (last ? last_code : code_at),
+                          (key ? b + (last ? 256 : 1024) + second * 8 + block : a + kQueryScales + head * 64 + block) + scale_at);
+    }, [&](int) { return true; }, LanePlace{0, 0});
 }
 
 // ── Attention within a picture ──────────────────────────────────────────────────────
@@ -243,15 +248,19 @@ FUSED_KERNEL(vision_attention, 128,
 }
 
 // ── The attention's output product ──────────────────────────────────────────────────
-using Output = Shape<4, 2, 8, RowSquares<16 * 4>::BYTES, 7>;
-FUSED_KERNEL(vision_attention_output, 128,
+// Two tiles and a panel a warp
+struct Output : Shape<4, 2, 8, RowSquares<16 * 4>::BYTES, 5> {
+    static constexpr int WARPS = 8, LOOK = 1;
+};
+FUSED_KERNEL(vision_attention_output, 256,
              const char* input, const char* weight, float gain, const char* bias, char* residual, const char* scale, char* output,
              char* squares, uint32_t first_tile, uint32_t tiles, uint32_t all_tiles) {
     using R = Ring<Output, StripSource<WIDTH / 32>>;
-    constexpr int M = Output::TILES;
+    constexpr int ROWS = Output::TILES * 16, M = Output::TILES / 2;
     const R ring(strip_of<Output, WIDTH / 32>(input, weight, all_tiles, 0, first_tile, tiles));
-    const uint32_t warp = threadIdx.x >> 5, panel = ring.source.group0 * 2 + warp, tile0 = ring.source.tile0;
-    const RowSquares<M * 16> rows{computed_here(ring.extra())};
+    const uint32_t warp = threadIdx.x >> 5, column = warp & 3, first = (warp >> 2) * M;
+    const uint32_t panel = ring.source.group0 * 2 + column, tile0 = ring.source.tile0;
+    const RowSquares<ROWS> rows{computed_here(ring.extra())};
     rows.prepare();
     ring.prepare();
     FUSED_KEEP_LOADS_ABOVE();
@@ -259,23 +268,28 @@ FUSED_KERNEL(vision_attention_output, 128,
     ring.start();
     bool real[M];
     all_true(real);
-    const ResidualPanels<M, 1, true> panels([&](int m) { return uint2{panel, tile0 + m}; }, real, residual, scale, all_tiles, bias);
-    float sum[M][1][2][4], y[M][2][4];
+    const ResidualPanels<M, 1, true> panels([&](int m) { return uint2{panel, tile0 + first + m}; }, real, residual, scale, all_tiles, bias);
+    float sum[M][1][2][4];
+    typename Worker<R>::template Held<1> held;
     clear_sums(sum);
-    Worker<R> w(ring, 0, warp >> 1, warp & 1);
-    w.multiply_half(sum, Output::STAGES);
-    w.look();
-    in_panels(y, sum);
-    panels.add(y, gain, output, all_tiles, [&](int m, uint32_t row, float s) { rows.add(m * 16 + row, s); });
-    rows.through(squares, [&](uint32_t r) { return tile0 * 16 + r; }, M * 16);
+    Worker<R> w(ring, first, column >> 1, column & 1);
+    w.multiply_but_last(sum, held, Output::STAGES);
+    w.template multiply_last<1>(sum, held, [&](int m, auto) {
+        float one[1][1][2][4], y[1][2][4];
+        copy_tiles(one, sum, m);
+        in_panels(y, one);
+        panels.add_some(m, y, gain, output, all_tiles,
+                        [&](int t, uint32_t row, float s) { rows.add((first + t) * 16 + row, s); });
+    });
+    rows.through(squares, [&](uint32_t r) { return tile0 * 16 + r; }, ROWS);
 }
 
 // ── FFN ─────────────────────────────────────────────────────────────────────────────
 using Up = Shape<8, 4, 4, 256, 7>;
-// gain and constants: halves of the product's (gelu_of_twice). clear_counts: those of the product behind this one.
+// gain and constants: halves of the product's (gelu_of_twice)
 FUSED_KERNEL(vision_ffn_up, 256,
              const char* input, const char* weight, float gain, const char* input_squares, float eps, const char* constants,
-             float output_gain, char* output, char* clear_counts, uint32_t first_tile, uint32_t tiles, uint32_t all_tiles) {
+             float output_gain, char* output, uint32_t first_tile, uint32_t tiles, uint32_t all_tiles) {
     using R = Ring<Up, StripSource<FFN / 32>>;
     constexpr int M = Up::TILES;
     const R ring(strip_of<Up, FFN / 32>(input, weight, all_tiles, 0, first_tile, tiles));
@@ -286,22 +300,24 @@ FUSED_KERNEL(vision_ffn_up, 256,
     FUSED_FOR_HALVES(p) load_uncached(more[p], constants + (panel + p) * 64, (threadIdx.x & 3) * 16);
     FUSED_KEEP_LOADS_ABOVE();
     wait_for_predecessor();
-    ring.start();
-    if (blockIdx.x == 0) store<uint4>(clear_counts, threadIdx.x * 16, uint4{0, 0, 0, 0});
-    { const RowNorms<R> norms(input_squares + tile0 * 128); norms.keep(ring, WIDTH, eps); }
-    float sum[M / 2][2][2][4], y[M][2][4], factor[M][2];
+    start_with_norms(ring, input_squares + tile0 * 128, WIDTH, eps);
+    float sum[M / 2][2][2][4];
+    typename Worker<R>::template Held<2> held;
     clear_sums(sum);
     Worker<R> w(ring, first, warp >> 1);
-    w.template multiply<M / 2, 1>(sum, Up::STAGES);
-    w.look();
+    w.multiply_but_last(sum, held, Up::STAGES);
     barrier_wait(ring.extra_there(), 0);
-    normed(y, sum, ring, first, gain * (1.f / kNormUnit), more);
+    w.template multiply_last<1>(sum, held, [&](int m, auto) {
+        float one[1][2][2][4], y[2][2][4], factor[2][2];
+        copy_tiles(one, sum, m);
+        normed(y, one, ring, first + m, gain * (1.f / kNormUnit), more);
 #pragma unroll
-    for (int i = 0; i < M * 8; ++i) y[i / 8][i / 4 % 2][i % 4] = gelu_of_twice(y[i / 8][i / 4 % 2][i % 4]);
-    fill(factor, output_gain);
-    store_blocks(y, factor, [&](int m) {
-        return place_in_input(input_unit(output, all_tiles, panel >> 3, tile0 + first + m / 2), (panel & 7) + m % 2);
-    }, [&](int) { return true; });
+        for (int i = 0; i < 16; ++i) y[i / 8][i / 4 % 2][i % 4] = gelu_of_twice(y[i / 8][i / 4 % 2][i % 4]);
+        fill(factor, output_gain);
+        store_blocks(y, factor, [&](int p) {
+            return place_in_input(input_unit(output, all_tiles, panel >> 3, tile0 + first + m), (panel & 7) + p);
+        }, [&](int) { return true; });
+    });
 }
 
 // K in PARTS; every part finishes the tiles dealt to it: its own sums, which never leave it, then those of the parts behind it in
@@ -309,10 +325,10 @@ FUSED_KERNEL(vision_ffn_up, 256,
 struct Down : Shape<8, 4, 4, RowSquares<8 / 4 * 16>::BYTES, 3> {
     static constexpr int PARTS = 4, K = FFN, STAGES = K / kStageK;
 };
-// parts [part][panel][tile][256 B]; counts [band of tiles][panel]
+// parts [part][panel][tile][256 B]
 FUSED_KERNEL(vision_ffn_down, 256,
-             const char* input, const char* weight, float gain, const char* bias, char* parts, char* counts, char* residual,
-             const char* scale, char* output, char* squares, uint32_t first_tile, uint32_t all_tiles) {
+             const char* input, const char* weight, float gain, const char* bias, char* parts, char* residual, const char* scale,
+             char* output, char* squares, uint32_t first_tile, uint32_t all_tiles) {
     constexpr int M = Down::TILES, P = Down::PARTS, MINE = M / P;
     constexpr int STRIPS = WIDTH / 32 / Down::GROUPS, PANELS = WIDTH / 16, UNIT = 256;
     using R = Ring<Down, StripSource<WIDTH / 32>>;
@@ -334,19 +350,23 @@ FUSED_KERNEL(vision_ffn_down, 256,
     float sum[M][1][2][4], y[MINE][2][4];
     clear_sums(sum);
     Worker<R> w(ring, 0, warp >> 1, warp & 1);
-    w.multiply_half(sum, ring.source.count);
-    w.look();
+    typename Worker<R>::template Held<1> held;
     const uint64_t a_part = static_cast<uint64_t>(all_tiles * PANELS) * UNIT;
     char* const at = parts + static_cast<uint64_t>(panel * all_tiles + tile0) * UNIT + (threadIdx.x & 31) * 8;
+    w.multiply_but_last(sum, held, ring.source.count);
+    w.template multiply_last<2>(sum, held, [&](int from, auto some) {
+#pragma unroll
+        for (int m = from; m < from + decltype(some)::COUNT; ++m) {
+            float x[8]; uint32_t v[2];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) x[i] = sum[m][0][i % 4 / 2][i % 8 / 4 * 2 + i % 2];
+            pack_sevens(v, x);
+            store_part_if(uint32_t(m / MINE) != part, at + part * a_part + m * UNIT, v);
+        }
+    });
     float x[M][8], own[MINE][8];
 #pragma unroll
     for (int i = 0; i < M * 8; ++i) x[i / 8][i % 8] = sum[i / 8][0][i % 4 / 2][i % 8 / 4 * 2 + i % 2];
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-        uint32_t v[2];
-        pack_sevens(v, x[m]);
-        store_if(uint32_t(m / MINE) != part, at + part * a_part + m * UNIT, uint2{v[0], v[1]});
-    }
 #pragma unroll
     for (int i = 0; i < MINE * 8; ++i) {
         float& o = own[i / 8][i % 8];
@@ -354,16 +374,15 @@ FUSED_KERNEL(vision_ffn_down, 256,
 #pragma unroll
         for (int p = 1; p < P; ++p) o = part == uint32_t(p) ? x[p * MINE + i / 8][i % 8] : o;
     }
-    meet_the_others(counts + (band * PANELS + panel) * 4, P);
     uint32_t v[MINE][P - 1][2];
+    take_parts(v, [&](int t, int p) { return at + (part + 1 + p) % P * a_part + (part * MINE + t) * UNIT; }, [](int) { return true; });
 #pragma unroll
-    for (int p = 0; p < P - 1; ++p)
+    for (int t = 0; t < MINE; ++t) {
+        float off = 0.f;
 #pragma unroll
-        for (int t = 0; t < MINE; ++t) load_written(v[t][p], at + (part + 1 + p) % P * a_part + (part * MINE + t) * UNIT);
-#pragma unroll
-    for (int p = 0; p < P - 1; ++p)
-#pragma unroll
-        for (int t = 0; t < MINE; ++t) add_sevens(own[t], v[t][p]);
+        for (int p = 0; p < P - 1; ++p) add_sevens(own[t], off, v[t][p]);
+        take_off(own[t], off);
+    }
 #pragma unroll
     for (int i = 0; i < MINE * 8; ++i) y[i / 8][i / 4 % 2][i % 4] = own[i / 8][i % 8];
     panels.add(y, gain, output, all_tiles, [&](int t, uint32_t row, float s) { rows.add(t * 16 + row, s); });
@@ -471,8 +490,7 @@ FUSED_KERNEL(vision_end, 128,
     load_uncached(more[0], constants + panel * 64, (threadIdx.x & 3) * 16);
     FUSED_KEEP_LOADS_ABOVE();
     wait_for_predecessor();
-    ring.start();
-    { const RowNorms<R, M * 16> norms(input_squares + tile0 * 128); norms.keep(ring, WIDTH, eps); }
+    start_with_norms<R, M * 16>(ring, input_squares + tile0 * 128, WIDTH, eps);
     bool real[M];
     all_true(real);
     const ResidualPanels<M, 1, false, Start::kNothing> panels([&](int m) { return uint2{panel, tile0 + m}; }, real, residual, scale,
@@ -480,8 +498,7 @@ FUSED_KERNEL(vision_end, 128,
     float sum[M][1][2][4], y[M][2][4];
     clear_sums(sum);
     Worker<R> w(ring, 0, warp >> 1, warp & 1);
-    w.multiply_half(sum, End::STAGES);
-    w.look();
+    w.multiply(sum, End::STAGES);
     barrier_wait(ring.extra_there(), 0);
     normed(y, sum, ring, 0, gain * (1.f / kNormUnit), more);
     panels.add(y, 1.f, output, output_tiles, [&](int m, uint32_t row, float s) { rows.add(m * 16 + row, s); });

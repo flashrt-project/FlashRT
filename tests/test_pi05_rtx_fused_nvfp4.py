@@ -71,7 +71,7 @@ def _registered():
     """{name: (parameter list, threads per block as written)} from the sources."""
     found = {}
     for _, text in _sources():
-        for name, threads, parameters in re.findall(r"^FUSED_KERNEL\((\w+), ([^,]+),\s*(.*?)\)\s*\{", text, re.S | re.M):
+        for name, threads, parameters in re.findall(r"^FUSED_KERNEL(?:_ALONE)?\((\w+), ([^,]+),\s*(.*?)\)\s*\{", text, re.S | re.M):
             assert name not in found, name
             found[name] = parameters, threads
     return found
@@ -129,35 +129,62 @@ def test_the_blocks_cover_a_prompt_of_every_length():
             t, g = map(int, re.search(r"(\d+)x(\d+)$", name).groups())      # the last layer only has 16 groups, keys and values
             assert grids[name][0] % (groups // g) == 0 and _cover(grids[name][0] // (groups // g), t, tiles), name
         assert grids["prefix_attention"][0] % P.HEADS == 0 and _cover(grids["prefix_attention"][0] // P.HEADS, 2, tiles)
-        t, bands = map(int, re.search(r"(\d+)x(\d+)$", layout.down).groups())
-        assert _cover(bands, t, tiles) and P.KERNELS[layout.down][0][0] % (bands * columns // 8) == 0
+        t, bands = map(int, re.search(r"(\d+)x(\d+)$", layout.ffn).groups())
+        assert _cover(bands, t, tiles)
         across, heads, _ = grids["expert_attention_weights"]
         assert heads == P.HEADS and _cover(across, 2, layout.steps + 1)     # one more for the expert's own keys
-
-        # FFN up: every tile of every group of 32 columns, once
-        plan, seen = layout.up_plan(), collections.Counter()
-        assert len(plan) == 170 * 5 and P.KERNELS[layout.up][0] == (170, 1, 1)
-        for block in range(170):
-            words = plan[5 * block:5 * block + 5]
-            assert words[layout.passes:4] == [0] * (4 - layout.passes)
-            assert sum(word >> 20 for word in words[:layout.passes]) == tiles      # as much work for every block
-            for word in words[:layout.passes]:
-                strip, first, count = word & 4095, word >> 12 & 255, word >> 20
-                assert 0 < count <= layout.up_tiles
-                seen.update((tile, 6 * strip + g) for tile in range(first, first + count) for g in range(6))
-            if words[4] != 0xffffffff:
-                seen[words[4] & 4095, words[4] >> 12] += 1
-        seen.update((unit % tiles, 1020 + unit // tiles) for unit in range(170, 170 + layout.lone_units))
-        assert seen.keys() == {(tile, group) for tile in range(tiles) for group in range(1024)} and set(seen.values()) == {1}
         if tokens in EVERY_KERNEL:
-            taken |= {layout.up, layout.down, layout.output, layout.values}
-            taken |= {"prefix_ffn_up_units"} if layout.lone_units else set()
-        assert all(blocks > 0 for name, grid in grids.items() if name != "prefix_ffn_up_units" for blocks in grid)
-    variants = re.compile(r"prefix_(ffn_up|ffn_down|attention_output)|expert_attention_values")
+            taken |= {layout.ffn, layout.output, layout.values}
+        assert all(blocks > 0 for grid in grids.values() for blocks in grid)
+    variants = re.compile(r"prefix_(ffn|attention_output)|expert_attention_values")
     assert taken == {name for name in P.KERNELS if variants.match(name)}
     for tokens in (0, -1, P.MAX_TOKENS + 1):
         with pytest.raises(ValueError, match="1 to 200 tokens"):
             P.Layout(tokens)
+
+
+@pytest.mark.parametrize("tiles", range(33, 46))
+def test_the_ffn_makes_every_product_once_and_nobody_waits_for_a_block_that_waits(tiles):
+    layout = P.Layout(min(16 * (tiles - 32), P.MAX_TOKENS))
+    t, bands = map(int, re.search(r"(\d+)x(\d+)$", layout.ffn).groups())
+    words, blocks = layout.ffn_plan(), P.KERNELS[layout.ffn][0][0]
+    assert layout.tiles == tiles and blocks == 170 and len(words) == 96 * blocks and all(0 <= word < 1 << 32 for word in words)
+    rows = [words[96 * block:96 * block + 96] for block in range(blocks)]
+
+    # The first product: 128 cells for each band of rows, a cell 16 stages of K by eight groups of columns
+    made, rounds = {}, collections.Counter()
+    for row in rows:
+        cells = row[0] & 255
+        assert 1 < cells <= 5 and row[1 + cells:6] == [0] * (5 - cells)
+        for i, word in enumerate(row[1:1 + cells]):
+            strip, band, when = word & 255, word >> 8 & 15, word >> 12
+            assert strip < 128 and band < bands and when == i and (band, strip) not in made
+            made[band, strip] = when
+            rounds[band, when] += 1
+            for j, stage in enumerate(row[16 + 16 * i:32 + 16 * i]):
+                assert stage == (j * tiles + band * t) | (j * 128 + strip) << 13 | band << 28
+    assert len(made) == 128 * bands
+
+    # The second: 128 stages of K for each band and each strip of eight groups, among the parts
+    seen, teams = set(), collections.defaultdict(set)
+    for row in rows:
+        cells, stages, part, band, strip = (row[0] >> at & mask for at, mask in ((0, 255), (8, 255), (16, 15), (20, 15), (24, 255)))
+        assert row[16 + 16 * cells + stages:] == [0] * (80 - 16 * cells - stages)
+        if not stages:
+            continue
+        assert part not in teams[band, strip] and row[6:11] == [rounds[band, when] for when in range(5)]
+        teams[band, strip].add(part)
+        waited = set()                                     # the rounds of cells
+        for i, stage in enumerate(row[16 + 16 * cells:16 + 16 * cells + stages]):
+            k = (stage >> 13 & 2047) // 8
+            assert stage & 8191 == k * tiles + band * t and (stage >> 13 & 2047) % 8 == strip
+            assert stage >> 27 == 1 | band << 1 and (band, strip, k) not in seen
+            seen.add((band, strip, k))
+            waited.add((stage >> 24 & 7) - 1)
+            assert made[band, k] in waited
+            if i < 3:                                      # sent for while the block is at its own last cell
+                assert max(waited) < cells - 1
+    assert len(seen) == bands * 8 * 128 and {tuple(sorted(team)) for team in teams.values()} == {tuple(range(7 if bands == 3 else 5))}
 
 
 class _Recorder:
@@ -225,17 +252,15 @@ def test_a_call_launches_every_part_once(tokens, steps):
     want = {name: 1 for name in ("copy", "actions_to_host", "vision_pictures", "vision_patches", "vision_end", "prefix_words",
                                  "expert_start", "prefix_qkv_4x2")}
     want.update({f"vision_{part}": 2 * 27 for part in ("qkv", "attention", "attention_output", "ffn_up", "ffn_down")})
-    want.update({name: 17 for name in ("prefix_qkv_6x4", "prefix_attention", layout.output, layout.up, layout.down)})
+    want.update({name: 17 for name in ("prefix_qkv_6x4", "prefix_attention", layout.output, layout.ffn)})
     want.update({name: 18 * steps for name in ("expert_qkv", "expert_attention_weights", layout.values,
                                                "expert_attention_output", "expert_ffn_up")})
     want.update(prefix_keys_values=18, expert_encode=steps, expert_decode=steps, expert_ffn_down=17 * steps,
                 expert_ffn_down_last=steps)
-    if layout.lone_units:
-        want["prefix_ffn_up_units"] = 17
     assert got == want
 
     # every weight and constant goes to its launches: once, those of the expert once a step, by both pictures
-    used = collections.Counter(value for _, _, arguments in nodes for name, value in arguments.items() if name != "next_weight")
+    used = collections.Counter(value for _, _, arguments in nodes for value in arguments.values())
 
     def leaves(tree):
         for x in tree.values() if isinstance(tree, dict) else tree if isinstance(tree, list) else ():
@@ -248,7 +273,7 @@ def test_a_call_launches_every_part_once(tokens, steps):
     for i, layer in enumerate(w["language"]):
         assert used[layer["qkv"]["weight"]] == 1
         if i < P.LAYERS - 1:
-            assert [used[layer[part]["weight"]] for part in ("output", "up", "down")] == [1, 1 + bool(layout.lone_units), 1]
+            assert [used[layer[part]["weight"]] for part in ("output", "up", "down")] == [1, 1, 1]
 
 
 def _accesses():
@@ -265,7 +290,7 @@ def test_every_kernel_waits_for_the_launch_in_front():
     """Every edge of the graph is an early start, so all of them have to, themselves or in a function they call."""
     shared = ROOT / "csrc/kernels/fused_sm120"
     text = "\n".join([*(text for _, text in _sources()), *(path.read_text() for path in sorted(shared.glob("*.cuh")))])
-    bodies = re.findall(r"^(?:FUSED_FN [^\n(]*?\b|FUSED_KERNEL\()(\w+)[(,]([^\n]*\}$|.*?^\})", text, re.S | re.M)
+    bodies = re.findall(r"^(?:FUSED_FN [^\n(]*?\b|FUSED_KERNEL(?:_ALONE)?\()(\w+)[(,]([^\n]*\}$|.*?^\})", text, re.S | re.M)
     kernels, waiting = _registered().keys(), set()
     while True:
         calls = "|".join([r"\bwait_for_predecessor\(\);", r"\bp\.wait\(",
@@ -293,9 +318,6 @@ def test_nothing_is_read_before_it_is_written_or_written_while_it_is_read(tokens
         return name if b[name] <= address < b[name] + P.BUFFERS[name] else None
 
     def apart(one, other):
-        names = {nodes[one][0], nodes[other][0]}
-        if names <= {"prefix_ffn_up_17", "prefix_ffn_up_14", "prefix_ffn_up_16", "prefix_ffn_up_units"} and len(names) == 2:
-            return True                                    # other columns, see the plan
         first = [nodes[i][2].get("first_tile", 0) for i in (one, other)]
         return first[0] != first[1]                        # the other picture's tiles, or the words'
     written_first, seen = set(), collections.Counter()
@@ -328,9 +350,8 @@ def test_sums_are_cleared_before_they_are_written_and_not_before_they_are_read(t
     for prompt in (tokens, following, following):
         nodes, b, _, _ = _record(prompt)
         sums = [b[name] for name in P.BUFFERS if name.endswith(("squares", "stats"))]
-        counters = {b["v_counts"], b["v_counts"] + P.V_COUNTS, b["l_counts"]}
         if first:                                          # the very first call finds zeros
-            clean, first = {(address, view) for address in sums for view in (0, 1)} | {(c, 0) for c in counters}, False
+            clean, first = {(address, view) for address in sums for view in (0, 1)} | {(b["l_counts"], 0)}, False
 
         def slots(name, arguments, address):               # the two pictures have halves of the vision tower's
             if address not in (b["v_attention_squares"], b["v_ffn_squares"]):
@@ -346,8 +367,8 @@ def test_sums_are_cleared_before_they_are_written_and_not_before_they_are_read(t
             clean = (clean | mine["clear"]) - mine["write"]
             written = (written - mine["clear"]) | mine["write"]
             cleared_in.update([name] * bool(mine["clear"]))
-    assert set(cleared_in) >= {"vision_pictures", "vision_qkv", "vision_attention", "vision_ffn_up", "prefix_qkv_6x4",
-                               "prefix_attention", "expert_attention_output", "expert_ffn_down", "expert_encode"}
+    assert set(cleared_in) >= {"vision_pictures", "vision_qkv", "vision_attention", "prefix_qkv_6x4", "prefix_attention",
+                               P.Layout(tokens).output, "expert_attention_output", "expert_ffn_down", "expert_encode"}
 
 
 def test_the_expert_is_handed_the_layer_and_step_it_is_in():
@@ -420,6 +441,15 @@ def test_other_shapes_are_refused_before_anything_is_made(options):
     from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4
     with pytest.raises(ValueError, match=next(iter(options))):
         Pi05TorchFrontendRtxFusedNvfp4("/nowhere", **options)
+
+
+def test_a_smaller_card_is_refused_instead_of_waiting_for_ever(monkeypatch):
+    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4
+    for name, value in (("is_available", True), ("get_device_capability", (12, 0)), ("current_device", 0),
+                        ("get_device_properties", types.SimpleNamespace(multi_processor_count=84))):
+        monkeypatch.setattr(torch.cuda, name, lambda *_, value=value: value)
+    with pytest.raises(RuntimeError, match="170 multiprocessors or more .* this one has 84"):
+        Pi05TorchFrontendRtxFusedNvfp4("/nowhere")
 
 
 def test_the_other_way_with_prompt_lengths_is_refused_from_the_environment_too(monkeypatch):
@@ -964,7 +994,8 @@ def test_prompts_of_other_lengths_in_between_change_nothing(policy):
     for tokens in order:
         assert torch.equal(_call(policy, frames[tokens]), want[tokens]), tokens
     # Nor does anything else, but in what is cleared behind its use and in what has parts no kernel ever writes
-    zeros = re.compile("squares|stats|counts|records|v_queries|a_own_value")
+    zeros = re.compile("squares|stats|counts|parts|records|v_queries|a_own_value")
+    assert not any(buffer.any() for name, buffer in policy._buffers.items() if name.endswith("_parts"))
     for name, buffer in policy._buffers.items():
         if not zeros.search(name):
             buffer.random_(0, 256)

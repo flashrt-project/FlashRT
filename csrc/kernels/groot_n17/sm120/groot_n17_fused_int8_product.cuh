@@ -29,6 +29,7 @@ struct Int8Defaults {
     static constexpr int STAGE = 128;                         // K a stage holds
     static constexpr int SCALE_COLUMNS = 64;                  // K that shares a scale (32 or 64)
     static constexpr int PARTS = 1;                           // blocks (grid z) a tile's K is divided over
+    static constexpr int FIRST_ROW = 0, FIRST_BLOCK = 0;      // where this shape begins, in a launch whose blocks have two
     static constexpr int OUT_BYTES = 2;                       // shared memory per output of the block
     static constexpr int BOXES = 0;                           // FP16 boxes of the output's place that are read, too
     static constexpr int FACTORS = 1;                         // product columns that become one output column
@@ -81,7 +82,7 @@ struct Int8Product {
         tid = threadIdx.x; warp = tid >> 5; lane = tid & 31; part = S::PARTS > 1 ? blockIdx.z : 0;
         shared = shared_address(stages);
         copies = tid == WARPS * 32; computes = warp < WARPS;
-        row0 = blockIdx.y * S::TILE_M; col0 = blockIdx.x * S::TILE_N;
+        row0 = S::FIRST_ROW + blockIdx.y * S::TILE_M; col0 = (blockIdx.x - S::FIRST_BLOCK) * S::TILE_N;
         const uint32_t place = computes ? warp : 0;           // the copying warp goes along with warp 0 and stores nothing
         piece_row = place / S::WARPS_N * 16; piece_col = place % S::WARPS_N * (PIECES_N * 8);
     }

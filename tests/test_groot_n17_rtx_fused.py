@@ -52,7 +52,7 @@ def _registered():
     """{name: (parameter list, threads per block as written)} from the sources."""
     found = {}
     for path in sorted(SOURCES.glob("*.cu")):
-        for name, threads, parameters in re.findall(r"^FUSED_KERNEL\((\w+), ([^,]+),\s*(.*?)\)\s*\{", path.read_text(),
+        for name, threads, parameters in re.findall(r"^FUSED_KERNEL(?:_ALONE)?\((\w+), ([^,]+),\s*(.*?)\)\s*\{", path.read_text(),
                                                     re.S | re.M):
             assert name not in found, name
             found[name] = parameters, threads
@@ -62,7 +62,7 @@ def _registered():
 def _waiting_kernels():
     """The kernels that wait for the launch in front, themselves or in a function they call."""
     text = "\n".join(path.read_text() for path in (*sorted(SOURCES.glob("*.cu*")), *sorted(SHARED.glob("*.cuh"))))
-    bodies = re.findall(r"^(?:FUSED_FN [^\n(]*?\b|FUSED_KERNEL\()(\w+)[(,]([^\n]*\}$|.*?^\})", text, re.S | re.M)
+    bodies = re.findall(r"^(?:FUSED_FN [^\n(]*?\b|FUSED_KERNEL(?:_ALONE)?\()(\w+)[(,]([^\n]*\}$|.*?^\})", text, re.S | re.M)
     kernels, waiting = _registered().keys(), set()
     while True:
         calls = "|".join([r"\bwait_for_predecessor\(\);", r"\bp\.wait\(",
@@ -89,7 +89,13 @@ def test_the_blocks_of_a_product_cover_its_outputs_and_rows():
         return (blocks - 1) * size < whole <= blocks * size
     products = 0
     for name, (grid, _block, _shared, tensors) in P.KERNELS.items():
-        if "weight" in tensors:                            # INT8: a block's box of the weight is its outputs, of the operand its rows
+        if "wide_weight" in tensors:                       # two shapes: each has all outputs, and both together the rows
+            shapes = [[tensors[wide + n] for n in ("weight", "input")] for wide in ("", "wide_")]
+            assert all(weight.rows % weight.box[1] == 0 for weight, _ in shapes), name
+            assert grid == (sum(weight.rows // weight.box[1] for weight, _ in shapes), 1, 1), name
+            assert sum(operand.box[1] for _, operand in shapes) == tensors["input"].rows, name
+            products += 1
+        elif "weight" in tensors:                          # INT8: a block's box of the weight is its outputs, of the operand its rows
             launches = P.TAP_PIECES if name.startswith("tap_") else 1
             pictures = P.VIEWS if re.match("vit_(?!patch)|merger_", name) else 1
             assert cover(grid[0] * launches, tensors["weight"].box[1], tensors["weight"].rows), name
@@ -103,7 +109,7 @@ def test_the_blocks_of_a_product_cover_its_outputs_and_rows():
     shapes = {shape: {n: eval(value, {}, numbers) for n, value in re.findall(r"\b([A-Z_]+) = ([\w *]+)[,;]", body)
                       if n in ("N", "TILE_M", "TILE_N", "WARPS", "ROWS")}
               for shape, body in re.findall(r"^struct (\w+) : ActionProduct \{(.*?)^\};", text, re.S | re.M)}
-    kernels = dict(re.findall(r"^FUSED_KERNEL\((\w+), Nvfp4Product<(\w+)>::THREADS", text, re.M))
+    kernels = dict(re.findall(r"^FUSED_KERNEL(?:_ALONE)?\((\w+), Nvfp4Product<(\w+)>::THREADS", text, re.M))
     kernels.update(dit_cross_attention_kv64="Query", dit_cross_attention_kv128="Query")
     for name, shape in kernels.items():
         (across, _, down), block, s = *P.KERNELS[name][:2], shapes[shape]

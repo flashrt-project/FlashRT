@@ -181,15 +181,15 @@ constexpr int kActionHead = 48, kRowSpacing = kActionHead * 2 + 16;
 template <int KEYS>
 struct SplitAttention {
     static constexpr int MINE = KEYS / 4, PIECES = MINE / 8, HEAD = kActionHead;
-    static constexpr int SUMS_SPACING = HEAD + 8;             // floats: the rows a warp stores at once lie in different banks
+    static constexpr int SUMS_SPACING = HEAD + 4;             // floats: the rows a warp stores at once lie in different banks
     struct Shared {
         alignas(16) char keys[KEYS * kRowSpacing];
         alignas(16) char values[KEYS * kRowSpacing];
         alignas(16) float largest[4][16], total[4][16], sums[4][16][SUMS_SPACING];
     };
-    static constexpr int BLOCKS = HEAD / 16;                  // of 16 columns; a thread takes one of a row at the end
+    static constexpr int EIGHTS = HEAD / 8;                   // of 8 columns; a thread takes one of a row at the end
     uint32_t query[HEAD / 16][4];                             // the lane's part of the queries, scaled (log2(e) included)
-    uint32_t warp, q, j, keys_at, values_at, largest_at, total_at, sums_at, row, block;
+    uint32_t warp, q, j, keys_at, values_at, largest_at, total_at, sums_at, row, eighth;
     Place place; bool mine;
 
     // Output: the operand of the next product, columns head * 48 on, rows row0 on (of `rows`).
@@ -201,10 +201,11 @@ struct SplitAttention {
         values_at = shared_address(shared.values) + (warp * MINE + (lane & 15)) * kRowSpacing;
         largest_at = shared_address(shared.largest); total_at = shared_address(shared.total);
         sums_at = shared_address(shared.sums);
-        row = tid < 16 * BLOCKS ? tid / BLOCKS : 0; block = tid % BLOCKS;
-        mine = tid < 16 * BLOCKS && row0 + row < rows; place = to(row0 + row, head * BLOCKS + block);
+        row = tid < 16 * EIGHTS ? tid / EIGHTS : 0; eighth = tid % EIGHTS;
+        mine = tid < 16 * EIGHTS && row0 + row < rows; place = to(row0 + row, head * (HEAD / 16) + eighth / 2);
+        place.codes += eighth % 2 * 4;
     }
-    FUSED_FN uint64_t seen() const { return place.seen() ^ keys_at ^ values_at ^ row ^ block ^ uint32_t(mine); }
+    FUSED_FN uint64_t seen() const { return place.seen() ^ keys_at ^ values_at ^ row ^ eighth ^ uint32_t(mine); }
     // Behind a block barrier. Rows of keys from `keys` on do not take part.
     template <int COPIES>
     FUSED_FN void run(uint32_t keys) const {
@@ -263,17 +264,19 @@ struct SplitAttention {
                               {out[d][2 * h], out[d][2 * h + 1]});
         }
         block_barrier();
-        // A thread to 16 columns of a row
-        float l = 0.f, x[16];
+        // A thread to 8 columns of a row. What a multiprocessor reads of its shared memory in a cycle is 128 bytes: warps without
+        // an output leave, and a warp's rows lie in different banks.
+        if (threadIdx.x >= 16 * EIGHTS) return;
+        float l = 0.f, x[8];
 #pragma unroll
         for (int w = 0; w < 4; ++w) l = l + load_shared(total_at + (w * 16 + row) * 4);
         const float inverse = rcp_approx(l);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 2; ++i) {
             float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                const float4 y = load_shared4(sums_at + ((w * 16 + row) * SUMS_SPACING + block * 16 + i * 4) * 4);
+                const float4 y = load_shared4(sums_at + ((w * 16 + row) * SUMS_SPACING + eighth * 8 + i * 4) * 4);
                 s[0] = s[0] + y.x; s[1] = s[1] + y.y; s[2] = s[2] + y.z; s[3] = s[3] + y.w;
             }
             const float2 a = from_bf16(to_bf16(s[0] * inverse, s[1] * inverse));
@@ -282,14 +285,13 @@ struct SplitAttention {
         }
         float m = fabsf(x[0]);
 #pragma unroll
-        for (int i = 1; i < 16; ++i) m = fmaxf(m, fabsf(x[i]));
-        const BlockScale scale(m);
-        const uint2 codes = {scale.codes(x[0], x[1], x[2], x[3]) | scale.codes(x[4], x[5], x[6], x[7]) << 16,
-                             scale.codes(x[8], x[9], x[10], x[11]) | scale.codes(x[12], x[13], x[14], x[15]) << 16};
+        for (int i = 1; i < 8; ++i) m = fmaxf(m, fabsf(x[i]));
+        const BlockScale scale(fmaxf(m, lane_xor(m, 1)));     // of 16 columns
+        const uint32_t codes = scale.codes(x[0], x[1], x[2], x[3]) | scale.codes(x[4], x[5], x[6], x[7]) << 16;
 #pragma unroll
         for (int i = 0; i < COPIES; ++i) {
             store_if(mine, place.codes + i * kOperandBytes, codes);
-            store_byte_if(mine, place.scale + i * kOperandBytes, scale.code);
+            store_byte_if(mine && eighth % 2 == 0, place.scale + i * kOperandBytes, scale.code);
         }
     }
 };

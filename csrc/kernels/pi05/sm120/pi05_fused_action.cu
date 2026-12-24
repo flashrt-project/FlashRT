@@ -20,21 +20,23 @@ struct Small : Nvfp4Defaults {
     static constexpr int ROWS = action::ROWS, UNIT_ROWS = ROWS, TILE_M = 16, RUNS = 4, SUMS_GAP = 32, SPACING = 49152;
     static constexpr Operand OPERAND = Operand::kUnits;
     static constexpr Cached WEIGHTS = Cached::kFirstToGo;
+    static constexpr bool HOLDS = true, IN_TURNS = true;
 };
 struct Qkv : Small {
     static constexpr int N = (HEADS + 2) * HEAD, K = WIDTH, TILE_N = 32, WARPS = 4, PARTS = 1, COPIES = 2;
+    static constexpr int NORMS_WARP = 3;                      // which has no output
     static constexpr Successor SUCCESSOR = Successor::kBehindTheWait;
 };
 struct AttentionOutput : Small {
     static constexpr int N = WIDTH, K = QUERIES, TILE_N = 32, WARPS = 8, PARTS = 4;
 };
 struct GateUp : Small {
-    static constexpr int N = 2 * FFN, K = WIDTH, TILE_N = 128, WARPS = 8, PARTS = 1, COPIES = 4;
+    static constexpr int N = 2 * FFN, K = WIDTH, TILE_N = 128, WARPS = 8, PARTS = 2, COPIES = 3;
     static constexpr Cached WEIGHTS = Cached::kStays;
     static constexpr Successor SUCCESSOR = Successor::kBehindTheLoads;
 };
 struct Down : Small {
-    static constexpr int N = WIDTH, K = FFN, TILE_N = 16, WARPS = 8, PARTS = 8, COPIES = 2;
+    static constexpr int N = WIDTH, K = FFN, TILE_N = 16, WARPS = 8, PARTS = 8, COPIES = 3;
     static constexpr Successor SUCCESSOR = Successor::kBehindTheLoads;
 };
 struct Decode : Bf16Defaults {
@@ -154,6 +156,7 @@ struct Rotated {
         }
     }
     FUSED_FN uint64_t seen() const { return norm.seen() ^ word(turn) ^ as_word(place) ^ as_word(scale) ^ bits(alpha); }
+    FUSED_FN void hold() { alpha = held(alpha); }
     FUSED_FN void behind(const Quad&) {}
     FUSED_FN void finish(const Quad& at, float (&v)[4]) const {
         norm.apply(v, alpha);
@@ -219,7 +222,7 @@ FUSED_FN void add_to_residual(char* memory, const char* weight, const char* weig
 }
 
 // ── Queries, keys and values ────────────────────────────────────────────
-FUSED_KERNEL(expert_qkv, Nvfp4Product<Qkv>::THREADS,
+FUSED_KERNEL_ALONE(expert_qkv, Nvfp4Product<Qkv>::THREADS,
              const char* weight, const char* weight_scales, const char* input, float alpha, const char* input_stats, float eps,
              const float* norm_shift, const float2* rope, char* query, char* key, char* value) {
     static __shared__ __align__(128) char memory[Nvfp4Product<Qkv>::SHARED_BYTES];
@@ -242,20 +245,20 @@ FUSED_FN void load_shared_floats(float (&x)[N], uint32_t at) {
         x[i] = v.x; x[i + 1] = v.y; x[i + 2] = v.z; x[i + 3] = v.w;
     }
 }
-// The scores of 16 keys, in two tensor-core tiles. The prefix has one scale for a key, the own keys one for each step.
-template <bool OWN>
+// The scores of 8 TILES keys, a tensor-core tile for eight. The prefix has one scale for a key, the own keys one for each step.
+template <bool OWN, int TILES>
 FUSED_FN void score_keys(float (&s)[2][4], const StepsIn& steps, const float (&query_scale)[2][kSteps],
-                         const uint32_t (&b)[2][kSteps][2], const float (&key_scale)[2][OWN ? kSteps : 1][2]) {
-    uint32_t sum[2][kSteps][4];
+                         const uint32_t (&b)[2][kSteps][2], const float (&key_scale)[TILES][OWN ? kSteps : 1][2]) {
+    uint32_t sum[TILES][kSteps][4];
 #pragma unroll
     for (int i = 0; i < kSteps; ++i) {
         uint32_t a[4];
         steps.load(a, i);
 #pragma unroll
-        for (int t = 0; t < 2; ++t) mma_int8_from(kRoundBits, sum[t][i], a, b[t][i]);          // the sum of whole numbers is then a
+        for (int t = 0; t < TILES; ++t) mma_int8_from(kRoundBits, sum[t][i], a, b[t][i]);      // the sum of whole numbers is then a
     }                                                                                          // float, but for kRound
 #pragma unroll
-    for (int t = 0; t < 2; ++t)
+    for (int t = 0; t < TILES; ++t)
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             float x = 0.f;
@@ -267,9 +270,9 @@ FUSED_FN void score_keys(float (&s)[2][4], const StepsIn& steps, const float (&q
             s[t][n] = OWN ? x : x * key_scale[t][0][n & 1];
         }
 }
-// exp(q . k scale) of a head and 64 keys, a warp sixteen of them. The scores stay far inside a float's exponent, so no largest
+// exp(q . k scale) of a head and 64 keys, a warp sixteen of them (of the own keys eight). The scores stay far inside a float's exponent, so no largest
 // one has to be found first; the reader divides by the rows' sums. prefix: rows of it.
-FUSED_KERNEL(expert_attention_weights, 128,
+FUSED_KERNEL_ALONE(expert_attention_weights, 128,
              uint32_t prefix, const char* key, const float* key_scale, const float* value_scale, const char* own_key,
              const char* query, float scale, char* weights) {
     constexpr int LANDED_AT = kQueryBytes, MEET_AT = LANDED_AT + 16;
@@ -280,16 +283,16 @@ FUSED_KERNEL(expert_attention_weights, 128,
     const uint32_t shared = shared_address(memory), landed = shared + LANDED_AT;
     const uint32_t units = (prefix + 31) / 32, unit = blockIdx.x * 2 + (warp >> 1), side = warp & 1;
     const uint32_t first = unit * 32 + side * 16 + 2 * j;     // of the lane's keys
-    const bool own = unit == units, there = unit < units || (own && side == 0);
+    const bool own = unit == units, there = unit <= units;
     const uint32_t tile = there && !own ? unit * 4 + side * 2 : 0;
-    const char* from = (own ? own_key : key) + ((static_cast<uint64_t>(tile) * kSteps) << 8) + (lane << 3);
-    const char* from_scale = own_key + kOwnKeyScales + (j << 3);
+    const char* from = (own ? own_key : key) + ((static_cast<uint64_t>(own ? side : tile) * kSteps) << 8) + (lane << 3);
+    const char* from_scale = own_key + kOwnKeyScales + side * (kSteps * 32) + (j << 3);
     const StepsIn steps(shared);
     char* const out = weights + static_cast<uint64_t>(head) * weights_bytes(units);
     char* const table = out + (units + 1) * kStepBytes;
     if (tid == 0) { barrier_init(landed, 1); barrier_init_fence(); }
     uint32_t b[2][kSteps][2];
-    float ks[2][1][2], vs[2][2], own_scale[2][kSteps][2];
+    float ks[2][1][2], vs[2][2], own_scale[1][kSteps][2];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
         if (!own)
@@ -314,25 +317,25 @@ FUSED_KERNEL(expert_attention_weights, 128,
     }
     if (own)
 #pragma unroll
-        for (int i = 0; i < 2 * kSteps; ++i) {
+        for (int i = 0; i < kSteps; ++i) {                     // a warp for eight of them
             uint32_t x[2];
-            load_written(b[i / kSteps][i % kSteps], from + i * 256);
+            load_written(b[0][i], from + i * 256);
             load_written(x, from_scale + i * 32);
-            own_scale[i / kSteps][i % kSteps][0] = as_float(x[0]); own_scale[i / kSteps][i % kSteps][1] = as_float(x[1]);
+            own_scale[0][i][0] = as_float(x[0]); own_scale[0][i][1] = as_float(x[1]);
         }
     block_barrier();
     barrier_wait(landed, 0);
     float s[2][4], qs[2][kSteps];
     load_shared_floats(qs[0], shared + kQueryScales + q * (kSteps * 4));
     load_shared_floats(qs[1], shared + kQueryScales + (8 + (q & 1)) * (kSteps * 4));
-    if (own) score_keys<true>(s, steps, qs, b, own_scale); else score_keys<false>(s, steps, qs, b, ks);
-    const uint32_t limit = own ? ROWS : prefix, base = own ? 2 * j : first;
+    if (own) score_keys<true, 1>(s, steps, qs, b, own_scale); else score_keys<false, 2>(s, steps, qs, b, ks);
+    const uint32_t limit = own ? ROWS : prefix, base = own ? 8 * side + 2 * j : first;
     float total[2] = {0.f, 0.f}, most[2] = {0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {                             // tile, row, column
         float& x = s[i >> 2][i & 3];
         const int h = (i >> 1) & 1;
-        x = there && base + 8 * (i >> 2) + (i & 1) < limit ? exp2_approx(fminf(x * scale, 100.f)) : 0.f;
+        x = there && !(own && i > 3) && base + 8 * (i >> 2) + (i & 1) < limit ? exp2_approx(fminf(x * scale, 100.f)) : 0.f;
         total[h] = total[h] + x;
         if (!own) x = x * vs[i >> 2][i & 1];
         most[h] = fmaxf(most[h], x);
@@ -354,8 +357,7 @@ FUSED_KERNEL(expert_attention_weights, 128,
         const float largest = fmaxf(fmaxf(most[h], o.y), 1e-30f), inverse = 255.f * rcp_approx(largest);
         char *const line = table + row * (2 * unit_pitch(units) * 4) + unit * 4, *const step = out + unit * kStepBytes;
         if (own) {
-#pragma unroll
-            for (int t = 0; t < 2; ++t) store_if(ok, step + step_place(row, j, t), to_bf16(s[t][2 * h], s[t][2 * h + 1]));
+            store_if(ok, step + step_place(row, j, side), to_bf16(s[0][2 * h], s[0][2 * h + 1]));
         } else {
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
@@ -441,7 +443,7 @@ FUSED_FN void attention_values(char* memory, const char* value, const char* own_
     store_nvfp4<Reader::COPIES, Reader::SPACING>({x.x * inverse, x.y * inverse, x.z * inverse, x.w * inverse}, piece, place);
 }
 #define EXPERT_ATTENTION_VALUES(UNITS)                                                                                        \
-    FUSED_KERNEL(expert_attention_values_##UNITS, 128,                                                                        \
+    FUSED_KERNEL_ALONE(expert_attention_values_##UNITS, 128,                                                                  \
                  const char* value, const char* own_value, const char* weights, char* output) {                               \
         static __shared__ __align__(128) char memory[ValuesLayout<UNITS>::SHARED_BYTES];                                      \
         attention_values<UNITS>(memory, value, own_value, weights, output);                                                   \
@@ -468,7 +470,7 @@ FUSED_KERNEL(expert_ffn_up, Nvfp4Product<GateUp>::THREADS,
              const char* weight, const char* weight_scales, const char* input, float alpha, const char* input_stats, float eps,
              const float* norm_shift, char* output) {
     using P = Nvfp4Product<GateUp>;
-    constexpr int ACROSS = GateUp::TILE_N / 8;
+    constexpr int ACROSS = GateUp::TILE_N / 8, BUSY = (ROWS * ACROSS + 31) / 32 * 32;
     static_assert(ROWS * ACROSS <= P::THREADS, "four columns a thread");
     static __shared__ __align__(128) char memory[P::SHARED_BYTES];
     begin<GateUp>();
@@ -488,6 +490,7 @@ FUSED_KERNEL(expert_ffn_up, Nvfp4Product<GateUp>::THREADS,
     p.send();
     const long long squares = load<long long>(stats);
     p.multiply();
+    if (p.tid >= uint32_t(BUSY)) return;                      // as in run_layer
     const float s = alpha * row_rms_scale(squares, eps);
     float g[4], u[4];
     p.sums(g, gate_at);

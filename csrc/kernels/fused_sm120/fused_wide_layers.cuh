@@ -13,14 +13,11 @@ template <int ALL_GROUPS>
 struct StripSource {
     const char *input_, *weight_; uint32_t all_tiles, tile0, tiles_, group0, first, count;
     FUSED_FN uint32_t stages() const { return count; }
-    FUSED_FN uint32_t tiles(uint32_t) const { return tiles_; }
-    FUSED_FN const char* input(uint32_t at) const {
-        return input_ + static_cast<uint64_t>((first + at) * all_tiles + tile0) * kInputUnit;
+    FUSED_FN Stage stage(uint32_t at) const {
+        return {input_ + static_cast<uint64_t>((first + at) * all_tiles + tile0) * kInputUnit,
+                weight_ + static_cast<uint64_t>((first + at) * ALL_GROUPS + group0) * kWeightUnit, tiles_ * kInputUnit, 0};
     }
-    FUSED_FN const char* weight(uint32_t at) const {
-        return weight_ + static_cast<uint64_t>((first + at) * ALL_GROUPS + group0) * kWeightUnit;
-    }
-    FUSED_FN void behind_the_last(uint32_t, uint32_t, uint32_t) const {}
+    FUSED_FN void wait_for(uint32_t) const {}
 };
 // A block's strip when it takes all of K: of `tiles` tiles from first_tile on, and of the strips of columns from first_strip on
 template <class Shape, int ALL_GROUPS>
@@ -127,18 +124,24 @@ struct ResidualPanels {
     // row(t, row of the tile, sum of squares): by all lanes
     template <class Squares>
     FUSED_FN void add(const float (&y)[T][2][4], float gain, char* output, uint32_t all_tiles, const Squares& row) const {
+        add_some(0, y, gain, output, all_tiles, row);
+    }
+    // N of the panels, from the given one on
+    template <int N, class Squares>
+    FUSED_FN void add_some(int first, const float (&y)[N][2][4], float gain, char* output, uint32_t all_tiles,
+                           const Squares& row) const {
         const uint32_t q = (threadIdx.x & 31) >> 2;
-        float s[T][2], x[T][2][4], factor[T][2];
+        float s[N][2], x[N][2][4], factor[N][2];
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const uint32_t *scale = by[t % SCALES], *bias = more[t % SCALES];
+        for (int t = 0; t < N; ++t) {
+            const uint32_t *scale = by[(first + t) % SCALES], *bias = more[(first + t) % SCALES];
             uint32_t w[4];
             FUSED_FOR_HALVES(h) {
                 s[t][h] = 0.f; factor[t][h] = 1.f;
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     float2 r = {0.f, 0.f};
-                    if (START != Start::kNothing) r = from_fp16(old[t][2 * h + c]);
+                    if (START != Start::kNothing) r = from_fp16(old[first + t][2 * h + c]);
                     if (BIAS) r = {r.x + as_float(bias[2 * c]), r.y + as_float(bias[2 * c + 1])};
                     const float a = fmaf(y[t][h][2 * c], gain, r.x), b = fmaf(y[t][h][2 * c + 1], gain, r.y);
                     w[2 * h + c] = to_fp16(a, b);
@@ -146,17 +149,18 @@ struct ResidualPanels {
                     x[t][h][2 * c] = a * as_float(scale[2 * c]); x[t][h][2 * c + 1] = b * as_float(scale[2 * c + 1]);
                 }
             }
-            store_if(real[t], at[t], w);
+            store_if(real[first + t], at[first + t], w);
         }
 #pragma unroll
         for (int o = 1; o < 4; o *= 2)
 #pragma unroll
-            for (int t = 0; t < T; ++t) FUSED_FOR_HALVES(h) s[t][h] = s[t][h] + lane_xor(s[t][h], o);
+            for (int t = 0; t < N; ++t) FUSED_FOR_HALVES(h) s[t][h] = s[t][h] + lane_xor(s[t][h], o);
 #pragma unroll
-        for (int t = 0; t < T; ++t) FUSED_FOR_HALVES(h) row(t, q + 8 * h, real[t] ? s[t][h] : 0.f);
-        store_blocks(x, factor,
-                     [&](int t) { return place_in_input(input_unit(output, all_tiles, panel[t] >> 3, tile[t]), panel[t] & 7); },
-                     [&](int t) { return real[t]; });
+        for (int t = 0; t < N; ++t) FUSED_FOR_HALVES(h) row(first + t, q + 8 * h, real[first + t] ? s[t][h] : 0.f);
+        store_blocks(x, factor, [&](int t) {
+            const uint32_t p = panel[first + t];
+            return place_in_input(input_unit(output, all_tiles, p >> 3, tile[first + t]), p & 7);
+        }, [&](int t) { return real[first + t]; });
     }
 };
 
@@ -164,6 +168,7 @@ struct ResidualPanels {
 // Of 32 rows x 16 columns, two panels y: [panel][8 columns][lane of the product with the probabilities][8 B], and from `scales`
 // on a scale for each panel. (A word takes rows of two lanes, four apart.)
 FUSED_FN void store_values(const float (&y)[2][2][4], char* to, uint32_t scales, uint32_t panel) {
+    warp_barrier();                                           // see store_blocks
     const uint32_t lane = threadIdx.x & 31, q = lane >> 2, j = lane & 3;
     float most = fmaxf(fmaxf(own_largest(y[0][0]), own_largest(y[0][1])), fmaxf(own_largest(y[1][0]), own_largest(y[1][1])));
 #pragma unroll
@@ -195,37 +200,89 @@ FUSED_FN uint32_t to_uint8(const float (&x)[4]) {
 // Eight numbers in 8 bytes: 7 bits each and a scale of 8 bits (four steps an octave, from 2^-32 on) in the words' upper four. What
 // this adds is half a percent of the numbers; what they are sums of has the noise of NVFP4, ten times that. The L2 cache takes some
 // 9 bytes a cycle from a multiprocessor: with 16 bits a number the stores were 4 us.
-constexpr uint32_t kSevensFrom = (127 - 32) << 2;
+constexpr uint32_t kSevensFrom = (127 - 32) << 23;
+FUSED_FN uint32_t choose_bits(uint32_t mask, uint32_t a, uint32_t b) {           // a's where the mask has ones
+    uint32_t y; asm("lop3.b32 %0, %1, %2, %3, 0xCA;" : "=r"(y) : "r"(mask), "r"(a), "r"(b)); return y;
+}
 FUSED_FN void pack_sevens(uint32_t* w, const float (&x)[8]) {
-    const uint32_t up = (bits(own_largest(x) * (1.0001f / 63.f)) + 0x1fffffu) >> 21;
-    const uint32_t code = up < kSevensFrom ? 0u : up - kSevensFrom;
-    const float inverse = rcp_approx(as_float((code + kSevensFrom) << 21));
-    w[0] = code << 28; w[1] = (code >> 4) << 28;
+    const float least = fmaxf(own_largest(x) * (1.0001f / 63.f), 0x1p-32f);
+    const uint32_t scale = (bits(least) + 0x1fffffu) & 0xffe00000u, code = scale - kSevensFrom;
+    const float inverse = rcp_approx(as_float(scale));
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int at = i % 4 * 7;
-        w[i / 4] |= (bits(fmaf(x[i], inverse, kRound + 64.f)) << at) & (127u << at);
+    for (int i = 0; i < 2; ++i) {                             // added to 1.5 x 2^23, 2^16, 2^9 a number has its ones in bit 0, 7, 14
+        const uint32_t a = bits(fmaf(x[4 * i], inverse, kRound + 64.f)), b = bits(fmaf(x[4 * i + 1], inverse, 0x1.8p16f + 64.5f));
+        const uint32_t c = bits(fmaf(x[4 * i + 2], inverse, 0x1.8p9f + 64.5f)), d = bits(fmaf(x[4 * i + 3], inverse, kRound + 64.f));
+        const uint32_t low = choose_bits(0xffffc000u, c, choose_bits(0xffffff80u, b, a));
+        w[i] = choose_bits(0xf0000000u, i ? code << 3 : code << 7, choose_bits(0xffe00000u, d << 21, low));
     }
 }
-FUSED_FN void add_sevens(float (&sum)[8], const uint32_t* w) {
-    const float scale = as_float((((w[0] >> 28) | (w[1] >> 28) << 4) + kSevensFrom) << 21);
-    const float by = scale * 128.f, less = scale * -192.f;    // of a number 1 + v / 128
+// sum += what is in w, and too much: `off` adds up of how many scales. take_off() once all of them are in
+FUSED_FN void add_sevens(float (&sum)[8], float& off, const uint32_t* w) {
+    const float scale = as_float(choose_bits(0x1e000000u, w[1] >> 3, (w[0] >> 7) & 0x1e00000u) + kSevensFrom);
+    const uint32_t one = 0x3f800000u;                         // with the seven bits where they are, of 1 + v / 2^7, 2^16, 2^9
+    off += scale;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int at = i % 4 * 7;
-        const uint32_t v = (at < 16 ? w[i / 4] << (16 - at) : w[i / 4] >> (at - 16)) & 0x7f0000u;
-        sum[i] += fmaf(as_float(v | 0x3f800000u), by, less);
+    for (int i = 0; i < 2; ++i) {
+        sum[4 * i] = fmaf(as_float(choose_bits(0x7f0000u, w[i] << 16, one)), scale * 0x1p7f, sum[4 * i]);
+        sum[4 * i + 1] = fmaf(as_float(choose_bits(0x3f80u, w[i], one)), scale * 0x1p16f, sum[4 * i + 1]);
+        sum[4 * i + 2] = fmaf(as_float(choose_bits(0x1fc000u, w[i], one)), scale * 0x1p9f, sum[4 * i + 2]);
+        sum[4 * i + 3] = fmaf(as_float(choose_bits(0x7f0000u, w[i] >> 5, one)), scale * 0x1p7f, sum[4 * i + 3]);
     }
 }
-// A warp's part of a sum is on its way: counts it, and comes back when all `parts` of them have been
-FUSED_FN void meet_the_others(char* count, uint32_t parts) {
-    stores_seen();
-    if ((threadIdx.x & 31) == 0) asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(count) : "memory");
-    while (true) {
-        uint32_t n;
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(count) : "memory");
-        if (lanes_that(n >= parts) == 0xffffffffu) return;
-    }
+FUSED_FN void take_off(float (&sum)[8], float off) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum[i] = fmaf(off, i % 4 == 1 ? -(0x1p16f + 64.f) : i % 4 == 2 ? -(0x1p9f + 64.f) : -192.f, sum[i]);
+}
+
+// Such a part says itself that it is there: none of its words is ever 0, it is written over zeros, and who has read it leaves zeros
+// again. So its way to another block is a store and a load, without a fence, a counter and a look at that; and what is there first
+// is fetched first. (A word of numbers that are none would be 0, and waited for in vain: it is made 1.)
+FUSED_FN void store_part_if(bool ok, char* at, const uint32_t (&x)[2]) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.relaxed.gpu.global.b64 [%0], %1; }"
+                 :: "l"(at), "l"(uint64_t(max(x[1], 1u)) << 32 | max(x[0], 1u)), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void store_part_if(bool ok, char* at, const uint32_t (&x)[4]) {
+    asm volatile("{ .reg .pred p;\n .reg .b128 q;\n setp.ne.u32 p, %3, 0;\n mov.b128 q, {%1, %2};\n"
+                 " @p st.relaxed.gpu.global.b128 [%0], q; }"
+                 :: "l"(at), "l"(uint64_t(max(x[1], 1u)) << 32 | max(x[0], 1u)),
+                    "l"(uint64_t(max(x[3], 1u)) << 32 | max(x[2], 1u)), "r"(uint32_t(ok)) : "memory");
+}
+// One look for a part that is wanted; x stays as it is where it is not
+FUSED_FN void look_for_part(bool wanted, uint32_t (&x)[2], const char* at) {
+    uint64_t v = uint64_t(x[1]) << 32 | x[0];
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p ld.relaxed.gpu.global.b64 %0, [%1]; }"
+                 : "+l"(v) : "l"(at), "r"(uint32_t(wanted)) : "memory");
+    x[0] = uint32_t(v); x[1] = uint32_t(v >> 32);
+}
+FUSED_FN void look_for_part(bool wanted, uint32_t (&x)[4], const char* at) {
+    uint64_t low = uint64_t(x[1]) << 32 | x[0], high = uint64_t(x[3]) << 32 | x[2];
+    asm volatile("{ .reg .pred p;\n .reg .b128 q;\n setp.ne.u32 p, %3, 0;\n mov.b128 q, {%0, %1};\n"
+                 " @p ld.relaxed.gpu.global.b128 q, [%2];\n mov.b128 {%0, %1}, q; }"
+                 : "+l"(low), "+l"(high) : "l"(at), "r"(uint32_t(wanted)) : "memory");
+    x[0] = uint32_t(low); x[1] = uint32_t(low >> 32); x[2] = uint32_t(high); x[3] = uint32_t(high >> 32);
+}
+FUSED_FN void clear_part_if(bool ok, char* at, const uint32_t (&)[2]) { store_if(ok, at, uint2{0, 0}); }
+FUSED_FN void clear_part_if(bool ok, char* at, const uint32_t (&)[4]) { const uint32_t none[4] = {}; store_if(ok, at, none); }
+// x [unit][part] from where(unit, part), for the units that has(unit); comes back when the warp has all of them
+template <int UNITS, int PARTS, int WORDS, class Where, class Has>
+FUSED_FN void take_parts(uint32_t (&x)[UNITS][PARTS][WORDS], const Where& where, const Has& has) {
+    constexpr int ALL = UNITS * PARTS;
+#pragma unroll
+    for (int i = 0; i < ALL * WORDS; ++i) x[i / WORDS / PARTS][i / WORDS % PARTS][i % WORDS] = 0;
+    bool all;
+#pragma unroll 1
+    do {
+        all = true;
+#pragma unroll
+        for (int i = 0; i < ALL; ++i) {
+            uint32_t (&part)[WORDS] = x[i / PARTS][i % PARTS];
+            look_for_part(has(i / PARTS) && part[0] == 0, part, where(i / PARTS, i % PARTS));
+        }
+#pragma unroll
+        for (int i = 0; i < ALL; ++i) all = all && (x[i / PARTS][i % PARTS][0] != 0 || !has(i / PARTS));
+    } while (lanes_that(all) != 0xffffffffu);
+#pragma unroll
+    for (int i = 0; i < ALL; ++i) clear_part_if(has(i / PARTS), where(i / PARTS, i % PARTS), x[0][0]);
 }
 
 }  // namespace fused

@@ -6,11 +6,17 @@
 
 #include "fused_registry.h"
 
-// A kernel, on its model's list (fused_registry.h)
+// A kernel, on its model's list (fused_registry.h). _ALONE: for one that never has two blocks on a processor. ptxas by itself
+// holds a kernel's registers down so that several fit, and has values wait for each other, or on the stack, for that.
+// (TEXT: the parameters as the source has them. An inner macro would get them with TENSOR written out.)
 #define FUSED_KERNEL(NAME, THREADS, ...)                                                                             \
-    __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__);                                                    \
-    static const KernelEntry<Model> NAME##_entry(#NAME, #__VA_ARGS__, THREADS, reinterpret_cast<const void*>(NAME)); \
-    __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__)
+    FUSED_KERNEL_WITH(__launch_bounds__(THREADS), #__VA_ARGS__, NAME, THREADS, __VA_ARGS__)
+#define FUSED_KERNEL_ALONE(NAME, THREADS, ...)                                                                       \
+    FUSED_KERNEL_WITH(__launch_bounds__(THREADS, 1), #__VA_ARGS__, NAME, THREADS, __VA_ARGS__)
+#define FUSED_KERNEL_WITH(BOUNDS, TEXT, NAME, THREADS, ...)                                                          \
+    __global__ void BOUNDS NAME(__VA_ARGS__);                                                                        \
+    static const KernelEntry<Model> NAME##_entry(#NAME, TEXT, THREADS, reinterpret_cast<const void*>(NAME));         \
+    __global__ void BOUNDS NAME(__VA_ARGS__)
 #define FUSED_FN __device__ __forceinline__
 #define FUSED_FOR_HALVES(h) _Pragma("unroll") for (int h = 0; h < 2; ++h)      // the lane's two rows, eight apart
 
@@ -63,6 +69,17 @@ FUSED_FN float2 from_fp16(uint32_t w) {
 FUSED_FN uint32_t clock_now() { uint32_t t; asm volatile("mov.u32 %0, %%clock;" : "=r"(t) :: "memory"); return t; }
 // x, computed here: without this the compiler works addresses out again in every round of a loop.
 FUSED_FN uint32_t computed_here(uint32_t x) { asm volatile("" : "+r"(x)); return x; }
+// A kernel's parameter, in a register from here on: ptxas otherwise reads it again where it is used, and behind the wait that is
+// often a trip to the L2 cache. (No block's z has the sign bit; ptxas does not know that, so it cannot take the parameter itself.)
+FUSED_FN uint32_t held(uint32_t x) {
+    asm volatile("{ .reg .b32 zero; mov.u32 zero, %%ctaid.z; shr.u32 zero, zero, 31; xor.b32 %0, %0, zero; }" : "+r"(x));
+    return x;
+}
+FUSED_FN float held(float x) { return as_float(held(bits(x))); }
+template <class T> FUSED_FN T* held(T* x) {
+    const uint64_t at = reinterpret_cast<uint64_t>(x);
+    return reinterpret_cast<T*>(uint64_t(held(uint32_t(at >> 32))) << 32 | held(uint32_t(at)));
+}
 
 // ── Memory ──────────────────────────────────────────────────────────────
 template <class T> FUSED_FN T load(const void* at, uint64_t bytes = 0) {
@@ -122,11 +139,6 @@ FUSED_FN void load_written(uint32_t (&x)[4], const char* at) {
     asm volatile("ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "l"(at) : "memory");
 }
-FUSED_FN void load_written_if(bool ok, uint32_t (&x)[4], const char* at) {      // zeros where not
-    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %5, 0;\n mov.u32 %0, 0;\n mov.u32 %1, 0;\n mov.u32 %2, 0;\n mov.u32 %3, 0;\n"
-                 " @p ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4]; }"
-                 : "=&r"(x[0]), "=&r"(x[1]), "=&r"(x[2]), "=&r"(x[3]) : "l"(at), "r"(uint32_t(ok)) : "memory");
-}
 // Stores where `ok`, by predicate: a branch would hold up what the compiler has to leave behind it
 FUSED_FN void store_if(bool ok, char* at, const uint2& x) {
     asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p st.global.v2.u32 [%0], {%1, %2}; }"
@@ -182,6 +194,9 @@ FUSED_FN void store_shared2(uint32_t at, float2 x) {
 FUSED_FN void store_shared4(uint32_t at, const float (&x)[4]) {
     asm volatile("st.shared.v4.f32 [%0], {%1, %2, %3, %4};"
                  :: "r"(at), "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]) : "memory");
+}
+FUSED_FN void store_shared4(uint32_t at, const uint32_t (&x)[4]) {
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" :: "r"(at), "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(x[3]) : "memory");
 }
 FUSED_FN void store_shared(uint32_t at, uint32_t x) { asm volatile("st.shared.u32 [%0], %1;" :: "r"(at), "r"(x) : "memory"); }
 FUSED_FN void store_shared(uint32_t at, uint16_t x) { asm volatile("st.shared.u16 [%0], %1;" :: "r"(at), "h"(x) : "memory"); }
@@ -302,9 +317,10 @@ struct Copy16 {                                               // one prepared in
         to = to_; from = from_; bytes = real ? 16 : 0; mine = mine_;
     }
     FUSED_FN uint64_t seen() const { return as_word(from) ^ to ^ bytes ^ mine; }
-    FUSED_FN void start(int further = 0, bool now = true) const {                  // by predicate, as store_if
+    FUSED_FN void start(int further = 0, bool now = true) const { start(further, further, now); }
+    FUSED_FN void start(int further, int from_further, bool now) const {          // by predicate, as store_if
         asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p cp.async.ca.shared.global [%0], [%1], 16, %2; }"
-                     :: "r"(to + further), "l"(from + further), "r"(bytes), "r"(now ? mine : 0u) : "memory");
+                     :: "r"(to + further), "l"(from + from_further), "r"(bytes), "r"(now ? mine : 0u) : "memory");
     }
 };
 FUSED_FN void copies16_in_end() { asm volatile("cp.async.commit_group;" ::: "memory"); }
