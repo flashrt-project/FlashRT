@@ -24,6 +24,9 @@ for _k, _v in vars(_shared).items():
 @pytest.fixture(scope="module")
 def model():
     from flash_rt.models.ora.pipeline_sm100 import OraSm100
+    # the still episode: frames on which this program's actions repeat within the tests' turns, with the W4A4 rows
+    # (the default) and with FRT_SM100_FP4_ROWS=0 (the repeat guard works in three turns of each)
+    _shared.STILL_FRAMES = 3
     m = OraSm100(POLICY, DRAFTER, max_seq=8192, camera_shapes=((450, 600),) * 3)
     m.capture_all()
     return m

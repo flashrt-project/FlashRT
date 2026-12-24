@@ -17,10 +17,12 @@ from flash_rt.hardware.blackwell import hybrid_sm100
 from flash_rt.models.ora.pipeline_thor import OraThor, ora_thor_options
 from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
 
-# VALUE-CHANGING, off by default: NVFP4 calls of this many rows or more (up to 16) run W4A4 on the tcgen05 rows GEMM
-# (csrc/hybrid_sm100/rows_fp4_umma.cu) with the checkpoint's calibrated activation scales, where the default (0) keeps
-# BF16 activations on the weight-only rows GEMM (Thor's path). 1: every decode and verification row of the MLPs
-FP4_ROWS = int(os.environ.get("FRT_SM100_FP4_ROWS", "0"))
+# NVFP4 calls of this many rows or more (up to hybrid_sm100.UMMA_MAX_ROWS) run W4A4 on the tcgen05 rows GEMM
+# (csrc/hybrid_sm100/rows_umma.cu) with the checkpoint's calibrated activation scales -- the numerics of the long rows
+# and of the verification rounds, now also of every decode row and tail row of the MLPs (1: the default; an action turn
+# 10.5 -> 9.2 ms). VALUE-CHANGING against 0, which keeps BF16 activations on the weight-only rows GEMM (Thor's path):
+# measured on held-out probes next to a minimal perturbation, and in the closed loop (docs/ora_b200_sm100.md)
+FP4_ROWS = int(os.environ.get("FRT_SM100_FP4_ROWS", "1"))
 
 
 # VALUE-CHANGING, off by default: FP8 calls of this many rows or more (up to 16) run W8A8 with MXFP8 activations (the

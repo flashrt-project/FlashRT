@@ -130,8 +130,10 @@ def rows_umma(pw, y: torch.Tensor, R: int, epi: int, stream, mode: int, x: torch
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
 # The tcgen05 rows GEMMs take calls of at most this many rows: the action turn's (one row; 2..4 when sessions share
-# it). Above, the calls keep the long-row path (cuBLASLt W4A4).
-UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "8"))
+# it) and the tail's (3 rows; 6, 9 or 12 when sessions share it -- a row has the bits of its own 3-row call only
+# from the same kernel, and the official isolation test fails where the shared tails take another). Above (a
+# verification round's 16), the calls keep the long-row path (cuBLASLt W4A4).
+UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "12"))
 # ... and make the operand inside the kernel up to this many rows: with more, a block spends more on the rows'
 # operand than the kernel before it would (a 16-row verification round: 9.2 ms against 5.0 ms on the long-row path)
 INLINE_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_INLINE_MAX_ROWS", "8"))
