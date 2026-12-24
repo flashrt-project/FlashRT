@@ -825,11 +825,15 @@ class OraRtx:
             st = torch.cuda.Stream(device=self.dev)
             st.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(st), self.dec.serial_runs():
+                # this occurrence is launched on the capture's stream, then the same kernels are recorded: a kernel
+                # may make a workspace at a stream's first launch, which a capture cannot be
+                self._observe_batch_rows(sessions, R, image_rows, cached)
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
                     self._observe_batch_rows(sessions, R, image_rows, cached)
             torch.cuda.current_stream().wait_stream(st)
             held[key] = g
+            return
         if g is not None:
             g.replay()
         else:        # launched: its runs one after another (side by side they cost the host a stream switch each)
@@ -1039,6 +1043,7 @@ class OraRtx:
                 st = torch.cuda.Stream(device=self.dev)
                 st.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(st), self._on_session(s):
+                    self._action_tail()              # (a kernel's per-stream workspace: before the capture)
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, stream=st):
                         self._action_tail()
@@ -1134,12 +1139,14 @@ class OraRtx:
                 st = torch.cuda.Stream(device=self.dev)
                 st.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(st), self._on_session(s):
+                    self._action_tail()              # launched on the capture's stream, then recorded
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
                         self._action_tail()
                 torch.cuda.current_stream().wait_stream(st)
                 held[s.index] = g
-            g.replay()
+            else:
+                g.replay()
         else:
             with self._on_session(s):
                 self._action_tail()
@@ -1184,12 +1191,13 @@ class OraRtx:
             st = torch.cuda.Stream(device=self.dev)
             st.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(st), self.dec.serial_runs():
+                self._act_batch_tail(order)          # launched on the capture's stream, then recorded
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
                     self._act_batch_tail(order)
             torch.cuda.current_stream().wait_stream(st)
             held[key] = g
-        if g is not None:
+        elif g is not None:
             g.replay()
         elif "tail" in self.graphs and not room:
             # a group beyond the graph table: each session's tail from its own graph. Launched kernel by kernel the
