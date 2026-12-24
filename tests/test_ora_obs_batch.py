@@ -368,6 +368,151 @@ def test_tails_of_a_group_beyond_the_graph_table(model, sessions, solo, group, m
         _back(m, sessions, solo, group)
 
 
+@pytest.mark.parametrize("kind", ["slots", "tail", "obs"])
+def test_one_graph_for_every_group(model, sessions, solo, kind):
+    """OraRtx.group_rebind: the graph of a shared pass captured once per group size and pointed at a group's session
+    buffers before a replay. For every group of two, three and four among five sessions (the template's own, groups
+    that share sessions with it at other positions, groups that share none): from the same states, the pass from
+    that one graph leaves every buffer of every session -- in the group and outside it -- bit for bit as the
+    group's own graph does. And GraphRebind.check, which a server runs once per graph before serving, refuses a
+    capture that is not the template moved to the buffers it is told, and a list of session buffers that leaves out
+    one the pass addresses."""
+    import itertools
+    m, d = model, model.dec
+    if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
+        pytest.skip("this torch's CUDAGraph does not keep its cudaGraph_t (keep_graph)")
+    tpl = m.L.turn(m.mgrids, None, True, None, None)
+    R = len(tpl.ids)
+    if kind == "obs" and not (getattr(m, "_prefill_graphs", False) and getattr(d, "dynamic_prefill", False)):
+        pytest.skip("this program's shared observation rows are not captured (their kernels read host values)")
+    body = {"slots": m._act_batch_slots, "tail": m._act_batch_tail,
+            "obs": lambda grp: m._observe_batch_rows(grp, R, tpl.image_rows, [0] * len(grp))}[kind]
+    m.deactivate()
+    extra = m.__dict__.get("_test_fifth")
+    if extra is None:
+        extra = m.__dict__["_test_fifth"] = m.new_session(seed=70)
+        _episode(m, extra, 1)
+    every = list(sessions) + [extra]
+    # what is kept, restored and compared of a session: its buffers, the K / V rows up to where a pass on any of
+    # these sessions writes (a pass on the wrong session would write at another session's length)
+    rows_ = max(s.rows for s in every) + max(R, m.L.horizon) + 16
+
+    def views(s):
+        return [t[:, :rows_] if t is s.k or t is s.v else t for t in s.buffers()]
+
+    keep = [t.clone() for s in every for t in views(s)]
+    draws = torch.Generator(device=m.dev).manual_seed(5)
+
+    def restore():
+        for t, c in zip((t for s in every for t in views(s)), keep):
+            t.copy_(c)
+
+    st = torch.cuda.Stream(device=m.dev)
+
+    def capture(grp):
+        d.runs_idle()
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(g, stream=st):
+                body(grp)
+            g.instantiate()
+        torch.cuda.current_stream().wait_stream(st)
+        return g
+
+    def left():                              # the bits of what is kept of every session
+        torch.cuda.current_stream().synchronize()
+        ints = {2: torch.int16, 4: torch.int32}
+        return [t.clone().view(ints[t.element_size()]) if t.is_floating_point() else t.clone()
+                for s in every for t in views(s)]
+
+    try:
+        for s in every:                      # the draws an action turn reads (act_batch fills them per turn)
+            s.q.exponential_(1, generator=draws)
+        keep = [t.clone() for s in every for t in views(s)]
+        before = left()
+        for S in (2, 3, 4):
+            if kind == "obs":
+                if not m.observe_batch_ok(S):
+                    continue
+                for k in range(S):
+                    d.ids[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.ids.astype(np.int32)))
+                    d.pos3[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.pos3.astype(np.int32)))
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):      # launched once on the captures' stream: the plans of this size and
+                body(every[:S])              # what a kernel keeps per stream
+            torch.cuda.current_stream().wait_stream(st)
+            key = ("test", kind, S)
+            m._group_template(key, every, S, body)          # (checked there against a capture on the last S)
+            restore()
+            g, rb, only = m._group_g[key]
+            assert rb.n_addresses > 0 and only is None
+            for grp in itertools.combinations(every, S):
+                own = capture(grp)
+                own.replay()
+                want = left()
+                restore()
+                assert m._group_replay(key, list(grp))
+                have = left()
+                restore()
+                names = [(s.index, i) for s in every for i in range(len(s.buffers()))]
+                diff = [n for n, a, b in zip(names, want, have) if not torch.equal(a, b)]
+                assert not diff, (kind, [s.index for s in grp], diff)
+                assert any(not torch.equal(a, b) for a, b in zip(want, before))     # (the pass wrote something)
+                del own
+            # the check a server runs once per graph (both captures on one stream, as there): a capture on other
+            # sessions than it is told, sessions in another order, and a session buffer the graph is not told about
+            # (it would stay the template's)
+            from flash_rt.core.cuda_graph_rebind import GraphRebind
+            mine, other = capture(every[:S]), capture(every[-S:])
+            bufs = lambda grp: [t for s in grp for t in s.buffers()]
+            chk = GraphRebind(mine, bufs(every[:S]))
+            assert chk.check(other, bufs(every[-S:])) == chk.n_addresses == rb.n_addresses
+            with pytest.raises(RuntimeError, match="parameters differ"):
+                chk.check(other, bufs(every[-S:][::-1]))
+            with pytest.raises(RuntimeError, match="parameters differ"):
+                chk.check(other, bufs(every[:S]))
+            for leave in range(len(every[0].buffers())):
+                part = lambda grp: [t for s in grp for i, t in enumerate(s.buffers()) if i != leave]
+                short = GraphRebind(mine, part(every[:S]))
+                if short.n_addresses == chk.n_addresses:
+                    continue                 # (a buffer this pass does not address)
+                with pytest.raises(RuntimeError, match="parameters differ"):
+                    short.check(other, part(every[-S:]))
+            del m._group_g[key], mine, other, chk
+    finally:
+        restore()
+        torch.cuda.synchronize()
+
+
+def test_session_buffers_list_every_device_tensor(model, sessions):
+    """The graph that serves every group is pointed at OraSession.buffers(): a device tensor a session owns is in
+    that list, or it is one no shared pass addresses -- the parked drafter context and a text turn's features (text
+    turns run one session at a time, on the live buffers)."""
+    def walk(x, seen):
+        if torch.is_tensor(x):
+            if x.is_cuda:
+                seen[x.data_ptr()] = x
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v, seen)
+        elif isinstance(x, (list, tuple)):
+            for v in x:
+                walk(v, seen)
+        elif hasattr(x, "__dict__"):
+            for v in vars(x).values():
+                walk(v, seen)
+
+    for s in sessions:
+        seen = {}
+        for name, v in vars(s).items():
+            if name not in ("draft", "turn_taps"):
+                walk(v, seen)
+        listed = s.buffers()
+        assert len({t.data_ptr() for t in listed}) == len(listed)
+        assert set(seen) == {t.data_ptr() for t in listed}
+
+
 def test_torch_graphs_keep_their_blas_workspace(model, sessions):
     """The FSQ decode and the vision tower are CUDA graphs of torch operations on cuBLAS. PyTorch gives cuBLAS a
     workspace per stream (its streams are a pool of 32, handed out in turn) and frees a stream's when a graph

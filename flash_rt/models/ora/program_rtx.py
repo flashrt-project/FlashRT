@@ -130,6 +130,10 @@ class OraRtx:
     # think() (serial text, no drafter): a token's kernels from a CUDA graph instead of launched one by one from the
     # host (same values; the token still comes back to the host each step)
     text_step_graph = bool(int(os.environ.get("FRT_ORA_TEXT_GRAPH", "0")))
+    # the shared passes' CUDA graphs (action slots, tails, observation rows): one per group size, pointed at the
+    # group's session buffers before a replay (core/cuda_graph_rebind.py), instead of one per group of sessions.
+    # Same values; every group has a graph, whatever the number of sessions. Off: one graph per group
+    group_rebind = bool(int(os.environ.get("FRT_ORA_GROUP_REBIND", "0")))
 
     @property
     def observe_batch_exact(self) -> bool:
@@ -664,13 +668,18 @@ class OraRtx:
 
     def capture_action_batches(self, sessions, sizes=(2, 3, 4)):
         """CUDA graphs of the batched action slots for every group of the given (fresh, parked) sessions; their
-        state is cleared afterwards. The graphs address the sessions' own buffers, so one per group."""
+        state is cleared afterwards. The graphs address the sessions' own buffers, so one per group -- or, with
+        group_rebind, one per group size (given more sessions than a group has, it then serves sessions made later
+        too)."""
         import itertools
         self._check_draws(sessions)
         self.deactivate()
         sessions = sorted(sessions, key=lambda s: s.index)
         for n in sizes:
             if n > len(sessions) or not self.batch_ok(n):
+                continue
+            if self.group_rebind:                    # one graph for every group of n sessions
+                self._group_template(("slots", n), sessions, n, self._act_batch_slots)
                 continue
             for grp in itertools.combinations(sessions, n):
                 st = torch.cuda.Stream(device=self.dev)
@@ -711,7 +720,7 @@ class OraRtx:
         g = self.batch_graphs.get(tuple(s.index for s in order))
         if g is not None:
             g.replay()
-        else:
+        elif not self._group_replay(("slots", len(order)), order):
             self._act_batch_slots(order)
         ev[1].record()
         out = {}
@@ -808,6 +817,8 @@ class OraRtx:
         held = self.__dict__.setdefault("_obs_batch_g", {})
         warm = self.__dict__.setdefault("_obs_batch_warm", set())
         g = held.get(key)
+        if g is None and self._group_replay(("obs", len(sessions), R, tuple(image_rows)), sessions):
+            return
         if g is None and self._prefill_graphs and getattr(self.dec, "dynamic_prefill", False) \
                 and (len(sessions), R) in warm and len(held) < OBS_BATCH_GRAPHS:
             self.dec.runs_idle()
@@ -952,8 +963,9 @@ class OraRtx:
         """Before turns are served, for shared observations of the given (fresh, parked) sessions: what would
         otherwise be made at a first use -- the tower over each group size's cameras and its graph, the long rows'
         plans at each size, the graph of every group and of every group's tails in one pass (as long as
-        OBS_BATCH_GRAPHS allows: a further group is launched, its sessions' runs one after another), each session's
-        tail graph. The sessions' state is cleared afterwards."""
+        OBS_BATCH_GRAPHS allows: a further group is launched, its sessions' runs one after another; with
+        group_rebind one graph per group size, for every group), each session's tail graph. The sessions' state is
+        cleared afterwards."""
         import itertools
         self.deactivate()
         d, L = self.dec, self.L
@@ -988,19 +1000,26 @@ class OraRtx:
                 tb = self.__dict__.setdefault("_tail_batch_g", {})     # the groups' tails in one pass
                 self._act_batch_tail(sessions[:S])
                 self.__dict__.setdefault("_tail_batch_warm", set()).add(S)
+                if self.group_rebind:
+                    self._group_template(("tail", S), sessions, S, self._act_batch_tail)
                 for grp in itertools.combinations(sessions, S):
-                    if len(tb) >= OBS_BATCH_GRAPHS:
+                    if len(tb) >= OBS_BATCH_GRAPHS or self.group_rebind:
                         break
-                    d.runs_idle()
                     st = torch.cuda.Stream(device=self.dev)
                     st.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(st):
+                        self._act_batch_tail(grp)      # (a kernel's per-stream workspace: before the capture)
+                        d.runs_idle()
                         g = torch.cuda.CUDAGraph()
                         with torch.cuda.graph(g, stream=st):
                             self._act_batch_tail(grp)
                     torch.cuda.current_stream().wait_stream(st)
                     tb[tuple(s.index for s in grp)] = g
             if not dyn:
+                continue
+            if self.group_rebind:
+                self._group_template(("obs", S, R, tuple(tpl.image_rows)), sessions, S,
+                                     lambda grp: self._observe_batch_rows(grp, R, tpl.image_rows, [0] * len(grp)))
                 continue
             for grp in itertools.combinations(sessions, S):
                 if len(held) >= OBS_BATCH_GRAPHS:
@@ -1028,6 +1047,56 @@ class OraRtx:
         for s in sessions:
             s.clear(self)
         torch.cuda.synchronize()
+
+    def _group_template(self, key, sessions, S: int, body):
+        """One CUDA graph of body(group) for every group of S sessions (group_rebind): launched once and captured
+        on the first S of `sessions` -- its sessions' runs side by side where the options say so -- and pointed at
+        a group's buffers before a replay (_group_replay). Where there are more sessions it is checked against a capture on the last
+        S (GraphRebind.check): the two differ in the addresses of OraSession.buffers(), moved, and in nothing else
+        that a replay on other sessions would get wrong."""
+        from flash_rt.core.cuda_graph_rebind import GraphRebind
+
+        # one stream for a launch and both captures: a kernel may keep a workspace per stream -- it is made at the
+        # stream's first launch, which a capture cannot be, and its address is in the graph
+        st = torch.cuda.Stream(device=self.dev)
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            body(sessions[:S])
+        torch.cuda.current_stream().wait_stream(st)
+
+        def capture(grp):
+            self.dec.runs_idle()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                g = torch.cuda.CUDAGraph(keep_graph=True)
+                with torch.cuda.graph(g, stream=st):
+                    body(grp)
+                g.instantiate()
+            torch.cuda.current_stream().wait_stream(st)
+            return g
+
+        first = sessions[:S]
+        g = capture(first)
+        rb = GraphRebind(g, [t for s in first for t in s.buffers()],
+                         set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None))
+        only = None
+        if len(sessions) > S:
+            rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])
+        else:                                        # nothing to check it against: it stays its own group's graph
+            only = tuple(s.index for s in first)
+        self.__dict__.setdefault("_group_g", {})[key] = (g, rb, only)
+
+    def _group_replay(self, key, sessions) -> bool:
+        """The group's pass from the graph of its size (group_rebind), if there is one."""
+        held = self.__dict__.get("_group_g")
+        if not held or key not in held:
+            return False
+        g, rb, only = held[key]
+        if only is not None and tuple(s.index for s in sessions) != only:
+            return False
+        rb.apply([t for s in sessions for t in s.buffers()])
+        g.replay()
+        return True
 
     def wait(self):
         """Until the kernels launched so far have run (a caller that times a stage whose last launches return
@@ -1106,6 +1175,10 @@ class OraRtx:
         warm = self.__dict__.setdefault("_tail_batch_warm", set())
         g = held.get(key)
         room = len(held) < OBS_BATCH_GRAPHS
+        if g is None and self._group_replay(("tail", len(key)), order):
+            for s in order:
+                self._finish_parked(s)
+            return
         if g is None and "tail" in self.graphs and len(key) in warm and room:
             self.dec.runs_idle()
             st = torch.cuda.Stream(device=self.dev)

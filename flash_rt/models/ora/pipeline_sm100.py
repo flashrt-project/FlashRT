@@ -11,6 +11,8 @@ import dataclasses
 import json
 import os
 
+import torch
+
 from flash_rt.hardware.blackwell import hybrid_sm100
 from flash_rt.models.ora.pipeline_thor import OraThor, ora_thor_options
 from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
@@ -75,6 +77,11 @@ class OraSm100(OraThor):
     tail_batch_exact = True
     # the serial text step (no drafter) from its graph: 3.63 -> 3.18 ms a token
     text_step_graph = bool(int(os.environ.get("FRT_SM100_TEXT_GRAPH", "1")))
+    # the shared passes' graphs: one per group size, pointed at the group's sessions before a replay, so every group
+    # of any number of robots has its graph with the sessions' state kernels side by side (0: one graph per group,
+    # FRT_ORA_OBS_BATCH_GRAPHS of them). Needs a torch whose CUDAGraph keeps its cudaGraph_t
+    group_rebind = (bool(int(os.environ.get("FRT_SM100_GROUP_REBIND", "1")))
+                    and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"))
 
     def __init__(self, *args, **kwargs):
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported

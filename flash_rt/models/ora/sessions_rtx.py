@@ -74,6 +74,12 @@ class OraSession:
         self.dev = m.dev
         self.reseed(seed)
 
+    def buffers(self):
+        """The device buffers a kernel launched on this parked session may address, in a fixed order (what a CUDA
+        graph of a group of sessions is pointed at: OraRtx.group_rebind)."""
+        return ([self.dec[k] for k in _DEC] + [self.model[k] for k in _MODEL]
+                + [self.k, self.v, self.vision, self.q])
+
     def reseed(self, seed: int | None):
         """Its own random stream from seed (None: the process-wide device generator, shared)."""
         if seed is None:
