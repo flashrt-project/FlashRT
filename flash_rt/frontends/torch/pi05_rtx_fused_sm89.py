@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from flash_rt.core.utils.actions import LIBERO_ACTION_DIM, unnormalize_actions
+from flash_rt.frontends.torch._fused_sm89_device import check_device
 from flash_rt.models.pi05 import pipeline_rtx_fused_sm89 as P
 
 _NOT_READY = 600                             # CUDA_ERROR_NOT_READY
@@ -76,6 +77,7 @@ class Pi05TorchFrontendRtxFusedSm89:
         P.check_shapes(views=int(num_views), horizon=int(chunk_size), text_tokens=int(max_prompt_len))
         if int(num_steps) < 1:
             raise ValueError(f"num_steps must be positive, got {num_steps}")
+        check_device("Pi0.5", torch.cuda.current_device())
         self.checkpoint_dir = pathlib.Path(checkpoint_dir)
         self._checkpoint_path = str(checkpoint_dir)
         self.num_views, self.chunk_size, self.num_steps = P.VIEWS, P.HORIZON, int(num_steps)

@@ -331,8 +331,10 @@ actions = model.predict([base_img, wrist_img], prompt="pick up the black bowl")
 Pi0.5 takes two 224 x 224 uint8 pictures, prompts of 1 to 64 tokens and 10
 actions; GR00T N1.7 two 256 x 256 views, up to 32 text tokens and 40 actions.
 Other shapes raise a `ValueError`, and so does a robot state in Pi0.5's prompt,
-which takes more tokens than that. See [`docs/fused_sm89.md`](docs/fused_sm89.md)
-for the calls, numbers and limits.
+which takes more tokens than that. The device has to be SM89 with 128
+multiprocessors (RTX 4090); the frontends refuse others, such as an RTX 4080, with a
+`RuntimeError`. See [`docs/fused_sm89.md`](docs/fused_sm89.md) for the calls, numbers
+and limits.
 
 ### RTX full-FP16 path (Pi0.5 / GROOT)
 

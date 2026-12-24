@@ -9,8 +9,8 @@ build compiles the kernels.
 On SM89 (built with -DGPU_ARCH=89 -DFLASHRT_ENABLE_FUSED_SM89=ON), with random weights: the last layer's keys and the
 actions against an FP32 implementation written from the checkpoint's names, for prompts of both layouts, and the
 measures see what they should (a view that sees the other one, another token, another step's time, a layer's keys in
-another layer's place); graph replays and launches one at a time give the same bits; and with every buffer at the end of a
-mapping of its own no kernel goes past one.
+another layer's place); graph replays and launches one at a time give the same bits; and with every buffer at the end
+of a mapping of its own no kernel goes past one.
 """
 
 import collections
@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import zlib
 from unittest.mock import patch
 
@@ -81,7 +82,6 @@ def test_the_library_has_the_kernels_of_the_sources():
 
 
 def test_a_library_without_the_kernels_is_refused(monkeypatch):
-    import types
     import flash_rt
     monkeypatch.setitem(vars(flash_rt), "flash_rt_kernels", types.SimpleNamespace())
     with pytest.raises(RuntimeError, match="FLASHRT_ENABLE_FUSED_SM89=ON; this one has no action_prepare, "):
@@ -254,6 +254,40 @@ def test_the_frontend_refuses_what_it_cannot_run():
                          ([picture, picture.astype(np.float32)], "got float32")):
         with pytest.raises(ValueError, match=says):
             fe.infer({"images": images})
+
+
+OTHER_DEVICES = {"RTX 4080 SUPER": (8, 9, 80), "RTX 4090 D": (8, 9, 114), "L40S": (8, 9, 142),
+                 "RTX 3090": (8, 6, 82), "RTX 5090": (12, 0, 170), "another with 128": (12, 0, 128)}
+
+
+def pretend(monkeypatch, name, major, minor, multiprocessors):
+    """The current device has these properties."""
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: types.SimpleNamespace(
+        name=name, major=major, minor=minor, multi_processor_count=multiprocessors))
+
+
+def refused_on_other_devices(monkeypatch, construct):
+    """``construct`` fails with the device's name on all but SM89 with 128 multiprocessors, before it opens a file."""
+    for name, has in OTHER_DEVICES.items():
+        pretend(monkeypatch, name, *has)
+        says = "128 multiprocessors .* only; {} is SM{}{} with {}[.]".format(name, *has)
+        with pytest.raises(RuntimeError, match=says):
+            construct()
+    pretend(monkeypatch, "RTX 4090", 8, 9, 128)
+    with pytest.raises(Exception) as past:                 # the next thing it asks for: the checkpoint, or the build
+        construct()
+    assert "multiprocessors" not in str(past.value)
+
+
+def test_other_devices_are_refused(monkeypatch):
+    from flash_rt import _extensions
+    from flash_rt.api import load_model
+    from flash_rt.frontends.torch.pi05_rtx_fused_sm89 import Pi05TorchFrontendRtxFusedSm89
+    refused_on_other_devices(monkeypatch, lambda: Pi05TorchFrontendRtxFusedSm89("no such directory"))
+    monkeypatch.setattr(_extensions, "require", lambda *a, **k: None)
+    monkeypatch.setenv("FLASHRT_PI05_KERNEL_MODE", "fused")
+    refused_on_other_devices(monkeypatch, lambda: load_model("no such directory", config="pi05", hardware="rtx_sm89"))
 
 
 def test_the_option_selects_the_frontend(monkeypatch):
@@ -462,9 +496,16 @@ def _reference(get, frame, *, joined=False, ids=None, times=None, shift_keys=0):
     return actions.cpu().numpy(), last.cpu().numpy()
 
 
+def needs_the_device():
+    if torch.cuda.is_available():
+        has = torch.cuda.get_device_properties(0)
+        if (has.major, has.minor, has.multi_processor_count) == (8, 9, 128):
+            return
+    pytest.skip("SM89 with 128 multiprocessors required")
+
+
 def _frontend(prefix=""):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("SM89 required")
+    needs_the_device()
     fvk = pytest.importorskip("flash_rt.flash_rt_kernels")
     if not hasattr(fvk, "fused_sm89_kernels"):
         pytest.skip("built without -DGPU_ARCH=89 -DFLASHRT_ENABLE_FUSED_SM89=ON")
@@ -500,8 +541,7 @@ def _last_keys(fe):
 
 def test_no_kernel_goes_past_a_buffer():
     """In a process of its own: a kernel that did would take the CUDA context with it."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("SM89 required")
+    needs_the_device()
     gc.collect()
     torch.cuda.empty_cache()               # what other tests held; the process needs it
     run = subprocess.run([sys.executable, __file__], capture_output=True, text=True, timeout=600,

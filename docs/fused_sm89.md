@@ -190,6 +190,7 @@ implementations on random weights.
   `set_prompt(num_inference_timesteps=...)` (GR00T) or the constructor's
   `num_steps` (Pi0.5).
 - One call at a time per frontend.
-- SM89 on Linux. Only an RTX 4090 with the driver above was tested. The grids are
-  cut for its 128 multiprocessors, and the weights sent ahead for its 72 MB of L2
-  cache.
+- SM89 with 128 multiprocessors, the RTX 4090, on Linux. The constructors refuse
+  every other device with a `RuntimeError`, other SM89 cards too: the blocks of the
+  action kernels wait for each other and all have to be on the device at once, one
+  per multiprocessor. Only the driver above was tested.

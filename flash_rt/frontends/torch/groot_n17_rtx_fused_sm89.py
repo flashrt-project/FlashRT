@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import torch
 
+from flash_rt.frontends.torch._fused_sm89_device import check_device
 from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused, _line
 from flash_rt.models.groot_n17 import pipeline_rtx_fused_sm89 as P
 
@@ -48,6 +49,7 @@ class GrootN17TorchFrontendRtxFusedSm89(GrootN17TorchFrontendRtxFused):
                  embodiment_tag: str = "oxe_droid_relative_eef_relative_joint", device: str = "cuda:0", weights=None):
         from flash_rt.models.groot_n17.pipeline_rtx_fused import check_shapes
         check_shapes(views=[(1, 16, 16)] * int(num_views))
+        check_device("GR00T N1.7", torch.device(device))
         import flash_rt.flash_rt_kernels as fvk
         if not hasattr(fvk, "fused_sm89_kernels"):
             raise RuntimeError(f"the fused GR00T N1.7 pipeline needs {P.BUILD}")

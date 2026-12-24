@@ -197,6 +197,17 @@ def test_balanced_weights_are_the_same_model():
         assert torch.allclose(((x * new(norm)) @ new(up).T) @ new(down).T, want, rtol=1e-3, atol=2e-1)
 
 
+def test_other_devices_are_refused(monkeypatch):
+    from flash_rt import _extensions
+    from flash_rt.api import load_model
+    from flash_rt.frontends.torch.groot_n17_rtx_fused_sm89 import GrootN17TorchFrontendRtxFusedSm89
+    shared.refused_on_other_devices(monkeypatch, lambda: GrootN17TorchFrontendRtxFusedSm89("no such directory"))
+    monkeypatch.setattr(_extensions, "require", lambda *a, **k: None)
+    monkeypatch.setenv("FLASHRT_GROOT_N17_KERNEL_MODE", "fused")
+    shared.refused_on_other_devices(monkeypatch, lambda: load_model(
+        "no such directory", config="groot_n17", hardware="rtx_sm89", embodiment_tag="libero_sim"))
+
+
 def test_the_option_selects_the_frontend(monkeypatch):
     from flash_rt import _extensions
     from flash_rt.api import load_model
@@ -268,8 +279,7 @@ def _reference_actions(get, frame, *, text_kv, image_kv, times=None):
 
 
 def _frontend():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("SM89 required")
+    shared.needs_the_device()
     fvk = pytest.importorskip("flash_rt.flash_rt_kernels")
     if not hasattr(fvk, "fused_sm89_kernels"):
         pytest.skip("built without -DGPU_ARCH=89 -DFLASHRT_ENABLE_FUSED_SM89=ON")
@@ -288,8 +298,7 @@ def policy():
 
 def test_no_kernel_goes_past_a_buffer():
     """In a process of its own: a kernel that did would take the CUDA context with it."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("SM89 required")
+    shared.needs_the_device()
     gc.collect()
     torch.cuda.empty_cache()               # what other tests held; the process needs it
     run = subprocess.run([sys.executable, __file__], capture_output=True, text=True, timeout=600,
