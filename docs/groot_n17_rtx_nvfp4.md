@@ -58,7 +58,7 @@ page) runs the whole policy on kernels that hold each matrix product of the
 transformer layers together with the norm, bias, activation, residual and
 quantization around it. The
 backbone is on INT8 and needs no calibration, the action head keeps the NVFP4
-weights of the tier above, and the call is one CUDA graph of 839 nodes.
+weights of the tier above, and the call is one CUDA graph of 1026 nodes.
 
 ```python
 from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused
@@ -102,16 +102,25 @@ the prepared prompt has it. Those in host memory are checked before the launch
 (`ValueError`), those on the device by the graph, without a read back: it never
 looks up an id outside the vocabulary, and the actions of ids it refuses are NaN.
 
+A control loop sleeps between two calls, and behind a sleep the CPU's core is slow
+and its caches are cold. `infer_pictures` therefore copies, launches and waits in
+one C++ function (`csrc/runtime/graph_host_call.h`). Until `policy.sleep()`,
+`policy.stay_awake()` has a thread keep the core busy that the last call was made
+on, so that the loop wakes up on a core at full speed. The thread has the lowest
+priority there is (`SCHED_IDLE`) and makes way for any other at once, but the core
+does not rest. That time counts as the process's own, which matters where a
+container has a CPU quota. It is off unless asked for.
+
 ### What runs where
 
 | stage | operands | launches |
 |---|---|---|
 | upload, crop and resize, patch embedding | uint8 to INT8 | 3: the graph reads page-locked host memory itself |
-| ViT, 24 layers | INT8 | 5 per layer: LayerNorm + QKV + rotary embedding; attention; O + residual; LayerNorm + FFN up + GELU; FFN down + residual |
-| DeepStack mergers and the final merger | INT8 | 3 each; the DeepStack ones run beside the ViT |
+| ViT, 24 layers | INT8 | 5 per layer and picture: LayerNorm + QKV + rotary embedding; attention; O + residual; LayerNorm + FFN up + GELU; FFN down + residual |
+| DeepStack mergers and the final merger | INT8 | 10 for each DeepStack one, small ones that run beside the ViT; 3 per picture for the final one |
 | LLM, 16 layers | INT8 | 5 per layer: RMSNorm + QKV + head norms' sums + rotary embedding; attention; O + residual; RMSNorm + both FFN factors + SiLU; FFN down + residual (+ DeepStack) |
 | VL self-attention, 4 layers | INT8 | 5 per layer |
-| cross K/V | NVFP4 | 4 |
+| cross K/V | NVFP4 | 11: the image's in one GEMM; the text's one per cross layer, beside the action layers in front of it |
 | DiT, 32 layers x 4 steps | NVFP4 | 4 per cross-attention layer (the query projection is part of the attention), 5 per self-attention layer |
 | encoder, decoder and Euler step | BF16 | 4 per step: products with nothing nonlinear between them are one matrix |
 
@@ -126,11 +135,32 @@ looks up an id outside the vocabulary, and the actions of ids it refuses are NaN
   model's FFN), measured by the kernel that writes it. The only numbers kept
   from the `set_prompt` frame are the two global scales of the NVFP4
   cross-attention operands.
-- **Early starts.** 828 of the graph's 845 edges are programmatic dependent
+- **Attention.** In the ViT its two products are INT8 as well: the queries, keys
+  and values have one scale per 16 rows and head, and the softmax is taken 64
+  keys at a time, as unsigned codes. In the LLM and the VL self-attention they
+  are BF16.
+- **Early starts.** 984 of the graph's 1048 edges are programmatic dependent
   launches: a kernel is already on the device when the one before it finishes.
-- **Where the code is.** The 49 kernels are CUDA C++ in
-  `csrc/kernels/groot_n17/sm120` and part of `flash_rt_kernels` when it is built
-  with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`.
+- **Tiles instead of launches in the ViT.** The pictures attend only to
+  themselves, so each has its own chain of launches, side by side. Within a
+  chain a block does not wait until the whole launch in front has finished:
+  every output tile has a word in device memory that is set once the tile is
+  written, and a block fetches each part of its operand as soon as the tiles in
+  it are there.
+- **Weights ahead of the launch that reads them.** Outside the ViT a launch waits
+  for its weights rather than for the tensor cores. Part of them is therefore
+  brought into the L2 cache while the device memory has little to do: in the LLM
+  and the VL self-attention by small launches at the side that nothing waits
+  for, in the DiT by the first launch of each layer.
+- **Operand bytes in the DiT.** A DiT block reads its weights in front of its
+  wait and its operand behind it, so only the operand's bytes delay it. The
+  attention's output projection therefore has blocks of 16 rows, which get a
+  third of the bytes a block of 48 rows would, and the FFN's operand is laid out
+  so that a block copies the 41 rows there are and not the 48 it has room for.
+- **Where the code is.** The 50 kernels are CUDA C++ in
+  `csrc/kernels/groot_n17/sm120`, on templates in `csrc/kernels/fused_sm120` that
+  the [fused Pi0.5 pipeline](pi05_rtx_fused_nvfp4.md) shares, and part of
+  `flash_rt_kernels` when it is built with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`.
   `flash_rt/runtime/kernel_launch.py` launches them by name,
   `flash_rt/runtime/kernel_graph.py` puts the graph together, and
   `flash_rt/models/groot_n17/pipeline_rtx_fused.py` is the pipeline.
@@ -144,19 +174,29 @@ rows: the median of five such processes):
 
 | pipeline | input and output | prompt tokens | latency |
 |---|---|---:|---:|
-| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.88 / 3.89 ms** |
-| fused | the same | 155 | **3.89 / 3.90 ms** |
-| fused | `infer(aux=...)`, pixel values on the device | 149 | 3.89 / 3.90 ms |
-| NVFP4 tier above | `infer(aux=...)`, pixel values on the device | 149 | 9.42 / 9.45 ms |
+| fused | camera pictures, state and noise in host memory; actions in host memory | 149 | **3.50 / 3.51 ms** |
+| fused | the same | 155 | **3.50 / 3.51 ms** |
+| fused | `infer(aux=...)`, pixel values on the device | 149 | 3.54 / 3.54 ms |
+| NVFP4 tier above | `infer(aux=...)`, pixel values on the device | 149 | 9.47 / 9.49 ms |
 
 `infer` is timed with a `torch.cuda.synchronize()` before and after it. State
-normalization and action decoding are not included. Under continuous load
-the card lowers its clock as it warms up; thousands of calls in a row settled at
-3.93 ms. Peak GPU memory is 4.2 GB, against 8.1 GB for the NVFP4 tier.
+normalization and action decoding are not included. The median of 5000 calls in
+a row was 3.54 ms, on a card warm from two minutes of calls. Peak GPU memory is
+4.2 GB, against 8.1 GB for the NVFP4 tier.
+
+At the pace of a control loop, sleeping between the calls (`infer_pictures`, 149
+tokens, median / p95 of 100 calls, the median of three processes; Core Ultra 9
+285K):
+
+| a call every | as it is | under `stay_awake()` |
+|---|---:|---:|
+| 33 ms | 3.60 / 3.72 ms | 3.39 / 3.40 ms |
+| 100 ms | 3.68 / 3.70 ms | 3.40 / 3.41 ms |
 
 ```bash
 python tools/bench_groot_n17_rtx.py --checkpoint <checkpoint> --frames <frames.pt> \
-    --pipeline fused          # then nvfp4; --tokens 155 for the second row
+    --pipeline fused          # then nvfp4; --tokens 155 for the second row;
+                              # --every 33 and --stay-awake for the second table
 ```
 
 ### Accuracy
@@ -169,9 +209,9 @@ Relative error is the norm of the difference over the norm of the reference.
 |---|---:|---:|---:|---:|
 | official policy in BF16 | 0.0065 | 0.025 | 0.18 | 4 of 160 |
 | NVFP4 tier above | 0.0200 | 0.069 | 0.30 | 24 of 160 |
-| fused | 0.0176 | 0.045 | 0.72 | 14 of 160 |
+| fused | 0.0165 | 0.043 | 0.20 | 16 of 160 |
 
-The fused pipeline's error is 0.96 ± 0.12 times that of the NVFP4 tier
+The fused pipeline's error is 0.90 ± 0.07 times that of the NVFP4 tier
 (geometric mean over observations, standard error). The worst values of all three
 rows come from one observation, on which the official policy in BF16 is itself
 more than 5% off for four of the eight noises. The official policy ran in the
@@ -188,21 +228,21 @@ benchmark, 500 episodes per policy, with the LIBERO-10 checkpoint:
 
 | | successes | rate | 95% interval |
 |---|---:|---:|---:|
-| fused, `infer_pictures` | 448 of 500 | **89.6%** | 86.6–92.0% |
+| fused, `infer_pictures` | 443 of 500 | **88.6%** | 85.5–91.1% |
 | official policy in BF16 | 435 of 500 | 87.0% | 83.8–89.7% |
 
 Both policies started every episode from the same state and got the same noise at
-every query. The fused pipeline alone succeeded in 40 episodes and the official
-policy alone in 27: a difference of 2.6 points with a 95% interval of -0.6 to 5.8,
+every query. The fused pipeline alone succeeded in 41 episodes and the official
+policy alone in 33: a difference of 1.6 points with a 95% interval of -1.8 to 5.0,
 so this run does not tell the two apart. Successes per task, in LIBERO's order:
 
 | task | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fused | 48 | 47 | 46 | 49 | 39 | 47 | 46 | 46 | 36 | 44 |
+| fused | 44 | 48 | 48 | 44 | 41 | 47 | 44 | 46 | 41 | 40 |
 | official policy in BF16 | 45 | 47 | 46 | 43 | 41 | 48 | 44 | 47 | 36 | 38 |
 
 Protocol: eight of the 16 predicted actions per query, at most 720 simulator steps
-(within 520 steps: 442 and 432 successes), no waiting steps at the start,
+(within 520 steps: 435 and 432 successes), no waiting steps at the start,
 observations and gripper commands as in NVIDIA's LIBERO evaluation, a new
 environment per episode seeded with 1000 x task + episode, two 256 x 256 cameras
 with software rendering, MuJoCo 3.1.6 and robosuite 1.4.1.

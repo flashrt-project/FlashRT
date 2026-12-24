@@ -1,0 +1,315 @@
+"""Pi0.5 RTX frontend on fused NVFP4 kernels: camera pictures to actions in one graph (SM120).
+
+``Pi05TorchFrontendRtxFusedNvfp4`` (``use_fp4=True`` on ``rtx_sm120`` with
+``FLASHRT_PI05_KERNEL_MODE=fused``) runs the whole policy on the kernels of
+``flash_rt.models.pi05.pipeline_rtx_fused_nvfp4``. It has the calls of
+``Pi05TorchFrontendRtx`` that a policy needs::
+
+    rt = Pi05TorchFrontendRtxFusedNvfp4("/path/to/pi05_libero_pytorch")
+    rt.set_prompt("pick up the red block")               # state=...: state in the prompt
+    rt.calibrate([{"image": image, "wrist_image": wrist}])   # once, one real frame is enough
+    actions = rt.infer({"image": image, "wrist_image": wrist})["actions"]    # (10, 7)
+
+A call goes from host memory to host memory: the graph reads the pictures, the
+token ids and the noise from page-locked memory and writes the actions there.
+
+Calibration sets a power of two for every operand and holds for every prompt.
+Each prompt length has a graph of its own. It takes some 20 ms to make, on
+first use; :meth:`~Pi05TorchFrontendRtxFusedNvfp4.warm_state_prompt_buckets`
+makes them beforehand.
+
+One sample of two 224 x 224 uint8 pictures, a prompt of up to 200 tokens, 10
+actions; any number of denoising steps. Batches, guidance, the stochastic
+sampler, traces and frames that reuse a prefix are ``Pi05TorchFrontendRtx``'s.
+Linux only.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import pathlib
+import threading
+import time
+import weakref
+
+import numpy as np
+import torch
+
+from flash_rt.core.utils.actions import LIBERO_ACTION_DIM, unnormalize_actions
+from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
+from flash_rt.frontends.torch._pi05_fused_nvfp4_weights import Checkpoint, Weights, measure, prompt_tables
+from flash_rt.frontends.torch.pi05_rtx import _prompt_token_ids
+from flash_rt.models.pi05 import pipeline_rtx_fused_nvfp4 as P
+from flash_rt.models.pi05._lifecycle import serialized
+
+logger = logging.getLogger(__name__)
+
+
+def _pictures(observation: dict) -> list:
+    """The two camera pictures of an observation, as contiguous arrays."""
+    if "images" in observation:
+        pictures = list(observation["images"])
+    else:
+        pictures = [observation["image"], observation["wrist_image"]]
+    if len(pictures) != P.VIEWS:
+        raise ValueError(f"expected {P.VIEWS} pictures, got {len(pictures)}")
+    for i, picture in enumerate(pictures):
+        if type(picture) is not np.ndarray:
+            picture = np.asarray(picture)
+        if picture.shape != (P.SIDE, P.SIDE, 3) or picture.dtype != np.uint8:
+            raise ValueError(f"expected uint8 pictures of [{P.SIDE}, {P.SIDE}, 3], got {picture.dtype} "
+                             f"{list(picture.shape)}")
+        pictures[i] = picture if picture.flags.c_contiguous else np.ascontiguousarray(picture)
+    return pictures
+
+
+class Pi05TorchFrontendRtxFusedNvfp4:
+    """See the module's text.
+
+    Args:
+        checkpoint_dir: a directory with ``model.safetensors`` (openpi or
+            LeRobot names) and the norm statistics.
+        num_steps: denoising steps.
+        weights: a mapping of the checkpoint's names to tensors, in place of
+            the file; ``checkpoint_dir`` then only locates the norm statistics.
+
+    The other arguments are those of ``Pi05TorchFrontendRtx``; they take the
+    one value the kernels are made for.
+    """
+
+    def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int = 10,
+                 vision_pool_factor: int = 1, vision_num_layers: "int | None" = None, cache_frames: int = 1,
+                 state_prompt_mode: str = "exact", weights=None):
+        state_prompt_mode = os.environ.get("FLASHRT_PI05_STATE_PROMPT_MODE", state_prompt_mode)
+        for name, value, only in (
+                ("num_views", num_views, P.VIEWS), ("chunk_size", chunk_size, P.HORIZON),
+                ("vision_pool_factor", vision_pool_factor, 1),
+                ("vision_num_layers", P.V_LAYERS if vision_num_layers is None else vision_num_layers, P.V_LAYERS),
+                ("cache_frames", cache_frames, 1), ("state_prompt_mode", state_prompt_mode, "exact")):
+            if value != only:
+                raise ValueError(f"the fused NVFP4 Pi0.5 pipeline is made for {name}={only!r}, got {value!r}")
+        if num_steps < 1:
+            raise ValueError(f"num_steps must be positive, got {num_steps}")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+            raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
+        self._lifecycle_lock, self._reload_failed = threading.RLock(), False      # of `serialized`
+        self.num_views, self.chunk_size, self._num_steps = P.VIEWS, P.HORIZON, int(num_steps)
+        self.latency_records: list = []
+        self.calibrated, self.current_prompt_len = False, 0
+        self._kernels = P.load_kernels()
+        self.device = torch.device("cuda", torch.cuda.current_device())
+
+        from flash_rt.core.utils.norm_stats import load_norm_stats, pi05_candidates
+        checkpoint_dir = pathlib.Path(checkpoint_dir)
+        self.norm_stats = load_norm_stats(pi05_candidates(checkpoint_dir), checkpoint_dir=checkpoint_dir)
+        self._checkpoint_path = None if weights is not None else str(checkpoint_dir / "model.safetensors")
+        if weights is None and not pathlib.Path(self._checkpoint_path).exists():
+            raise FileNotFoundError(f"safetensors not found at {self._checkpoint_path}")
+
+        import flash_rt.flash_rt_kernels as fvk
+        # The weights are what they are, whatever the caller has PyTorch set to: inference mode, autocast.
+        with torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False):
+            self._checkpoint = Checkpoint(self._checkpoint_path if weights is None else weights, self.device)
+            self._weights = Weights(self._checkpoint, self._num_steps)
+            self._buffers = {name: torch.zeros(size, dtype=torch.uint8, device=self.device)
+                             for name, size in P.BUFFERS.items()}
+        self._stream = torch.cuda.Stream(self.device)
+        self._host = fvk.GraphHostCall([(size, False) for size in P.INPUTS], P.HORIZON * P.ACTION_VALUES, bf16_outputs=False)
+        # Its thread must not outlive the interpreter, whoever keeps this object: the process would end in a crash.
+        self._sleep = weakref.finalize(self, self._host.sleep)
+        self._arguments = None
+        # {tokens: (graph, tensors it reads)}. By this name VLAModel.predict knows a frontend it may have to calibrate again.
+        self._prompt_pipeline_cache: dict = {}
+        self._tokens = np.zeros(P.MAX_TOKENS, np.uint32)
+        torch.cuda.synchronize()
+
+    # ── Prompt ────────────────────────────────────────────────────────────
+
+    @serialized
+    def set_prompt(self, prompt_text: str, state=None) -> None:
+        """The prompt of the calls from here on; ``state``: the normalized
+        robot state, for policies that have it in the prompt."""
+        self._set_tokens(_prompt_token_ids(prompt_text, max_len=PI05_STATE_PROMPT_MAX_LEN, state=state))
+
+    def _set_tokens(self, ids) -> None:
+        ids = np.asarray(ids, np.int64)
+        P.Layout(ids.size)                                   # refuses a length there are no kernels for
+        if ids.min() < 0 or ids.max() >= self._weights.vocabulary:
+            raise ValueError(f"token ids of 0 to {self._weights.vocabulary - 1} expected, got {ids.min()} to {ids.max()}")
+        tokens = np.zeros(P.MAX_TOKENS, np.uint32)
+        tokens[:ids.size] = ids
+        if self.calibrated:
+            self._graph(ids.size)                            # first: where it fails, the prompt before stays in use
+        self._tokens, self.current_prompt_len = tokens, ids.size
+
+    @serialized
+    def warm_state_prompt_buckets(self, prompt_text: str, states, sample_observation: "dict | None" = None) -> list:
+        """Make the graphs for the prompt with every one of ``states``;
+        returns the prompt lengths. ``sample_observation``: to calibrate with
+        where that has not been done."""
+        states = [states] if isinstance(states, np.ndarray) and states.ndim == 1 else list(states)
+        if not states:
+            raise ValueError("states must contain at least one representative state")
+        lengths = set()
+        for state in states:
+            self.set_prompt(prompt_text, state=state)
+            if not self.calibrated:
+                self.calibrate(sample_observation)
+            lengths.add(self.current_prompt_len)
+        return sorted(lengths)
+
+    # ── Calibration ───────────────────────────────────────────────────────
+
+    @serialized
+    def calibrate(self, observations, *, percentile: float = 100.0, max_samples: "int | None" = None,
+                  verbose: bool = False) -> None:
+        """Set the gains from one or more real observations, by running the
+        vision tower and the language model on them in FP32, with the prompt in
+        use. The gains hold for every prompt.
+
+        They come from the largest value of all samples, so ``percentile`` is
+        100.0. The 99.9 that ``VLAModel.calibrate()`` passes when it is given
+        none is taken to mean the same; anything else is a ValueError."""
+        if percentile not in (100.0, 99.9):
+            raise ValueError("the fused NVFP4 Pi0.5 pipeline calibrates to the largest value of all samples: "
+                             f"percentile must be 100.0 (or the default of VLAModel.calibrate(), 99.9), got {percentile}")
+        if not self.current_prompt_len:
+            raise RuntimeError("set_prompt must be called before calibrate")
+        if self.calibrated:
+            logger.warning("calibrate() called a second time; returning without re-running.")
+            return
+        if self._checkpoint is None:
+            raise RuntimeError("the weights this frontend was made from are not kept; construct a new one to calibrate again")
+        observations = [observations] if isinstance(observations, dict) else list(observations)[:max_samples]
+        if not observations:
+            raise ValueError("observations must contain at least 1 sample")
+        ids = self._tokens[:self.current_prompt_len].astype(np.int64)
+        with torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False), \
+                torch.cuda.device(self.device):
+            self.gains = measure(self._checkpoint, [(np.stack(_pictures(o)), ids) for o in observations])
+            self._stream.synchronize()
+            self._prompt_pipeline_cache.clear()              # they have the addresses of the constants before
+            self._arguments = self._weights.arguments(self.gains)
+        if self._checkpoint_path is None:                    # do not keep a model in memory alive
+            self._checkpoint = None
+        if verbose:
+            logger.info("Pi0.5 gains: %s", self.gains)
+        self.calibrated = True
+        self._graph(self.current_prompt_len)
+
+    def calibrate_with_real_data(self, sample_observations) -> None:
+        """Alias of :meth:`calibrate`."""
+        self.calibrate(sample_observations)
+
+    # ── The graph ─────────────────────────────────────────────────────────
+
+    def _graph(self, tokens: int):
+        """The call for prompts of so many tokens, made on first use."""
+        if tokens not in self._prompt_pipeline_cache:
+            from flash_rt.runtime.kernel_graph import KernelGraph
+            layout, host, graph = P.Layout(tokens), self._host, KernelGraph()
+            with torch.inference_mode(False), torch.no_grad(), torch.cuda.device(self.device):
+                tables = prompt_tables(layout, self.device)
+                P.policy(graph, self._kernels, {name: t.data_ptr() for name, t in self._buffers.items()}, self._arguments,
+                         {name: t.data_ptr() for name, t in tables.items()}, layout,
+                         host={"inputs": host.input_address(0), "actions": host.output_address, "done": host.done_address})
+                self._prompt_pipeline_cache[tokens] = graph.build(), tables
+                torch.cuda.synchronize()
+                self._prime()
+        return self._prompt_pipeline_cache[tokens][0]
+
+    def _prime(self) -> None:
+        """One early-start launch on the graphs' stream. Replays behind it have
+        been measured to run their early-start edges tens of microseconds
+        faster (driver 580); ordinary launches on the stream undo that, so
+        nothing else is launched there."""
+        address = self._buffers["inputs"].data_ptr()
+        self._kernels["copy"].launch(self._stream.cuda_stream, early_start=True, grid=(1, 1, 1), count=0, input=address,
+                                     output=address)
+
+    # ── Calls ─────────────────────────────────────────────────────────────
+
+    @serialized
+    def infer(self, observation: dict, debug: bool = False, *, noise=None, generator=None,
+              return_noise: bool = False) -> dict:
+        """The actions for one observation.
+
+        Args:
+            observation: ``image`` and ``wrist_image``, or a list ``images`` of
+                the two: uint8 RGB [224, 224, 3] in host memory.
+            noise: [10, 32] values the denoising starts from; None: standard
+                normal, from ``generator`` or PyTorch's default CPU generator.
+                What is on the device, or drawn there by a CUDA generator, is
+                first read back.
+            return_noise: the noise under ``"noise"``.
+
+        Returns:
+            ``{"actions": fp32 [10, 7]}``, in the robot's units.
+        """
+        if not self.calibrated:
+            raise RuntimeError("Pi0.5 is not calibrated: call calibrate([observation]) after set_prompt(), or use "
+                               "VLAModel.predict() for automatic calibration")
+        start = time.perf_counter()
+        noise = self._noise(noise, generator)
+        raw = np.empty((P.HORIZON, P.ACTION_VALUES), np.float32)
+        self._host.call(self._graph(self.current_prompt_len).executable, self._stream.cuda_stream,
+                        (*_pictures(observation), self._tokens, noise.view(np.uint8)), raw)
+        self.latency_records.append((time.perf_counter() - start) * 1000)
+        if debug:
+            logger.info("Raw actions[0,:5]: %s; latency %.2f ms", raw[0, :5], self.latency_records[-1])
+        result = {"actions": unnormalize_actions(raw, self.norm_stats)[:, :LIBERO_ACTION_DIM]}
+        if return_noise:
+            result["noise"] = noise.copy()
+        return result
+
+    @staticmethod
+    def _noise(noise, generator) -> np.ndarray:
+        if noise is None:
+            device = generator.device if generator is not None else "cpu"
+            noise = torch.empty(P.HORIZON, P.ACTION_VALUES, dtype=torch.float32, device=device).normal_(
+                generator=generator)
+        elif generator is not None:
+            raise ValueError("pass either noise or generator, not both")
+        if torch.is_tensor(noise):
+            noise = noise.detach().float().cpu().numpy()
+        noise = np.ascontiguousarray(noise, np.float32)
+        if noise.shape != (P.HORIZON, P.ACTION_VALUES):
+            raise ValueError(f"noise must have shape {(P.HORIZON, P.ACTION_VALUES)}, got {noise.shape}")
+        return noise
+
+    def stay_awake(self) -> None:
+        """For a control loop that sleeps between its calls: until
+        :meth:`sleep`, a thread keeps the core busy that :meth:`infer` was
+        last called on. Behind a pause everything the loop does, its own
+        Python too, would otherwise start on a slow core. The thread has the
+        lowest priority there is (``SCHED_IDLE``): it makes way for any other
+        at once, but the core does not rest. A loop pinned to a core
+        (``os.sched_setaffinity``) is never moved away from it."""
+        self._host.stay_awake()
+
+    def sleep(self) -> None:
+        """End :meth:`stay_awake`."""
+        self._host.sleep()
+
+    def get_latency_stats(self) -> dict:
+        """Of all :meth:`infer` calls, in milliseconds."""
+        if not self.latency_records:
+            return {}
+        t = np.array(self.latency_records)
+        return {"count": len(t), "mean_ms": float(t.mean()), "std_ms": float(t.std()), "min_ms": float(t.min()),
+                "max_ms": float(t.max()), "p50_ms": float(np.percentile(t, 50)), "p95_ms": float(np.percentile(t, 95)),
+                "hz": float(1000 / t.mean())}
+
+    def __del__(self):
+        if hasattr(self, "_sleep"):
+            self._sleep()
+        stream = getattr(self, "_stream", None)
+        if stream is not None:               # a call that failed may have left the graph running
+            try:
+                stream.synchronize()
+            except Exception:                # the interpreter is shutting down, or the device failed
+                pass
+
+
+__all__ = ["Pi05TorchFrontendRtxFusedNvfp4"]

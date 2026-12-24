@@ -430,8 +430,8 @@ def _get_tokenizer(max_len: int):
         tok = ("openpi", PaligemmaTokenizer(max_len=max_len))
         _TOKENIZERS[key] = tok
         return tok
-    except (ImportError, FileNotFoundError, OSError, RuntimeError):
-        pass
+    except (ImportError, FileNotFoundError, OSError, RuntimeError) as error:
+        missing = isinstance(error, ModuleNotFoundError)
     tok = _TOKENIZERS.get(("sp",))
     if tok is None:
         # Fallback: locate the SentencePiece model directly via the
@@ -442,6 +442,8 @@ def _get_tokenizer(max_len: int):
         )
         tok = ("sp", load_paligemma_sentencepiece())
         _TOKENIZERS[("sp",)] = tok
+    if missing:       # looking for a package that is not there takes some 30 us, on every prompt
+        _TOKENIZERS[key] = tok
     return tok
 
 

@@ -1075,6 +1075,36 @@ else()
   message(STATUS "GR00T N1.7 fused kernels: DISABLED")
 endif()
 
+# ── Pi0.5 fused NVFP4 pipeline (sm_120a) ──
+# The same for this model: a layer of the vision tower or the language model is
+# five launches, one of the action expert six. Off by default, --fmad=false as above.
+option(FLASHRT_ENABLE_PI05_FUSED_NVFP4 "Build the fused NVFP4 Pi0.5 kernels (SM120)" OFF)
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4 AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_PI05_FUSED_NVFP4 requires GPU_ARCH=120 (current: ${GPU_ARCH})")
+endif()
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
+  message(STATUS "Pi0.5 fused NVFP4 kernels: ENABLED (SM120)")
+  add_library(pi05_fused_sm120_obj OBJECT
+    csrc/kernels/pi05/sm120/pi05_fused_transfers.cu
+    csrc/kernels/pi05/sm120/pi05_fused_vision.cu
+    csrc/kernels/pi05/sm120/pi05_fused_language.cu
+    csrc/kernels/pi05/sm120/pi05_fused_action.cu)
+  set_target_properties(pi05_fused_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_compile_options(pi05_fused_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --fmad=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "Pi0.5 fused NVFP4 kernels: DISABLED")
+endif()
+
 # ── GR00T N1.7 and Pi0.5 fused pipelines (sm_89) ──
 # As above, for the RTX 4090: the whole call of either model in kernels made
 # for its shapes. Off by default.
@@ -3084,6 +3114,13 @@ if(FLASHRT_ENABLE_GROOT_N17_FUSED)
     $<TARGET_OBJECTS:groot_n17_fused_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_HAVE_GROOT_N17_FUSED=1)
+endif()
+
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_fused_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_PI05_FUSED_NVFP4=1)
 endif()
 
 if(FLASHRT_ENABLE_FUSED_SM89)

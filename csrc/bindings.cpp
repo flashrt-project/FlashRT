@@ -116,8 +116,11 @@
 #include "kernels/fp8_prefill_fp16.cuh"
 #include "kernels/fused_qkv_attention.cuh"
 #endif
-#ifdef FLASHRT_HAVE_GROOT_N17_FUSED
-#include "kernels/groot_n17/sm120/groot_n17_fused_registry.h"
+#if defined(FLASHRT_HAVE_GROOT_N17_FUSED) || defined(FLASHRT_HAVE_PI05_FUSED_NVFP4)
+#define FLASHRT_HAVE_FUSED_PIPELINE
+#include "kernels/fused_sm120/fused_registry.h"
+#include "runtime/graph_host_call.h"
+#include <memory>
 #endif
 #ifdef FLASHRT_HAVE_FUSED_SM89
 #include "kernels/fused_sm89_registry.h"
@@ -462,6 +465,30 @@ namespace py = pybind11;
 static void* to_ptr(uintptr_t addr) { return reinterpret_cast<void*>(addr); }
 template<typename T> static T* typed_ptr(uintptr_t addr) { return reinterpret_cast<T*>(addr); }
 static cudaStream_t to_stream(uintptr_t s) { return reinterpret_cast<cudaStream_t>(s); }
+
+#ifdef FLASHRT_HAVE_FUSED_PIPELINE
+// The kernels of a fused pipeline by name (csrc/kernels/fused_sm120/fused_registry.h).
+template <class Model>
+static void bind_fused_kernels(py::module_& m, const char* kernels_name, const char* handle_name) {
+    using Entry = flash_rt::fused::KernelEntry<Model>;
+    m.def(kernels_name, [] {
+        py::dict kernels;
+        for (auto* k = Entry::first; k; k = k->next) kernels[k->name] = py::make_tuple(k->parameters, k->threads);
+        return kernels;
+    }, "{name: (parameter list, threads per block)} of the kernels of this fused pipeline.");
+    m.def(handle_name, [](const std::string& name) {
+        for (auto* k = Entry::first; k; k = k->next)
+            if (name == k->name) {
+                cudaKernel_t kernel = nullptr;
+                const cudaError_t status = cudaGetKernel(&kernel, k->stub);
+                if (status != cudaSuccess)
+                    throw std::runtime_error("cudaGetKernel(" + name + "): " + cudaGetErrorString(status));
+                return reinterpret_cast<uintptr_t>(kernel);
+            }
+        throw py::key_error(name);
+    }, py::arg("name"), "The CUkernel of a kernel of this fused pipeline, as an integer.");
+}
+#endif
 
 static std::string kernel_shape(
     std::initializer_list<std::pair<const char*, long long>> dims) {
@@ -14173,23 +14200,62 @@ m.def("hyvla_vit_add_layer_norm_to_fp8_block128_bf16",
 #endif  // ENABLE_CUTLASS_SM120_NVFP4_W4A16 + FLASHRT_BUILD_XVLA
 
 #ifdef FLASHRT_HAVE_GROOT_N17_FUSED
-    m.def("groot_n17_fused_kernels", [] {
-        py::dict kernels;
-        for (auto* k = flash_rt::groot_n17_fused::KernelEntry::first; k; k = k->next)
-            kernels[k->name] = py::make_tuple(k->parameters, k->threads);
-        return kernels;
-    }, "{name: (parameter list, threads per block)} of the fused GR00T N1.7 kernels.");
-    m.def("groot_n17_fused_kernel_handle", [](const std::string& name) {
-        for (auto* k = flash_rt::groot_n17_fused::KernelEntry::first; k; k = k->next)
-            if (name == k->name) {
-                cudaKernel_t kernel = nullptr;
-                const cudaError_t status = cudaGetKernel(&kernel, k->stub);
-                if (status != cudaSuccess)
-                    throw std::runtime_error("cudaGetKernel(" + name + "): " + cudaGetErrorString(status));
-                return reinterpret_cast<uintptr_t>(kernel);
+    bind_fused_kernels<flash_rt::fused::groot_n17::Model>(m, "groot_n17_fused_kernels", "groot_n17_fused_kernel_handle");
+#endif
+#ifdef FLASHRT_HAVE_PI05_FUSED_NVFP4
+    bind_fused_kernels<flash_rt::fused::pi05::Model>(m, "pi05_fused_nvfp4_kernels", "pi05_fused_nvfp4_kernel_handle");
+#endif
+#ifdef FLASHRT_HAVE_FUSED_PIPELINE
+    using flash_rt::GraphHostCall;
+    py::class_<GraphHostCall>(m, "GraphHostCall",
+        "Calls of a CUDA graph from host memory to host memory (csrc/runtime/graph_host_call.h).")
+        .def(py::init([](const std::vector<std::pair<std::size_t, bool>>& inputs, std::size_t outputs, bool bf16_outputs) {
+            std::vector<GraphHostCall::Input> all;
+            for (const auto& [bytes, bf16] : inputs) all.push_back({bytes, bf16});
+            return std::make_unique<GraphHostCall>(std::move(all), outputs, bf16_outputs);
+        }), py::arg("inputs"), py::arg("outputs"), py::arg("bf16_outputs") = true,
+            "Page-locked memory for inputs of (bytes, whether they are BF16 values), one behind the other, and an output of "
+            "so many values, BF16 or fp32.")
+        .def("input_address", &GraphHostCall::input_address, py::arg("index"))
+        .def_property_readonly("output_address", &GraphHostCall::output_address)
+        .def_property_readonly("done_address", &GraphHostCall::done_address)
+        .def("call", [](GraphHostCall& self, uintptr_t graph, uintptr_t stream, py::tuple inputs, py::handle output) {
+            struct View {                                     // contiguous, or the buffer protocol raises
+                Py_buffer b{};
+                View(py::handle from, int flags) {
+                    if (PyObject_GetBuffer(from.ptr(), &b, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | flags)) throw py::error_already_set();
+                }
+                View(const View&) = delete;
+                ~View() { PyBuffer_Release(&b); }
+                bool fp32() const { return std::strcmp(b.format, "f") == 0; }
+            };
+            if (inputs.size() != self.inputs().size())
+                throw py::value_error("expected " + std::to_string(self.inputs().size()) + " inputs");
+            std::vector<std::unique_ptr<View>> views;
+            std::vector<GraphHostCall::Source> sources;
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                views.push_back(std::make_unique<View>(inputs[i], 0));
+                const View& v = *views.back();
+                const std::size_t bytes = v.b.len, size = self.inputs()[i].bytes;
+                const bool converts = self.inputs()[i].bf16 && v.fp32();
+                if (converts ? bytes > 2 * size : bytes != size || v.fp32())
+                    throw py::value_error("input " + std::to_string(i) + ": expected " + std::to_string(size) + " bytes"
+                                          + (self.inputs()[i].bf16 ? ", or up to " + std::to_string(size / 2) + " fp32 values" : ""));
+                sources.push_back({v.b.buf, bytes, converts});
             }
-        throw py::key_error(name);
-    }, py::arg("name"), "The CUkernel of a fused GR00T N1.7 kernel, as an integer.");
+            const View out(output, PyBUF_WRITABLE);
+            if (!out.fp32() || static_cast<std::size_t>(out.b.len) != self.outputs() * 4)
+                throw py::value_error("expected an output of " + std::to_string(self.outputs()) + " fp32 values");
+            py::gil_scoped_release release;
+            return self.call(reinterpret_cast<cudaGraphExec_t>(graph), to_stream(stream), sources,
+                             static_cast<float*>(out.b.buf));
+        }, py::arg("graph"), py::arg("stream"), py::arg("inputs"), py::arg("output"),
+           "Copies the inputs (buffers: the bytes themselves, or fp32 values for a BF16 input, filled up with 0), launches "
+           "the graph, waits for its word and returns it, with the answer in ``output`` (fp32).")
+        .def("stay_awake", &GraphHostCall::stay_awake, py::call_guard<py::gil_scoped_release>(),
+             "Until sleep(), a thread of the lowest priority keeps the core of the thread that makes the calls busy.")
+        .def("sleep", &GraphHostCall::sleep, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("awake", &GraphHostCall::awake);
 #endif
 
 #ifdef FLASHRT_HAVE_FUSED_SM89

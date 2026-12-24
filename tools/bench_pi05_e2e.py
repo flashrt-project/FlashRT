@@ -17,8 +17,8 @@ def parse_args(argv=None):
     parser.add_argument("--profile", choices=("default", "skinny", "nvfp4", "nvfp4-full"), default="default",
                         help="nvfp4: NVFP4 prefix tier; nvfp4-full: NVFP4 prefix + decoder (use_fp4=True)")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--kernel-mode", choices=("skinny", "mega"),
-                      help="Select the Pi0.5 kernel mode. Mega selects the nvfp4-full profile.")
+    mode.add_argument("--kernel-mode", choices=("skinny", "mega", "fused"),
+                      help="Select the Pi0.5 kernel mode. Mega and fused select the nvfp4-full profile.")
     mode.add_argument("--decoder-kernel", dest="kernel_mode", choices=("skinny", "mega"),
                       help="Legacy alias for --kernel-mode.")
     parser.add_argument("--prompt", default="pick up the black bowl and place it on the plate")
@@ -27,17 +27,24 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--no-state-prompt", action="store_true",
                         help="Measure the fixed-text-only input contract explicitly")
+    parser.add_argument("--every", type=float, default=0, metavar="MS",
+                        help="Start a call every so many milliseconds and sleep in between; 0: one after the other")
+    parser.add_argument("--stay-awake", action="store_true",
+                        help="With --kernel-mode fused: under stay_awake(), which keeps the CPU core awake")
     args = parser.parse_args(argv)
     if args.iterations < 1 or args.warmup < 0:
         parser.error("iterations must be positive and warmup non-negative")
     if args.kernel_mode is not None and args.profile not in ("default", "nvfp4-full"):
         parser.error("--kernel-mode requires the default or nvfp4-full profile")
-
+    if args.stay_awake and args.kernel_mode != "fused":
+        parser.error("--stay-awake requires --kernel-mode fused")
     return args
 
 
 def frontend_options(args):
     options = {"num_views": 2}
+    if args.kernel_mode == "fused":                        # a frontend of its own, NVFP4 throughout
+        return options
     if args.kernel_mode is not None:
         options["kernel_mode"] = args.kernel_mode
     elif args.profile in ("skinny", "nvfp4"):
@@ -52,8 +59,11 @@ def frontend_options(args):
 def main():
     args = parse_args()
     import torch
-    from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx
     from flash_rt import flash_rt_kernels
+    if args.kernel_mode == "fused":
+        from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4 as Frontend
+    else:
+        from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx as Frontend
 
     with np.load(args.observations, allow_pickle=False) as data:
         observations = [{"image": data[f"img_{i}"].copy(),
@@ -64,7 +74,12 @@ def main():
         raise ValueError("observation fixture is empty")
     options = frontend_options(args)
     torch.manual_seed(args.seed)
-    model = Pi05TorchFrontendRtx(args.checkpoint, **options)
+    model = Frontend(args.checkpoint, **options)
+    if args.kernel_mode == "fused":
+        kernel_mode, prefix_precision, decoder_precision = "fused", "nvfp4", "nvfp4"
+    else:
+        kernel_mode, prefix_precision, decoder_precision = \
+            model._kernel_mode, model._prefix_precision, model._decoder_precision
 
     def set_observation_prompt(observation):
         if args.no_state_prompt:
@@ -85,6 +100,8 @@ def main():
             set_observation_prompt(observation)
             if not model.calibrated:
                 model.calibrate(observations)
+    if args.stay_awake:
+        model.stay_awake()
     for i in range(args.warmup):
         observation = observations[i % len(observations)]
         set_observation_prompt(observation)
@@ -94,9 +111,11 @@ def main():
     # Seeding is outside timing. Default inference still generates its own
     # noise; no debug export or injected input changes the measured path.
     torch.manual_seed(args.seed + 1)
-    samples, outputs = [], []
+    samples, outputs, began = [], [], time.perf_counter()
     for i in range(args.iterations):
         observation = observations[i % len(observations)]
+        if args.every:
+            time.sleep(max(0.0, began + i * args.every / 1000 - time.perf_counter()))
         torch.cuda.synchronize()
         start = time.perf_counter_ns()
         set_observation_prompt(observation)
@@ -104,18 +123,21 @@ def main():
         torch.cuda.synchronize()
         samples.append((time.perf_counter_ns() - start) / 1e6)
         outputs.append(result["actions"].copy())
+    if args.stay_awake:
+        model.sleep()
     actions = np.stack(outputs)
     if not np.isfinite(actions).all():
         raise RuntimeError("non-finite final actions")
     report = {
         "metric": "synchronized observation-to-final-action wall-clock E2E",
-        "profile": "nvfp4-full" if model._kernel_mode == "mega" else args.profile,
-        "kernel_mode": model._kernel_mode, "torch": torch.__version__, "cuda": torch.version.cuda,
-        "prefix_precision": model._prefix_precision, "decoder_precision": model._decoder_precision,
+        "profile": "nvfp4-full" if kernel_mode in ("mega", "fused") else args.profile,
+        "kernel_mode": kernel_mode, "torch": torch.__version__, "cuda": torch.version.cuda,
+        "prefix_precision": prefix_precision, "decoder_precision": decoder_precision,
         "gpu": torch.cuda.get_device_name(), "views": 2, "batch": 1,
         "denoise_steps": model._num_steps, "chunk_size": model.chunk_size,
         "state_in_prompt": not args.no_state_prompt,
         "warmup": args.warmup, "iterations": args.iterations, "seed": args.seed,
+        "every_ms": args.every, "stay_awake": args.stay_awake,
         "fixture_sha256": hashlib.sha256(Path(args.observations).read_bytes()).hexdigest(),
         "kernel_sha256": hashlib.sha256(Path(flash_rt_kernels.__file__).read_bytes()).hexdigest(),
         "p50_ms": float(np.percentile(samples, 50)), "p95_ms": float(np.percentile(samples, 95)),
@@ -124,7 +146,7 @@ def main():
         "finite": True,
         "boundary": "CPU observation -> per-frame state normalization/tokenization/embedding (unless explicitly disabled) -> image normalization/H2D -> vision -> prefix -> all denoise steps -> action unnormalization/D2H; one-time capture/calibration excluded",
     }
-    if model._kernel_mode == "mega":
+    if kernel_mode == "mega":
         # Check every warmed length after timing. A requested decoder can
         # fall back on a GPU that cannot keep the cooperative grid resident.
         captures = {}

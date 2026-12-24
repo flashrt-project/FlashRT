@@ -37,7 +37,9 @@ static global scales below. `reload_weights` re-quantizes in place.
 The default NVFP4 decoder uses the skinny kernels. For a single sample with
 1–16 action rows, the Torch RTX frontend can also run the denoising loop as
 [one persistent kernel](pi05_mega_decoder.md) with `kernel_mode="mega"`.
-This option requires a cooperative grid that fits on the GPU.
+This option requires a cooperative grid that fits on the GPU. For one sample
+with ten action rows, the [fused NVFP4 pipeline](pi05_rtx_fused_nvfp4.md) is
+faster still; it has a frontend and a build option of its own.
 
 ## Specialized prefix in mega mode
 

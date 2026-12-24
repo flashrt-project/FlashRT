@@ -1293,9 +1293,18 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         # RTX SM120 NVFP4 tiers live in flash_rt_kernels (skinny W4A4 family
         # and the SM120 block-scaled GEMMs), not in the Thor flash_rt_fp4
         # extension. GROOT N1.7 was routed to its NVFP4 frontend above; Pi0.5
-        # gets the NVFP4 prefix and decoder tiers on the RTX frontend.
+        # gets the NVFP4 prefix and decoder tiers on the RTX frontend, or,
+        # with FLASHRT_PI05_KERNEL_MODE=fused, a frontend of its own that has
+        # the whole call on fused NVFP4 kernels.
         _rtx_nvfp4 = True
         use_fp4 = False
+        if config == "pi05" and not use_fp16 \
+                and os.environ.get("FLASHRT_PI05_KERNEL_MODE", "").lower() == "fused":
+            from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (
+                Pi05TorchFrontendRtxFusedNvfp4,
+            )
+            pipe_cls = Pi05TorchFrontendRtxFusedNvfp4
+            _rtx_nvfp4 = False
     if use_fp4:
         _fp4_ok = (
             (config == "pi05" and framework in ("torch", "jax") and arch == "thor")

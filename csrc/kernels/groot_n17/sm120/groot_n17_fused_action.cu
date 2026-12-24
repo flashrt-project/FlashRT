@@ -3,50 +3,63 @@
 #include "groot_n17_fused_action_layers.cuh"
 
 namespace flash_rt {
-namespace groot_n17_fused {
+namespace fused {
+namespace groot_n17 {
 namespace action {
 
 constexpr int ACTION_ROWS = 41, TEXT_ROWS = 32, FEATURES = 2048, WIDTH = kActionWidth, HEAD = kActionHead, FFN = 6144;
 constexpr int ACTION_VALUES = 132, DECODER = 1024;
 
-struct Query : Nvfp4Defaults {
+struct ActionProduct : Nvfp4Defaults { static constexpr int SPACING = kOperandBytes; };
+struct Query : ActionProduct {
     static constexpr int N = WIDTH, K = WIDTH, TILE_M = 16, TILE_N = HEAD, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
     static constexpr bool SCALES_SHARED_OUT = true;
 };
-struct SelfQkv : Nvfp4Defaults {
-    static constexpr int N = 3 * WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 48, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
+struct SelfQkv : ActionProduct {                              // 72 blocks: they and FfnDown's 96 are on the device together
+    static constexpr int N = 3 * WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 64, WARPS = 4, PARTS = 2, RUNS = 0, COPIES = 2;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
     static constexpr bool SUMS_OVER_OPERAND = true;
+    static constexpr int SUMS_GAP = 32;
 };
-struct AttentionOutput : Nvfp4Defaults {
-    static constexpr int N = WIDTH, K = WIDTH, TILE_M = 48, TILE_N = 32, WARPS = 4, PARTS = 2, RUNS = 3, COPIES = 3;
-    static constexpr int ROWS = ACTION_ROWS;
-    static constexpr Operand OPERAND = Operand::kUnits;
-};
-struct FfnUp : Nvfp4Defaults {
-    static constexpr int N = FFN, K = WIDTH, TILE_M = 48, TILE_N = 96, WARPS = 8, PARTS = 2, RUNS = 3, COPIES = 3;
+struct AttentionOutput : ActionProduct {                      // 16 rows a block: the weights are read three times, but in front
+    // of the wait; what a block has to get behind it is a third of what it would be with 48 rows.
+    static constexpr int N = WIDTH, K = WIDTH, TILE_M = 16, TILE_N = 96, WARPS = 4, PARTS = 2, RUNS = 3, COPIES = 2;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kUnits;
     static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr int SUMS_GAP = 32;
 };
-struct FfnDown : Nvfp4Defaults {
-    static constexpr int N = WIDTH, K = FFN, TILE_M = 16, TILE_N = 48, WARPS = 8, PARTS = 8, RUNS = 8;
+struct FfnUp : ActionProduct {
+    static constexpr int N = FFN, K = WIDTH, TILE_M = 48, TILE_N = 96, WARPS = 8, PARTS = 2, RUNS = 6, COPIES = 3;
     static constexpr int ROWS = ACTION_ROWS;
     static constexpr Operand OPERAND = Operand::kUnits;
     static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr Send SEND = Send::kApart;
+    static constexpr int SUMS_GAP = 32, NORMS_WARP = 1;
 };
-struct TextKv : Nvfp4Defaults {
+struct FfnDown : ActionProduct {
+    static constexpr int N = WIDTH, K = FFN, TILE_M = 16, TILE_N = 48, WARPS = 8, PARTS = 8, RUNS = 12;
+    static constexpr int ROWS = ACTION_ROWS;
+    static constexpr Operand OPERAND = Operand::kUnits;
+    static constexpr bool SCALES_SHARED_OUT = true;
+    static constexpr Send SEND = Send::kFirstStepFirst;
+    static constexpr int WEIGHTS_AFTER = 1250;
+};
+struct TextKv : ActionProduct {
     static constexpr int N = 2 * WIDTH, K = FEATURES, TILE_M = 32, TILE_N = 96, WARPS = 8, PARTS = 4, RUNS = 0;
     static constexpr int ROWS = TEXT_ROWS;
     static constexpr Operand OPERAND = Operand::kRows;
 };
-struct EncodeIn { static constexpr int K = ACTION_VALUES, TILE_N = 64, WARPS = 8, PARTS = 1; };
-struct EncodeOut { static constexpr int K = WIDTH, TILE_N = 32, WARPS = 8, PARTS = 2; };
-struct DecodeIn { static constexpr int K = WIDTH, TILE_N = 32, WARPS = 8, PARTS = 2; };
-struct DecodeOut { static constexpr int K = DECODER, TILE_N = 32, WARPS = 8, PARTS = 2; };
+struct EncodeIn : Bf16Defaults { static constexpr int K = ACTION_VALUES, TILE_N = 64, WARPS = 8, PARTS = 1; };
+struct EncodeOut : Bf16Defaults {
+    static constexpr int K = WIDTH, TILE_N = 32, WARPS = 8, PARTS = 2;
+    static constexpr bool FREE_THREADS_WORK = true;           // ToSequence
+};
+struct DecodeIn : Bf16Defaults { static constexpr int K = WIDTH, TILE_N = 32, WARPS = 8, PARTS = 2; };
+struct DecodeOut : Bf16Defaults { static constexpr int K = DECODER, TILE_N = 32, WARPS = 8, PARTS = 2; };
 
 // Rows row_index[..] of the backbone's features (FP16) as NVFP4: scales [row][K / 16], or where a block-scaled GEMM reads them,
 // in tiles of 128 rows by 4 blocks.
@@ -81,12 +94,22 @@ FUSED_FN void add_to_residual(Nvfp4Product<S>& p, const float* input_gs, const f
               [&] { if (blockIdx.x == 0 && blockIdx.z == 0) clear_rows(clear_stats, ACTION_ROWS); });
 }
 
+// FFN up reads 4.7 MB of weights and would wait for them. So the launch a layer begins with, when it has asked for its own, sends
+// for the first `bytes` of every FFN_PIECE of them. Its first blocks share that out: they are in long before the launch in
+// front has ended, and a block that sends for much holds its own copies up.
+constexpr int FFN_PIECES = 2048, FFN_PIECE = FFN / 8 * (WIDTH / 128) * 512 / FFN_PIECES, FFN_FETCHERS = 64;
+FUSED_FN void fetch_ffn_weight(const char* weight, uint32_t bytes) {
+    const uint32_t block = blockIdx.z * gridDim.x + blockIdx.x, piece = threadIdx.x * FFN_FETCHERS + block;
+    if (block < FFN_FETCHERS && piece < FFN_PIECES) fetch_into_cache(weight + static_cast<uint64_t>(piece) * FFN_PIECE, bytes);
+}
+
 // Queries of a head from the normalized residual; keys and values are made before the first step.
 template <int KEYS>
 FUSED_FN void cross_attention(const char* weight, const char* weight_sf, uint32_t kv_rows, uint32_t rows, uint32_t kv_stride,
                               const char* key, const char* value, const char* input, const char* input_sf, const float* norm_c1,
                               const float* norm_c2, const char* input_stats, float eps, const float* input_gs,
-                              const float* weight_gs, float query_scale, char* output) {
+                              const float* weight_gs, float query_scale, char* output, const char* ffn_weight,
+                              uint32_t ffn_bytes) {
     using Attention = SplitAttention<KEYS>;
     static __shared__ typename Attention::Shared attention;
     static __shared__ __align__(16) char memory[Nvfp4Product<Query>::SHARED_BYTES];
@@ -108,7 +131,8 @@ FUSED_FN void cross_attention(const char* weight, const char* weight_sf, uint32_
     uint32_t row[2];
     FUSED_FOR_HALVES(h) { row[h] = p.row0 + p.q + 8 * h; if (row[h] >= rows) row[h] = 0; }
     p.load_weights();
-    const InHalves to{output};
+    fetch_ffn_weight(ffn_weight, ffn_bytes);
+    const InSteps<AttentionOutput::PARTS> to{output, WIDTH / 256};
     Attention a(attention, head, p.row0, rows, to);
     FUSED_KEEP_ABOVE([&] {
         uint64_t x = p.seen() ^ a.seen() ^ alpha.seen() ^ row[0] ^ row[1];
@@ -158,11 +182,11 @@ struct ToSequence {                                           // Action a is row
     }
     FUSED_FN uint64_t seen() const { return word(b) ^ next.seen(); }
     FUSED_FN void behind(const Quad& at) { s = load<uint2>(state, static_cast<uint64_t>(at.col) * 2); }
-    FUSED_FN void finish(const Quad& at, float (&v)[4]) const {
+    FUSED_FN void finish(const Quad& at, float (&v)[4]) {
         const uint2 x = {first ? s.x : to_bf16(v[0] + b.x, v[1] + b.y), first ? s.y : to_bf16(v[2] + b.z, v[3] + b.w)};
         const Quad row = to(at);
         store_if(row.ok, bf16_place(residual, WIDTH, row), x);
-        next.put(row, x);
+        next.work_out(row, x); next.put(row); next.count(row);
     }
 };
 struct NormedRelu {
@@ -214,26 +238,30 @@ FUSED_KERNEL(cross_text_kv, Nvfp4Product<TextKv>::THREADS,
 FUSED_KERNEL(dit_cross_attention_kv64, 128,
              const char* weight, const char* weight_sf, uint32_t kv_rows, uint32_t rows, uint32_t kv_stride, const char* key,
              const char* value, const char* input, const char* input_sf, const float* norm_c1, const float* norm_c2,
-             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output) {
+             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output,
+             const char* ffn_weight, uint32_t ffn_bytes) {
     cross_attention<64>(weight, weight_sf, kv_rows, rows, kv_stride, key, value, input, input_sf, norm_c1, norm_c2, input_stats,
-                        eps, input_gs, weight_gs, query_scale, output);
+                        eps, input_gs, weight_gs, query_scale, output, ffn_weight, ffn_bytes);
 }
 FUSED_KERNEL(dit_cross_attention_kv128, 128,
              const char* weight, const char* weight_sf, uint32_t kv_rows, uint32_t rows, uint32_t kv_stride, const char* key,
              const char* value, const char* input, const char* input_sf, const float* norm_c1, const float* norm_c2,
-             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output) {
+             const char* input_stats, float eps, const float* input_gs, const float* weight_gs, float query_scale, char* output,
+             const char* ffn_weight, uint32_t ffn_bytes) {
     cross_attention<128>(weight, weight_sf, kv_rows, rows, kv_stride, key, value, input, input_sf, norm_c1, norm_c2, input_stats,
-                         eps, input_gs, weight_gs, query_scale, output);
+                         eps, input_gs, weight_gs, query_scale, output, ffn_weight, ffn_bytes);
 }
 FUSED_KERNEL(dit_self_qkv, Nvfp4Product<SelfQkv>::THREADS,
              const char* weight, const char* weight_sf, const char* input, const char* input_sf,
              uint32_t out_features, char* output, const float* input_gs, const float* weight_gs, float query_scale,
-             const char* input_stats, float eps, const float* norm_c1, const float* norm_c2) {
+             const char* input_stats, float eps, const float* norm_c1, const float* norm_c2, const char* ffn_weight,
+             uint32_t ffn_bytes) {
     static __shared__ __align__(16) char memory[Nvfp4Product<SelfQkv>::SHARED_BYTES];
     let_successor_start();
     Nvfp4Product<SelfQkv> p(memory, weight, weight_sf, input, input_sf);
-    run_layer(p, NormedProjection<WIDTH>{Gain(input_gs, weight_gs), p.col0 < uint32_t(WIDTH) ? query_scale : 1.f, output, out_features,
-                                         {input_stats, eps, norm_c1, norm_c2}});
+    run_layer(p, NormedProjection<WIDTH>{Gain(input_gs, weight_gs), p.col0 < uint32_t(WIDTH) ? query_scale : 1.f, output,
+                                         out_features, {input_stats, eps, norm_c1, norm_c2}},
+              Nothing(), [&] { fetch_ffn_weight(ffn_weight, ffn_bytes); });
 }
 FUSED_KERNEL(dit_self_attention, 128, uint32_t rows, const char* input, char* output) {
     using Attention = SplitAttention<64>;
@@ -248,7 +276,7 @@ FUSED_KERNEL(dit_self_attention, 128, uint32_t rows, const char* input, char* ou
     query.prepare(shared_address(queries), kRowSpacing, from, kPitch, row0, rows);
     keys.prepare(shared_address(attention.keys), kRowSpacing, from + 2 * WIDTH, kPitch, 0, rows);
     values.prepare(shared_address(attention.values), kRowSpacing, from + 4 * WIDTH, kPitch, 0, rows);
-    const InHalves to{output};
+    const InSteps<AttentionOutput::PARTS> to{output, WIDTH / 256};
     Attention a(attention, head, row0, rows, to);
     const uint32_t at = shared_address(queries) + q * kRowSpacing + j * 4;
     FUSED_KEEP_ABOVE(query.seen() ^ keys.seen() ^ values.seen() ^ a.seen() ^ at);
@@ -269,7 +297,7 @@ FUSED_KERNEL(dit_attention_output, Nvfp4Product<AttentionOutput>::THREADS,
     let_successor_start();
     Nvfp4Product<AttentionOutput> p(memory, weight, weight_sf, input, nullptr);
     add_to_residual<FfnUp::COPIES, true>(p, input_gs, weight_gs, bias, residual, clear_stats, output_scale, output_stats,
-                                         InHalves{output});
+                                         InSheets{output});
 }
 FUSED_KERNEL(dit_ffn_up, Nvfp4Product<FfnUp>::THREADS,
              const char* input, const char* weight, const char* weight_sf, const float* input_gs,
@@ -277,7 +305,8 @@ FUSED_KERNEL(dit_ffn_up, Nvfp4Product<FfnUp>::THREADS,
     static __shared__ __align__(128) char memory[Nvfp4Product<FfnUp>::SHARED_BYTES];
     let_successor_start();
     Nvfp4Product<FfnUp> p(memory, weight, weight_sf, input, nullptr);
-    run_layer(p, NormedGelu<WIDTH, InUnits>{Gain(input_gs, weight_gs), {output, FFN / 256}, {input_stats, eps, norm_c1, norm_c2}});
+    run_layer(p, NormedGelu<WIDTH, InSteps<FfnDown::PARTS>>{Gain(input_gs, weight_gs), {output, FFN / 256},
+                                                            {input_stats, eps, norm_c1, norm_c2}});
 }
 FUSED_KERNEL(dit_ffn_down, Nvfp4Product<FfnDown>::THREADS,
              const char* weight, const char* weight_sf, const char* input, const float* input_gs,
@@ -336,5 +365,6 @@ FUSED_KERNEL(action_decode_out, Bf16Product<DecodeOut>::THREADS,
 }
 
 }  // namespace action
-}  // namespace groot_n17_fused
+}  // namespace groot_n17
+}  // namespace fused
 }  // namespace flash_rt

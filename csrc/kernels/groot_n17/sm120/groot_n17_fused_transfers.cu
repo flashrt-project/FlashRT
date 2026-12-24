@@ -1,37 +1,28 @@
 // The ends of a call and two helpers. From and to the host's pinned memory: camera pictures to the first operand, actions back.
 // On the device: pixel values to the first operand, token ids, the state, the actions.
-#include "groot_n17_fused_ops.cuh"
+#include "../../fused_sm120/fused_transfers.cuh"
 
 namespace flash_rt {
-namespace groot_n17_fused {
+namespace fused {
+namespace groot_n17 {
 namespace transfers {
 
 constexpr int SIDE = 256, CROP = 243, PATCH = 16, PATCH_VALUES = 3 * 2 * PATCH * PATCH;
 
-FUSED_KERNEL(clear_counters, 256, char* counters, uint32_t count) {
+FUSED_KERNEL(clear_tile_words, 256, char* words, uint32_t count) {                // count: of 128 bytes
     let_successor_start();
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    wait_for_predecessor();
-    if (i < count) store<uint32_t>(counters, static_cast<uint64_t>(i) * kCounterStride, 0u);
-}
-FUSED_KERNEL(copy, 256, uint32_t count, const char* input, char* output) {      // count: of 16 bytes
-    let_successor_start();
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    wait_for_predecessor();
-    if (i < count) store<uint4>(output, i * 16ull, load<uint4>(input, i * 16ull));
-}
-// One block, so that the word the host waits for comes last: 1, or 2 when the token ids had been refused (check_token_ids).
-FUSED_KERNEL(actions_to_host, 256, uint32_t count, char* output, const char* input, const uint32_t* refused, uint32_t* done) {
-    let_successor_start();
     wait_for_predecessor();
 #pragma unroll
-    for (int base = 0; base < 1024; base += 256) {
-        const uint32_t i = threadIdx.x + base;
-        if (i < count) store<uint4>(output, i * 16ull, load<uint4>(input, i * 16ull));
-    }
-    asm volatile("membar.sys;" ::: "memory");
-    block_barrier();
-    if (threadIdx.x == 0) store<uint32_t>(done, 0, load<uint32_t>(refused) ? 2u : 1u);
+    for (int piece = 0; piece < 8; ++piece)
+        if (i < count) store<uint4>(words, i * 128ull + 16 * piece, uint4{0, 0, 0, 0});
+}
+FUSED_KERNEL(copy, 256, uint32_t count, const char* input, char* output) {      // count: of 16 bytes
+    copy_pieces(count, input, output);
+}
+// The host's word: 1, or 2 when the token ids had been refused (check_token_ids).
+FUSED_KERNEL(actions_to_host, 256, uint32_t count, char* output, const char* input, const uint32_t* refused, uint32_t* done) {
+    hand_to_host<1024>(count, input, output, done, [=] { return load<uint32_t>(refused) ? 2u : 1u; });
 }
 
 // Token ids from the caller, for a table of `vocabulary` rows: one outside it becomes 0, so that nothing is read past the
@@ -127,5 +118,6 @@ FUSED_KERNEL(pixel_values, 256, const char* input, char* output) {
 }
 
 }  // namespace transfers
-}  // namespace groot_n17_fused
+}  // namespace groot_n17
+}  // namespace fused
 }  // namespace flash_rt

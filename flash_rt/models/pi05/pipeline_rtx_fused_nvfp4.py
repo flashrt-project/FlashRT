@@ -1,0 +1,368 @@
+"""Pi0.5 from camera pictures to actions as one graph of fused NVFP4 kernels (RTX SM120).
+
+The other RTX pipelines run a layer as a GEMM, then kernels that normalize,
+rotate, activate, add and quantize the next operand. Here a layer of the vision
+tower or the language model is five launches, each a product with what precedes
+and follows it, and one of the action expert six, the attention being two:
+
+    Q, K, V + rotary | attention | O + residual | FFN up + activation | FFN down + residual
+
+Precision. Weights and operands of every product are NVFP4: 4-bit values with a
+scale for 16 of them. A weight's scales are searched for the least squared
+error. Attention takes scores on NVFP4 (vision, language) or INT8 (expert) and
+mixes INT8 values. Residuals are FP16, those of the expert FP32. The token
+table and the action decoder are BF16, the action encoder FP32; patches are
+embedded exactly, with weights of 16 bits.
+
+Norms. The kernel that writes a residual ``r`` quantizes ``r w`` (``w`` the
+norm's weight, or ``1 + scale`` of an AdaLN) as the next operand and adds up the
+row's sum of squares; ``1 / rms`` and the norm's bias or shift follow behind the
+product, as constants worked out beforehand. Every reader of the vision tower's
+residual is a LayerNorm, so the weights that write to it come without their mean
+over the columns, and no row ever has a mean to take off.
+
+Gains. An operand's scale is an 8-bit float up to 448. A power of two for every
+operand (:func:`flash_rt.frontends.torch._pi05_fused_nvfp4_weights.measure`)
+brings its largest value to between 256 and 512; what a block can hold is 2688.
+
+The graph. The vision tower is two chains, one per picture, beside each other.
+The first denoising step runs beside the language model: a layer of the expert
+starts when that layer of the language model has its keys and values. The other
+steps follow as a chain. Every edge is an early start: a kernel's blocks come
+onto the device while the one in front still runs, and wait there.
+
+The kernels are in ``csrc/kernels/pi05/sm120`` and built with
+``-DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON``. They are made for one sample of two
+224 x 224 views (512 image tokens), a prompt of 1 to 200 tokens and 10 actions.
+Which kernels take the language model's rows, and in how many blocks, depends on
+the number of tokens (:class:`Layout`), so there is a graph per prompt length.
+"""
+
+from __future__ import annotations
+
+import math
+
+from flash_rt.runtime.kernel_graph import early
+
+VIEWS, SIDE, IMAGE_TOKENS = 2, 224, 512
+MAX_TOKENS = 200  # of a prompt
+HORIZON, ACTION_VALUES = 10, 32
+V_WIDTH, V_HEADS, V_HEAD, V_FFN, V_LAYERS = 1152, 16, 72, 4352, 27  # V_FFN: 4304 and 48 columns of zeros
+L_WIDTH, L_FFN, A_WIDTH, A_FFN = 2048, 16384, 1024, 4096
+HEADS, HEAD, LAYERS = 8, 256, 18  # of the language model and of the expert
+EPS = 1e-6
+LOG2E = math.log2(math.e)  # attention kernels take the softmax to base 2
+
+TILE = 16  # rows
+V_TILES, MAX_TILES = IMAGE_TOKENS // TILE, -(-(IMAGE_TOKENS + MAX_TOKENS) // TILE)
+MAX_STEPS = -(-MAX_TILES // 2)  # of 32 keys
+V_COUNTS = 8192  # bytes of a picture's counters
+# Bytes of a layer's keys and values as the language model's attention reads them: 32 in a record, 64 at a time. A layer has room
+# for the longest prompt, so that where a shorter one has none, there are zeros or those of another prompt: whole records, which
+# weigh nothing. (With layers closer together there would be anything, and what weighs nothing times NaN is NaN.)
+LAYER_RECORDS = -(-MAX_TILES // 4) * 2 * 12928
+EXPERT_OPERAND = 4 * 49152  # bytes: up to four copies of an operand of the expert, apart so that its many readers share them out
+
+# What a call brings: the pictures, the token ids and the noise, each at a multiple of 256 bytes
+PICTURE_BYTES, TOKEN_BYTES, NOISE_BYTES = SIDE * SIDE * 3, MAX_TOKENS * 4, HORIZON * ACTION_VALUES * 4
+INPUTS = (*[PICTURE_BYTES] * VIEWS, TOKEN_BYTES, NOISE_BYTES)
+_OFFSETS = [sum(-(-size // 256) * 256 for size in INPUTS[:i]) for i in range(len(INPUTS) + 1)]
+TOKENS_AT, NOISE_AT, INPUT_BYTES = _OFFSETS[VIEWS:]
+
+
+# ── Kernels ──────────────────────────────────────────────────────────────
+
+INPUT_UNIT, WEIGHT_UNIT = 1152, 2304  # bytes: codes and scales of 128 of K, of a tile of rows and of 32 columns
+
+
+def _ring(front, stages, tiles, groups, extra):
+    """Shared memory of a block that takes ``tiles`` of rows and ``groups`` of
+    32 columns, with ``stages`` of 128 of K on their way at a time."""
+    return front + stages * (tiles * INPUT_UNIT + groups * WEIGHT_UNIT) + extra
+
+
+_UP = {17: 34, 14: 42, 16: 48}  # tiles a block takes in a pass: the most there may be
+_DOWN = ((11, 3, 7), (12, 3, 7), (11, 4, 5), (12, 4, 5))  # tiles a block takes, blocks for all rows, blocks K is divided among
+_OUTPUT = (4, 5)
+
+# {name: (grid, threads per block, bytes of shared memory a launch provides
+# beyond the kernel's own)}. Grid None: Layout.grids has it. The vision layers'
+# grids are a picture's. For the expert, whose kernels declare their own shared
+# memory, the bytes only set how many blocks share a multiprocessor.
+KERNELS = {
+    "copy": ((-(-INPUT_BYTES // 4096), 1, 1), 256, 0),
+    "actions_to_host": ((1, 1, 1), 256, 0),
+    "vision_pictures": ((84, 1, 1), 256, 0),
+    "vision_patches": ((144, 1, 1), 256, 44168),
+    "vision_qkv": ((72, 1, 1), 192, _ring(64, 4, 8, 3, 256)),
+    "vision_attention": ((64, 1, 1), 128, 62720),
+    "vision_attention_output": ((72, 1, 1), 128, _ring(128, 8, 4, 2, 520)),
+    "vision_ffn_up": ((68, 1, 1), 256, _ring(64, 4, 8, 4, 256)),
+    "vision_ffn_down": ((72, 1, 1), 256, _ring(64, 4, 8, 4, 264)),
+    "vision_end": ((128, 1, 1), 128, _ring(128, 6, 8, 2, 1288)),
+    "prefix_words": (None, 256, 136),
+    "prefix_qkv_6x4": (None, 256, _ring(128, 5, 6, 4, 192)),
+    "prefix_qkv_4x2": (None, 128, _ring(128, 5, 4, 2, 128)),
+    "prefix_attention": (None, 128, 82304),
+    **{f"prefix_attention_output_{t}x4": (None, 256, _ring(128, 5, t, 4, 128 * t + 8)) for t in _OUTPUT},
+    **{f"prefix_ffn_up_{t}": ((170, 1, 1), 256, _ring(64, 3, t, 6, 32 * most)) for t, most in _UP.items()},
+    "prefix_ffn_up_units": (None, 256, 71808),
+    **{f"prefix_ffn_down_{t}x{bands}": ((8 * bands * parts, 1, 1), 256, _ring(64, 3, t, 8, -(-t // parts) * 128 + 8))
+       for t, bands, parts in _DOWN},
+    "prefix_keys_values": (None, 256, 1024),
+    "expert_start": ((1, 1, 1), 256, 0),
+    "expert_encode": ((2, HORIZON, 1), 128, 0),
+    "expert_qkv": ((80, 1, 1), 128, 91136),
+    "expert_attention_weights": (None, 128, 29584),
+    **{f"expert_attention_values_{steps}": ((8, HEADS, 1), 128, 50320 - (steps - 17) * 400) for steps in range(17, 24)},
+    "expert_attention_output": ((32, 1, 1), 256, 0),
+    "expert_ffn_up": ((64, 1, 1), 256, 84992),
+    "expert_ffn_down": ((64, 1, 1), 256, 62976),
+    "expert_ffn_down_last": ((64, 1, 1), 256, 62976),
+    "expert_decode": ((4, 1, 1), 256, 0),
+}
+
+BUILD = "a flash_rt_kernels built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON"
+
+
+def load_kernels() -> dict:
+    """{name: Kernel} of every kernel, in the current CUDA context."""
+    import flash_rt.flash_rt_kernels as fvk
+    from flash_rt.runtime.kernel_launch import load_kernel
+    registered = fvk.pi05_fused_nvfp4_kernels() if hasattr(fvk, "pi05_fused_nvfp4_kernels") else {}
+    missing = sorted(KERNELS.keys() - registered.keys())
+    if missing:
+        raise RuntimeError(f"the fused NVFP4 Pi0.5 pipeline needs {BUILD}; this one has no {', '.join(missing)}")
+    return {name: load_kernel(name, *registered[name], handle=fvk.pi05_fused_nvfp4_kernel_handle, grid=grid or (1, 1, 1),
+                              block=block, shared_bytes=shared) for name, (grid, block, shared) in KERNELS.items()}
+
+
+# ── Prompts ──────────────────────────────────────────────────────────────
+
+class Layout:
+    """The language model's rows for a prompt of ``tokens`` tokens: which
+    kernels take them and in how many blocks."""
+
+    def __init__(self, tokens: int):
+        if not 1 <= tokens <= MAX_TOKENS:
+            raise ValueError(f"the fused NVFP4 Pi0.5 pipeline takes prompts of 1 to {MAX_TOKENS} tokens, got {tokens}")
+        self.rows = IMAGE_TOKENS + tokens
+        self.tiles = tiles = -(-self.rows // TILE)
+        self.steps = steps = -(-self.rows // 32)
+        self.up_tiles = next(t for t, most in _UP.items() if most >= tiles)
+        down = next(t for t in _DOWN if t[0] * t[1] >= tiles)
+        output = next(t for t in _OUTPUT if 16 * -(-tiles // t) <= 170)
+        self.up, self.down = f"prefix_ffn_up_{self.up_tiles}", f"prefix_ffn_down_{down[0]}x{down[1]}"
+        self.output, self.values = f"prefix_attention_output_{output}x4", f"expert_attention_values_{steps}"
+        self.passes = -(-tiles // self.up_tiles)
+        self.lone_units = max(0, 4 * tiles - 170)  # of the FFN's columns, that no block of `up` is left for
+        self.grids = {
+            "prefix_words": (16 * (tiles - V_TILES), 1, 1), "prefix_qkv_6x4": (20 * -(-tiles // 6), 1, 1),
+            "prefix_qkv_4x2": (8 * -(-tiles // 4), 1, 1), "prefix_attention": (HEADS * -(-tiles // 2), 1, 1),
+            self.output: (16 * -(-tiles // output), 1, 1), "prefix_ffn_up_units": (self.lone_units, 1, 1),
+            "prefix_keys_values": (steps, 1, 1), "expert_attention_weights": ((steps + 2) // 2, HEADS, 1)}
+
+    def up_plan(self) -> list:
+        """What the 170 blocks of the FFN's first product take, five words each.
+
+        Its 1024 groups of 32 columns are 170 strips of six and four groups
+        over. For every pass: strip | first tile << 12 | tiles << 20. Blocks
+        side by side take the same strip at the same time, each other rows, so
+        that they read a weight together. The last word is a unit of the
+        groups left over: tile | group << 12, or 0xffffffff."""
+        passes, tiles, blocks = self.passes, self.tiles, 170
+        bands = [tiles // passes + (i < tiles % passes) for i in range(passes)]
+        first = [sum(bands[:i]) for i in range(passes)]
+        over = [tile | group << 12 for group in range(6 * blocks, 2 * L_FFN // 32) for tile in range(tiles)]
+        teams, words = blocks // passes, []
+        for block in range(blocks):
+            for i in range(passes):
+                if block < teams * passes:
+                    strip, band = block // passes + i * teams, (block + i) % passes
+                else:  # strips left over: all rows of its own
+                    strip, band = block, i
+                words.append(strip | first[band] << 12 | bands[band] << 20)
+            words += [0] * (4 - passes) + [over[block] if block < len(over) else 0xffffffff]
+        return words
+
+
+# ── Buffers ──────────────────────────────────────────────────────────────
+
+def _operand(tiles, k):
+    return tiles * (k // 128) * INPUT_UNIT
+
+
+_T = MAX_TILES
+# Bytes of every buffer, for the longest prompt. Sums of squares are 64-bit
+# integers, a row's twice over; the kernels clear them, but the very first call
+# has to find zeros in all buffers.
+BUFFERS = {
+    "inputs": INPUT_BYTES,
+    "v_patches": V_TILES * 21 * 512, "v_residual": IMAGE_TOKENS * V_WIDTH * 2, "v_operand": _operand(V_TILES, V_WIDTH),
+    "v_hidden": _operand(V_TILES, V_FFN), "v_queries": V_TILES * V_HEADS // 2 * 1344, "v_records": VIEWS * V_HEADS // 2 * 58880,
+    "v_parts": 4 * V_TILES * V_WIDTH // 16 * 256, "v_counts": VIEWS * V_COUNTS,
+    "v_attention_squares": V_TILES * 128, "v_ffn_squares": V_TILES * 128,
+    "l_residual": _T * TILE * L_WIDTH * 2, "l_operand": _operand(_T, L_WIDTH), "l_hidden": _operand(_T, L_FFN),
+    "l_queries": _operand(_T, L_WIDTH), "l_records": LAYERS * LAYER_RECORDS, "l_counts": 1024,
+    "l_parts": max(parts * min(t * bands, _T) for t, bands, parts in _DOWN) * L_WIDTH // 32 * 512,
+    "l_attention_squares": (_T + 8) * 128, "l_ffn_squares": (_T + 8) * 128,
+    "a_keys": LAYERS * MAX_STEPS * 32 * HEAD, "a_values": LAYERS * MAX_STEPS * 32 * HEAD,
+    "a_key_scale": LAYERS * MAX_STEPS * 32 * 4, "a_value_scale": LAYERS * MAX_STEPS * 32 * 4,
+    "a_x": NOISE_BYTES, "a_residual": TILE * A_WIDTH * 4, "a_query": HEADS * 2880, "a_own_key": 4608, "a_own_value": 32 * HEAD,
+    "a_weights": HEADS * ((MAX_STEPS + 1) * 320 + 80 * ((MAX_STEPS + 4) // 4 * 4)),
+    "a_qkv_operand": EXPERT_OPERAND, "a_output_operand": EXPERT_OPERAND, "a_up_operand": EXPERT_OPERAND,
+    "a_down_operand": EXPERT_OPERAND, "a_decode_operand": TILE * A_WIDTH * 2,
+    "a_attention_stats": TILE * 128, "a_ffn_stats": TILE * 128, "a_end_stats": TILE * 128,
+}
+
+
+# ── The graph ────────────────────────────────────────────────────────────
+
+def policy(graph, kernels: dict, b: dict, w: dict, prompt: dict, layout: Layout, *, host: dict) -> None:
+    """Add a whole call to ``graph``.
+
+    Args:
+        graph: :class:`flash_rt.runtime.kernel_graph.KernelGraph` or
+            ``StreamLaunches``.
+        kernels: :func:`load_kernels`.
+        b: {name: address} of :data:`BUFFERS`.
+        w: weights and constants, by part of the model and by the launch that
+            takes them (``Weights.arguments``).
+        prompt: addresses of what depends on the length alone: ``plan``,
+            ``turns``, ``rope`` (``prompt_tables``).
+        layout: the rows.
+        host: addresses of ``inputs``, ``actions`` and ``done`` in page-locked
+            memory.
+    """
+
+    def add(name, after, **arguments):
+        after = after if isinstance(after, list) else [after]
+        return graph.add(kernels[name], after=[early(node) for node in after if node is not None],
+                         grid=layout.grids.get(name), **arguments)
+
+    at = add("copy", None, count=INPUT_BYTES // 16, input=host["inputs"], output=b["inputs"])
+    main = _ends_of_vision(add, b, w, layout, at)
+    expert = None
+    for i in range(LAYERS):
+        main = _attention_of_language(add, b, w["language"][i], prompt, layout, i, main)
+        # The first step's layer beside the rest of this one
+        expert = add("prefix_keys_values", [expert, main], records=b["l_records"] + i * LAYER_RECORDS,
+                     layer_bytes=LAYER_RECORDS, gains=w["key_gains"] + 4 * i, **_prefix(b, i))
+        if i == 0:
+            expert = _start_step(add, b, w["expert"], 0, add("expert_start", expert, noise=b["inputs"] + NOISE_AT, x=b["a_x"]))
+        expert = _expert_layer(add, b, w["expert"], prompt, layout, 0, i, expert)
+        if i < LAYERS - 1:
+            main = _rest_of_language_layer(add, b, w["language"], prompt, layout, i, main)
+    steps = len(w["expert"]["steps"])
+    expert = _end_step(add, b, w["expert"], 0, steps, expert)
+    for step in range(1, steps):
+        expert = _start_step(add, b, w["expert"], step, expert)
+        for i in range(LAYERS):
+            expert = _expert_layer(add, b, w["expert"], prompt, layout, step, i, expert)
+        expert = _end_step(add, b, w["expert"], step, steps, expert)
+    add("actions_to_host", expert, count=NOISE_BYTES // 16, input=b["a_x"], output=host["actions"], done=host["done"])
+
+
+def _ends_of_vision(add, b, w, layout, at):
+    """From the pictures and the words to the language model's first operand;
+    returns the nodes it waits for."""
+    front = add("vision_pictures", at, pictures=b["inputs"], output=b["v_patches"], tiles=V_TILES,
+                clear_sums_of=b["v_attention_squares"], clear_prefix_sums=b["l_attention_squares"], prefix_tiles=layout.tiles)
+    at = add("vision_patches", front, **w["patches"], input=b["v_patches"], residual=b["v_residual"], output=b["v_operand"],
+             squares=b["v_attention_squares"], all_tiles=V_TILES)
+    towers = [_tower(add, b, w["vision"], view, at) for view in range(VIEWS)]
+    end = add("vision_end", towers, **w["vision_end"], input=b["v_operand"], input_squares=b["v_attention_squares"], eps=EPS,
+              residual=b["l_residual"], output=b["l_operand"], squares=b["l_attention_squares"], tiles=V_TILES,
+              all_tiles=V_TILES, output_tiles=layout.tiles)
+    words = add("prefix_words", front, **w["words"], tokens=b["inputs"] + TOKENS_AT, residual=b["l_residual"],
+                output=b["l_operand"], squares=b["l_attention_squares"], first_tile=V_TILES, all_tiles=layout.tiles,
+                rows=layout.rows)
+    return [end, words]
+
+
+def _tower(add, b, layers, view, at):
+    tiles = V_TILES // VIEWS
+    rows = dict(first_tile=view * tiles, all_tiles=V_TILES)
+    counts = b["v_counts"] + view * V_COUNTS
+    for w in layers:
+        at = add("vision_qkv", at, **w["qkv"], **rows, tiles=tiles, input=b["v_operand"], eps=EPS,
+                 input_squares=b["v_attention_squares"], queries=b["v_queries"], records=b["v_records"],
+                 clear_sums_of=b["v_ffn_squares"])
+        at = add("vision_attention", at, **w["attention"], **rows, tiles=tiles, queries=b["v_queries"], records=b["v_records"],
+                 output=b["v_hidden"], clear_sums_of=b["v_attention_squares"])
+        at = add("vision_attention_output", at, **w["output"], **rows, tiles=tiles, input=b["v_hidden"],
+                 residual=b["v_residual"], output=b["v_operand"], squares=b["v_ffn_squares"])
+        at = add("vision_ffn_up", at, **w["up"], **rows, tiles=tiles, input=b["v_operand"], input_squares=b["v_ffn_squares"],
+                 eps=EPS, output=b["v_hidden"], clear_counts=counts)
+        at = add("vision_ffn_down", at, **w["down"], **rows, input=b["v_hidden"], parts=b["v_parts"], counts=counts,
+                 residual=b["v_residual"], output=b["v_operand"], squares=b["v_attention_squares"])
+    return at
+
+
+def _attention_of_language(add, b, w, prompt, layout, i, at):
+    """Up to where the layer has its keys and values; the last layer is no more than that."""
+    last = i == LAYERS - 1
+    records = b["l_records"] + i * LAYER_RECORDS
+    at = add("prefix_qkv_4x2" if last else "prefix_qkv_6x4", at, **w["qkv"], input=b["l_operand"],
+             input_squares=b["l_attention_squares"], eps=EPS, turns=prompt["turns"], queries=b["l_queries"], records=records,
+             clear_sums_of=b["l_ffn_squares"], first_strip=L_WIDTH // 64 if last else 0, all_tiles=layout.tiles)
+    if last:
+        return at
+    return add("prefix_attention", at, **w["attention"], queries=b["l_queries"], records=records, output=b["l_hidden"],
+               clear_sums_of=b["l_attention_squares"], rows=layout.rows)
+
+
+def _rest_of_language_layer(add, b, layers, prompt, layout, i, at):
+    w, tiles = layers[i], layout.tiles
+    at = add(layout.output, at, **w["output"], input=b["l_hidden"], residual=b["l_residual"], output=b["l_operand"],
+             squares=b["l_ffn_squares"], all_tiles=tiles)
+    up = dict(w["up"], input=b["l_operand"], input_squares=b["l_ffn_squares"], eps=EPS, output=b["l_hidden"], all_tiles=tiles)
+    following = layers[i + 1].get("up", {"weight": 0})["weight"]  # fetched ahead by the blocks that are through
+    nodes = [add(layout.up, at, **up, plan=prompt["plan"], passes=layout.passes, next_weight=following,
+                 clear_counts=b["l_counts"])]
+    if layout.lone_units:
+        nodes.append(add("prefix_ffn_up_units", at, **up, first_unit=170))
+    return add(layout.down, nodes, **w["down"], input=b["l_hidden"], parts=b["l_parts"], counts=b["l_counts"],
+               residual=b["l_residual"], output=b["l_operand"], squares=b["l_attention_squares"], all_tiles=tiles)
+
+
+def _prefix(b, i):
+    """A layer's keys and values for the expert."""
+    rows = MAX_STEPS * 32
+    return {"keys": b["a_keys"] + i * rows * HEAD, "key_scale": b["a_key_scale"] + i * rows * 4,
+            "values": b["a_values"] + i * rows * HEAD, "value_scale": b["a_value_scale"] + i * rows * 4}
+
+
+def _start_step(add, b, w, step, at):
+    return add("expert_encode", at, **w["encode"], x=b["a_x"], residual=b["a_residual"],
+               output_scale=w["steps"][step]["layers"][0]["scale"], output=b["a_qkv_operand"],
+               output_stats=b["a_attention_stats"], clear_stats=b["a_end_stats"])
+
+
+def _expert_layer(add, b, w, prompt, layout, step, i, at):
+    styles = w["steps"][step]
+    weights, style, prefix = w["layers"][i], styles["layers"][i], _prefix(b, i)
+    last = i == LAYERS - 1
+    at = add("expert_qkv", at, **weights["qkv"], **style["qkv"], input=b["a_qkv_operand"],
+             input_stats=b["a_attention_stats"], eps=EPS, rope=prompt["rope"], query=b["a_query"], key=b["a_own_key"],
+             value=b["a_own_value"])
+    at = add("expert_attention_weights", at, prefix=layout.rows, key=prefix["keys"], key_scale=prefix["key_scale"],
+             value_scale=prefix["value_scale"], own_key=b["a_own_key"], query=b["a_query"], scale=LOG2E / math.sqrt(HEAD),
+             weights=b["a_weights"])
+    at = add(layout.values, at, value=prefix["values"], own_value=b["a_own_value"], weights=b["a_weights"],
+             output=b["a_output_operand"])
+    at = add("expert_attention_output", at, **weights["output"], **style["output"], input=b["a_output_operand"],
+             residual=b["a_residual"], output=b["a_up_operand"], output_stats=b["a_ffn_stats"],
+             clear_stats=b["a_attention_stats"])
+    at = add("expert_ffn_up", at, **weights["up"], **style["up"], input=b["a_up_operand"], input_stats=b["a_ffn_stats"],
+             eps=EPS, output=b["a_down_operand"])
+    return add("expert_ffn_down_last" if last else "expert_ffn_down", at, **weights["down"], **style["down"],
+               input=b["a_down_operand"], residual=b["a_residual"],
+               output_scale=styles["scale"] if last else styles["layers"][i + 1]["scale"],
+               output=b["a_decode_operand" if last else "a_qkv_operand"],
+               output_stats=b["a_end_stats" if last else "a_attention_stats"], clear_stats=b["a_ffn_stats"])
+
+
+def _end_step(add, b, w, step, steps, at):
+    return add("expert_decode", at, weight=w["decode"], bias=w["steps"][step]["bias"], input=b["a_decode_operand"],
+               input_stats=b["a_end_stats"], eps=EPS, x=b["a_x"], dt=-1.0 / steps)

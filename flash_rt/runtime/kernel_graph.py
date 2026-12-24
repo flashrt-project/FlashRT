@@ -132,6 +132,11 @@ class KernelGraph:
     def launch(self, stream: int) -> None:
         check(driver().cuGraphLaunch(self._executable, ctypes.c_void_p(stream)), "launching a graph")
 
+    @property
+    def executable(self) -> int:
+        """The CUgraphExec, for a launch from C++."""
+        return self._executable.value or 0
+
     def __del__(self):
         if self._executable.value:
             self._driver.cuGraphExecDestroy(self._executable)

@@ -14,11 +14,21 @@ graph's buffers, so those are the types :meth:`infer` only copies.
 
 from __future__ import annotations
 
+import ctypes
+import time
+
+import numpy as np
 import torch
 
 from flash_rt.frontends.torch._fused_sm89_device import check_device
-from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused, _line
+from flash_rt.frontends.torch.groot_n17_rtx_fused import GrootN17TorchFrontendRtxFused
 from flash_rt.models.groot_n17 import pipeline_rtx_fused_sm89 as P
+
+_NOT_READY = 600                             # CUDA_ERROR_NOT_READY
+
+
+def _line(size: int) -> int:
+    return -(-size // 256) * 256
 
 
 class _HostMemory:
@@ -123,10 +133,66 @@ class GrootN17TorchFrontendRtxFusedSm89(GrootN17TorchFrontendRtxFused):
     # ── Calls ─────────────────────────────────────────────────────────────
 
     def infer_pictures(self, pictures, state_normalized, *, initial_noise=None, input_ids=None):
-        return super().infer_pictures(pictures, state_normalized, initial_noise=initial_noise,
-                                      input_ids=input_ids).copy()          # the next call writes over the host memory
+        self._check_prepared()
+        if input_ids is not None:
+            self.set_token_ids(input_ids)
+        start = time.perf_counter()
+        host = self._host
+        if len(pictures) != P.VIEWS:
+            raise ValueError(f"expected {P.VIEWS} pictures, got {len(pictures)}")
+        for view, picture in enumerate(pictures):
+            picture = np.asarray(picture)
+            if picture.shape != (P.SIDE, P.SIDE, 3) or picture.dtype != np.uint8:
+                raise ValueError(f"expected uint8 pictures of [{P.SIDE}, {P.SIDE}, 3], got {picture.dtype} "
+                                 f"{list(picture.shape)}")
+            host.pictures[view] = picture
+        state = torch.as_tensor(state_normalized).reshape(-1)
+        if state.numel() > P.ACTION_VALUES:
+            raise ValueError(f"expected up to {P.ACTION_VALUES} state values, got {state.numel()}")
+        host.state[:state.numel()].copy_(state)
+        host.state[state.numel():P.ACTION_VALUES].zero_()
+        if initial_noise is None:
+            host.noise.normal_()
+        else:
+            host.noise.copy_(torch.as_tensor(initial_noise).reshape(P.HORIZON * P.ACTION_VALUES))
+        host.done[0] = 0
+        try:
+            self._graph("host").launch(self._stream.cuda_stream)
+            self._await_done()
+        except BaseException:                # an interrupt too: the graph may still use the host memory
+            self._stream.synchronize()
+            raise
+        if host.done[0] != 1:
+            raise ValueError("the token ids in use, those of the last infer(), were refused: outside the vocabulary of "
+                             f"{self._embed_tokens_w.shape[0]}, or without the image placeholder ({self._placeholder}) "
+                             "at the prepared image positions and nowhere else")
+        actions = host.actions.view(1, P.HORIZON, P.ACTION_VALUES).numpy().copy()   # the next call writes over them
+        self.latency_records.append((time.perf_counter() - start) * 1000)
+        return actions
 
     infer_pictures.__doc__ = GrootN17TorchFrontendRtxFused.infer_pictures.__doc__
+
+    def _await_done(self) -> None:
+        """Until the graph has set its word in host memory; looks at the
+        stream now and then, so that a failed launch raises."""
+        from flash_rt.runtime.kernel_launch import check, driver
+        done, stream = self._host.done, ctypes.c_void_p(self._stream.cuda_stream)
+        while True:
+            for _ in range(20000):
+                if done[0]:
+                    return
+            status = driver().cuStreamQuery(stream)
+            if status != _NOT_READY:
+                check(status, "the fused GR00T N1.7 graph")
+                if done[0]:
+                    return
+                raise RuntimeError("the fused GR00T N1.7 graph ended without actions")
+
+    def stay_awake(self, *args, **kwargs):
+        raise NotImplementedError("stay_awake() belongs to the pipeline for SM120")
+
+    def sleep(self):
+        """Nothing to end: see :meth:`stay_awake`."""
 
 
 __all__ = ["GrootN17TorchFrontendRtxFusedSm89"]
