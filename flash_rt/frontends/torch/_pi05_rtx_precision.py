@@ -20,6 +20,9 @@ def resolve_precision(kernel_mode, prefix_precision, decoder_precision, env, *, 
         raise ValueError(f"Conflicting {names}. Set only one kernel mode.")
     selected = kernel_mode if kernel_mode is not None else decoder_kernel
     kernel = selected.lower() if selected is not None else "cublaslt"
+    if kernel == "fused":
+        raise ValueError("the fused NVFP4 kernels have a frontend of their own, Pi05TorchFrontendRtxFusedNvfp4 "
+                         "(load_model(use_fp4=True) with FLASHRT_PI05_KERNEL_MODE=fused on rtx_sm120)")
     if kernel not in ("cublaslt", "auto", "skinny", "mega"):
         raise ValueError(f"kernel_mode must be cublaslt, auto, skinny or mega, got {kernel!r}")
     default = "nvfp4" if kernel == "mega" else "fp8"

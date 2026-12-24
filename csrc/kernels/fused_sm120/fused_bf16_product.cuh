@@ -2,11 +2,15 @@
 // wait and stay in registers; they lie as the tensor cores read them, 256 bytes for every 8 columns and 16 of K (zeros behind the
 // last): lane l has column l / 4 at K 2 j, 2 j + 1 and 2 j + 8, 2 j + 9 (j: l % 4).
 #pragma once
-#include "groot_n17_fused_ops.cuh"
+#include "fused_ops.cuh"
 
 namespace flash_rt {
-namespace groot_n17_fused {
+namespace fused {
 
+struct Bf16Defaults {
+    static constexpr Successor SUCCESSOR = Successor::kFromTheTop;
+    static constexpr bool FREE_THREADS_WORK = false;          // the layer has something to do for threads without an output
+};
 template <class Shape>
 struct Bf16Product {                                          // Shape: K, TILE_N, WARPS, PARTS (groups of warps that divide K)
     using S = Shape;
@@ -29,8 +33,8 @@ struct Bf16Product {                                          // Shape: K, TILE_
         to = shared + SUMS_AT + ((part * 16 + (lane >> 2)) * S::TILE_N + group * TILES_N * 8 + ((lane & 3) << 1)) * 4;
     }
     FUSED_FN void load_weights() {
-        const char* w = weight + static_cast<uint64_t>((blockIdx.x * (S::TILE_N / 8) + group * TILES_N) * CHUNKS + part * MINE) * 256
-                        + lane * 8;
+        const uint32_t first = (blockIdx.x * (S::TILE_N / 8) + group * TILES_N) * CHUNKS + part * MINE;
+        const char* w = weight + static_cast<uint64_t>(first) * 256 + lane * 8;
 #pragma unroll
         for (int t = 0; t < TILES_N; ++t)
 #pragma unroll
@@ -76,6 +80,8 @@ struct Bf16Product {                                          // Shape: K, TILE_
         block_barrier();
     }
     static constexpr int QUADS = 1;                          // of a thread: one for the first 16 * ACROSS
+    // Threads of warps that have any, or are needed otherwise
+    static constexpr int BUSY = 16 * ACROSS < THREADS && !S::FREE_THREADS_WORK ? (16 * ACROSS + 31) / 32 * 32 : THREADS;
     FUSED_FN Quad piece(int) const {
         const uint32_t row = tid / ACROSS;
         const bool ok = tid < uint32_t(16 * ACROSS) && row0 + row < rows;
@@ -91,5 +97,5 @@ struct Bf16Product {                                          // Shape: K, TILE_
     }
 };
 
-}  // namespace groot_n17_fused
+}  // namespace fused
 }  // namespace flash_rt

@@ -4,18 +4,18 @@
 #pragma once
 #include <cstdint>
 
-#include "groot_n17_fused_registry.h"
+#include "fused_registry.h"
 
-// A kernel, on the list of groot_n17_fused_registry.h
-#define FUSED_KERNEL(NAME, THREADS, ...)                                                                      \
-    __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__);                                             \
-    static const KernelEntry NAME##_entry(#NAME, #__VA_ARGS__, THREADS, reinterpret_cast<const void*>(NAME)); \
+// A kernel, on its model's list (fused_registry.h)
+#define FUSED_KERNEL(NAME, THREADS, ...)                                                                             \
+    __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__);                                                    \
+    static const KernelEntry<Model> NAME##_entry(#NAME, #__VA_ARGS__, THREADS, reinterpret_cast<const void*>(NAME)); \
     __global__ void __launch_bounds__(THREADS) NAME(__VA_ARGS__)
 #define FUSED_FN __device__ __forceinline__
 #define FUSED_FOR_HALVES(h) _Pragma("unroll") for (int h = 0; h < 2; ++h)      // the lane's two rows, eight apart
 
 namespace flash_rt {
-namespace groot_n17_fused {
+namespace fused {
 
 struct alignas(64) TensorMap { char opaque[128]; };          // CUtensorMap
 #define TENSOR const __grid_constant__ TensorMap
@@ -31,7 +31,14 @@ FUSED_FN float rsqrt_approx(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1
 FUSED_FN float exp2_approx(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 FUSED_FN float tanh_approx(float x) { float y; asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 FUSED_FN float lane_xor(float x, int mask) { return __shfl_xor_sync(0xffffffffu, x, mask); }
-FUSED_FN int64_t round_to_int64(float x) { int64_t y; asm("cvt.rni.s64.f32 %0, %1;" : "=l"(y) : "f"(x)); return y; }
+// To the nearest whole number, ties to even, for |x| < 2^62: multiples of 2^31 and what is left of them. The instruction that does
+// it at once holds a quarter of the multiprocessor for 64 cycles.
+FUSED_FN int64_t round_to_int64(float x) {
+    int high, low;
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(high) : "f"(x * (1.f / 2147483648.f)));
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(low) : "f"(fmaf(static_cast<float>(high), -2147483648.f, x)));
+    return (static_cast<int64_t>(high) << 31) + low;
+}
 
 // x (1 + tanh(x (a + b x^2))) / 2, and x / (1 + exp(-x)) in the same form
 FUSED_FN float gelu(float x) {
@@ -53,6 +60,7 @@ FUSED_FN float2 from_fp16(uint32_t w) {
     return {from_fp16(static_cast<uint16_t>(w)), from_fp16(static_cast<uint16_t>(w >> 16))};
 }
 
+FUSED_FN uint32_t clock_now() { uint32_t t; asm volatile("mov.u32 %0, %%clock;" : "=r"(t) :: "memory"); return t; }
 // x, computed here: without this the compiler works addresses out again in every round of a loop.
 FUSED_FN uint32_t computed_here(uint32_t x) { asm volatile("" : "+r"(x)); return x; }
 
@@ -77,6 +85,48 @@ FUSED_FN void load_uncached(uint32_t (&x)[4], const void* at, int bytes) {
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "l"(static_cast<const char*>(at) + bytes));
 }
+// What the L2 cache is told about lines read past the L1 cache: that they are read again and again and should stay, or that they
+// may be the first to go, so that what is read once in bulk does not push out operands and instructions
+enum class Cached { kAsUsual, kStays, kFirstToGo };
+template <Cached HOW>
+struct CacheHint {
+    uint64_t policy;
+    FUSED_FN CacheHint() {
+        if constexpr (HOW == Cached::kStays) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+        if constexpr (HOW == Cached::kFirstToGo)
+            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    }
+    // (copy_in of what is read this way)
+    FUSED_FN void copy_in(uint32_t to, const void* from, uint32_t bytes, uint32_t barrier) const {
+        static_assert(HOW != Cached::kAsUsual, "copy_in without a hint");
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+                     :: "r"(to), "l"(from), "r"(bytes), "r"(barrier), "l"(policy) : "memory");
+    }
+    FUSED_FN void load(uint32_t (&x)[2], const void* at, int bytes) const {
+        if constexpr (HOW == Cached::kAsUsual) load_uncached(x, at, bytes);
+        else asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+                          : "=r"(x[0]), "=r"(x[1]) : "l"(static_cast<const char*>(at) + bytes), "l"(policy));
+    }
+    FUSED_FN void load(uint32_t (&x)[4], const void* at, int bytes) const {
+        if constexpr (HOW == Cached::kAsUsual) load_uncached(x, at, bytes);
+        else asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                          : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3])
+                          : "l"(static_cast<const char*>(at) + bytes), "l"(policy));
+    }
+};
+// What another launch has written a moment ago, once more past the L1 cache
+FUSED_FN void load_written(uint32_t (&x)[2], const char* at) {
+    asm volatile("ld.global.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(x[0]), "=r"(x[1]) : "l"(at) : "memory");
+}
+FUSED_FN void load_written(uint32_t (&x)[4], const char* at) {
+    asm volatile("ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "l"(at) : "memory");
+}
+FUSED_FN void load_written_if(bool ok, uint32_t (&x)[4], const char* at) {      // zeros where not
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %5, 0;\n mov.u32 %0, 0;\n mov.u32 %1, 0;\n mov.u32 %2, 0;\n mov.u32 %3, 0;\n"
+                 " @p ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4]; }"
+                 : "=&r"(x[0]), "=&r"(x[1]), "=&r"(x[2]), "=&r"(x[3]) : "l"(at), "r"(uint32_t(ok)) : "memory");
+}
 // Stores where `ok`, by predicate: a branch would hold up what the compiler has to leave behind it
 FUSED_FN void store_if(bool ok, char* at, const uint2& x) {
     asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p st.global.v2.u32 [%0], {%1, %2}; }"
@@ -85,6 +135,18 @@ FUSED_FN void store_if(bool ok, char* at, const uint2& x) {
 FUSED_FN void store_if(bool ok, char* at, uint16_t x) {
     asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.global.u16 [%0], %1; }"
                  :: "l"(at), "h"(x), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void store_if(bool ok, char* at, uint32_t x) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.global.u32 [%0], %1; }"
+                 :: "l"(at), "r"(x), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void store_if(bool ok, char* at, const uint32_t (&x)[4]) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %5, 0;\n @p st.global.v4.u32 [%0], {%1, %2, %3, %4}; }"
+                 :: "l"(at), "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(x[3]), "r"(uint32_t(ok)) : "memory");
+}
+FUSED_FN void store_if(bool ok, char* at, const float4& x) {
+    asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %5, 0;\n @p st.global.v4.f32 [%0], {%1, %2, %3, %4}; }"
+                 :: "l"(at), "f"(x.x), "f"(x.y), "f"(x.z), "f"(x.w), "r"(uint32_t(ok)) : "memory");
 }
 FUSED_FN void store_byte_if(bool ok, char* at, uint32_t x) {
     asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.global.u8 [%0], %1; }"
@@ -106,12 +168,44 @@ FUSED_FN float4 load_shared4(uint32_t at) {
 FUSED_FN uint32_t load_shared_word(uint32_t at) {
     uint32_t x; asm volatile("ld.shared.u32 %0, [%1];" : "=r"(x) : "r"(at) : "memory"); return x;
 }
+FUSED_FN void load_shared_words(uint32_t (&x)[2], uint32_t at) {
+    asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(x[0]), "=r"(x[1]) : "r"(at) : "memory");
+}
+FUSED_FN void load_shared_words(uint32_t (&x)[4], uint32_t at) {
+    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"(at) : "memory");
+}
 FUSED_FN void store_shared(uint32_t at, float x) { asm volatile("st.shared.f32 [%0], %1;" :: "r"(at), "f"(x) : "memory"); }
 FUSED_FN void store_shared2(uint32_t at, float2 x) {
     asm volatile("st.shared.v2.f32 [%0], {%1, %2};" :: "r"(at), "f"(x.x), "f"(x.y) : "memory");
 }
+FUSED_FN void store_shared4(uint32_t at, const float (&x)[4]) {
+    asm volatile("st.shared.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "r"(at), "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]) : "memory");
+}
 FUSED_FN void store_shared(uint32_t at, uint32_t x) { asm volatile("st.shared.u32 [%0], %1;" :: "r"(at), "r"(x) : "memory"); }
 FUSED_FN void store_shared(uint32_t at, uint16_t x) { asm volatile("st.shared.u16 [%0], %1;" :: "r"(at), "h"(x) : "memory"); }
+// Only the lanes with ok store, without a branch for each store.
+#define FUSED_STORE_SHARED_IF(TYPE, PTX, LETTER)                                                   \
+    FUSED_FN void store_shared_if(bool ok, uint32_t at, TYPE x) {                                  \
+        asm volatile("{ .reg .pred p;\n setp.ne.u32 p, %2, 0;\n @p st.shared." PTX " [%0], %1; }"  \
+                     :: "r"(at), LETTER(x), "r"(uint32_t(ok)) : "memory");                         \
+    }
+FUSED_STORE_SHARED_IF(float, "f32", "f")
+FUSED_STORE_SHARED_IF(uint32_t, "u32", "r")
+FUSED_STORE_SHARED_IF(uint16_t, "u16", "h")
+#undef FUSED_STORE_SHARED_IF
+
+// How a block's box of an output lies in shared memory. A warp's lanes store to eight rows at once. Rows of 64 or 128 bytes have
+// their 16-byte pieces exchanged by the row's number, which puts the eight into different banks: the store takes one cycle, not
+// eight. The copies out undo it. Wider rows lie as such columns of 128 bytes, one behind the other.
+FUSED_FN constexpr bool exchanged(int row_bytes) { return row_bytes == 64 || row_bytes % 128 == 0; }
+// The place of a row's 16-byte piece in a box of ROWS rows; row8: the row's number modulo 8
+template <int ROW_BYTES, int ROWS> FUSED_FN uint32_t in_box(uint32_t row, uint32_t row8, uint32_t piece) {
+    if constexpr (!exchanged(ROW_BYTES)) return row * ROW_BYTES + (piece << 4);
+    else if constexpr (ROW_BYTES == 64) return row * 64 + ((piece ^ (row8 >> 1)) << 4);
+    else return (piece >> 3) * (ROWS * 128) + row * 128 + (((piece & 7) ^ row8) << 4);
+}
 
 // ── Order ───────────────────────────────────────────────────────────────
 FUSED_FN void block_barrier() { asm volatile("bar.sync 0;" ::: "memory"); }
@@ -120,6 +214,10 @@ FUSED_FN void warp_barrier() { asm volatile("bar.warp.sync 0xffffffff;" ::: "mem
 // before they read what this one writes.
 FUSED_FN void let_successor_start() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 FUSED_FN void wait_for_predecessor() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+// When a kernel does the former: at its top; behind the wait; or in front of it, when the loads of its weights are on their way.
+// Blocks that come early take room, and memory traffic from those that work; and one that waits for room lets nobody else in,
+// also none of a chain beside its own.
+enum class Successor { kFromTheTop, kBehindTheWait, kBehindTheLoads };
 // A branch no thread takes. The assembler moves loads and address arithmetic down to their first use, but not past the end of
 // a basic block, nor away from a path that uses them: what has been prepared so far stays in front of the wait behind this,
 // and what is due behind the wait starts at once. SEEN: a word made of all that stays in registers. It is worked out on that
@@ -132,24 +230,25 @@ FUSED_FN void wait_for_predecessor() { asm volatile("griddepcontrol.wait;" ::: "
     } while (0)
 #define FUSED_KEEP_LOADS_ABOVE() FUSED_KEEP_ABOVE(0)
 
-// Rows counted between launches: a block starts when the rows it reads are finished, not when the whole launch in front
-// of it is. A counter is a line of memory; it holds the number of blocks that have finished its rows.
-constexpr int kCounterStride = 128;
-FUSED_FN void await_rows(const char* counters, uint32_t first, int count, uint32_t blocks) {
-    const char* at = counters + static_cast<uint64_t>(first * kCounterStride);
-#pragma unroll
-    for (int i = 0; i < count; ++i) {
-        uint32_t n;
-        do {
-            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(at + i * kCounterStride) : "memory");
-        } while (n != blocks);
-    }
-    asm volatile("fence.proxy.async.global;" ::: "memory");
+// Launches of the vision tower do not wait for the whole launch in front: every tile of an output has a word in device memory,
+// which the block that has written the tile sets, and a block waits for the words of the tiles it reads.
+FUSED_FN uint32_t tile_word(const char* words, uint32_t which) {
+    uint32_t n;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(words + static_cast<uint64_t>(which * 4)) : "memory");
+    return n;
 }
-FUSED_FN void count_rows(char* counters, uint32_t which) {
-    asm volatile("fence.acq_rel.gpu;\n red.relaxed.gpu.global.add.u32 [%0], %1;"
-                 :: "l"(counters + static_cast<uint64_t>(which * kCounterStride)), "r"(1u) : "memory");
+// The word of a tile, by its first row and its place among the tiles beside it: 64 rows have a cache line of their own.
+FUSED_FN uint32_t tile_at(uint32_t row, uint32_t beside) { return row / 2 + beside; }
+FUSED_FN void tile_done(char* words, uint32_t which) {        // behind stores_seen()
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(words + static_cast<uint64_t>(which * 4)), "r"(1u) : "memory");
 }
+// What this block has written, copies included, is there for whoever sees a word it sets from here on.
+FUSED_FN void stores_seen() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
+// Copies sent for from here on read what the words seen so far stand for.
+FUSED_FN void copies_see_loads() { asm volatile("fence.proxy.async.global;" ::: "memory"); }
+// Between two looks at words that are not there yet: a thread that sleeps leaves the others' cycles and the power alone.
+FUSED_FN void look_again_later() { asm volatile("nanosleep.u32 50;" ::: "memory"); }
+FUSED_FN uint32_t lanes_that(bool x) { return __ballot_sync(0xffffffffu, x); }
 
 // ── Bulk copies ─────────────────────────────────────────────────────────
 // A copy barrier: 8 bytes of shared memory that turn over when what they expect has arrived.
@@ -170,9 +269,14 @@ FUSED_FN void barrier_wait(uint32_t at, uint32_t parity) {
                      " selp.u32 %0, 1, 0, p; }" : "=r"(done) : "r"(at), "r"(parity), "r"(1000000u) : "memory");
     } while (!done);
 }
+// (Into the block's own memory, ::cta: with ::cluster every copy first asks for the block's number in its cluster.)
 FUSED_FN void copy_in(uint32_t to, const void* from, uint32_t bytes, uint32_t barrier) {
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  :: "r"(to), "l"(from), "r"(bytes), "r"(barrier) : "memory");
+}
+// Into the L2 cache only. A block does not end before what it has asked for is there.
+FUSED_FN void fetch_into_cache(const char* from, uint32_t bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(from), "r"(bytes) : "memory");
 }
 // The tensor's box whose first element is (x, y), to and from shared memory
 FUSED_FN void copy_box_in(uint32_t to, const TensorMap& tensor, uint32_t x, uint32_t y, uint32_t barrier) {
@@ -265,6 +369,22 @@ FUSED_FN void mma_int8(uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_
                  "{%0, %1, %2, %3};" : "+r"(sum[0]), "+r"(sum[1]), "+r"(sum[2]), "+r"(sum[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+FUSED_FN void mma_uint8_int8(uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {               // a: unsigned
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};" : "+r"(sum[0]), "+r"(sum[1]), "+r"(sum[2]), "+r"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// The first of a sum: every number starts from the same word
+FUSED_FN void mma_int8_from(uint32_t start, uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%10, %10, %10, %10};" : "=r"(sum[0]), "=r"(sum[1]), "=r"(sum[2]), "=r"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(start));
+}
+FUSED_FN void mma_uint8_int8_from(uint32_t start, uint32_t (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%10, %10, %10, %10};" : "=r"(sum[0]), "=r"(sum[1]), "=r"(sum[2]), "=r"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(start));
+}
 FUSED_FN void mma_bf16(float (&sum)[4], const uint32_t (&a)[4], const uint32_t* b) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                  "{%0, %1, %2, %3};" : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
@@ -316,20 +436,29 @@ FUSED_FN void clear_row_sums(char* stats, uint32_t row) {
 constexpr float kRound = 12582912.f;                          // 1.5 * 2^23: a sum with it ends in the bits of an integer
 constexpr uint32_t kRoundBits = 0x4B400000u;
 
-template <int N> FUSED_FN float largest_magnitude(const float (&x)[N]) {       // over this lane's group of four, too
+// The largest magnitude of a lane's numbers, and their sum and that of their squares: its own, and over its group of four lanes
+template <int N> FUSED_FN float own_largest(const float (&x)[N]) {
     float m = fabsf(x[0]);
 #pragma unroll
     for (int i = 1; i < N; ++i) m = fmaxf(m, fabsf(x[i]));
+    return m;
+}
+template <int N> FUSED_FN float2 own_sums(const float (&x)[N]) {
+    float s = x[0], q = x[0] * x[0];
+#pragma unroll
+    for (int i = 1; i < N; ++i) { s = s + x[i]; q = fmaf(x[i], x[i], q); }
+    return {s, q};
+}
+template <int N> FUSED_FN float largest_magnitude(const float (&x)[N]) {
+    float m = own_largest(x);
     m = fmaxf(m, lane_xor(m, 1));
     return fmaxf(m, lane_xor(m, 2));
 }
 template <int N> FUSED_FN float2 sum_and_squares(const float (&x)[N]) {
-    float s = x[0], q = x[0] * x[0];
+    float2 s = own_sums(x);
 #pragma unroll
-    for (int i = 1; i < N; ++i) { s = s + x[i]; q = fmaf(x[i], x[i], q); }
-#pragma unroll
-    for (int o = 1; o < 4; o *= 2) { s = s + lane_xor(s, o); q = q + lane_xor(q, o); }
-    return {s, q};
+    for (int o = 1; o < 4; o *= 2) s = {s.x + lane_xor(s.x, o), s.y + lane_xor(s.y, o)};
+    return s;
 }
 struct Quantizer {                                            // values up to `largest` -> -127 .. 127
     float scale, inverse;
@@ -341,5 +470,5 @@ struct Quantizer {                                            // values up to `l
     FUSED_FN uint32_t codes(float x, float y) const { return code(x) | code(y) << 8; }
 };
 
-}  // namespace groot_n17_fused
+}  // namespace fused
 }  // namespace flash_rt

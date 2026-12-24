@@ -9,6 +9,9 @@ Each frontend is measured alone in the process that asks for it; run the tool on
 
 * ``pictures``: ``infer_pictures``, camera pictures, state and noise in host memory to actions in host memory.
 * ``pixel values``: ``infer(aux=...)`` with everything already on the device, synchronized before and after.
+
+A control loop sleeps between two calls, and the first microseconds behind a sleep are slow. ``--every 33`` starts a call
+every 33 ms, sleeping in between; ``--stay-awake`` measures ``infer_pictures`` under ``stay_awake()``.
 """
 import argparse
 import json
@@ -26,8 +29,14 @@ def parse_args(argv=None):
     parser.add_argument("--steps", type=int, default=4, help="denoising steps")
     parser.add_argument("--warmup", type=int, default=50)
     parser.add_argument("--iterations", type=int, default=200)
+    parser.add_argument("--every", type=float, default=0, metavar="MS",
+                        help="start a call every so many milliseconds; 0: one after the other")
+    parser.add_argument("--stay-awake", action="store_true",
+                        help="the fused pipeline's pictures entry with the CPU core kept awake")
     parser.add_argument("--output", help="write the summary as JSON")
     args = parser.parse_args(argv)
+    if args.stay_awake and args.pipeline != "fused":
+        parser.error("--stay-awake is an option of the fused pipeline")
     if args.iterations < 1 or args.warmup < 0:
         parser.error("iterations must be positive and warmup non-negative")
     return args
@@ -72,14 +81,27 @@ def main():
         frontend.infer_pictures(pictures, state, initial_noise=noise)
         return time.perf_counter_ns() - start
 
+    def paced(call):
+        """Samples in ms, behind the warm-up."""
+        samples, start = [], time.perf_counter()
+        for i in range(args.warmup + args.iterations):
+            time.sleep(max(0.0, start + i * args.every / 1000 - time.perf_counter()))
+            samples.append(call(i) / 1e6)
+        return samples[args.warmup:]
+
     entries = {"pixel values": from_pixel_values}
     if args.pipeline == "fused" and on_host:
-        entries = {"pictures": from_pictures, **entries}
+        entries = {"pictures": from_pictures, **({} if args.stay_awake else entries)}
+    if args.stay_awake:
+        if not on_host:
+            raise SystemExit("--stay-awake needs frames with raw_images")
+        frontend.stay_awake()
     summary = {"gpu": torch.cuda.get_device_name(0), "torch": torch.__version__, "pipeline": args.pipeline,
-               "prompt_tokens": tokens, "frames": len(frames), "steps": args.steps, "ms": {}}
+               "prompt_tokens": tokens, "frames": len(frames), "steps": args.steps, "every_ms": args.every,
+               "stay_awake": args.stay_awake, "ms": {}}
     with torch.no_grad():
         for name, call in entries.items():
-            samples = [call(i) / 1e6 for i in range(args.warmup + args.iterations)][args.warmup:]
+            samples = paced(call)
             summary["ms"][name] = {f"p{q}": round(float(np.percentile(samples, q)), 3) for q in (50, 95)}
     summary["gpu_memory_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
     print(json.dumps(summary, indent=1))

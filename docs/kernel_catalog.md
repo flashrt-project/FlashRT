@@ -270,26 +270,47 @@ explicitly on the Torch RTX frontend.
 
 ### GR00T N1.7 fused pipeline kernels (`-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`, `GPU_ARCH=120`)
 
-49 model-shaped kernels in `flash_rt_kernels` (default OFF), in
-`csrc/kernels/groot_n17/sm120`. They are registered by name instead of bound one
-by one: `groot_n17_fused_kernels()` lists them with their parameters,
+50 model-shaped kernels in `flash_rt_kernels` (default OFF), in
+`csrc/kernels/groot_n17/sm120`, on templates in `csrc/kernels/fused_sm120`
+(products with what precedes and follows them, by precision and shape). They are
+registered by name instead of bound one by one: `groot_n17_fused_kernels()` lists them with their parameters,
 `groot_n17_fused_kernel_handle(name)` gives the kernel, and
-`flash_rt/runtime/kernel_launch.py` launches it. See
+`flash_rt/runtime/kernel_launch.py` launches it. The same option builds
+`GraphHostCall`, which copies a call's inputs to page-locked memory, launches a
+graph, waits for its word and returns its output, all without the interpreter
+(`csrc/runtime/graph_host_call.h`). See
 [GROOT N1.7 NVFP4](groot_n17_rtx_nvfp4.md).
 
 | Group | Kernels | What it is |
 |---|---|---|
 | Input / output | `copy`, `pixels`, `actions_to_host` | Page-locked host memory to the device and back, crop and resize |
 | Input / output on the device | `pixel_values`, `check_token_ids`, `state_to_bf16`, `actions_to_fp32` | FP32 pixel values to INT8 patches, token ids checked, FP32 state to BF16 and actions back |
-| Patch embedding, helper | `vit_patch_embed`, `clear_counters` | INT8 patches to the first residual and operand; counters to zero |
+| Patch embedding, helpers | `vit_patch_embed`, `clear_tile_words`, `fetch_weights` | INT8 patches to the first residual and operand; the words that say which tiles are written to zero; weights into the L2 cache ahead of their launch |
 | Products behind a norm | `vit_qkv_first`, `vit_qkv`, `vit_ffn_up`, `llm_qkv`, `llm_ffn_up`, `vlsa_qkv`, `vlsa_ffn_up` | INT8 GEMM with the norm applied to its result, + rotary embedding, or activation and INT8 output |
 | Products into the residual | `vit_attention_output`, `vit_ffn_down`, `llm_attention_output`, `llm_ffn_down`, `llm_ffn_down_deepstack`, `vlsa_ffn_down`, `vlsa_ffn_down_last` | INT8 GEMM + bias + residual, the next INT8 operand and the row statistics of its norm |
-| Attention | `vit_attention`, `llm_attention`, `vlsa_attention` | Per view, causal with grouped keys, and full attention; INT8 output |
+| Attention | `vit_attention`, `llm_attention`, `vlsa_attention` | Per view on INT8 queries, keys and values, causal with grouped keys and full attention on BF16 ones; INT8 output |
 | Norms at stage borders | `llm_first_norm`, `vlsa_first_norm` | First operand and row statistics of a stage |
-| Mergers | `tap_norm`, `tap_fc1`, `tap_fc2`, `merger_norm`, `merger_fc1`, `merger_fc2` | 2 x 2 patches to a language model row; DeepStack taps and the final merger |
+| Mergers | `tap_norm`, `tap_fc1`, `tap_fc2`, `merger_norm`, `merger_fc1`, `merger_fc2` | 2 x 2 patches to a language model row; DeepStack taps (a quarter of a product per launch) and the final merger |
 | Cross-attention keys and values | `cross_text_rows`, `cross_image_rows`, `cross_text_kv` | NVFP4 operands from the features' text and image rows, the text rows' product |
 | DiT | `dit_cross_attention_kv64`, `dit_cross_attention_kv128`, `dit_self_qkv`, `dit_self_attention`, `dit_attention_output`, `dit_ffn_up`, `dit_ffn_down`, `dit_ffn_down_last` | NVFP4 products with AdaLN / LayerNorm, attention, GELU, residual and the next operand |
 | Action encoder / decoder | `action_encode_in`, `action_encode_out`, `action_decode_in`, `action_decode_out` | BF16 products with norm, activation, Euler step and residual setup |
+
+### Pi0.5 fused NVFP4 pipeline kernels (`-DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON`, `GPU_ARCH=120`)
+
+41 model-shaped kernels in `flash_rt_kernels` (default OFF), in
+`csrc/kernels/pi05/sm120`, on the same templates and registered in the same way:
+`pi05_fused_nvfp4_kernels()` and `pi05_fused_nvfp4_kernel_handle(name)`. The
+option builds `GraphHostCall` too. See
+[Pi0.5 on fused NVFP4 kernels](pi05_rtx_fused_nvfp4.md).
+
+| Group | Kernels | What it is |
+|---|---|---|
+| Input / output | `copy`, `actions_to_host` | Page-locked host memory to the device and back |
+| Embeddings | `vision_pictures`, `vision_patches`, `prefix_words` | Pictures to exact patch operands; patch embedding with 16-bit weights in two INT8 halves + position; BF16 token table rows, both with the first residual, operand and sums of squares |
+| Vision tower | `vision_qkv`, `vision_attention`, `vision_attention_output`, `vision_ffn_up`, `vision_ffn_down`, `vision_end` | NVFP4 products behind LayerNorms, 72-wide heads, GELU, residuals; the last norm with the projection to the language model's width |
+| Language model | `prefix_qkv_6x4`, `prefix_qkv_4x2`, `prefix_attention`, `prefix_attention_output_{4,5}x4`, `prefix_ffn_up_{14,16,17}`, `prefix_ffn_up_units`, `prefix_ffn_down_{11,12}x{3,4}` | NVFP4 products behind RMSNorms with rotary embedding, GeGLU and residuals; the numbers are tiles of 16 rows and blocks of 32 columns, chosen by the prompt's length |
+| Keys and values | `prefix_keys_values` | A layer's INT8 keys and values for the action expert |
+| Action expert | `expert_start`, `expert_encode`, `expert_qkv`, `expert_attention_weights`, `expert_attention_values_{17..23}`, `expert_attention_output`, `expert_ffn_up`, `expert_ffn_down`, `expert_ffn_down_last`, `expert_decode` | NVFP4 products behind AdaRMS norms, attention on INT8, FP32 residuals; the action encoder in FP32, the decoder in BF16 with the Euler step |
 
 ### GR00T N1.7 and Pi0.5 fused pipeline kernels (`-DFLASHRT_ENABLE_FUSED_SM89=ON`, `GPU_ARCH=89`)
 

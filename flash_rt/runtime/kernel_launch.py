@@ -2,7 +2,7 @@
 
 Most kernels of the library come with a launcher in C++ and a binding each. A
 pipeline with many kernels of its own can register them by name instead, with
-their parameter lists (``csrc/kernels/groot_n17/sm120``); here such a kernel is
+their parameter lists (``csrc/kernels/fused_sm120``); here such a kernel is
 launched on a stream (:meth:`Kernel.launch`) or becomes a node of a graph
 (:class:`flash_rt.runtime.kernel_graph.KernelGraph`):
 
