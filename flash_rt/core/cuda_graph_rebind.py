@@ -10,8 +10,8 @@ launch that is already enqueued keeps the addresses it was launched with, so not
 The graph is a `torch.cuda.CUDAGraph(keep_graph=True)` (the cudaGraph_t stays next to the executable graph: the nodes
 are named through it), instantiated. An address is an 8-byte parameter value, or an 8-byte field of a parameter
 passed by value, inside a buffer: what the kernels launched through this package and PyTorch's own kernels take.
-`check` compares such a graph, moved, with a capture made on the other buffers directly: a parameter that differs
-and is neither a moved address nor memory of the capture itself is reported.
+`check` compares such a graph, moved, with a capture made on the other buffers directly: a scalar or pointer
+parameter that differs and is neither a moved address nor memory of the capture itself is reported.
 """
 from __future__ import annotations
 
@@ -65,6 +65,19 @@ def _layout(func: int):
             lay.append((off.value, size.value))
         _layouts[func] = lay
     return lay
+
+
+_names: dict = {}
+
+
+def _name(func: int) -> bytes:
+    """A kernel's (mangled) name."""
+    name = _names.get(func)
+    if name is None:
+        p = C.c_char_p()
+        ok = _driver().cuFuncGetName(C.byref(p), C.c_void_p(func)) == 0
+        name = _names[func] = (p.value or b"") if ok else b""
+    return name
 
 
 def _nodes(graph: int):
@@ -249,11 +262,14 @@ class GraphRebind:
         - a parameter of up to 8 bytes (a scalar, a pointer) and every field of a copy node: equal, once this
           graph's slot addresses are moved to `tensors` -- or both sides an address in memory their own capture
           allocated (a temporary of the captured code: a replay uses the one of its capture);
-        - a parameter passed by value (a functor of PyTorch's kernels): the same for every 8-byte field that is a
-          device address on both sides; its other bytes are not compared (they hold whatever the host stack held
-          where the kernel reads nothing).
-        So an address or a scalar that depends on which objects a pass serves, and that is not a slot's, is
-        reported instead of staying the capture's. Returns the number of slot addresses."""
+        - a structure passed by value: the same for every 8-byte field that holds a slot address here or a device
+          address on both sides. So an address that depends on which objects the pass serves and is not a slot's
+          is reported instead of staying the capture's;
+        - the functors of PyTorch's own kernels (at::...): where this graph holds a slot address, `other` holds
+          that address moved, or no address of these buffers. Nothing else of them is compared: the bytes such a
+          kernel does not read hold whatever the host stack held, stale device addresses among them (a buffer only
+          those kernels address is not seen here: the caller's list of buffers has to be complete).
+        Returns the number of slot addresses."""
         theirs = _nodes(other.raw_cuda_graph())
         if len(theirs) != len(self.nodes):
             raise RuntimeError(f"GraphRebind: {len(self.nodes)} nodes against {len(theirs)} in a capture on other "
@@ -264,14 +280,19 @@ class GraphRebind:
                     ka.func != kb.func or (ka.gx, ka.gy, ka.gz, ka.bx, ka.by, ka.bz, ka.shared)
                     != (kb.gx, kb.gy, kb.gz, kb.bx, kb.by, kb.bz, kb.shared))):
                 raise RuntimeError(f"GraphRebind: node {i} is another node in a capture on other buffers")
-        moved = [None] * len(self.nodes)                 # this graph's parameters, pointed at `tensors`
+        moved, sites = [None] * len(self.nodes), set()   # this graph's parameters, pointed at `tensors`
         vals = self.bases(tensors)[self.slot] + self.rel
         for i, q, v in zip(self.site_node.tolist(), self.site_off.tolist(), vals.tolist()):
             if moved[i] is None:
                 moved[i] = bytearray(self.nodes[i][4])
             moved[i][q:q + 8] = int(v).to_bytes(8, "little")
+            sites.add((i, q))
+        lo, size = _spans(list(tensors))
+        lo, first = np.unique(np.concatenate([lo, self.span[0]]), return_index=True)
+        theirs_or_mine = _Ranges(lo, np.concatenate([size, self.span[1]])[first])
         mine, its = _own_memory(self.graph), _own_memory(other)
-        own = lambda rng, v: bool(rng.find(np.array([v], dtype=np.uint64))[0][0])
+        within = lambda rng, v: bool(rng.find(np.array([v], dtype=np.uint64))[0][0])
+        loose = [a[1] == _KERNEL and _name(a[2].func).startswith(b"_ZN2at") for a in self.nodes]   # at::...
         bad = []
         for i, (a, b) in enumerate(zip(self.nodes, theirs)):
             ma, mb = moved[i] if moved[i] is not None else a[4], b[4]
@@ -286,10 +307,15 @@ class GraphRebind:
                     vb = int.from_bytes(mb[q:q + min(n, 8)], "little")
                     if va == vb:
                         continue
-                    dev = n >= 8 and _on_device(va) and _on_device(vb)
-                    if (dev and own(mine, va) and own(its, vb)) or (n > 8 and not dev):
-                        continue
-                    bad.append((i, q, va, vb))
+                    private = _on_device(va) and _on_device(vb) and within(mine, va) and within(its, vb)
+                    if n > 8 and loose[i]:
+                        if (i, q) in sites and within(theirs_or_mine, vb):
+                            bad.append((i, q, va, vb))
+                    elif n > 8:
+                        if ((i, q) in sites or (_on_device(va) and _on_device(vb))) and not private:
+                            bad.append((i, q, va, vb))
+                    elif not (n == 8 and private):
+                        bad.append((i, q, va, vb))
         if bad:
             i, q, va, vb = bad[0]
             raise RuntimeError(f"GraphRebind: {len(bad)} parameters differ from a capture on other buffers (the "

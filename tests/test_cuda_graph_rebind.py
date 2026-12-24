@@ -5,7 +5,9 @@ device-to-device copies, on tensors of set A; the graph is then pointed at set B
 - the values land in B, A stays as it was, and back again;
 - a launch that is enqueued keeps the buffers it was launched with (nothing is waited for between updates);
 - check() accepts a capture made on B directly, and refuses one made on other buffers than it is told and a graph
-  that is not told about every buffer the work addresses.
+  that is not told about a buffer the work addresses through a copy node or a kernel of its own (inside the
+  functors of PyTorch's kernels only the addresses the graph moves are compared: the rest of such a parameter is
+  not all the kernel's).
 """
 import pytest
 import torch
@@ -109,10 +111,10 @@ def test_check_against_a_capture_on_the_other_buffers(made):
         rb.check(direct, C)                            # a capture on B is not the graph moved to C
     with pytest.raises(RuntimeError, match="parameters differ"):
         rb.check(direct, B[1:N] + B[:1] + B[N:])       # ... nor the buffers in another order
-    # buffers the work addresses that the graph is not told about: they would stay the capture's
-    part = GraphRebind(made["g"], A[:N])
+    # a buffer the work addresses through a copy node that the graph is not told about: it would stay the capture's
+    part = GraphRebind(made["g"], A[N:])
     with pytest.raises(RuntimeError, match="parameters differ"):
-        part.check(direct, B[:N])
+        part.check(direct, B[N:])
     other = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.stream(st), torch.cuda.graph(other, stream=st):
         for x in B[:N]:
