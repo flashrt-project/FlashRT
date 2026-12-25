@@ -362,6 +362,17 @@ Weights are transposed once before capture, adding 0.58 GiB for the standard
 path; the action projection retains its native M <= 48 path. Setting
 `FLASHRT_RDNA35_HIP_SMALLM=0` disables these prepared projections.
 
+On an active `AMD Radeon Pro W7900D` (`gfx1100`), two views, ten denoising
+steps, horizon ten and `cache_frames=1` select a tiled copy of those four
+weights. The decoder loads 16-by-16 weight tiles and retains the same
+split-K partitions and FP32 summation order. The tiled copy replaces the
+regular transpose. Prompt length does not affect this choice.
+
+Rebuild the gfx1100 extension to use this path. Setting either
+`FLASHRT_RDNA35_GEMM_AUTOTUNE` or `FLASHRT_RDNA35_GEMM_ALGOS` explicitly
+keeps the previous decoder layout. The small-M switch above still applies.
+Other devices and profiles keep their existing backends.
+
 Dense encoder prefixes use SDPA; padded prefixes retain the native kernel.
 Native decoder GQA, normalization, RoPE, activation and residual fusions
 remain enabled.

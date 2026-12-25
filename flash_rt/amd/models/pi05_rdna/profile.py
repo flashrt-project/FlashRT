@@ -1,6 +1,7 @@
 """Bind the Pi0.5 weight layout, input staging and operators together at setup."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable, Optional
 
 import torch
@@ -44,7 +45,7 @@ def select_profile(caps, kernels, **config):
     if views == 2:
         w7900d.require_kernels(kernels)
     return Pi05RdnaProfile(
-        make_backends=w7900d.make_backends,
+        make_backends=partial(w7900d.make_backends, num_views=views),
         pipeline=w7900d.Pi05PipelineW7900d,
         load_weights=w7900d.load_weights,
         prompt_device="cpu",

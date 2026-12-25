@@ -689,6 +689,11 @@ void attention_encoder_gqa_rdna(const __hip_bfloat16 *query,
                                 __hip_bfloat16 *output, int query_rows,
                                 int valid_kv_rows, int query_heads,
                                 int head_dim, hipStream_t stream);
+#if defined(FLASHRT_AMD_RDNA3)
+void pi05_decoder_w7900d_rdna(const __hip_bfloat16 *input, const __hip_bfloat16 *packed,
+                         __hip_bfloat16 *out, int rows, int columns, int inner,
+                         hipStream_t stream);
+#endif
 void smallm_wmma_bf16_rdna(const __hip_bfloat16 *input,
                            const __hip_bfloat16 *weight_nt,
                            const __hip_bfloat16 *bias, __hip_bfloat16 *output,
@@ -1593,6 +1598,18 @@ PYBIND11_MODULE(flash_rt_amd_kernels, module) {
 
   // ── Small-M WMMA kernels ──
 
+#if defined(FLASHRT_AMD_RDNA3)
+  // BF16 X[10,K], packed W[N/16,K/16,16,16], Y[10,N].
+  module.def("pi05_decoder_w7900d_rdna",
+             [](uintptr_t output, uintptr_t input, uintptr_t packed,
+                int rows, int columns, int inner, uintptr_t stream) {
+               pi05_decoder_w7900d_rdna(
+                   const_typed_ptr<__hip_bfloat16>(input),
+                   const_typed_ptr<__hip_bfloat16>(packed),
+                   typed_ptr<__hip_bfloat16>(output), rows, columns, inner,
+                   to_stream(stream));
+             });
+#endif
   module.def("smallm_wmma_bf16_rdna", [](uintptr_t output, uintptr_t input,
                                          uintptr_t weight_nt, uintptr_t bias,
                                          int rows, int columns, int inner,

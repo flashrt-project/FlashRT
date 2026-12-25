@@ -149,10 +149,54 @@ class Pi05PipelineW7900d(Pi05PipelineRdna):
 
 
 def require_kernels(kernels):
+    if not callable(getattr(kernels, "pi05_decoder_w7900d_rdna", None)):
+        raise RuntimeError(
+            "Missing pi05_decoder_w7900d_rdna. Rebuild with bash scripts/amd/build_amd.sh gfx1100")
     if not callable(getattr(kernels.RdnaGemmRunner, "prefer_bf16_nt", None)):
         raise RuntimeError(
             "Missing prefer_bf16_nt. Rebuild with bash scripts/amd/build_amd.sh gfx1100")
 
 
-def make_backends(kernels, dtype):
-    return PrefixGemm(kernels, dtype), Rdna3AttentionBackend(kernels)
+def make_backends(kernels, dtype, *, num_views):
+    gemm = DecoderGemm if num_views == 2 else PrefixGemm
+    return gemm(kernels, dtype), Rdna3AttentionBackend(kernels)
+
+
+class DecoderGemm(PrefixGemm):
+    """Store each prepared decoder matrix as one tiled N-by-K copy."""
+
+    def prepare_smallm_weight(self, weight):
+        # Only the four ten-row projections are tiled. Keep the stock
+        # N-by-K transpose for the action residual and other small GEMMs.
+        if (self.hip_smallm and weight.shape in ((1024, 2560), (2048, 1024),
+                                                (1024, 8192), (4096, 1024))
+                and weight.device.type == "cuda" and weight.dtype == self.dtype
+                and weight.is_contiguous()):
+            k, n = weight.shape
+            tiles = weight.t().view(n // 16, 16, k // 16, 16).transpose(1, 2)
+            self._smallm_weights[weight.data_ptr()] = (weight, tiles.contiguous())
+            return
+        super().prepare_smallm_weight(weight)
+
+    def _smallm_gemm(self, out, x, weight_nt, bias=None, *, accumulate=False):
+        if weight_nt.ndim == 4:
+            rows, inner = x.shape
+            columns = out.shape[1]
+            if weight_nt.shape != (columns // 16, inner // 16, 16, 16):
+                raise ValueError("Pi0.5 W7900D decoder tile geometry mismatch")
+            if x.data_ptr() % 32:
+                x = x.clone()
+            if rows == 10 and bias is None and not accumulate:
+                # The frontend normally runs on the active device. Avoid
+                # entering a device context for every projection in that case.
+                device = x.get_device()
+                args = (out.data_ptr(), x.data_ptr(), weight_nt.data_ptr(),
+                        rows, columns, inner, torch.cuda.current_stream(device).cuda_stream)
+                if device == torch.cuda.current_device():
+                    self.fvk.pi05_decoder_w7900d_rdna(*args)
+                else:
+                    with torch.cuda.device(device):
+                        self.fvk.pi05_decoder_w7900d_rdna(*args)
+                return
+            weight_nt = weight_nt.transpose(1, 2).reshape(columns, inner)
+        super()._smallm_gemm(out, x, weight_nt, bias, accumulate=accumulate)

@@ -457,6 +457,7 @@ def test_w7900d_requires_nt_policy_before_loading_weights(monkeypatch, tmp_path)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _index: props)
     ext = _rdna_extension("gfx1100")
     monkeypatch.delenv("FLASHRT_RDNA35_HIP_SMALLM", raising=False)
+    ext.pi05_decoder_w7900d_rdna = lambda *args: None
     monkeypatch.setattr(flash_rt.amd, "flash_rt_amd_kernels", ext, raising=False)
     monkeypatch.delenv("FLASHRT_RDNA35_GEMM_AUTOTUNE", raising=False)
     monkeypatch.delenv("FLASHRT_RDNA35_GEMM_ALGOS", raising=False)
