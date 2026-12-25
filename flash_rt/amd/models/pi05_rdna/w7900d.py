@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from flash_rt.amd.hardware.capabilities_rdna import RDNA3
+from flash_rt.amd.hardware.rdna3 import Rdna3AttentionBackend, Rdna3GemmBackend
 
 from .pipeline import PATCHES_PER_VIEW, Pi05PipelineRdna
 
@@ -69,22 +70,63 @@ class ImageUpload:
         torch.index_select(self.lut, 0, self.indices.view(-1), out=out.view(-1))
 
 
+_PREFIX_WEIGHTS = (
+    "vision_attn_qkv_w", "vision_attn_o_w", "vision_ffn_up_w", "vision_ffn_down_w",
+    "encoder_attn_qkv_w", "encoder_attn_o_w", "encoder_ffn_down_w",
+)
+
+
 def load_weight(name, value):
     if name == "embedding_weight":
         # Lookup runs before capture. Transfer only the embedded prompt.
         return value
-    return value.to("cuda").contiguous()
+    value = value.to("cuda").contiguous()
+    if name in _PREFIX_WEIGHTS:
+        # Keep the converter's logical K x N shape, but store N x K.
+        return value.mT.contiguous().mT
+    return value
 
 
 def load_weights(cpu_weights, kernels, max_prompt_len):
     validate_patch(cpu_weights)
     gate = cpu_weights.pop("encoder_ffn_gate_w")
     up = cpu_weights.pop("encoder_ffn_up_w")
-    merged = torch.cat((gate.to("cuda"), up.to("cuda")), dim=-1)
+    merged = torch.cat((gate.to("cuda").mT, up.to("cuda").mT), dim=1).mT
     del gate, up
     weights = {k: load_weight(k, v) for k, v in cpu_weights.items()}
     weights["encoder_ffn_gate_up_w"] = merged
     return weights
+
+
+class PrefixGemm(Rdna3GemmBackend):
+    """Use an exact-shape heuristic without timing different reductions at first use."""
+
+    def __init__(self, kernels, dtype):
+        super().__init__(kernels, dtype, native_nt=True, autotune=False)
+        self._prepared_rows = set()
+
+    def _prepare_down(self, rows):
+        # hipBLASLt swaps N and M. Down has 16 column tiles, so six
+        # 96-row tiles give 96 workgroups. Prefer a smaller row tile
+        # past that boundary. SIA1 selects the measured long-K variant.
+        prefer = self._runner.prefer_bf16_nt
+        if rows <= 6 * 96:
+            prefer(rows, 2048, 16384, "_MT128x96x32_", "_SIA1_")
+        else:
+            prefer(rows, 2048, 16384, "_MT128x80x32_")
+        self._prepared_rows.add(rows)
+
+    def linear(self, out, x, weight, bias=None, *, weight_transposed=False,
+               reference_rows=None):
+        if not weight_transposed and weight.ndim == 2 and weight.stride() == (1, weight.shape[0]):
+            weight = weight.t()
+            weight_transposed = True
+            rows = x.shape[0]
+            if (weight.shape == (2048, 16384) and 513 <= rows <= 712
+                    and rows not in self._prepared_rows):
+                self._prepare_down(rows)
+        return super().linear(out, x, weight, bias, weight_transposed=weight_transposed,
+                              reference_rows=reference_rows)
 
 
 class Pi05PipelineW7900d(Pi05PipelineRdna):
@@ -104,3 +146,13 @@ class Pi05PipelineW7900d(Pi05PipelineRdna):
         out.add_(self.w["vision_patch_embedding_b"])
         self._save("patch", out.view(self.num_views, 16, 16, -1).permute(0, 3, 1, 2))
         out.add_(self.w["vision_position_embedding"])
+
+
+def require_kernels(kernels):
+    if not callable(getattr(kernels.RdnaGemmRunner, "prefer_bf16_nt", None)):
+        raise RuntimeError(
+            "Missing prefer_bf16_nt. Rebuild with bash scripts/amd/build_amd.sh gfx1100")
+
+
+def make_backends(kernels, dtype):
+    return PrefixGemm(kernels, dtype), Rdna3AttentionBackend(kernels)

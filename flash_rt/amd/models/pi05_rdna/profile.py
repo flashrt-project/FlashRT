@@ -40,8 +40,11 @@ def select_profile(caps, kernels, **config):
     if not w7900d.enabled(caps, **config):
         return Pi05RdnaProfile(caps.make_backends)
 
+    views = config["num_views"]
+    if views == 2:
+        w7900d.require_kernels(kernels)
     return Pi05RdnaProfile(
-        make_backends=caps.make_backends,
+        make_backends=w7900d.make_backends,
         pipeline=w7900d.Pi05PipelineW7900d,
         load_weights=w7900d.load_weights,
         prompt_device="cpu",

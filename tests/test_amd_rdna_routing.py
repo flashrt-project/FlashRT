@@ -444,3 +444,26 @@ def test_pi05_processor_reuse_is_local_and_retokenizes_state(monkeypatch, use_op
     assert torch.equal(first, encode(-0.5))
     assert torch.equal(second, encode(0.5))
     assert len(created) == 4
+
+
+def test_w7900d_requires_nt_policy_before_loading_weights(monkeypatch, tmp_path):
+    import flash_rt.amd
+    torch = pytest.importorskip("torch")
+    from flash_rt.amd.frontends.torch import pi05_rdna
+
+    _patch_rocm(monkeypatch, "gfx1100")
+    props = SimpleNamespace(name="AMD Radeon Pro W7900D", gcnArchName="gfx1100")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _index: props)
+    ext = _rdna_extension("gfx1100")
+    monkeypatch.delenv("FLASHRT_RDNA35_HIP_SMALLM", raising=False)
+    monkeypatch.setattr(flash_rt.amd, "flash_rt_amd_kernels", ext, raising=False)
+    monkeypatch.delenv("FLASHRT_RDNA35_GEMM_AUTOTUNE", raising=False)
+    monkeypatch.delenv("FLASHRT_RDNA35_GEMM_ALGOS", raising=False)
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setattr(pi05_rdna, "load_norm_stats", lambda *a, **kw: {
+        "actions": {"q01": [0.] * 7, "q99": [1.] * 7}})
+    monkeypatch.setattr(pi05_rdna, "convert_pi05_safetensors",
+                        lambda _: pytest.fail("loaded weights before checking the extension"))
+    with pytest.raises(RuntimeError, match="prefer_bf16_nt"):
+        pi05_rdna.Pi05TorchFrontendAmdRdna(tmp_path, action_dim=7)

@@ -498,20 +498,26 @@ def test_w7900d_prefix_and_input_layout(model):
         and "FLASHRT_RDNA35_GEMM_ALGOS" not in os.environ
     )
     assert isinstance(pipe, Pi05PipelineW7900d) == expected
+    assert pipe.gemm.native_nt == expected
     assert frontend.weights["embedding_weight"].is_cpu == expected
     if not expected:
         return
 
+    assert not pipe.gemm.autotune
+    assert not pipe.gemm._runner.prefer_bf16_nt(32, 16, 16, "absent_tile")
     _check_patch_upload(frontend)
 
 
 def test_w7900d_three_view_prefix(model):
-    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d, PrefixGemm
 
     if not isinstance(model.pipeline.pipeline, Pi05PipelineW7900d):
         pytest.skip("requires the W7900D profile")
     frontend = type(model.pipeline)(_checkpoint(), num_views=3, chunk_size=50,
                                     action_dim=model.pipeline.action_dim)
+    gemm = frontend.pipeline.gemm
+    assert type(gemm) is PrefixGemm
+    assert frontend.weights["encoder_ffn_gate_up_w"].mT.is_contiguous()
     assert frontend.weights["embedding_weight"].is_cpu
     frontend.set_prompt("pick up the object")
     _check_patch_upload(frontend)
@@ -519,6 +525,7 @@ def test_w7900d_three_view_prefix(model):
     result = frontend.infer({"images": [*images, images[0][:, ::-1]]})
     assert result["actions"].shape == (50, frontend.action_dim)
     assert np.isfinite(result["actions"]).all()
+    assert not gemm._prepared_rows
 
 
 def _check_patch_upload(frontend):

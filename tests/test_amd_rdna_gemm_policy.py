@@ -138,6 +138,38 @@ def test_pi05_profile_requires_exact_active_device_and_config(monkeypatch):
         assert not enabled(RDNA3, **profile)
 
 
+def test_pi05_w7900d_prefers_only_exact_down_descriptors_once(dispatch, monkeypatch):
+    from flash_rt.amd.models.pi05_rdna.w7900d import PrefixGemm
+
+    requests = []
+    monkeypatch.setattr(Runner, "prefer_bf16_nt",
+                        lambda self, *args: requests.append(args) or False, raising=False)
+    backend = PrefixGemm(dispatch.kernels, torch.bfloat16)
+    assert not backend.autotune and backend.native_nt
+    with FakeTensorMode():
+        weight = torch.empty((32768, 2048), device="cuda", dtype=torch.bfloat16).t()
+        down = weight.new_empty((2048, 16384)).t()
+        for rows in (513, 576, 577, 712, 713, 769, 968, 513):
+            x = torch.empty((rows, 2048), device="cuda", dtype=torch.bfloat16)
+            out = torch.empty((rows, 32768), device=x.device, dtype=x.dtype)
+            backend.linear(out, x, weight)
+            backend.linear(out.narrow(1, 16384, 16384), x, weight.narrow(1, 16384, 16384))
+            full, split = backend._runner.calls[-2:]
+            assert full[0] == split[0] == "bf16_nt"
+            assert full[1][4:9] == (rows, 32768, 2048, 2048, 32768)
+            assert split[1][4:9] == (rows, 16384, 2048, 2048, 32768)
+            hidden = x.new_empty((rows, 16384))
+            backend.linear(x, hidden, down)
+            assert backend._runner.calls[-1][1][4:9] == (rows, 2048, 16384, 16384, 2048)
+    assert not dispatch.calls
+    assert requests == [
+        (513, 2048, 16384, "_MT128x96x32_", "_SIA1_"),
+        (576, 2048, 16384, "_MT128x96x32_", "_SIA1_"),
+        (577, 2048, 16384, "_MT128x80x32_"),
+        (712, 2048, 16384, "_MT128x80x32_"),
+    ]
+
+
 @pytest.mark.parametrize("weight,bias", [
     ((1152, 12, 7, 7), (1152,)),
     ((1152, 3, 7, 28), (1152,)),

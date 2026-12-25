@@ -849,6 +849,11 @@ PYBIND11_MODULE(flash_rt_amd_kernels, module) {
 
   py::class_<RdnaGemmRunner>(module, "RdnaGemmRunner")
       .def(py::init<>())
+#if defined(FLASHRT_AMD_RDNA3)
+      .def("prefer_bf16_nt", &RdnaGemmRunner::prefer_bf16_nt,
+           py::arg("rows"), py::arg("columns"), py::arg("inner"),
+           py::arg("tile"), py::arg("variant") = "")
+#endif
       .def("enable_lazy_autotune", &RdnaGemmRunner::enable_lazy_autotune,
            py::arg("num_algorithms") = 16)
       .def("begin_bf16_nt_calibration",

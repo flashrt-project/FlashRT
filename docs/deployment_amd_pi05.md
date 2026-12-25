@@ -405,6 +405,21 @@ Both profiles project non-overlapping SigLIP patches with a matrix
 multiply over 256 rows per view. Three views use library GEMMs for the
 encoder FFN and the existing 50-row decoder.
 
+The W7900D loader repacks the shared converter's BF16 output on the
+device. Other devices keep the existing loader.
+The attention and FFN linears in the vision and encoder blocks use NT
+weights. The multimodal projector retains
+its original layout.
+The runner queries hipBLASLt for each exact shape without timing kernels
+on the first request. With 513–712 encoder rows (including padding),
+it prefers measured tile families for the two-view FFN Down projection.
+The library heuristic handles longer prompts and missing tile matches.
+The existing prompt capacity, attention masks and Graph interface still apply.
+
+Selection depends on the installed hipBLASLt version and its heuristic
+ordering. Revalidate action quality when changing the stack, particularly
+near gripper transitions. Rebuild the gfx1100 extension after updating.
+
 ### W7900D baseline with timed GEMM selection
 
 The performance validation workload uses `Fisher-Wang/pi05-libero-pytorch` revision
@@ -594,8 +609,8 @@ same-process parity and performance comparisons:
 | `FLASHRT_RDNA35_PRECOMPUTE_MODULATION` | `1` | prepare timestep modulation before inference |
 | `FLASHRT_RDNA35_HIP_GQA_KEYS` | `4` | split-key group size: 1, 2, 4, or 8 |
 | `FLASHRT_RDNA35_COMPACT_ENCODER` | `1` | execute only the valid image + prompt prefix |
-| `FLASHRT_RDNA35_GEMM_AUTOTUNE` | `1` | instance-local timed hipBLASLt algorithm selection |
-| `FLASHRT_RDNA35_GEMM_ALGOS` | `16` | candidate count for the local GEMM selection |
+| `FLASHRT_RDNA35_GEMM_AUTOTUNE` | off for the [W7900D prefix profile](#w7900d-prefix-projections), `1` elsewhere | instance-local timed hipBLASLt algorithm selection |
+| `FLASHRT_RDNA35_GEMM_ALGOS` | `16` | candidate count for timed selection |
 
 No generated algorithm CSV is shipped and no process-global PyTorch
 TunableOp state is modified. Triton is not a runtime dependency.
