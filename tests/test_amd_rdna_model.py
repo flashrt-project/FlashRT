@@ -483,8 +483,10 @@ def test_independent_reference_fixture(model, reference_path,
 
 def test_w7900d_prefix_and_input_layout(model):
     torch = pytest.importorskip("torch")
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
 
     frontend = model.pipeline
+    pipe = frontend.pipeline
     props = torch.cuda.get_device_properties(frontend._image_buf.device)
     expected = (
         props.name == "AMD Radeon Pro W7900D"
@@ -495,7 +497,7 @@ def test_w7900d_prefix_and_input_layout(model):
         and "FLASHRT_RDNA35_GEMM_AUTOTUNE" not in os.environ
         and "FLASHRT_RDNA35_GEMM_ALGOS" not in os.environ
     )
-    assert (frontend._image_u8 is not None) == expected
+    assert isinstance(pipe, Pi05PipelineW7900d) == expected
     assert frontend.weights["embedding_weight"].is_cpu == expected
     if not expected:
         return
@@ -504,7 +506,9 @@ def test_w7900d_prefix_and_input_layout(model):
 
 
 def test_w7900d_three_view_prefix(model):
-    if model.pipeline._image_u8 is None:
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
+
+    if not isinstance(model.pipeline.pipeline, Pi05PipelineW7900d):
         pytest.skip("requires the W7900D profile")
     frontend = type(model.pipeline)(_checkpoint(), num_views=3, chunk_size=50,
                                     action_dim=model.pipeline.action_dim)
@@ -519,9 +523,16 @@ def test_w7900d_three_view_prefix(model):
 
 def _check_patch_upload(frontend):
     torch = pytest.importorskip("torch")
+    pipe = frontend.pipeline
     pixels = (np.arange(224 * 224 * 3) % 256).astype(np.uint8).reshape(224, 224, 3)
     images = [pixels[:, ::-1], pixels[::-1], pixels][:frontend.num_views]
     with torch.inference_mode():
         frontend._fill_images({"images": images})
         normalized = np.stack(images).astype(np.float32) / 127.5 - 1.0
         assert torch.equal(frontend._image_buf.cpu(), torch.from_numpy(normalized).bfloat16())
+        pipe._vision_patch(frontend._image_buf)
+        patch = torch.nn.functional.conv2d(
+            frontend._image_buf.permute(0, 3, 1, 2), pipe.w["vision_patch_embedding_w"],
+            pipe.w["vision_patch_embedding_b"], stride=14)
+        reference = patch.flatten(2).transpose(1, 2) + pipe.w["vision_position_embedding"]
+        torch.testing.assert_close(pipe.buf["vision_x"], reference, atol=.03, rtol=.03)

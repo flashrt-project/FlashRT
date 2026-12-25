@@ -399,6 +399,12 @@ explicitly, or disabling `FLASHRT_RDNA35_HIP_SMALLM`, preserves the previous
 W7900D path, including input handling and projection policy.
 Other devices and configurations retain their existing behavior.
 
+### W7900D prefix projections
+
+Both profiles project non-overlapping SigLIP patches with a matrix
+multiply over 256 rows per view. Three views use library GEMMs for the
+encoder FFN and the existing 50-row decoder.
+
 ### W7900D baseline with timed GEMM selection
 
 The performance validation workload uses `Fisher-Wang/pi05-libero-pytorch` revision
@@ -652,7 +658,8 @@ part of the source distribution.
 semantics: vision layers, prefix encoding, decoder layers and denoising steps.
 It accepts tensor-operation, GEMM and attention providers. The RDNA
 binding keeps this traversal. At setup, `models/pi05_rdna/profile.py` binds
-the weight layout, input staging and providers.
+the weight layout, input staging and providers. The W7900D profile
+specializes patch extraction in the model package.
 Shared native operations live in `flash_rt.amd.hardware.rdna35.ops`,
 `gemm` and `attention`.
 `capabilities_rdna.py` validates the exact ISA and selects the `rdna3`, `rdna35`

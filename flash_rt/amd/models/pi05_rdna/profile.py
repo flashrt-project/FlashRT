@@ -42,6 +42,7 @@ def select_profile(caps, kernels, **config):
 
     return Pi05RdnaProfile(
         make_backends=caps.make_backends,
+        pipeline=w7900d.Pi05PipelineW7900d,
         load_weights=w7900d.load_weights,
         prompt_device="cpu",
         make_tokenizer=w7900d.tokenizer_cache(),

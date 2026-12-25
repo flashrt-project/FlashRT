@@ -136,3 +136,17 @@ def test_pi05_profile_requires_exact_active_device_and_config(monkeypatch):
     props.gcnArchName = "gfx1100"
     for props.name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "unknown"):
         assert not enabled(RDNA3, **profile)
+
+
+@pytest.mark.parametrize("weight,bias", [
+    ((1152, 12, 7, 7), (1152,)),
+    ((1152, 3, 7, 28), (1152,)),
+    ((1152, 3, 14, 14), (1, 1152)),
+])
+def test_w7900d_rejects_incompatible_patch_layout(weight, bias):
+    from flash_rt.amd.models.pi05_rdna.w7900d import validate_patch
+
+    with pytest.raises(ValueError, match="SigLIP patch projection") as exc:
+        validate_patch({"vision_patch_embedding_w": torch.empty(weight, device="meta"),
+                        "vision_patch_embedding_b": torch.empty(bias, device="meta")})
+    assert f"got {weight} and {bias}" in str(exc.value)

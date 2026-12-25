@@ -8,6 +8,8 @@ import torch
 
 from flash_rt.amd.hardware.capabilities_rdna import RDNA3
 
+from .pipeline import PATCHES_PER_VIEW, Pi05PipelineRdna
+
 
 def enabled(caps, *, num_views, num_steps, chunk_size, cache_frames):
     if caps is not RDNA3 or num_steps != 10 or cache_frames != 1:
@@ -34,6 +36,16 @@ def tokenizer_cache():
         return factory(**kwargs)
 
     return create
+
+
+def validate_patch(weights):
+    # Flattening loses the channel count and kernel geometry checked by conv2d.
+    weight = weights["vision_patch_embedding_w"]
+    bias = weights["vision_patch_embedding_b"]
+    if weight.shape != (1152, 3, 14, 14) or bias.shape != (1152,):
+        raise ValueError(
+            "W7900D SigLIP patch projection expects OIHW (1152, 3, 14, 14) "
+            f"and bias (1152,), got {tuple(weight.shape)} and {tuple(bias.shape)}")
 
 
 class ImageUpload:
@@ -65,6 +77,7 @@ def load_weight(name, value):
 
 
 def load_weights(cpu_weights, kernels, max_prompt_len):
+    validate_patch(cpu_weights)
     gate = cpu_weights.pop("encoder_ffn_gate_w")
     up = cpu_weights.pop("encoder_ffn_up_w")
     merged = torch.cat((gate.to("cuda"), up.to("cuda")), dim=-1)
@@ -72,3 +85,22 @@ def load_weights(cpu_weights, kernels, max_prompt_len):
     weights = {k: load_weight(k, v) for k, v in cpu_weights.items()}
     weights["encoder_ffn_gate_up_w"] = merged
     return weights
+
+
+class Pi05PipelineW7900d(Pi05PipelineRdna):
+    """Keep the shared layer traversal, with a matrix multiply for patch extraction."""
+
+    def _vision_patch(self, images_nhwc):
+        # SigLIP has non-overlapping 14x14 patches. Flatten CHW within
+        # each patch to match the convolution reduction and BF16 bias add.
+        # The first block overwrites vision_norm before reading it.
+        rows = self.num_views * PATCHES_PER_VIEW
+        x = self.buf["vision_norm"].view(-1)[:rows * 588].view(rows, 588)
+        patches = images_nhwc.view(self.num_views, 16, 14, 16, 14, 3).permute(0, 1, 3, 5, 2, 4)
+        x.view_as(patches).copy_(patches)
+        weight = self.w["vision_patch_embedding_w"].flatten(1)
+        out = self.buf["vision_x"]
+        torch.mm(x, weight.t(), out=out.view(rows, -1))
+        out.add_(self.w["vision_patch_embedding_b"])
+        self._save("patch", out.view(self.num_views, 16, 16, -1).permute(0, 3, 1, 2))
+        out.add_(self.w["vision_position_embedding"])
