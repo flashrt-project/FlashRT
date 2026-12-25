@@ -404,3 +404,43 @@ def test_streamed_smallm_policy_stays_on_validated_target():
 
     assert RDNA35.streamed_smallm_max_rows == 0
     assert RDNA3.streamed_smallm_max_rows == RDNA4.streamed_smallm_max_rows == 16
+
+
+@pytest.mark.parametrize("use_openpi", [False, True])
+def test_pi05_processor_reuse_is_local_and_retokenizes_state(monkeypatch, use_openpi):
+    import sys
+    import numpy as np
+    import torch
+    from flash_rt.amd.models.pi05_rdna.w7900d import tokenizer_cache
+    from flash_rt.frontends.torch.pi05_checkpoint import _embed_prompt
+    from flash_rt.utils import paligemma_tokenizer
+
+    created = []
+
+    class Processor:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def tokenize(self, text, *, state):
+            return np.array([1, int(state[0] > 0)]), np.ones(2, dtype=bool)
+
+        def Encode(self, text, *, add_bos):
+            return [1, int("State: 192 " in text)]
+
+    module = SimpleNamespace(PaligemmaTokenizer=Processor) if use_openpi else None
+    monkeypatch.setitem(sys.modules, "openpi.models.tokenizer", module)
+    monkeypatch.setattr(paligemma_tokenizer, "load_paligemma_sentencepiece", Processor)
+    weights = torch.eye(2, dtype=torch.bfloat16)
+
+    def encode(value, cache=None):
+        return _embed_prompt("place", weights, state=np.array([value]),
+                             device="cpu", make_tokenizer=cache)[0]
+
+    cache = tokenizer_cache()
+    first = encode(-0.5, cache)
+    second = encode(0.5, cache)
+    assert len(created) == 1 and not torch.equal(first, second)
+    assert torch.equal(first, encode(-0.5, tokenizer_cache()))
+    assert torch.equal(first, encode(-0.5))
+    assert torch.equal(second, encode(0.5))
+    assert len(created) == 4

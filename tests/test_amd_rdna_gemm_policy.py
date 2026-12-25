@@ -105,3 +105,34 @@ def test_reference_rows_requires_explicit_native_nt(dispatch):
     with pytest.raises(ValueError, match="reference_rows requires"):
         backend.linear(None, None, None, weight_transposed=True, reference_rows=72)
     assert dispatch.calls == [] and backend._runner.calls == []
+
+
+def test_pi05_profile_requires_exact_active_device_and_config(monkeypatch):
+    from flash_rt.amd.hardware.capabilities_rdna import RDNA3, RDNA35, RDNA4
+    from flash_rt.amd.models.pi05_rdna.w7900d import enabled
+
+    monkeypatch.delenv("FLASHRT_RDNA35_HIP_SMALLM", raising=False)
+    options = ("FLASHRT_RDNA35_GEMM_AUTOTUNE", "FLASHRT_RDNA35_GEMM_ALGOS")
+    for key in options:
+        monkeypatch.delenv(key, raising=False)
+    profile = dict(num_views=2, num_steps=10, chunk_size=10, cache_frames=1)
+    props = SimpleNamespace(name="AMD Radeon Pro W7900D", gcnArchName="gfx1100:sramecc-")
+    for target in (RDNA35, RDNA4):
+        assert not enabled(target, **profile)
+    for key in profile:
+        assert not enabled(RDNA3, **{**profile, key: profile[key] + 1})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", {1: props}.__getitem__)
+    assert enabled(RDNA3, **profile)
+    with monkeypatch.context() as disabled:
+        disabled.setenv("FLASHRT_RDNA35_HIP_SMALLM", "0")
+        assert not enabled(RDNA3, **profile)
+    for key in options:
+        with monkeypatch.context() as explicit:
+            explicit.setenv(key, "1")
+            assert not enabled(RDNA3, **profile)
+    props.gcnArchName = "gfx1201"
+    assert not enabled(RDNA3, **profile)
+    props.gcnArchName = "gfx1100"
+    for props.name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "unknown"):
+        assert not enabled(RDNA3, **profile)

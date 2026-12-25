@@ -479,3 +479,49 @@ def test_independent_reference_fixture(model, reference_path,
             # BF16 end-to-end acceptance bounds; do not loosen them based on a failing run.
             np.testing.assert_allclose(actual, expected, atol=.1, rtol=.03)
             assert cosine >= .999
+
+
+def test_w7900d_prefix_and_input_layout(model):
+    torch = pytest.importorskip("torch")
+
+    frontend = model.pipeline
+    props = torch.cuda.get_device_properties(frontend._image_buf.device)
+    expected = (
+        props.name == "AMD Radeon Pro W7900D"
+        and _visible_rdna_arch() == "gfx1100"
+        and (frontend.num_views, frontend.num_steps, frontend.chunk_size,
+             frontend._cache_frames) == (2, 10, 10, 1)
+        and os.getenv("FLASHRT_RDNA35_HIP_SMALLM", "1") == "1"
+        and "FLASHRT_RDNA35_GEMM_AUTOTUNE" not in os.environ
+        and "FLASHRT_RDNA35_GEMM_ALGOS" not in os.environ
+    )
+    assert (frontend._image_u8 is not None) == expected
+    assert frontend.weights["embedding_weight"].is_cpu == expected
+    if not expected:
+        return
+
+    _check_patch_upload(frontend)
+
+
+def test_w7900d_three_view_prefix(model):
+    if model.pipeline._image_u8 is None:
+        pytest.skip("requires the W7900D profile")
+    frontend = type(model.pipeline)(_checkpoint(), num_views=3, chunk_size=50,
+                                    action_dim=model.pipeline.action_dim)
+    assert frontend.weights["embedding_weight"].is_cpu
+    frontend.set_prompt("pick up the object")
+    _check_patch_upload(frontend)
+    images = _images()
+    result = frontend.infer({"images": [*images, images[0][:, ::-1]]})
+    assert result["actions"].shape == (50, frontend.action_dim)
+    assert np.isfinite(result["actions"]).all()
+
+
+def _check_patch_upload(frontend):
+    torch = pytest.importorskip("torch")
+    pixels = (np.arange(224 * 224 * 3) % 256).astype(np.uint8).reshape(224, 224, 3)
+    images = [pixels[:, ::-1], pixels[::-1], pixels][:frontend.num_views]
+    with torch.inference_mode():
+        frontend._fill_images({"images": images})
+        normalized = np.stack(images).astype(np.float32) / 127.5 - 1.0
+        assert torch.equal(frontend._image_buf.cpu(), torch.from_numpy(normalized).bfloat16())

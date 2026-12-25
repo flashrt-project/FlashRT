@@ -1,0 +1,74 @@
+"""BF16 Pi0.5 execution on Radeon Pro W7900D."""
+
+import os
+from functools import lru_cache
+
+import numpy as np
+import torch
+
+from flash_rt.amd.hardware.capabilities_rdna import RDNA3
+
+
+def enabled(caps, *, num_views, num_steps, chunk_size, cache_frames):
+    if caps is not RDNA3 or num_steps != 10 or cache_frames != 1:
+        return False
+    if (num_views, chunk_size) not in ((2, 10), (3, 50)):
+        return False
+    # Preserve explicit requests for the existing GEMM policy.
+    if (os.getenv("FLASHRT_RDNA35_HIP_SMALLM", "1") != "1"
+            or "FLASHRT_RDNA35_GEMM_AUTOTUNE" in os.environ
+            or "FLASHRT_RDNA35_GEMM_ALGOS" in os.environ):
+        return False
+    # Several workstation and gaming cards share the same ISA. Check the
+    # device on which the frontend will actually allocate its tensors.
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return (props.name == "AMD Radeon Pro W7900D"
+            and props.gcnArchName.split(":", 1)[0] == caps.gpu_arch)
+
+
+def tokenizer_cache():
+    # Cache only the processors for this frontend. Always tokenize the
+    # current state, including updates with an unchanged prompt length.
+    @lru_cache(maxsize=2)
+    def create(factory, **kwargs):
+        return factory(**kwargs)
+
+    return create
+
+
+class ImageUpload:
+    """Stage validated uint8 views in one transfer before graph replay."""
+
+    def __init__(self, out):
+        self.host = torch.empty(out.shape, device="cpu", dtype=torch.uint8, pin_memory=True)
+        self.array = self.host.numpy()
+        self.pixels = torch.empty_like(out, dtype=torch.uint8)
+        self.indices = torch.empty_like(out, dtype=torch.int32)
+        # Use the original CPU arithmetic, including rounding near pixel 127.
+        values = np.arange(256, dtype=np.float32) / 127.5 - 1.0
+        self.lut = torch.from_numpy(values).to(out.dtype).to(out.device)
+
+    def copy(self, out, images):
+        for index, image in enumerate(images):
+            np.copyto(self.array[index], image)
+        # Complete the upload before reusing host storage, even on a failed frame.
+        self.pixels.copy_(self.host)
+        self.indices.copy_(self.pixels)
+        torch.index_select(self.lut, 0, self.indices.view(-1), out=out.view(-1))
+
+
+def load_weight(name, value):
+    if name == "embedding_weight":
+        # Lookup runs before capture. Transfer only the embedded prompt.
+        return value
+    return value.to("cuda").contiguous()
+
+
+def load_weights(cpu_weights, kernels, max_prompt_len):
+    gate = cpu_weights.pop("encoder_ffn_gate_w")
+    up = cpu_weights.pop("encoder_ffn_up_w")
+    merged = torch.cat((gate.to("cuda"), up.to("cuda")), dim=-1)
+    del gate, up
+    weights = {k: load_weight(k, v) for k, v in cpu_weights.items()}
+    weights["encoder_ffn_gate_up_w"] = merged
+    return weights

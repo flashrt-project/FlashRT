@@ -246,7 +246,8 @@ def convert_pi05_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict
 
 
 def _embed_prompt(prompt_text: str, embedding_weight: torch.Tensor,
-                  max_len: int = 48, state=None, *, device="cuda") -> tuple[torch.Tensor, int]:
+                  max_len: int = 48, state=None, *, device="cuda",
+                  make_tokenizer=None) -> tuple[torch.Tensor, int]:
     """Tokenise + embed via PaliGemma embedding table (device, bf16)."""
     # PaliGemma tokenizer resolution — see
     # `flash_rt.utils.paligemma_tokenizer` for the search order and
@@ -255,7 +256,8 @@ def _embed_prompt(prompt_text: str, embedding_weight: torch.Tensor,
         # Preferred: openpi's PaligemmaTokenizer (exact same vocab,
         # same prompt prefix logic FlashRT was built against).
         from openpi.models.tokenizer import PaligemmaTokenizer
-        tokenizer = PaligemmaTokenizer(max_len=max_len)
+        tokenizer = (PaligemmaTokenizer(max_len=max_len) if make_tokenizer is None
+                     else make_tokenizer(PaligemmaTokenizer, max_len=max_len))
         tokens_np, mask_np = tokenizer.tokenize(prompt_text, state=state)
         prompt_len = int(mask_np.sum())
         token_ids = torch.tensor(
@@ -267,7 +269,8 @@ def _embed_prompt(prompt_text: str, embedding_weight: torch.Tensor,
         from flash_rt.utils.paligemma_tokenizer import (
             load_paligemma_sentencepiece,
         )
-        sp = load_paligemma_sentencepiece()
+        sp = (load_paligemma_sentencepiece() if make_tokenizer is None
+              else make_tokenizer(load_paligemma_sentencepiece))
         if state is None:
             # 108 is PaliGemma's `\n` token, used by openpi as the
             # prompt-end separator before the action prefix.

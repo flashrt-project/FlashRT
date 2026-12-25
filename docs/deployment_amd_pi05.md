@@ -375,6 +375,32 @@ storage with Q. The backend uses the existing decoder path when a workspace
 is unavailable. To compare with that path on the same workload, set
 `FLASHRT_RDNA3_HIP_GQA_FAST=0` before loading the model.
 
+### W7900D input handling
+
+The BF16 frontend checks the active device name (`AMD Radeon Pro W7900D`)
+and `gfx1100` at setup. Two views with horizon 10 and three views with
+horizon 50 use the same input path for ten steps and `cache_frames=1`.
+The frontend uploads all uint8 images together and normalizes them
+with a lookup table. Each frontend retains its own tokenizer and recomputes
+the embedding for every prompt update, including equal-length state changes.
+The embedding table stays on the CPU (about 1005 MiB for this checkpoint),
+saving the same amount of device storage. Set the tokenizer path before
+loading the model.
+
+For three views, set `action_horizon` to 50 in the checkpoint's
+`config.json` when using `load_model`, or pass `chunk_size=50` to
+the RDNA frontend directly. For 14-dimensional ALOHA states
+use an environment with `openpi.models.tokenizer` available. The existing
+SentencePiece fallback pads the state to 32 dimensions. The frontend
+treats a black image as a valid view and has no per-camera mask.
+
+Setting `FLASHRT_RDNA35_GEMM_AUTOTUNE` or `FLASHRT_RDNA35_GEMM_ALGOS`
+explicitly, or disabling `FLASHRT_RDNA35_HIP_SMALLM`, preserves the previous
+W7900D path, including input handling and projection policy.
+Other devices and configurations retain their existing behavior.
+
+### W7900D baseline with timed GEMM selection
+
 The performance validation workload uses `Fisher-Wang/pi05-libero-pytorch` revision
 `ab107fbe6661e8abfec0f13dc27bfd3fafe24c69`, batch 1, two 224x224 RGB views,
 10 denoising steps, horizon 10, action dimension 7, `cache_frames=1`,
@@ -389,7 +415,7 @@ tokens, not token padding; the two images contribute another 512 tokens.
 | gfx1100 BF16 with streamed projections and dense-prefix SDPA | 80.51 ms | 78.12 ms |
 
 The table reports the mean of per-process P50 values across 12 independent
-processes. Use `OMP_NUM_THREADS=8`, default GEMM autotuning, 30 warmups and
+processes. Use `OMP_NUM_THREADS=8`, `FLASHRT_RDNA35_GEMM_AUTOTUNE=1`, 30 warmups and
 100 synchronized measurements per process.
 `predict` uses the public eager path, including input handling, Python
 dispatch, transfers and CPU output. Replay uses a separately captured GPU
@@ -405,7 +431,7 @@ this on each checkout. The existing `examples/quickstart.py` remains useful
 for smoke tests; its state-free input is a different workload.
 
 ```bash
-OMP_NUM_THREADS=8 python - <<'PYBENCH'
+FLASHRT_RDNA35_GEMM_AUTOTUNE=1 OMP_NUM_THREADS=8 python - <<'PYBENCH'
 import os, time
 import numpy as np
 import torch
@@ -574,7 +600,8 @@ selection can choose different hipBLASLt algorithms even for identical source;
 record an unchanged-source control when investigating small latency differences.
 `FLASHRT_RDNA35_GEMM_AUTOTUNE=0` uses the library heuristic and can help isolate
 selection variance, but it changes the execution plan. Report that diagnostic
-separately from default-autotune deployment timings.
+separately from deployment timings. Explicitly setting either GEMM variable
+also disables both W7900D profiles above, including tokenizer reuse.
 
 ## Feature matrix
 
@@ -623,9 +650,11 @@ part of the source distribution.
 
 `flash_rt.models.pi05.torch_pipeline.Pi05TorchPipeline` owns the tensor model
 semantics: vision layers, prefix encoding, decoder layers and denoising steps.
-It accepts tensor-operation, GEMM and attention providers. The RDNA module is
-only a constructor binding; it contains no model traversal. Native operation
-selection lives in `flash_rt.amd.hardware.rdna35.ops`, `gemm` and `attention`.
+It accepts tensor-operation, GEMM and attention providers. The RDNA
+binding keeps this traversal. At setup, `models/pi05_rdna/profile.py` binds
+the weight layout, input staging and providers.
+Shared native operations live in `flash_rt.amd.hardware.rdna35.ops`,
+`gemm` and `attention`.
 `capabilities_rdna.py` validates the exact ISA and selects the `rdna3`, `rdna35`
 or `rdna4` providers at setup. The shared frontend is `frontends/torch/pi05_rdna.py`
 and its thin model binding is `models/pi05_rdna/pipeline.py`.
