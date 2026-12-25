@@ -91,7 +91,9 @@ if(GPU_ARCH_BASE MATCHES "^(gfx1100|gfx1151|gfx1201)$")
     gemm/smallm_wmma_rdna.hip
   )
   if(GPU_ARCH_BASE STREQUAL "gfx1100")
-    list(APPEND FLASHRT_AMD_SOURCES gemm/pi05_decoder_w7900d_rdna.hip)
+    list(APPEND FLASHRT_AMD_SOURCES
+      gemm/pi05_decoder_w7900d_rdna.hip
+      gemm/pi05_encoder_geglu_w7900d_rdna.hip)
   endif()
 else()
   set(FLASHRT_AMD_SOURCES

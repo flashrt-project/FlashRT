@@ -414,17 +414,26 @@ Other devices and configurations retain their existing behavior.
 
 Both profiles project non-overlapping SigLIP patches with a matrix
 multiply over 256 rows per view. Three views use library GEMMs for the
-encoder FFN and the existing 50-row decoder.
+encoder FFN and the existing 50-row decoder. Only the two-view profile
+uses the fused HIP Gate/Up and GeGLU kernel, with the merged encoder
+FFN enabled and a prompt capacity of at most 200 tokens.
+It rounds the projections to BF16, then applies GELU and multiplication
+in FP32 with a single BF16 store. The packed weights preserve the measured
+K traversal of the 96-column NT kernel on ROCm 10.1. Other library versions
+may choose a different reduction order. Larger capacities, split projections
+and extensions without this optional kernel use the library path.
 
 The W7900D loader repacks the shared converter's BF16 output on the
-device. Other devices keep the existing loader.
+device. For the fused FFN it stages one Gate/Up layer at a time, avoiding
+a full merged copy on the host. Other devices keep the existing loader.
 The attention and FFN linears in the vision and encoder blocks use NT
-weights. The multimodal projector retains
+weights outside the fused GeGLU kernel. The multimodal projector retains
 its original layout.
 The runner queries hipBLASLt for each exact shape without timing kernels
 on the first request. With 513–712 encoder rows (including padding),
 it prefers measured tile families for the two-view FFN Down projection.
-The library heuristic handles longer prompts and missing tile matches.
+The library heuristic handles Gate/Up when fusion is unavailable, as well
+as longer prompts and missing tile matches.
 The existing prompt capacity, attention masks and Graph interface still apply.
 
 Selection depends on the installed hipBLASLt version and its heuristic
@@ -685,7 +694,7 @@ semantics: vision layers, prefix encoding, decoder layers and denoising steps.
 It accepts tensor-operation, GEMM and attention providers. The RDNA
 binding keeps this traversal. At setup, `models/pi05_rdna/profile.py` binds
 the weight layout, input staging and providers. The W7900D profile
-specializes patch extraction in the model package.
+specializes patch extraction and GeGLU in the model package.
 Shared native operations live in `flash_rt.amd.hardware.rdna35.ops`,
 `gemm` and `attention`.
 `capabilities_rdna.py` validates the exact ISA and selects the `rdna3`, `rdna35`

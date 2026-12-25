@@ -9,6 +9,7 @@ import torch
 from flash_rt.amd.hardware.capabilities_rdna import RDNA3
 from flash_rt.amd.hardware.rdna3 import Rdna3AttentionBackend, Rdna3GemmBackend
 
+from . import encoder_geglu
 from .pipeline import PATCHES_PER_VIEW, Pi05PipelineRdna
 
 
@@ -87,11 +88,15 @@ def load_weight(name, value):
     return value
 
 
-def load_weights(cpu_weights, kernels, max_prompt_len):
+def load_weights(cpu_weights, kernels, max_prompt_len, *, num_views):
     validate_patch(cpu_weights)
     gate = cpu_weights.pop("encoder_ffn_gate_w")
     up = cpu_weights.pop("encoder_ffn_up_w")
-    merged = torch.cat((gate.to("cuda").mT, up.to("cuda").mT), dim=1).mT
+    # Three views already have 768 image tokens, outside the packed kernel.
+    if num_views == 2 and encoder_geglu.supported(kernels, max_prompt_len):
+        merged = encoder_geglu.load_layers(gate, up)
+    else:
+        merged = torch.cat((gate.to("cuda").mT, up.to("cuda").mT), dim=1).mT
     del gate, up
     weights = {k: load_weight(k, v) for k, v in cpu_weights.items()}
     weights["encoder_ffn_gate_up_w"] = merged
@@ -131,6 +136,17 @@ class PrefixGemm(Rdna3GemmBackend):
 
 class Pi05PipelineW7900d(Pi05PipelineRdna):
     """Keep the shared layer traversal, with a matrix multiply for patch extraction."""
+
+    def _encoder_geglu(self, hidden, norm, weight, gate_up, gate, up):
+        if weight.ndim == 2:
+            return super()._encoder_geglu(hidden, norm, weight, gate_up, gate, up)
+        rows = norm.shape[0]
+        if not self.ops.merged_encoder_ffn or not 513 <= rows <= 712:
+            # The ATen comparison path can change providers after loading.
+            return super()._encoder_geglu(
+                hidden, norm, encoder_geglu.unpack(weight), gate_up, gate, up)
+        encoder_geglu.run(self.ops.fvk.pi05_encoder_geglu_rdna3_w7900d,
+                          hidden, norm, weight, gate_up)
 
     def _vision_patch(self, images_nhwc):
         # SigLIP has non-overlapping 14x14 patches. Flatten CHW within

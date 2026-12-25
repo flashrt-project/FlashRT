@@ -93,6 +93,9 @@ void attention_decoder_gqa_splitkey_rdna(
     int kv_rows, int query_heads, int head_dim, int valid_prefix,
     int suffix_start, float scale, int keys_per_iteration, hipStream_t stream);
 #if defined(FLASHRT_AMD_RDNA3)
+void pi05_encoder_geglu_rdna3_w7900d(__hip_bfloat16 *out, const __hip_bfloat16 *x,
+                               const __hip_bfloat16 *packed, __hip_bfloat16 *scratch,
+                               int rows, hipStream_t stream);
 // gfx1100 WMMA row-tile decoder GQA (same raw-pointer ABI as the kernels
 // above; the output may alias the query exactly).
 void attention_decoder_gqa_wmma_rdna(const __hip_bfloat16 *query,
@@ -1279,6 +1282,17 @@ PYBIND11_MODULE(flash_rt_amd_kernels, module) {
              });
 
 #if defined(FLASHRT_AMD_RDNA3)
+  // BF16 out[M,16384], X[M,2048], packed[1024,128,2,2,16,8],
+  // scratch >= ceil(M/16)*16*4096 BF16 elements. All four buffers are disjoint.
+  module.def("pi05_encoder_geglu_rdna3_w7900d",
+             [](uintptr_t out, uintptr_t x, uintptr_t packed, uintptr_t scratch,
+                int rows, uintptr_t stream) {
+               pi05_encoder_geglu_rdna3_w7900d(
+                   typed_ptr<__hip_bfloat16>(out), const_typed_ptr<__hip_bfloat16>(x),
+                   const_typed_ptr<__hip_bfloat16>(packed), typed_ptr<__hip_bfloat16>(scratch),
+                   rows, to_stream(stream));
+             });
+
   module.def(
       "attention_decoder_gqa_wmma_rdna",
       [](uintptr_t output, uintptr_t query, uintptr_t key, uintptr_t value,
