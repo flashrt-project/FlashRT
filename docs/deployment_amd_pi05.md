@@ -362,6 +362,17 @@ Weights are transposed once before capture, adding 0.58 GiB for the standard
 path; the action projection retains its native M <= 48 path. Setting
 `FLASHRT_RDNA35_HIP_SMALLM=0` disables these prepared projections.
 
+On an active `AMD Radeon Pro W7900D` (`gfx1100`), two views, ten denoising
+steps, horizon ten and `cache_frames=1` select a tiled copy of those four
+weights. The decoder loads 16-by-16 weight tiles and retains the same
+split-K partitions and FP32 summation order. The tiled copy replaces the
+regular transpose. Prompt length does not affect this choice.
+
+Rebuild the gfx1100 extension to use this path. Setting either
+`FLASHRT_RDNA35_GEMM_AUTOTUNE` or `FLASHRT_RDNA35_GEMM_ALGOS` explicitly
+keeps the previous decoder layout. The small-M switch above still applies.
+Other devices and profiles keep their existing backends.
+
 Dense encoder prefixes use SDPA; padded prefixes retain the native kernel.
 Native decoder GQA, normalization, RoPE, activation and residual fusions
 remain enabled.
@@ -374,6 +385,66 @@ blocks and a second kernel merges them into the BF16 output, which can share
 storage with Q. The backend uses the existing decoder path when a workspace
 is unavailable. To compare with that path on the same workload, set
 `FLASHRT_RDNA3_HIP_GQA_FAST=0` before loading the model.
+
+### W7900D input handling
+
+The BF16 frontend checks the active device name (`AMD Radeon Pro W7900D`)
+and `gfx1100` at setup. Two views with horizon 10 and three views with
+horizon 50 use the same input path for ten steps and `cache_frames=1`.
+The frontend uploads all uint8 images together and normalizes them
+with a lookup table. Each frontend retains its own tokenizer and recomputes
+the embedding for every prompt update, including equal-length state changes.
+The embedding table stays on the CPU (about 1005 MiB for this checkpoint),
+saving the same amount of device storage. Set the tokenizer path before
+loading the model.
+
+For three views, set `action_horizon` to 50 in the checkpoint's
+`config.json` when using `load_model`, or pass `chunk_size=50` to
+the RDNA frontend directly. For 14-dimensional ALOHA states
+use an environment with `openpi.models.tokenizer` available. The existing
+SentencePiece fallback pads the state to 32 dimensions. The frontend
+treats a black image as a valid view and has no per-camera mask.
+
+Setting `FLASHRT_RDNA35_GEMM_AUTOTUNE` or `FLASHRT_RDNA35_GEMM_ALGOS`
+explicitly, or disabling `FLASHRT_RDNA35_HIP_SMALLM`, preserves the previous
+W7900D path, including input handling and projection policy.
+Other devices and configurations retain their existing behavior.
+
+### W7900D prefix projections
+
+Both profiles project non-overlapping SigLIP patches with a matrix
+multiply over 256 rows per view. Three views use library GEMMs for the
+encoder FFN and the existing 50-row decoder. Only the two-view profile
+uses the fused HIP Gate/Up and GeGLU kernel, with the merged encoder
+FFN enabled and a prompt capacity of at most 200 tokens.
+It rounds the projections to BF16, then applies GELU and multiplication
+in FP32 with a single BF16 store. The packed weights preserve the measured
+K traversal of the 96-column NT kernel on ROCm 10.1. Other library versions
+may choose a different reduction order. Larger capacities, split projections
+and extensions without this optional kernel use the library path.
+
+The W7900D loader repacks the shared converter's BF16 output on the
+device. For the fused FFN it stages one Gate/Up layer at a time, avoiding
+a full merged copy on the host. Other devices keep the existing loader.
+The attention and FFN linears in the vision and encoder blocks use NT
+weights outside the fused GeGLU kernel. The multimodal projector retains
+its original layout.
+The runner queries hipBLASLt for each exact shape without timing kernels
+on the first request. With 513–712 encoder rows (including padding),
+it prefers measured tile families for the two-view FFN Down projection.
+The library heuristic handles Gate/Up when fusion is unavailable, as well
+as longer prompts and missing tile matches.
+The existing prompt capacity, attention masks and Graph interface still apply.
+Both profiles round the inverse rotary frequencies to BF16
+before multiplying positions in FP32, following the BF16 buffers in the
+OpenPI PyTorch policy. The shared implementation keeps inverse frequencies
+in FP32. Actions can differ, especially near contact or release.
+
+Selection depends on the installed hipBLASLt version and its heuristic
+ordering. Revalidate action quality when changing the stack, particularly
+near gripper transitions. Rebuild the gfx1100 extension after updating.
+
+### W7900D baseline with timed GEMM selection
 
 The performance validation workload uses `Fisher-Wang/pi05-libero-pytorch` revision
 `ab107fbe6661e8abfec0f13dc27bfd3fafe24c69`, batch 1, two 224x224 RGB views,
@@ -389,7 +460,7 @@ tokens, not token padding; the two images contribute another 512 tokens.
 | gfx1100 BF16 with streamed projections and dense-prefix SDPA | 80.51 ms | 78.12 ms |
 
 The table reports the mean of per-process P50 values across 12 independent
-processes. Use `OMP_NUM_THREADS=8`, default GEMM autotuning, 30 warmups and
+processes. Use `OMP_NUM_THREADS=8`, `FLASHRT_RDNA35_GEMM_AUTOTUNE=1`, 30 warmups and
 100 synchronized measurements per process.
 `predict` uses the public eager path, including input handling, Python
 dispatch, transfers and CPU output. Replay uses a separately captured GPU
@@ -405,7 +476,7 @@ this on each checkout. The existing `examples/quickstart.py` remains useful
 for smoke tests; its state-free input is a different workload.
 
 ```bash
-OMP_NUM_THREADS=8 python - <<'PYBENCH'
+FLASHRT_RDNA35_GEMM_AUTOTUNE=1 OMP_NUM_THREADS=8 python - <<'PYBENCH'
 import os, time
 import numpy as np
 import torch
@@ -562,8 +633,8 @@ same-process parity and performance comparisons:
 | `FLASHRT_RDNA35_PRECOMPUTE_MODULATION` | `1` | prepare timestep modulation before inference |
 | `FLASHRT_RDNA35_HIP_GQA_KEYS` | `4` | split-key group size: 1, 2, 4, or 8 |
 | `FLASHRT_RDNA35_COMPACT_ENCODER` | `1` | execute only the valid image + prompt prefix |
-| `FLASHRT_RDNA35_GEMM_AUTOTUNE` | `1` | instance-local timed hipBLASLt algorithm selection |
-| `FLASHRT_RDNA35_GEMM_ALGOS` | `16` | candidate count for the local GEMM selection |
+| `FLASHRT_RDNA35_GEMM_AUTOTUNE` | off for the [W7900D prefix profile](#w7900d-prefix-projections), `1` elsewhere | instance-local timed hipBLASLt algorithm selection |
+| `FLASHRT_RDNA35_GEMM_ALGOS` | `16` | candidate count for timed selection |
 
 No generated algorithm CSV is shipped and no process-global PyTorch
 TunableOp state is modified. Triton is not a runtime dependency.
@@ -574,7 +645,8 @@ selection can choose different hipBLASLt algorithms even for identical source;
 record an unchanged-source control when investigating small latency differences.
 `FLASHRT_RDNA35_GEMM_AUTOTUNE=0` uses the library heuristic and can help isolate
 selection variance, but it changes the execution plan. Report that diagnostic
-separately from default-autotune deployment timings.
+separately from deployment timings. Explicitly setting either GEMM variable
+also disables both W7900D profiles above, including tokenizer reuse.
 
 ## Feature matrix
 
@@ -623,9 +695,12 @@ part of the source distribution.
 
 `flash_rt.models.pi05.torch_pipeline.Pi05TorchPipeline` owns the tensor model
 semantics: vision layers, prefix encoding, decoder layers and denoising steps.
-It accepts tensor-operation, GEMM and attention providers. The RDNA module is
-only a constructor binding; it contains no model traversal. Native operation
-selection lives in `flash_rt.amd.hardware.rdna35.ops`, `gemm` and `attention`.
+It accepts tensor-operation, GEMM and attention providers. The RDNA
+binding keeps this traversal. At setup, `models/pi05_rdna/profile.py` binds
+the weight layout, input staging and providers. The W7900D profile
+specializes patch extraction and GeGLU in the model package.
+Shared native operations live in `flash_rt.amd.hardware.rdna35.ops`,
+`gemm` and `attention`.
 `capabilities_rdna.py` validates the exact ISA and selects the `rdna3`, `rdna35`
 or `rdna4` providers at setup. The shared frontend is `frontends/torch/pi05_rdna.py`
 and its thin model binding is `models/pi05_rdna/pipeline.py`.

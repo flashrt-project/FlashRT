@@ -87,6 +87,65 @@ def test_smallm_weight_preparation_matches_the_rdna_target(model):
     assert len(gemm._smallm_weights) == expected_count
 
 
+def test_w7900d_decoder_matches_original_layout(model, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from flash_rt.amd import flash_rt_amd_kernels as ext
+    from flash_rt.amd.models.pi05_rdna.pipeline import DEC_L
+    from flash_rt.amd.models.pi05_rdna.w7900d import DecoderGemm
+
+    frontend = model.pipeline
+    pipeline = frontend.pipeline
+    gemm = pipeline.gemm
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (props.name != "AMD Radeon Pro W7900D" or _visible_rdna_arch() != "gfx1100"
+            or frontend.chunk_size != 10 or not gemm.hip_smallm
+            or "FLASHRT_RDNA35_GEMM_AUTOTUNE" in os.environ
+            or "FLASHRT_RDNA35_GEMM_ALGOS" in os.environ):
+        pytest.skip("requires the default W7900D ten-row profile")
+    assert isinstance(gemm, DecoderGemm)
+    launches = []
+    launch = ext.pi05_decoder_w7900d_rdna
+
+    def record(*args):
+        launches.append(args[3:6])
+        launch(*args)
+
+    monkeypatch.setattr(ext, "pi05_decoder_w7900d_rdna", record)
+    observation = {"images": _images()}
+    noise = np.random.default_rng(43).standard_normal((10, 32)).astype(np.float32)
+    tiled = frontend.infer(observation, noise=noise, debug=True)
+    assert len(launches) == frontend.num_steps * DEC_L * (3 + int(pipeline.ops.merged_decoder_ffn))
+
+    # Keep the same tuned prefix and all its input tensors.
+    launches.clear()
+    original = {key: (w, w.t().contiguous()) for key, (w, _) in gemm._smallm_weights.items()}
+    monkeypatch.setattr(gemm, "_smallm_weights", original)
+    stock = frontend.infer(observation, noise=noise, debug=True)
+    assert not launches
+    for key in ("raw_actions", "actions"):
+        np.testing.assert_array_equal(tiled[key], stock[key])
+
+
+def test_w7900d_decoder_gate_up_matches_checkpoint(model):
+    torch = pytest.importorskip("torch")
+    from safetensors import safe_open
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
+    from flash_rt.executors.torch_weights import _autodetect_strip_prefix
+
+    frontend = model.pipeline
+    if not isinstance(frontend.pipeline, Pi05PipelineW7900d):
+        pytest.skip("requires the two-view W7900D profile")
+    weights = frontend.weights["decoder_ffn_gate_up_w"]
+    assert weights.is_contiguous() and weights.dtype == torch.bfloat16
+    with safe_open(frontend._checkpoint_path, framework="pt") as checkpoint:
+        prefix = _autodetect_strip_prefix(set(checkpoint.keys())) or ""
+        for index in (0, len(weights) - 1):
+            layer = f"{prefix}paligemma_with_expert.gemma_expert.model.layers.{index}.mlp"
+            for name, half in zip(("gate", "up"), weights[index].chunk(2, dim=1)):
+                expected = checkpoint.get_tensor(f"{layer}.{name}_proj.weight").bfloat16()
+                assert torch.equal(half.t().cpu(), expected)
+
+
 def test_actions_are_finite_and_match_checkpoint_profile(model):
     frontend = model.pipeline
     noise = np.random.default_rng(19).standard_normal(
@@ -479,3 +538,81 @@ def test_independent_reference_fixture(model, reference_path,
             # BF16 end-to-end acceptance bounds; do not loosen them based on a failing run.
             np.testing.assert_allclose(actual, expected, atol=.1, rtol=.03)
             assert cosine >= .999
+
+
+def test_w7900d_prefix_and_input_layout(model):
+    torch = pytest.importorskip("torch")
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
+
+    frontend = model.pipeline
+    pipe = frontend.pipeline
+    props = torch.cuda.get_device_properties(frontend._image_buf.device)
+    expected = (
+        props.name == "AMD Radeon Pro W7900D"
+        and _visible_rdna_arch() == "gfx1100"
+        and (frontend.num_views, frontend.num_steps, frontend.chunk_size,
+             frontend._cache_frames) == (2, 10, 10, 1)
+        and os.getenv("FLASHRT_RDNA35_HIP_SMALLM", "1") == "1"
+        and "FLASHRT_RDNA35_GEMM_AUTOTUNE" not in os.environ
+        and "FLASHRT_RDNA35_GEMM_ALGOS" not in os.environ
+    )
+    assert isinstance(pipe, Pi05PipelineW7900d) == expected
+    assert pipe.gemm.native_nt == expected
+    assert frontend.weights["embedding_weight"].is_cpu == expected
+    if not expected:
+        return
+
+    assert not pipe.gemm.autotune
+    assert not pipe.gemm._runner.prefer_bf16_nt(32, 16, 16, "absent_tile")
+    _check_patch_upload(frontend)
+
+
+def test_w7900d_three_view_prefix(model):
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d, PrefixGemm
+
+    if not isinstance(model.pipeline.pipeline, Pi05PipelineW7900d):
+        pytest.skip("requires the W7900D profile")
+    frontend = type(model.pipeline)(_checkpoint(), num_views=3, chunk_size=50,
+                                    action_dim=model.pipeline.action_dim)
+    gemm = frontend.pipeline.gemm
+    assert type(gemm) is PrefixGemm
+    assert frontend.weights["encoder_ffn_gate_up_w"].mT.is_contiguous()
+    assert frontend.weights["embedding_weight"].is_cpu
+    frontend.set_prompt("pick up the object")
+    _check_patch_upload(frontend)
+    images = _images()
+    result = frontend.infer({"images": [*images, images[0][:, ::-1]]})
+    assert result["actions"].shape == (50, frontend.action_dim)
+    assert np.isfinite(result["actions"]).all()
+    assert not gemm._prepared_rows
+
+
+def _check_patch_upload(frontend):
+    torch = pytest.importorskip("torch")
+    pipe = frontend.pipeline
+    pixels = (np.arange(224 * 224 * 3) % 256).astype(np.uint8).reshape(224, 224, 3)
+    images = [pixels[:, ::-1], pixels[::-1], pixels][:frontend.num_views]
+    with torch.inference_mode():
+        frontend._fill_images({"images": images})
+        normalized = np.stack(images).astype(np.float32) / 127.5 - 1.0
+        assert torch.equal(frontend._image_buf.cpu(), torch.from_numpy(normalized).bfloat16())
+        pipe._vision_patch(frontend._image_buf)
+        patch = torch.nn.functional.conv2d(
+            frontend._image_buf.permute(0, 3, 1, 2), pipe.w["vision_patch_embedding_w"],
+            pipe.w["vision_patch_embedding_b"], stride=14)
+        reference = patch.flatten(2).transpose(1, 2) + pipe.w["vision_position_embedding"]
+        torch.testing.assert_close(pipe.buf["vision_x"], reference, atol=.03, rtol=.03)
+
+
+def test_w7900d_rotary_frequencies_follow_openpi(model):
+    torch = pytest.importorskip("torch")
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
+
+    pipe = model.pipeline.pipeline
+    if not isinstance(pipe, Pi05PipelineW7900d):
+        pytest.skip("requires the W7900D profile")
+    # OpenPI converts the rotary module buffers when loading the BF16 model.
+    inv_freq = (1.0 / (10000 ** (torch.arange(0, 256, 2).float() / 256))).bfloat16()
+    angles = pipe._positions[:, None].float() * inv_freq.to(pipe.device).float()
+    assert torch.equal(pipe._rope_cos, angles.cos().bfloat16())
+    assert torch.equal(pipe._rope_sin, angles.sin().bfloat16())

@@ -31,8 +31,8 @@ from flash_rt.amd.hardware.capabilities_rdna import (
 from flash_rt.amd.models.pi05_rdna.pipeline import (
     DEC_D,
     ENC_D,
-    Pi05PipelineRdna,
 )
+from flash_rt.amd.models.pi05_rdna.profile import select_profile
 from flash_rt.core.utils.actions import unnormalize_actions
 from flash_rt.core.utils.norm_stats import load_norm_stats, pi05_candidates
 
@@ -75,6 +75,9 @@ def _build_time_embeddings(num_steps: int) -> torch.Tensor:
 class Pi05TorchFrontendAmdRdna:
     """Correctness-first Pi0.5 frontend for AMD RDNA wave32 (3 / 3.5 / 4)."""
 
+    _prompt_device = "cuda"
+    _make_tokenizer = None
+    _image_u8 = None
     _VIEW_KEYS = ("image", "wrist_image", "wrist_image_right")
 
     def __init__(
@@ -159,6 +162,9 @@ class Pi05TorchFrontendAmdRdna:
             pi05_candidates(checkpoint_dir), checkpoint_dir=checkpoint_dir)
         self.action_dim = self._resolve_action_dim(checkpoint_dir, action_dim, self.norm_stats)
 
+        profile = select_profile(
+            caps, fvk, num_views=num_views, num_steps=num_steps,
+            chunk_size=chunk_size, cache_frames=cache_frames)
         cpu_weights = convert_pi05_safetensors(checkpoint)
         cpu_weights["decoder_time_embeds"] = _build_time_embeddings(
             self.num_steps)
@@ -179,18 +185,12 @@ class Pi05TorchFrontendAmdRdna:
              cpu_weights.pop("decoder_ffn_up_w")),
             dim=-1,
         ).contiguous()
-        cpu_weights["encoder_ffn_gate_up_w"] = torch.cat(
-            (cpu_weights.pop("encoder_ffn_gate_w"),
-             cpu_weights.pop("encoder_ffn_up_w")),
-            dim=-1,
-        ).contiguous()
-        self.weights = {
-            key: value.to("cuda", non_blocking=False).contiguous()
-            for key, value in cpu_weights.items()
-        }
+        self._prompt_device = profile.prompt_device
+        self._make_tokenizer = profile.make_tokenizer
+        self.weights = profile.load_weights(cpu_weights, fvk, self.max_prompt_len)
         del cpu_weights
 
-        gemm, attention = caps.make_backends(fvk, self.dtype)
+        gemm, attention = profile.make_backends(fvk, self.dtype)
         gemm.prepare_smallm_weight(
             self.weights["decoder_action_out_proj_w"])
         if self.chunk_size <= caps.streamed_smallm_max_rows:
@@ -199,7 +199,7 @@ class Pi05TorchFrontendAmdRdna:
             for name in _SMALLM_DECODER_WEIGHTS:
                 for layer_weight in self.weights[name]:
                     gemm.prepare_smallm_weight(layer_weight)
-        self.pipeline = Pi05PipelineRdna(
+        self.pipeline = profile.pipeline(
             self.weights,
             fvk,
             gemm,
@@ -215,6 +215,8 @@ class Pi05TorchFrontendAmdRdna:
         self._image_buf = torch.empty(
             self.num_views, IMG_HW, IMG_HW, 3,
             dtype=self.dtype, device="cuda")
+        if profile.image_upload is not None:
+            self._image_u8 = profile.image_upload(self._image_buf)
         self._noise_buf = torch.empty(
             self.chunk_size, ACTION_DIM, dtype=self.dtype, device="cuda")
 
@@ -269,6 +271,8 @@ class Pi05TorchFrontendAmdRdna:
             self.weights["embedding_weight"],
             max_len=self.max_prompt_len,
             state=state,
+            device=self._prompt_device,
+            make_tokenizer=self._make_tokenizer,
         )
         if prompt_len > self.max_prompt_len:
             raise ValueError(
@@ -306,7 +310,11 @@ class Pi05TorchFrontendAmdRdna:
         return images
 
     def _fill_images(self, observation: dict) -> None:
-        for index, image in enumerate(self._gather_view_images(observation)):
+        images = self._gather_view_images(observation)
+        if self._image_u8 is not None:
+            self._image_u8.copy(self._image_buf, images)
+            return
+        for index, image in enumerate(images):
             value = torch.from_numpy(image.astype(np.float32) / 127.5 - 1.0)
             self._image_buf[index].copy_(value.to(self.dtype))
 
