@@ -10,7 +10,7 @@ from flash_rt.amd.hardware.capabilities_rdna import RDNA3
 from flash_rt.amd.hardware.rdna3 import Rdna3AttentionBackend, Rdna3GemmBackend
 
 from . import encoder_geglu
-from .pipeline import PATCHES_PER_VIEW, Pi05PipelineRdna
+from .pipeline import ENC_HD, PATCHES_PER_VIEW, Pi05PipelineRdna
 
 
 def enabled(caps, *, num_views, num_steps, chunk_size, cache_frames):
@@ -147,6 +147,16 @@ class Pi05PipelineW7900d(Pi05PipelineRdna):
                 hidden, norm, encoder_geglu.unpack(weight), gate_up, gate, up)
         encoder_geglu.run(self.ops.fvk.pi05_encoder_geglu_rdna3_w7900d,
                           hidden, norm, weight, gate_up)
+
+    def _init_rope(self):
+        # OpenPI casts both rotary buffers to BF16 when loading the
+        # policy, then promotes them for FP32 phase multiplication.
+        dim = torch.arange(0, ENC_HD, 2, dtype=torch.float32, device="cpu")
+        freq = (1.0 / (10000 ** (dim / ENC_HD))).to(self.dtype)
+        self._positions = torch.arange(self.prefix_capacity + self.chunk_size, device=self.device)
+        phase = torch.outer(self._positions.float(), freq.to(self.device, torch.float32))
+        self._rope_cos = phase.cos().to(self.dtype)
+        self._rope_sin = phase.sin().to(self.dtype)
 
     def _vision_patch(self, images_nhwc):
         # SigLIP has non-overlapping 14x14 patches. Flatten CHW within

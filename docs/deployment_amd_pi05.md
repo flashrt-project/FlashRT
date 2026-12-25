@@ -435,6 +435,10 @@ it prefers measured tile families for the two-view FFN Down projection.
 The library heuristic handles Gate/Up when fusion is unavailable, as well
 as longer prompts and missing tile matches.
 The existing prompt capacity, attention masks and Graph interface still apply.
+Both profiles round the inverse rotary frequencies to BF16
+before multiplying positions in FP32, following the BF16 buffers in the
+OpenPI PyTorch policy. The shared implementation keeps inverse frequencies
+in FP32. Actions can differ, especially near contact or release.
 
 Selection depends on the installed hipBLASLt version and its heuristic
 ordering. Revalidate action quality when changing the stack, particularly

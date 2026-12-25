@@ -602,3 +602,17 @@ def _check_patch_upload(frontend):
             pipe.w["vision_patch_embedding_b"], stride=14)
         reference = patch.flatten(2).transpose(1, 2) + pipe.w["vision_position_embedding"]
         torch.testing.assert_close(pipe.buf["vision_x"], reference, atol=.03, rtol=.03)
+
+
+def test_w7900d_rotary_frequencies_follow_openpi(model):
+    torch = pytest.importorskip("torch")
+    from flash_rt.amd.models.pi05_rdna.w7900d import Pi05PipelineW7900d
+
+    pipe = model.pipeline.pipeline
+    if not isinstance(pipe, Pi05PipelineW7900d):
+        pytest.skip("requires the W7900D profile")
+    # OpenPI converts the rotary module buffers when loading the BF16 model.
+    inv_freq = (1.0 / (10000 ** (torch.arange(0, 256, 2).float() / 256))).bfloat16()
+    angles = pipe._positions[:, None].float() * inv_freq.to(pipe.device).float()
+    assert torch.equal(pipe._rope_cos, angles.cos().bfloat16())
+    assert torch.equal(pipe._rope_sin, angles.sin().bfloat16())
