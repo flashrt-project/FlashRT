@@ -4,6 +4,7 @@ import ctypes as ct
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -121,3 +122,119 @@ def test_native_readout_matches_reference():
     np.testing.assert_allclose(got, expected, atol=4e-7, rtol=1e-7)
     np.testing.assert_array_equal(got[320:], expected[320:])
     np.testing.assert_array_equal(got[:320].reshape(10, 32)[:, 6:], expected[:320].reshape(10, 32)[:, 6:])
+
+
+def test_lite_benchmark_is_adaptive_only(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "tools/bench_pi05_e2e.py"
+    spec = importlib.util.spec_from_file_location("adaptive_bench", script)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    args = [
+        "--observations",
+        "frames",
+        "--checkpoint",
+        "weights",
+        "--output",
+        "report",
+        "--kernel-mode",
+        "lite",
+        "--lite-dir",
+        str(tmp_path),
+    ]
+    assert bench.frontend_options(bench.parse_args(args)) == {"num_views": 2, "pi05_lite": tmp_path}
+    for flag, value in (
+        ("--denoise-schedule", "0123456789"),
+        ("--denoise-schedule", "uniform"),
+        ("--num-steps", "10"),
+        ("--adaptive-window", "10"),
+        ("--adaptive-readout", "heads"),
+        ("--plan-a", "a.pt"),
+        ("--plan-a-stage", "rows"),
+    ):
+        with pytest.raises(SystemExit):
+            bench.parse_args(args + [flag, value])
+
+    (tmp_path / "heads").mkdir()
+    monkeypatch.setattr(A, "_LIBRARY", tmp_path / "lib.so")
+    files = {
+        "lite": "lite.pt",
+        "manifest": "heads/manifest.json",
+        "readout": "heads/readout.npz",
+        "adaptive": "lib.so",
+    }
+    for name, path in files.items():
+        (tmp_path / path).write_bytes(name.encode())
+    report = bench._lite_report(tmp_path, ["0479", "035789", "0479", "0123456789"], [2, 3, 4, 5])
+    assert report["denoise_schedule"] == "adaptive" and report["adaptive_window"] == 5
+    assert report["mean_steps"] == 6
+    assert report["by_path"]["0479"] == {"count": 2, "p50_ms": 3, "p95_ms": 3.9}
+    assert report["by_path"]["0123456789"]["count"] == 1
+    for name in files:
+        assert report[name + "_sha256"] == hashlib.sha256(name.encode()).hexdigest()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (12, 0)
+    or not A._LIBRARY.is_file()
+    or not os.environ.get("PI05_LIBERO_PYTORCH_CHECKPOINT")
+    or not os.environ.get("PI05_LITE_DIR"),
+    reason="needs SM120, the local FP32 checkpoint and fitted readouts",
+)
+@torch.no_grad()
+def test_fitted_graph_against_independently_decoded_short_endpoints():
+    """Check deployed graph inputs, hidden layout, choice of head and physical output."""
+    from flash_rt.core.utils.actions import unnormalize_actions
+    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (
+        Pi05TorchFrontendRtxFusedNvfp4,
+    )
+
+    model = Pi05TorchFrontendRtxFusedNvfp4(
+        os.environ["PI05_LIBERO_PYTORCH_CHECKPOINT"],
+        pi05_lite=os.environ["PI05_LITE_DIR"],
+    )
+    fixture = Path(__file__).resolve().parents[1] / "examples/thor/assets/pi05_libero.npz"
+    with np.load(fixture, allow_pickle=False) as z:
+        obs = [
+            {"image": z[f"img_{i}"], "wrist_image": z[f"wrist_{i}"], "state": z[f"state_{i}"]}
+            for i in range(int(z["n"]))
+        ]
+    prompt = "pick up the black bowl and place it on the plate"
+    model.set_prompt(prompt)
+    model.calibrate(obs)
+    lo, hi = [np.asarray(model.norm_stats["state"][k][:8], np.float32) for k in ("q01", "q99")]
+    full = {"steps": model._arguments["expert"]["steps"]}
+    router = model._adaptive
+    rng = np.random.default_rng(2026)
+    for state in (False, True):
+        code = A.schedules(state)[0]
+        model._adaptive = router
+        model._arguments["expert"]["steps"] = full["steps"]
+        model._prompt_pipeline_cache.clear()
+        for frame in obs:
+            z = rng.standard_normal((10, 32), dtype=np.float32)
+            raw = frame["state"].astype(np.float32)
+            model.set_prompt(prompt, state=(raw - lo) / (hi - lo + 1.0e-6) * 2 - 1 if state else None)
+            candidate = model.infer(frame, noise=z)
+            if candidate["path"] == code:
+                break
+        else:
+            pytest.fail(f"no low-risk case for {code}")
+        model._adaptive = None
+
+        def raw_endpoint(path, frame=frame, z=z):
+            model._prompt_pipeline_cache.clear()
+            model._arguments["expert"]["steps"] = A._steps(full, path)["steps"]
+            model.infer(frame, noise=z)
+            return model._buffers["a_x"].view(torch.float32)[:320].cpu().numpy().reshape(10, 32)
+
+        first = raw_endpoint("0")[:, :7].copy()
+        y = raw_endpoint(code).copy()
+        h = model._buffers["a_residual"].view(torch.float32).reshape(16, 1024)[:10].cpu().numpy().astype("d")
+        h /= np.sqrt((h * h).mean(-1, keepdims=True) + 1.0e-6)
+        x = np.concatenate([first, y[:, :7] - first, z, h], 1)
+        w = router.heads[code].cpu().numpy()
+        y[:, :6] += x @ w[:, :1070].T + w[:, 1070]
+        expected = unnormalize_actions(y, model.norm_stats)[:, :7]
+        np.testing.assert_allclose(candidate["actions"], expected, rtol=1.0e-6, atol=1.0e-6)
+        np.testing.assert_array_equal(candidate["actions"][:, 6], expected[:, 6])

@@ -12,6 +12,10 @@ It stands beside the other Pi0.5 modes on RTX and changes none of them. The
 the wider interface: batches, guidance, other horizons, reused prefixes. The
 RTX 4090 has [a pipeline of its own](fused_sm89.md).
 
+[Pi0.5 Lite](pi05_lite.md) is an opt-in approximation for two cameras on
+SM120. It combines a compact language prefix with adaptive denoising and
+requires a separately fitted bundle.
+
 ## Try it
 
 The kernels are an option of the build, off by default:

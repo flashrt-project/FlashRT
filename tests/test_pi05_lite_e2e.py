@@ -301,3 +301,27 @@ def test_compact_storage_against_guard_pages(fixed, frames):
                                           ct.c_size_t(P.NOISE_BYTES)), "read guarded actions")
             torch.cuda.synchronize()
             np.testing.assert_array_equal(actual.cpu().numpy(), expected)
+
+
+@pytest.mark.skipif(not adaptive._LIBRARY.is_file(), reason="requires flash_rt_pi05_adaptive")
+def test_lite_public_entry_point(frames):
+    """Route through load_model without a process-wide kernel-mode change."""
+    import flash_rt
+    model = flash_rt.load_model(CHECKPOINT, config="pi05", hardware="rtx_sm120", pi05_lite=LITE)
+    assert model.pipeline._pipeline is A
+    assert model.pipeline._adaptive.heads.keys() == {"0479", "069"}
+    model.set_prompt(PROMPT)
+    model.calibrate([pair for pair, _ in frames])
+    lo, hi = [np.array(model.pipeline.norm_stats["state"][k][:8], np.float32) for k in ("q01", "q99")]
+    for i, use_state in enumerate([False, True, False]):
+        obs, state = frames[i % len(frames)]
+        norm = (state - lo) / (hi - lo + 1.e-6) * 2 - 1 if use_state else None
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(1158 + i)
+            y = model.predict(obs, prompt=PROMPT, state=norm)
+            torch.random.default_generator.manual_seed(1158 + i)
+            ref = model.pipeline.infer(obs)
+        assert model.pipeline._state_prompt is use_state
+        assert ref["path"] in adaptive.schedules(use_state, 5) and ref["steps"] == len(ref["path"])
+        assert y.shape == (10, 7) and y.dtype == np.float32 and np.isfinite(y).all()
+        np.testing.assert_array_equal(y, ref["actions"])

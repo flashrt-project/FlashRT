@@ -546,13 +546,58 @@ def test_the_option_selects_the_frontend(monkeypatch):
         return built[-1]
     monkeypatch.delenv("FLASHRT_PI05_KERNEL_MODE", raising=False)
     assert load(use_fp4=True)[0] == "tiers"
+    name, requested = load(pi05_lite="compact")
+    assert name == "fused" and requested["pi05_lite"] == "compact"
+    with pytest.raises(ValueError, match="pi05_lite"):
+        load(pi05_lite="compact", use_fp16=True)
+    with pytest.raises(ValueError, match="rtx_sm120"):
+        load_model("x", config="pi05", hardware="rtx_sm89", pi05_lite="compact")
+    with pytest.raises(ValueError, match="Pi0.5"):
+        load_model("x", config="pi0", hardware="rtx_sm120", pi05_lite="compact")
+    with pytest.raises(ValueError, match="torch"):
+        load_model("x", framework="jax", hardware="rtx_sm120", pi05_lite="compact")
+    with pytest.raises(ValueError, match="num_steps"):
+        load(pi05_lite="compact", num_steps=10)
+    monkeypatch.setenv("FLASHRT_PI05_KERNEL_MODE", "lite")
+    name, requested = load(use_fp4=True)
+    assert name == "fused" and requested["pi05_lite"] == os.path.join("x", "lite")
+    assert load(pi05_lite="override")[1]["pi05_lite"] == "override"
+    with pytest.raises(ValueError, match="num_steps"):
+        load(use_fp4=True, num_steps=6)
     monkeypatch.setenv("FLASHRT_PI05_KERNEL_MODE", "fused")
     name, options = load(use_fp4=True)
     assert name == "fused" and options["num_views"] == 2 and "prefix_precision" not in options
+    assert "pi05_lite" not in options
+    assert load(use_fp4=True, num_steps=10)[1]["num_steps"] == 10
     assert load(use_fp4=True, use_fp16=True, use_fp8=False)[0] == "fp16"
     assert load(use_fp4=False)[0] == "tiers"               # which then says what is missing:
     with pytest.raises(ValueError, match="Pi05TorchFrontendRtxFusedNvfp4"):
         resolve_precision(None, None, None, os.environ)
+
+
+def test_lite_has_one_public_policy(tmp_path):
+    from flash_rt import load_model
+    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4, _FusedFrontend
+
+    for entry in (load_model, Pi05TorchFrontendRtxFusedNvfp4):
+        assert not {"lite_store", "plan_a", "plan_a_stage", "adaptive_readout", "adaptive_window",
+                    "denoise_schedule"}.intersection(inspect.signature(entry).parameters)
+        for steps in (3, 4, 6, 10):
+            with pytest.raises(ValueError, match="num_steps"):
+                entry("ck", pi05_lite=tmp_path, num_steps=steps)
+    with pytest.raises(ValueError, match="on-disk"):
+        Pi05TorchFrontendRtxFusedNvfp4("ck", pi05_lite=tmp_path, weights={})
+    for path in (tmp_path / "lite.pt", tmp_path / "heads/manifest.json", tmp_path / "heads/readout.npz"):
+        with pytest.raises(FileNotFoundError, match=path.name):
+            Pi05TorchFrontendRtxFusedNvfp4("ck", pi05_lite=tmp_path)
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    with patch.object(_FusedFrontend, "__init__", return_value=None) as build:
+        Pi05TorchFrontendRtxFusedNvfp4("ck", pi05_lite=tmp_path)
+    options = build.call_args.kwargs
+    assert options["denoise_schedule"] == "adaptive" and options["adaptive_window"] == 5
+    assert options["adaptive_readout"] == tmp_path / "heads" and options["lite_store"] == tmp_path / "lite.pt"
+    assert options["num_steps"] is None
 
 
 def test_the_benchmark_has_the_pipeline():
@@ -563,8 +608,18 @@ def test_the_benchmark_has_the_pipeline():
     given = ["--checkpoint", "ckpt", "--observations", "frames.npz", "--output", "result.json"]
     args = bench.parse_args(given + ["--kernel-mode", "fused", "--every", "33", "--stay-awake"])
     assert bench.frontend_options(args) == {"num_views": 2} and args.every == 33
-    for refused in (["--stay-awake"], ["--stay-awake", "--kernel-mode", "mega"],
-                    ["--kernel-mode", "fused", "--profile", "skinny"]):
+    flags = given + ["--kernel-mode", "lite", "--lite-dir", "bundle"]
+    lite = bench.parse_args(flags + ["--stay-awake"])
+    assert lite.stay_awake and bench.frontend_options(lite) == {"num_views": 2, "pi05_lite": pathlib.Path("bundle")}
+    assert not lite.no_state_prompt and not bench.parse_args(flags + ["--state-in-prompt"]).no_state_prompt
+    assert bench.parse_args(flags + ["--no-state-prompt"]).no_state_prompt
+    with pytest.raises(SystemExit):
+        bench.parse_args(flags + ["--no-state-prompt", "--state-in-prompt"])
+    for refused in (["--kernel-mode", "lite"], ["--lite-dir", "bundle"],
+                    ["--kernel-mode", "fused", "--lite-dir", "bundle"], ["--decoder-kernel", "lite"],
+                    ["--stay-awake"], ["--stay-awake", "--kernel-mode", "mega"],
+                    ["--kernel-mode", "fused", "--profile", "skinny"],
+                    ["--kernel-mode", "lite", "--lite-dir", "bundle", "--profile", "nvfp4"]):
         with pytest.raises(SystemExit):
             bench.parse_args(given + refused)
 

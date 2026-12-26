@@ -356,25 +356,36 @@ class _FusedFrontend:
 
 
 class Pi05TorchFrontendRtxFusedNvfp4(_FusedFrontend):
-    """See the module's text.
+    """Run Fused, or supply a calibrated Lite directory for adaptive inference.
 
     Args:
         checkpoint_dir: a directory with ``model.safetensors`` (openpi or
             LeRobot names) and the norm statistics.
-        num_steps: denoising steps.
-        weights: a mapping of the checkpoint's names to tensors, in place of
-            the file; ``checkpoint_dir`` then only locates the norm statistics.
-
-    The other arguments are those of ``Pi05TorchFrontendRtx``; they take the
-    one value the kernels are made for.
+        num_steps: uniform denoising steps for Fused (default 10). Omit for Lite.
+        weights: a mapping of checkpoint tensors in place of the file for Fused.
+        pi05_lite: directory with lite.pt and the matching heads/ directory.
+            Lite selects the number of evaluations on the GPU and returns
+            the same ten actions per call. See docs/pi05_lite.md.
     """
 
-    def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int = 10,
+    def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int | None = None,
                  vision_pool_factor: int = 1, vision_num_layers: "int | None" = None, cache_frames: int = 1,
-                 state_prompt_mode: str = "exact", weights=None):
+                 state_prompt_mode: str = "exact", weights=None, *, pi05_lite=None):
+        options = {}
+        if pi05_lite is not None:
+            if num_steps is not None:
+                raise ValueError("Pi0.5 Lite uses adaptive denoising, omit num_steps")
+            if weights is not None:
+                raise ValueError("Pi0.5 Lite requires an on-disk checkpoint")
+            root = pathlib.Path(pi05_lite)
+            for path in (root / "lite.pt", root / "heads/manifest.json", root / "heads/readout.npz"):
+                if not path.is_file():
+                    raise FileNotFoundError(f"missing Pi0.5 Lite artifact: {path}. See docs/pi05_lite.md")
+            options = dict(lite_store=root / "lite.pt", denoise_schedule="adaptive",
+                           adaptive_readout=root / "heads", adaptive_window=5)
         super().__init__(checkpoint_dir, num_views=num_views, chunk_size=chunk_size, num_steps=num_steps,
                          vision_pool_factor=vision_pool_factor, vision_num_layers=vision_num_layers,
-                         cache_frames=cache_frames, state_prompt_mode=state_prompt_mode, weights=weights)
+                         cache_frames=cache_frames, state_prompt_mode=state_prompt_mode, weights=weights, **options)
 
 
 __all__ = ["Pi05TorchFrontendRtxFusedNvfp4"]
