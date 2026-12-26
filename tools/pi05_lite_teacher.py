@@ -25,13 +25,22 @@ PROMPTS = {"plain": "ids", "state": "state_ids"}
 
 def provenance(checkpoint, observations, z):
     from pi05_lite_fit.data import digest
+    from pi05_lite_fit.inputs import check_recording
 
-    return {
+    common = {
         "observations_sha256": digest(observations),
         "checkpoint_sha256": digest(checkpoint / "model.safetensors"),
         "normalization_sha256": digest(checkpoint / "assets/physical-intelligence/libero/norm_stats.json"),
         "noise_sha256": hashlib.sha256(z["noise"].tobytes()).hexdigest(),
     }
+    check_recording(
+        observations,
+        "cal",
+        archive_hash=common["observations_sha256"],
+        checkpoint_hash=common["checkpoint_sha256"],
+        norm_hash=common["normalization_sha256"],
+    )
+    return common
 
 
 def target_metadata(common, z):

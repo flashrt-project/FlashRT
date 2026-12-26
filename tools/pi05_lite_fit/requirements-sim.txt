@@ -1,0 +1,20 @@
+# Linux x86-64, Python 3.10. Install the CPU build of torch 2.5.1 separately.
+numpy==1.24.4
+scipy==1.11.4
+numba==0.59.1
+mujoco==3.1.6
+robosuite==1.4.1
+bddl==1.0.1
+gym==0.25.2
+Pillow==10.3.0
+opencv-python==4.11.0.86
+h5py==3.11.0
+matplotlib==3.8.4
+transformers==4.40.2
+easydict
+pyyaml
+imageio
+imageio-ffmpeg
+cloudpickle
+future
+termcolor

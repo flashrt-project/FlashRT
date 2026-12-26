@@ -1,5 +1,8 @@
 """Shared NumPy-only checks for exported observations and every calibration stage."""
 
+import hashlib
+import json
+
 import numpy as np
 
 FIELDS = ("images", "states", "prompts", "task", "episode", "query")
@@ -28,3 +31,23 @@ def validate(data):
     if len(set(keys)) != n:
         raise ValueError("repeated calibration frame")
     return keys
+
+
+def check_recording(path, split, *, archive_hash, checkpoint_hash, norm_hash):
+    """Check collector provenance, while allowing user-supplied legacy NPZ files."""
+    meta = path.with_suffix(".json")
+    if not meta.is_file():
+        return
+    data = json.loads(meta.read_text())
+    if data.get("split") != split or data.get("sha256") != archive_hash:
+        raise ValueError(f"{path}: incorrect recording or checksum")
+    runtime = dict(data["runtime"])
+    signature = runtime.pop("signature")
+    actual = hashlib.sha256(
+        json.dumps(runtime, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    ).hexdigest()
+    if signature != actual or data.get("signature") != signature:
+        raise ValueError(f"{path}: collection metadata is inconsistent")
+    policy = runtime["policy"]
+    if (policy["checkpoint"], policy["normalization"]) != (checkpoint_hash, norm_hash):
+        raise ValueError(f"{path}: checkpoint or normalization does not match the recording")
