@@ -1,0 +1,94 @@
+"""Ora robot policy on SM 10.0 (B200): one resident episode, the official streaming semantics, native FlashRT
+kernels.
+
+The step program is the RTX one (models/ora/program_rtx.py, ``OraRtx``) with the tcgen05 hardware parts of the
+Thor program (models/ora/pipeline_thor.py, ``OraThor``), built for sm_100a
+(:mod:`flash_rt.hardware.blackwell.hybrid_sm100`).
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+
+from flash_rt.hardware.blackwell import hybrid_sm100
+from flash_rt.models.ora.pipeline_thor import OraThor, ora_thor_options
+from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
+
+# VALUE-CHANGING, off by default: NVFP4 calls of this many rows or more (up to 16) run W4A4 on the tcgen05 rows GEMM
+# (csrc/hybrid_sm100/rows_fp4_umma.cu) with the checkpoint's calibrated activation scales, where the default (0) keeps
+# BF16 activations on the weight-only rows GEMM (Thor's path). 1: every decode and verification row of the MLPs
+FP4_ROWS = int(os.environ.get("FRT_SM100_FP4_ROWS", "0"))
+
+
+# VALUE-CHANGING, off by default: FP8 calls of this many rows or more (up to 16) run W8A8 with MXFP8 activations (the
+# long rows' operand) on the tcgen05 rows GEMM; 0: BF16 activations on the weight-only rows GEMM (with Thor's NVFP4
+# images of the projections in the action passes)
+FP8_ROWS = int(os.environ.get("FRT_SM100_FP8_ROWS", "0"))
+
+
+# shared passes (several sessions' rows in one decoder pass): each session's state kernels on a stream of its own,
+# beside the other sessions' -- the long rows of a shared observation (SEG: 7.9 -> 6.3 ms a session's observation
+# rows in a group of four) and the rows of a shared action turn and of the shared tails (BOUND: 4.3 -> 3.5 ms a
+# session's action turn). Same values; 0: one session after another
+SEG_PARALLEL = int(os.environ.get("FRT_SM100_SEG_PARALLEL", "1"))
+BOUND_PARALLEL = int(os.environ.get("FRT_SM100_BOUND_PARALLEL", "1"))
+
+
+class HybridDecoderSm100(HybridDecoderThor):
+    ROWS_FP4 = True
+    linear_cls = hybrid_sm100.Linear
+    dynamic_prefill = bool(int(os.environ.get("FRT_SM100_PREFILL_GRAPH", "1")))
+
+
+def ora_sm100_options():
+    """The tcgen05 paths of the Thor program; FRT_SM100_OPT (JSON: DecoderOptions fields, "linear.<field>" for
+    LinearOptions) overrides fields for experiments."""
+    o = ora_thor_options()
+    o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS),
+                            seg_parallel=o.seg_parallel or bool(SEG_PARALLEL),
+                            bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL))
+    ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
+    lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
+    top = {k: (tuple(v) if isinstance(v, list) else v) for k, v in ov.items() if not k.startswith("linear.")}
+    if lin:
+        o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, **lin))
+    return dataclasses.replace(o, **top)
+
+
+class OraSm100(OraThor):
+    options = staticmethod(ora_sm100_options)
+    backend = hybrid_sm100.BACKEND
+    decoder_cls = HybridDecoderSm100
+    # vision: FA4's own tiles with two Q tiles per CTA (4.74 ms against 5.13 with Thor's 128 x 64 on a B200, the three
+    # cameras of the real preset); prefill keeps 128 x 96 (9.79 against 9.88 ms)
+    vision_fa4 = {"q_stage": 2}
+    # a verify round's fold in one launch beside the drafter (5.00 -> 4.78 ms a round, same bytes)
+    spec_side_fold = bool(int(os.environ.get("FRT_SM100_SIDE_FOLD", "1")))
+    drafter_linear_cls = hybrid_sm100.Linear   # the drafter's 16-row calls keep the long-row path too
+    # shared observations (OraRtx.observe_batch): the sessions' cameras through the tower in one pass (3.7 ms a
+    # session alone, 2.75 ms each for four). Here a session's bits are those of its own observe(): the long-row GEMMs
+    # (CUTLASS tiles, cuBLASLt) and FA4 were measured to give a row the same bits at the rows of one to four sessions
+    batch_vision = bool(int(os.environ.get("FRT_SM100_BATCH_VISION", "1")))
+    observe_batch_exact = True
+    # the tails of a shared action turn in one pass: the short-row kernels at 3 rows and at 3 rows per session
+    tail_batch_exact = True
+    # the serial text step (no drafter) from its graph: 3.63 -> 3.18 ms a token
+    text_step_graph = bool(int(os.environ.get("FRT_SM100_TEXT_GRAPH", "1")))
+
+    def __init__(self, *args, **kwargs):
+        os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported
+        # FA4's general SM100 forward kernel at head dim 256 too (the one Thor runs; its dedicated two-CTA kernel
+        # for 256 is not part of the vendored subset's forward entry)
+        os.environ.setdefault("FLASH_ATTENTION_ARCH", "sm_110a")
+        super().__init__(*args, **kwargs)
+
+    def _make_decoder(self, w, max_seq, device):
+        dec = super()._make_decoder(w, max_seq, device)
+        if int(os.environ.get("FRT_SM100_RTX_LONG", "0")):   # experiment: the RTX long-row DeltaNet kernels
+            for gm in dec.gemms:
+                for k in ("qkvz", "qkv"):
+                    if gm.get(k) is not None:
+                        gm[k].defer_rowscale = False
+            dec.gdn_wy_fn = "frt_hy_gdn_recur_wy16"
+        return dec

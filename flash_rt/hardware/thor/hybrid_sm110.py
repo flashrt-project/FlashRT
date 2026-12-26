@@ -43,6 +43,9 @@ def bind(device=None):
     """Check the device, load the sm_110a build into the shared ctypes layer and return that module. One
     architecture per process (hybrid_sm120.load / claim): with another backend's library bound this raises and changes
     nothing, and after it a model of another backend is refused."""
+    if torch.cuda.get_device_capability(device) == (10, 0):   # SM 10.0 (B200): its own build of these sources
+        from flash_rt.hardware.blackwell import hybrid_sm100
+        return hybrid_sm100.bind(device)
     require_device(device)
     path = library_path()
     if not Path(path).is_file():

@@ -22,6 +22,7 @@ used) and ``pos`` (rotary position of the next text row).
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
@@ -58,6 +59,12 @@ class DecoderOptions:
     attn_chunk_small: int = 0
     # long rows: causal attention by frt_hy_attn_prefill (heads == 4 kv_heads, head_dim 256) instead of FA2
     prefill_attn: bool = False
+    # rows(segs=...): each run's state kernels (DeltaNet conv and recurrence; attention where the target's kernel
+    # keeps no scratch between calls) on a stream of its own, beside the other runs' (same values)
+    seg_parallel: bool = False
+    # rows(bound=...): each sequence's state kernels (DeltaNet conv and recurrence, attention prep and rows attention
+    # with a partials scratch of its own) on a stream of its own, beside the other sequences' (same values)
+    bound_parallel: bool = False
     # long rows: RMSNorm straight into the next GEMM's quantized operand (input norm -> FP8 projection; per-row-scaled
     # output projection + residual + post norm -> static NVFP4 MLP operand, the residual update in the FMA form,
     # bitwise frt_hy_rowscale_out)
@@ -199,7 +206,13 @@ class HybridDecoderRtx:
             n = hy.lib().frt_hy_gdn_chunked_scratch(Rm, g.lin_k_heads, g.lin_v_heads)
             self.gdn_scratch = z(n, dt=F32)
         elif opt.gdn_long == "wy":
-            self.gdn_wy_ws = z(max(16, hy.lib().frt_hy_gdn_wy_ws_bytes(Rm, g.lin_v_heads)), dt=torch.uint8)
+            n = max(16, hy.lib().frt_hy_gdn_wy_ws_bytes(Rm, g.lin_v_heads))
+            if opt.seg_parallel:   # runs side by side: a region each (_wy_run_bytes)
+                n = max(n, max(k * self._wy_run_bytes(Rm // k) for k in (2, 3, 4)))
+            self.gdn_wy_ws = z(n, dt=torch.uint8)
+        # rows(segs=...) with opt.seg_parallel: the streams of runs 1..3 (run 0 stays on the caller's)
+        self.seg_streams = ([torch.cuda.Stream(device=dev) for _ in range(3)]
+                            if opt.seg_parallel or opt.bound_parallel else None)
         # attention rows scratch
         self.max_splits = (max_seq + ATTN_CHUNK - 1) // ATTN_CHUNK
         part = self.max_splits * V
@@ -209,6 +222,10 @@ class HybridDecoderRtx:
             part = max(part, self.max_splits_small * min(V, ATTN_SMALL_ROWS))
         self.o_part = z(part * g.heads * g.head_dim, dt=F32)
         self.ml_part = z(part * g.heads * 2, dt=F32)
+        # rows(bound=...) with opt.bound_parallel: the partials of sequences 1..3 (their rows attention side by side)
+        self.part_runs = [(self.o_part, self.ml_part)] + (
+            [(z(part * g.heads * g.head_dim, dt=F32), z(part * g.heads * 2, dt=F32)) for _ in range(3)]
+            if opt.bound_parallel else [])
         # head
         self.hn = z(Rm, H)
         self.logits = z(V, sum(p.N for p in w.head), dt=F32)    # head rows padded to 16: columns >= vocab are 0
@@ -282,6 +299,43 @@ class HybridDecoderRtx:
     # readers of the input projections' output (the arguments of their C entries, the stream last); another target
     # may route them (models/qwen3_5/pipeline_thor.py). `to`: the long-row output projection (_out_long) that reads
     # the gated output next, when there is one (a target may hand it its operand directly)
+    attn_runs_parallel = False     # _prefill_attn keeps scratch between calls: the runs' attention one after another
+
+    def _wy_run_bytes(self, R: int) -> int:
+        """The WY workspace region of one run of R rows (runs side by side each take one)."""
+        return (int(hy.lib().frt_hy_gdn_wy_ws_bytes(R, self.g.lin_v_heads)) + 255) // 256 * 256
+
+    @contextlib.contextmanager
+    def serial_runs(self):
+        """Programs made inside run a shared pass's runs one after another, whatever the options say (the same
+        values): for a pass that is launched kernel by kernel, and for a CUDA graph captured while a server's other
+        threads use the device (it then takes no other stream in)."""
+        self._serial_runs = True
+        try:
+            yield
+        finally:
+            self._serial_runs = False
+
+    def runs_idle(self):
+        """Before a CUDA graph is captured of a pass whose runs go side by side: wait for what their streams still
+        run. A capture takes those streams in, and a kernel still in flight there (launched before the capture, the
+        one the first captured kernel of that stream would depend on) is outside it: the capture is then invalid."""
+        for st in self.seg_streams or ():
+            st.synchronize()
+
+    def _fork_runs(self, s, n: int, body):
+        """body(i, stream) for runs 0 .. n - 1 of rows(segs=...): run 0 on the current stream s, the others each on
+        a stream of its own. They start when s's work so far is done, and s goes on when they are (in a CUDA graph:
+        n branches between two nodes)."""
+        side = self.seg_streams[: n - 1]
+        for i, st in enumerate(side, 1):
+            st.wait_stream(s)
+            with torch.cuda.stream(st):
+                body(i, st)
+        body(0, s)
+        for st in side:
+            s.wait_stream(st)
+
     def _attn_prep(self, lin, R, *args):
         hy.call("frt_hy_attn_prep", *args, 1)
 
@@ -307,7 +361,10 @@ class HybridDecoderRtx:
         scratch; True when the target ran them (another target may fuse them: models/qwen3_5/pipeline_thor.py)."""
         return False
 
-    def _prefill_attn(self, j, R, T, sh):
+    def _prefill_attn(self, j, R, T, sh, seg=None):
+        """The long-row attention of layer j: R queries against T keys (the cached rows and their own). seg
+        (r0, sequence, index): the queries are rows r0.. of the row buffers and the keys that sequence's (rows of
+        several sequences in one call: rows(segs=...))."""
         g = self.g
         if getattr(self, "pf_o", None) is None:
             Rm = self.Rm
@@ -318,9 +375,13 @@ class HybridDecoderRtx:
             self.pf_ctr = torch.zeros(((Rm + 15) // 16) * g.kv_heads, dtype=I32, device=self.dev)
         # splits 0: the kernel's automatic choice (stream-K once a cached prefix exists); whole-SM blocks: launched
         # without PDL
-        hy.call("frt_hy_attn_prefill", _p(self.q), g.heads * g.head_dim, _p(self.k_cache[j]), _p(self.v_cache[j]),
-                _p(self.mix), self.mix.stride(0), _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads,
-                g.kv_heads, g.head_dim, 0, self.scale, sh, 0)
+        q, kc, vc, out = _p(self.q), self.k_cache, self.v_cache, _p(self.mix)
+        if seg is not None:
+            r0, b, _ = seg
+            q, kc, vc, out = _rp(self.q, r0), b.k_cache, b.v_cache, _rp(self.mix, r0)
+        hy.call("frt_hy_attn_prefill", q, g.heads * g.head_dim, _p(kc[j]), _p(vc[j]), out, self.mix.stride(0),
+                _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads, g.kv_heads, g.head_dim, 0, self.scale,
+                sh, 0)
 
     def _attn_split(self, R):
         """(keys per split, splits, target splits) of the rows attention for R rows."""
@@ -335,7 +396,7 @@ class HybridDecoderRtx:
 
     # ------------------------------------------------------------------------------------------ programs
     def rows(self, R: int, mode: int, pos3: bool = False, parity: int = 0, pending: torch.Tensor | None = None,
-             snaps=(), last_row_out: bool = False, bound=None):
+             snaps=(), last_row_out: bool = False, bound=None, segs=None, run: int = 1):
         """Kernel calls appending R rows (embeddings in self.h[:R]). pos3: per-row (T, H, W) positions in
         self.pos3 (prompt rows with images); else text rows at self.pos + r. PEEK: the rows are kept in
         verification set `parity`; pending (device int): first fold that many rows of the other set (lazy fold).
@@ -346,9 +407,24 @@ class HybridDecoderRtx:
         rows read the cached K / V and the recurrent state, both fixed before the last MLP).
         bound (COMMIT, R <= 4, text rows): row r belongs to another sequence, bound[r] (conv_state, rec_state,
         k_cache, v_cache, kv_len, pos as this decoder's): the projections and MLPs run once over the R rows, the
-        state kernels once per row on that sequence's state, each exactly as in a 1-row call."""
-        if bound is not None and (mode != hy.COMMIT or len(bound) != R or R > 4 or pos3 or snaps):
-            raise ValueError("bound rows: COMMIT, one text row per sequence, at most 4")
+        state kernels once per row on that sequence's state, each exactly as in a 1-row call.
+        run (with bound): every sequence has `run` consecutive rows, rows i * run .. of bound[i] (R = len(bound) *
+        run <= 16): the state kernels once per sequence over its rows, as in a call of `run` rows. Whether a row of
+        the projections and MLPs has the bits of that call is the target's to say (its kernels at both row counts).
+        segs (COMMIT, long rows): [(sequence, cached rows)], the R rows are len(segs) equal runs, run i the rows of
+        sequence i (as bound's; cached rows: its host count before these rows): the projections, norms and MLPs run
+        once over all R rows, the state kernels (DeltaNet conv and recurrence, attention keys and the attention)
+        once per run on its sequence's state. last_row_out: the runs' last rows end in self.h[0 .. len(segs))."""
+        if bound is not None and (mode != hy.COMMIT or len(bound) * run != R or len(bound) > 4 or pos3 or snaps
+                                  or not 1 <= run or R > VERIFY_ROWS):
+            raise ValueError("bound rows: COMMIT, the same number of text rows per sequence, at most 4 sequences "
+                             "and 16 rows")
+        Rs = R
+        if segs is not None:
+            Rs = R // len(segs)
+            if (mode != hy.COMMIT or bound is not None or snaps or pending is not None or Rs * len(segs) != R
+                    or Rs <= VERIFY_ROWS or self.opt.gdn_long != "wy" or not self.opt.norm_quant):
+                raise ValueError("segs: COMMIT of equal runs longer than a verification block, on the WY long rows")
         snaps = sorted((r, v) for r, v in snaps if 0 < r < R) if mode == hy.COMMIT else []
         g, w, H = self.g, self.w, self.g.hidden
         o = self.opt
@@ -359,6 +435,9 @@ class HybridDecoderRtx:
             raise ValueError("PEEK rows are verification rows (<= 16)")
         calls = []
         s_of = lambda: torch.cuda.current_stream()
+        fork = not getattr(self, "_serial_runs", False)
+        par = fork and segs is not None and len(segs) > 1 and o.seg_parallel         # the runs side by side
+        par_b = fork and bound is not None and len(bound) > 1 and o.bound_parallel   # ... the bound sequences
         qkvz_n = self.qkvz_n
         attn_n = g.attn_q + 2 * g.attn_kv
         abo = g.lin_qkv + g.lin_v            # a / b columns inside the fused projection output
@@ -426,20 +505,54 @@ class HybridDecoderRtx:
                                     views["deltanet_conv"][j].copy_(self.conv_state[j])
                                     views["deltanet_recurrent"][j].copy_(self.rec_state[j])
                             r0 = r1
+                    elif wy and segs is not None:   # each run on its sequence's conv state
+                        def conv_run(si, sh_):
+                            b, r0 = segs[si][0], si * Rs
+                            self._gdn_conv_run(lin_in, Rs, _rp(qkvz, r0), qkvz.stride(0), _p(L.conv_w),
+                                               _p(b.conv_state[j]), _rp(qk, r0), 1, _rp(vb, r0), vb.stride(0), Rs,
+                                               g.lin_qkv, g.lin_k_heads, mode, sh_)
+
+                        def wy_run(si, sh_, ws=0):
+                            b, r0 = segs[si][0], si * Rs
+                            self._gdn_wy(lin_in, Rs, abo, _rp(qk, r0), _rp(vb, r0), vb.stride(0), _rp(ab, r0),
+                                         ab.stride(0), ab_lo, _p(L.neg_exp_a), _p(L.dt_bias), _p(b.rec_state[j]),
+                                         _p(self.mix) + r0 * g.lin_v * 2, Rs, g.lin_k_heads, g.lin_v_heads,
+                                         _p(self.gdn_wy_ws) + ws, sh_)
+                        if par:   # the runs side by side: a run's conv, then its recurrence in its own workspace
+                            wsb = self._wy_run_bytes(Rs)
+                            self._fork_runs(s, len(segs), lambda si, st: (conv_run(si, st.cuda_stream),
+                                                                           wy_run(si, st.cuda_stream, si * wsb)))
+                        else:
+                            for si in range(len(segs)):
+                                conv_run(si, sh)
                     elif wy:   # conv by row windows (bitwise the row conv), q / k written in BF16 for the WY form
                         self._gdn_conv_run(lin_in, R, _p(qkvz), qkvz.stride(0), _p(L.conv_w),
                                            _p(self.conv_state[j]), _p(qk), 1, _p(vb), vb.stride(0), R, g.lin_qkv,
                                            g.lin_k_heads, mode, sh)
-                    elif bound is not None:   # each row on its sequence's conv state
-                        for r, b in enumerate(bound):
-                            if o.gdn_conv1:
+                    elif bound is not None:   # each row (run of rows) on its sequence's conv state
+                        def conv_b(i_, sh_):
+                            b, r = bound[i_], i_ * run
+                            if o.gdn_conv1 and run == 1:
                                 hy.call("frt_hy_gdn_conv1", _rp(qkvz, r), qkvz.stride(0), _p(L.conv_w),
                                         _p(b.conv_state[j]), _rp(qk, r), _rp(vb, r), vb.stride(0), g.lin_qkv,
-                                        g.lin_k_heads, sh, 1)
+                                        g.lin_k_heads, sh_, 1)
                             else:
                                 hy.call("frt_hy_gdn_conv", _rp(qkvz, r), qkvz.stride(0), _p(L.conv_w),
-                                        _p(b.conv_state[j]), _rp(qk, r), _rp(vb, r), vb.stride(0), 1, None, g.lin_qkv,
-                                        g.lin_k_heads, mode, sh, 1)
+                                        _p(b.conv_state[j]), _rp(qk, r), _rp(vb, r), vb.stride(0), run, None,
+                                        g.lin_qkv, g.lin_k_heads, mode, sh_, 1)
+
+                        def recur_b(i_, sh_):
+                            b, r = bound[i_], i_ * run
+                            hy.call("frt_hy_gdn_recur", _rp(qk, r), _rp(vb, r), vb.stride(0), _rp(ab, r), ab.stride(0),
+                                    ab_lo, _p(L.neg_exp_a), _p(L.dt_bias), _p(b.rec_state[j]),
+                                    _p(self.mix) + r * g.lin_v * 2, run, None, g.lin_k_heads, g.lin_v_heads,
+                                    hy.COMMIT, sh_, 1)
+                        if par_b:   # the sequences side by side: a sequence's conv, then its recurrence
+                            self._fork_runs(s, len(bound), lambda i_, st: (conv_b(i_, st.cuda_stream),
+                                                                            recur_b(i_, st.cuda_stream)))
+                        else:
+                            for i_ in range(len(bound)):
+                                conv_b(i_, sh)
                     elif o.gdn_conv1 and mode == hy.COMMIT and R == 1:
                         hy.call("frt_hy_gdn_conv1", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), g.lin_qkv, g.lin_k_heads, sh, 1)
@@ -453,16 +566,18 @@ class HybridDecoderRtx:
                                 _p(pq), pq.stride(0), _p(self.conv_state[j]), g.lin_qkv, sh, 1)
                     elif snaps:
                         pass   # committed segment by segment above
+                    elif wy and segs is not None:   # each run on its sequence's recurrent state
+                        if not par:
+                            for si in range(len(segs)):
+                                wy_run(si, sh)
                     elif wy:
                         self._gdn_wy(lin_in, R, abo, _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                      _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                      g.lin_k_heads, g.lin_v_heads, _p(self.gdn_wy_ws), sh)
-                    elif bound is not None:   # each row on its sequence's recurrent state
-                        for r, b in enumerate(bound):
-                            hy.call("frt_hy_gdn_recur", _rp(qk, r), _rp(vb, r), vb.stride(0), _rp(ab, r), ab.stride(0),
-                                    ab_lo, _p(L.neg_exp_a), _p(L.dt_bias), _p(b.rec_state[j]),
-                                    _p(self.mix) + r * g.lin_v * 2, 1, None, g.lin_k_heads, g.lin_v_heads, hy.COMMIT,
-                                    sh, 1)
+                    elif bound is not None:   # each row (run of rows) on its sequence's recurrent state
+                        if not par_b:
+                            for i_ in range(len(bound)):
+                                recur_b(i_, sh)
                     elif mode == hy.COMMIT:
                         self._recur_commit(L, j, qk, vb, ab, ab_lo, self.mix, R, sh)
                     else:
@@ -480,16 +595,41 @@ class HybridDecoderRtx:
                     j = self.attn_index[i]
                     big = self.big[:, :attn_n]
                     project_in(big)
-                    if bound is not None:   # each row on its sequence's K / V cache, length and position
+                    if bound is not None:   # each row (run of rows) on its sequence's K / V cache, length, position
                         hd2 = g.heads * g.head_dim * 2
-                        for r, b in enumerate(bound):
+
+                        def attn_b(i_, sh_, part=0):
+                            b, r = bound[i_], i_ * run
+                            op, ml = self.part_runs[part]
                             hy.call("frt_hy_attn_prep", _rp(big, r), big.stride(0), _p(L.q_norm), _p(L.k_norm),
                                     _rp(self.q, r), _p(b.k_cache[j]), _p(b.v_cache[j]), _p(b.kv_len), None, _p(b.pos),
-                                    _p(w.inv_freq), 1, g.heads, g.kv_heads, g.head_dim, g.rotary_dim, g.eps, sh, 1)
+                                    _p(w.inv_freq), run, g.heads, g.kv_heads, g.head_dim, g.rotary_dim, g.eps, sh_, 1)
                             hy.call("frt_hy_attn_rows_gated", _rp(self.q, r), _p(b.k_cache[j]), _p(b.v_cache[j]),
-                                    _p(b.kv_len), _p(self.gated) + r * hd2, _p(self.o_part), _p(self.ml_part), 1,
-                                    g.heads, g.kv_heads, g.head_dim, *self._attn_split(1), self.scale, _rp(big, r),
-                                    big.stride(0), sh, 1)
+                                    _p(b.kv_len), _p(self.gated) + r * hd2, _p(op), _p(ml), run,
+                                    g.heads, g.kv_heads, g.head_dim, *self._attn_split(run), self.scale, _rp(big, r),
+                                    big.stride(0), sh_, 1)
+                        if par_b:   # the sequences side by side, each with its own partials
+                            self._fork_runs(s, len(bound), lambda i_, st: attn_b(i_, st.cuda_stream, i_))
+                        else:
+                            for i_ in range(len(bound)):
+                                attn_b(i_, sh)
+                    elif segs is not None:   # each run on its sequence's K / V cache, length and positions
+                        if not (o.prefill_attn and g.heads == 4 * g.kv_heads and g.head_dim == 256):
+                            raise ValueError("segs: the long-row attention kernel (prefill_attn)")
+                        def attn_run(si, sh_):
+                            (b, cached), r0 = segs[si], si * Rs
+                            self._attn_prep(lin_in, Rs, _rp(big, r0), big.stride(0), _p(L.q_norm), _p(L.k_norm),
+                                            _rp(self.q, r0), _p(b.k_cache[j]), _p(b.v_cache[j]), _p(b.kv_len),
+                                            _rp(self.pos3, r0) if pos3 else None, _p(b.pos), _p(w.inv_freq), Rs,
+                                            g.heads, g.kv_heads, g.head_dim, g.rotary_dim, g.eps, sh_)
+                            self._prefill_attn(j, Rs, cached + Rs, sh_, seg=(r0, b, si))
+                        if par and self.attn_runs_parallel:
+                            self._fork_runs(s, len(segs), lambda si, st: attn_run(si, st.cuda_stream))
+                        else:
+                            for si in range(len(segs)):
+                                attn_run(si, sh)
+                        self._attn_gate(lin_in, R, _p(self.mix), _p(big), big.stride(0), _p(self.gated), R,
+                                        g.heads, g.head_dim, sh, to=lin_out if fuse_mid else None)
                     else:
                         self._attn_prep(lin_in, R, _p(big), big.stride(0), _p(L.q_norm), _p(L.k_norm), _p(self.q),
                                         _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.kv_len),
@@ -517,8 +657,9 @@ class HybridDecoderRtx:
                         self._gemm(gm["o"], self.gated[:, : g.heads * g.head_dim], self.h, R, hy.EPI_ADD, s)
                 rr = R
                 if last_row_out and i == last:          # dead rows: only the last row's MLP has a reader
-                    self.h[:1].copy_(self.h[R - 1:R])
-                    rr = 1
+                    for si in range(R // Rs):           # (a run's last row: row si)
+                        self.h[si:si + 1].copy_(self.h[(si + 1) * Rs - 1:(si + 1) * Rs])
+                    rr = R // Rs
                 gu = self.big[:, : 2 * g.inter]
                 small_gu = not fuse_mid and gm["gu"].rows_gu_ok(rr)
                 if fuse_mid:

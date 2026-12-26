@@ -35,7 +35,8 @@ class DFlash2DrafterRtx:
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
                  scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024, vocab_ids=None,
                  fp4: bool = False, max_seq: int = 16384, target_head: torch.Tensor | None = None,
-                 lin_opt: "hy.LinearOptions | None" = None, fast_select: bool = False, rmsnorm: str = "vec"):
+                 lin_opt: "hy.LinearOptions | None" = None, fast_select: bool = False, rmsnorm: str = "vec",
+                 linear_cls=None):
         """head_fn(x [R, H] bf16 view, logits [R, V] fp32 out, R): the target LM head (rows GEMM), or its rows of a
         draft vocabulary: then vocab_ids [V] (ascending token ids) maps logit columns to tokens and V = len.
         Linears are FP8 E4M3 with one scale per output row (rows GEMM); fp4: fc / attention / MLP weights NVFP4
@@ -82,7 +83,8 @@ class DFlash2DrafterRtx:
         with safe_open(str(d / "model.safetensors"), "pt", device=str(self.dev)) as f:
             t = {k: f.get_tensor(k) for k in f.keys()}
         g = lambda l, n: t[f"layers.{l}.{n}"]
-        lin = lambda *w: hy.Linear(list(w), hy.Linear.ROWS_MAX, scratch, device=self.dev, opt=lin_opt)
+        mk = linear_cls or hy.Linear               # a target's own Linear (its rows calls), as its decoder's
+        lin = lambda *w: mk(list(w), hy.Linear.ROWS_MAX, scratch, device=self.dev, opt=lin_opt)
         self.fast_select = fast_select
         self.rms = "frt_hy_rmsnorm" if rmsnorm == "vec" else "frt_hy_rmsnorm_strided"
         if self.ora:

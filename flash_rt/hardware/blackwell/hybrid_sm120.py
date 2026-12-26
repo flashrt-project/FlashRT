@@ -346,7 +346,9 @@ def make_units(pw: PackedWeight, w_linear_sf: torch.Tensor | None = None):
     pw.units_sf = torch.empty(pw.N * pw.K // 16, dtype=torch.uint8, device=pw.data.device)
     rc = lib().frt_hy_repack_fp4(pw.data.data_ptr(), sf.contiguous().data_ptr(), pw.units.data_ptr(),
                                  pw.units_sf.data_ptr(), pw.N, pw.K, torch.cuda.current_stream().cuda_stream)
-    if rc:
+    if rc == 3:   # a shape the bound target's rows FP4 kernel does not take: the weight stays on the weight-only rows GEMM
+        pw.units = pw.units_sf = None
+    elif rc:
         raise RuntimeError(f"frt_hy_repack_fp4 failed ({rc})")
     return pw
 
@@ -475,6 +477,9 @@ class LinearOptions:
     # NVFP4 at fp4_rows..16 rows: W4A4 on the rows FP4 GEMM (the weight gets its A-fragment copy, see make_units);
     # 0: off
     fp4_rows: int = 0
+    # FP8 at fp8_rows..16 rows: W8A8 with MXFP8 activations (frt_hy_quant_mx8, the long-row operand) on the bound
+    # target's tensor-core rows GEMM (frt_hy_rows_mx8_umma: SM 10.0); 0: off (the weight-only rows GEMM)
+    fp8_rows: int = 0
     # NVFP4 at this many rows or more: cuBLASLt W4A4 (17: beyond the rows path only)
     lt_nvfp4_from: int = 17
     # NVFP4 activations of the W4A4 paths: "static" takes the weight's calibrated act_scale when it has one (W4A4 as
@@ -636,6 +641,25 @@ class _Fp4Scratch:
 _FP4S: dict = {}
 
 
+class _Mx8Scratch:
+    """The MXFP8 operand of up to 16 rows of K (frt_hy_quant_mx8): codes [16][K], block scales 128 x 4 tiled."""
+
+    def __init__(self, k: int, device):
+        self.xq = torch.empty(16 * k, dtype=torch.uint8, device=device)
+        self.xsf = torch.zeros(128 * ((k // 16 + 3) // 4 * 4), dtype=torch.uint8, device=device)
+
+
+_MX8S: dict = {}
+
+
+def _mx8_scratch(K: int, device) -> _Mx8Scratch:
+    key = (str(device), K)
+    s = _MX8S.get(key)
+    if s is None:
+        s = _MX8S[key] = _Mx8Scratch(K, device)
+    return s
+
+
 def _fp4_scratch(K: int, device) -> _Fp4Scratch:
     key = (str(device), K)
     s = _FP4S.get(key)
@@ -732,13 +756,18 @@ class Linear:
         rows GEMM path (A16 weight-only), K <= 5120."""
         o = self.opt
         return o.rows_norm and R == 1 and all(
-            p.w.K <= 5120 and not self._fp4_rows(p.w, R) and not (p.w.fmt == NVFP4 and R >= o.lt_nvfp4_from)
-            for p in self.parts)
+            p.w.K <= 5120 and not self._fp4_rows(p.w, R) and not self._fp8_rows(p.w, R)
+            and not (p.w.fmt == NVFP4 and R >= o.lt_nvfp4_from) for p in self.parts)
 
     def _fp4_rows(self, pw: PackedWeight, R: int) -> bool:
         """This R-row call of pw runs W4A4 on the rows FP4 GEMM."""
         o = self.opt
         return bool(o.fp4_rows) and o.fp4_rows <= R <= self.ROWS_MAX and pw.fmt == NVFP4 and pw.units is not None
+
+    def _fp8_rows(self, pw: PackedWeight, R: int) -> bool:
+        """This R-row call of pw runs W8A8 (MXFP8 activations) on the tensor-core rows GEMM."""
+        o = self.opt
+        return bool(o.fp8_rows) and o.fp8_rows <= R <= self.ROWS_MAX and pw.fmt == FP8 and pw.K % 128 == 0
 
     def _static(self, pw: PackedWeight) -> bool:
         """pw's NVFP4 activations take its calibrated global scale."""
@@ -757,11 +786,17 @@ class Linear:
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
         s = stream or torch.cuda.current_stream()
         col = 0
-        quantized = None
+        quantized = mx8 = None
         for gm in self.parts:
             pw = gm.w
             yy = y[:, col:col + pw.N]
-            if self._fp4_rows(pw, R):
+            if self._fp8_rows(pw, R):
+                if mx8 is None:
+                    mx8 = _mx8_scratch(pw.K, x.device)
+                    call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, pw.K, mx8.xq.data_ptr(), mx8.xsf.data_ptr(),
+                         s.cuda_stream, 1)
+                _rows_mx8(pw, mx8, yy, R, epi, s)
+            elif self._fp4_rows(pw, R):
                 if quantized is None:
                     quantized = _fp4_scratch(pw.K, x.device)
                     if self._static(pw):     # W4A4 as exported (calibrated global)
@@ -951,6 +986,15 @@ class _Bf16View:
         self.segments, self.row_scale, self.act_scale = pw.segments, pw.row_scale, None
         self.rowbytes, self.kb_tiles, self.seg_scale = 2 * pw.K, 0, pw.seg_scale
         self.dense_rows = None
+
+
+def _rows_mx8(pw: PackedWeight, q: _Mx8Scratch, y: torch.Tensor, R: int, epi: int, s):
+    rc = lib().frt_hy_rows_mx8_umma(
+        pw.data.data_ptr(), q.xq.data_ptr(), q.xsf.data_ptr(), R, pw.N, pw.K, y.data_ptr(), y.stride(0), epi,
+        (ctypes.c_int * 4)(*pw.seg_end), (ctypes.c_float * 4)(*pw.seg_scale),
+        pw.row_scale.data_ptr() if pw.row_scale is not None else None, s.cuda_stream, 1)
+    if rc:
+        raise RuntimeError(f"frt_hy_rows_mx8_umma failed ({rc})")
 
 
 def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: int, s):

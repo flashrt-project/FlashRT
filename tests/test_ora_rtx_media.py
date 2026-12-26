@@ -18,8 +18,8 @@ POLICY = os.environ.get("FRT_TEST_ORA_POLICY", "")
 DRAFTER = os.environ.get("FRT_TEST_ORA_DRAFTER", "")
 CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 pytestmark = pytest.mark.skipif(
-    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (9, 0), (8, 0))),
-    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0, SM 9.0 or SM 8.0 GPU")
+    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (10, 0), (9, 0), (8, 0))),
+    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0, SM 10.0, SM 9.0 or SM 8.0 GPU")
 
 PROMPT = "turn the mug right side up"
 TEXT = "What is on the table?"
@@ -32,6 +32,8 @@ def _program():
         from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80 as Program
     elif CAP == (11, 0):
         from flash_rt.models.ora.pipeline_thor import OraThor as Program
+    elif CAP == (10, 0):
+        from flash_rt.models.ora.pipeline_sm100 import OraSm100 as Program
     else:
         from flash_rt.models.ora.program_rtx import OraRtx as Program
     return Program
