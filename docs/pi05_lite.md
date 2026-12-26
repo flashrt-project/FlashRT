@@ -37,6 +37,29 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_ARCH=120 \
 cmake --build build -j 8 --target flash_rt_kernels flash_rt_pi05_adaptive
 ```
 
+## Reproduce the full experiment
+
+To build the model without running benchmarks, follow
+[Rebuild and verify the bundle only](pi05_lite_reproduction.md#rebuild-and-verify-the-bundle-only).
+It includes checksums for the calibration files and fitted weights.
+
+Start with the original FP32 checkpoint, its tokenizer and the LIBERO
+benchmark assets. [Rebuild and evaluate Pi0.5 Lite](pi05_lite_reproduction.md)
+covers environment setup, recording, fitting, paired timing, OpenPI action
+comparisons and closed-loop evaluation. The command below runs all stages
+from the repository root after the build and environment setup.
+
+```bash
+python tools/reproduce_pi05_lite.py --checkpoint "$CK" --out "$RUN" \
+  --libero-root "$LIBERO_ROOT" --sim-python "$SIM_PYTHON" \
+  --openpi-python "$OPENPI_PYTHON" --jobs 8
+export LITE="$RUN/lite"
+```
+
+The runner creates the observations from fresh Fused rollouts. It needs
+no existing recording, Lite weights, teacher targets or evaluation traces.
+See `$RUN/RESULTS.md` for the verified results.
+
 ## Run a fitted bundle
 
 `$LITE` must contain `lite.pt`, `heads/readout.npz` and `heads/manifest.json`.
@@ -77,7 +100,7 @@ is to set `FLASHRT_PI05_KERNEL_MODE=lite` and call
 
 Use a fresh output directory, the FP32 LIBERO checkpoint with
 `model.safetensors` and `assets/physical-intelligence/libero/norm_stats.json`,
-and a separate LIBERO-10 calibration recording. The commands below require at
+and a LIBERO-10 calibration recording. The commands below require at
 least 640 observations for patch scoring. The reference recording had 796.
 The eight example frames alone cannot fit the model.
 
@@ -90,22 +113,28 @@ The eight example frames alone cannot fit the model.
 
 Use all 80 combinations of tasks 0–9 and episodes 4, 6, 8, 10, 12, 16, 18
 and 20, with no other starts. Each `(task, episode, query)` must be unique.
-The preparation script extracts these six fields. The FP32 teacher produces
-targets for both prompt modes and scores the visual patches. Fit the patch
+The calibration stage extracts these six fields from `recordings/cal.npz`
+into `recordings/observations.npz`. For an existing recording, skip the
+collection command and run
+`python tools/prepare_pi05_lite.py /path/to/cal.npz "$WORK/observations.npz"`
+and use that file below in place of `"$WORK/recordings/observations.npz"`.
+The FP32 teacher produces targets for both prompt modes and scores the
+visual patches. Fit the patch
 selector, compact FFNs and correction heads in that order.
 
 ```bash
 export WORK=/path/to/fresh-fit
 mkdir -p "$WORK" "$LITE"
-python tools/prepare_pi05_lite.py /path/to/cal.npz "$WORK/observations.npz"
-python tools/pi05_lite_teacher.py --checkpoint "$CK" --observations "$WORK/observations.npz" \
+python tools/reproduce_pi05_lite.py --stage cal --checkpoint "$CK" --out "$WORK" \
+  --libero-root "$LIBERO_ROOT" --sim-python "$SIM_PYTHON" --jobs 8
+python tools/pi05_lite_teacher.py --checkpoint "$CK" --observations "$WORK/recordings/observations.npz" \
   --out "$WORK/teacher" --count 640 --probes 3
-python tools/fit_pi05_selector.py --checkpoint "$CK" --observations "$WORK/observations.npz" \
+python tools/fit_pi05_selector.py --checkpoint "$CK" --observations "$WORK/recordings/observations.npz" \
   --sensitivity "$WORK/teacher/sensitivity.npz" --out "$WORK/select" --frames 256
 python tools/fit_pi05_lite.py --checkpoint "$CK" --rows "$WORK/select/rows.pt" \
   --frames "$WORK/select/frames.pt" --out "$LITE/lite.pt" \
   --limit 192 --max-rows 16384 --target fp32 --ridge 0.03 0.3 2.0
-python tools/fit_pi05_lite_heads.py --checkpoint "$CK" --observations "$WORK/observations.npz" \
+python tools/fit_pi05_lite_heads.py --checkpoint "$CK" --observations "$WORK/recordings/observations.npz" \
   --teacher "$WORK/teacher" --store "$LITE/lite.pt" --out "$LITE/heads"
 ```
 
