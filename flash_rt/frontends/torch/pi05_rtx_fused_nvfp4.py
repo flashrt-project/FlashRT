@@ -19,7 +19,8 @@ first use; :meth:`~Pi05TorchFrontendRtxFusedNvfp4.warm_state_prompt_buckets`
 makes them beforehand.
 
 One sample of two 224 x 224 uint8 pictures, a prompt of up to 200 tokens, 10
-actions; any number of denoising steps. Batches, guidance, the stochastic
+actions. Fused uses a uniform grid. Lite chooses its denoising path on the GPU.
+Batches, guidance, the stochastic
 sampler, traces and frames that reuse a prefix are ``Pi05TorchFrontendRtx``'s.
 Linux only.
 """
@@ -70,7 +71,7 @@ class _FusedFrontend:
     def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int | None = None,
                  vision_pool_factor: int = 1, vision_num_layers: "int | None" = None, cache_frames: int = 1,
                  state_prompt_mode: str = "exact", weights=None, *, denoise_schedule: str = "uniform",
-                 adaptive_readout=None, adaptive_window: int | None = None):
+                 adaptive_readout=None, adaptive_window: int | None = None, lite_store=None):
         state_prompt_mode = os.environ.get("FLASHRT_PI05_STATE_PROMPT_MODE", state_prompt_mode)
         for name, value, only in (
                 ("num_views", num_views, P.VIEWS), ("chunk_size", chunk_size, P.HORIZON),
@@ -83,6 +84,14 @@ class _FusedFrontend:
             raise ValueError("adaptive_readout requires an on-disk checkpoint and the adaptive schedule")
         if adaptive_window is not None and denoise_schedule != "adaptive":
             raise ValueError("adaptive_window requires the adaptive schedule")
+        self._lite_store = None
+        self._pipeline, self._tables = P, prompt_tables
+        if lite_store is not None:
+            from flash_rt.frontends.torch import _pi05_fused_lite_weights as aw
+            from flash_rt.models.pi05 import pipeline_rtx_fused_lite as ap
+            if weights is not None:
+                raise ValueError("lite_store requires an on-disk checkpoint")
+            self._pipeline, self._tables = ap, aw.prompt_tables
         grid = P.denoise_grid(num_steps, denoise_schedule)
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
             raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
@@ -90,7 +99,7 @@ class _FusedFrontend:
         self.num_views, self.chunk_size, self._num_steps = P.VIEWS, P.HORIZON, len(grid)
         self.latency_records: list = []
         self.calibrated, self.current_prompt_len = False, 0
-        self._kernels = P.load_kernels()
+        self._kernels = self._pipeline.load_kernels()
         self.device = torch.device("cuda", torch.cuda.current_device())
 
         from flash_rt.core.utils.norm_stats import load_norm_stats, pi05_candidates
@@ -99,7 +108,7 @@ class _FusedFrontend:
         self._adaptive = None
         self._state_prompt = False
         self._outputs = P.HORIZON * P.ACTION_VALUES
-        sizes = dict(P.BUFFERS)
+        sizes = dict(self._pipeline.BUFFERS)
         if denoise_schedule == "adaptive":
             from flash_rt.models.pi05.adaptive import BUFFER_BYTES, TAG_VALUES, Adaptive
             self._adaptive = Adaptive(self.norm_stats, 5 if adaptive_window is None else adaptive_window)
@@ -116,10 +125,14 @@ class _FusedFrontend:
                 from flash_rt.models.pi05.adaptive import readout
                 self._adaptive.heads = {
                     code: torch.from_numpy(head).to(self.device).contiguous()
-                    for code, head in readout(adaptive_readout, checkpoint_dir).items()
+                    for code, head in readout(adaptive_readout, checkpoint_dir, lite_store=lite_store).items()
                 }
             self._checkpoint = Checkpoint(self._checkpoint_path if weights is None else weights, self.device)
-            self._weights = Weights(self._checkpoint, grid)
+            if lite_store is None:
+                self._weights = Weights(self._checkpoint, grid)
+            else:
+                self._lite_store = aw.Store(lite_store, self.device)
+                self._weights = aw.Weights(self._checkpoint, grid, self._lite_store)
             self._buffers = {name: torch.zeros(size, dtype=torch.uint8, device=self.device)
                              for name, size in sizes.items()}
         self._stream = torch.cuda.Stream(self.device)
@@ -197,7 +210,12 @@ class _FusedFrontend:
         ids = self._tokens[:self.current_prompt_len].astype(np.int64)
         with torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False), \
                 torch.cuda.device(self.device):
-            self.gains = measure(self._checkpoint, [(np.stack(_pictures(o)), ids) for o in observations])
+            frames = [(np.stack(_pictures(o)), ids) for o in observations]
+            if self._lite_store is None:
+                self.gains = measure(self._checkpoint, frames)
+            else:
+                from flash_rt.frontends.torch import _pi05_fused_lite_weights as aw
+                self.gains = aw.measure(self._checkpoint, frames, self._lite_store)
             self._stream.synchronize()
             self._prompt_pipeline_cache.clear()              # they have the addresses of the constants before
             self._arguments = self._weights.arguments(self.gains)
@@ -221,13 +239,15 @@ class _FusedFrontend:
         key = tokens if self._adaptive is None else (tokens, state)
         if key not in self._prompt_pipeline_cache:
             from flash_rt.runtime.kernel_graph import KernelGraph
-            layout, host, graph = P.Layout(tokens), self._host, KernelGraph()
+            layout = self._pipeline.Layout(tokens)
+            host, graph = self._host, KernelGraph()
             with torch.inference_mode(False), torch.no_grad(), torch.cuda.device(self.device):
-                tables = prompt_tables(layout, self.device)
-                P.policy(graph, self._kernels, {name: t.data_ptr() for name, t in self._buffers.items()}, self._arguments,
-                         {name: t.data_ptr() for name, t in tables.items()}, layout,
-                         adaptive=self._adaptive, state=state,
-                         host={"inputs": host.input_address(0), "actions": host.output_address, "done": host.done_address})
+                tables = self._tables(layout, self.device)
+                self._pipeline.policy(
+                    graph, self._kernels, {name: t.data_ptr() for name, t in self._buffers.items()}, self._arguments,
+                    {name: t.data_ptr() for name, t in tables.items()}, layout,
+                    adaptive=self._adaptive, state=state,
+                    host={"inputs": host.input_address(0), "actions": host.output_address, "done": host.done_address})
                 self._prompt_pipeline_cache[key] = graph.build(), tables
                 torch.cuda.synchronize()
                 self._prime()

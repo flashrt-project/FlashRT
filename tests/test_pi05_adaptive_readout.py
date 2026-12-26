@@ -2,7 +2,9 @@
 
 import ctypes as ct
 import hashlib
+import importlib.util
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,6 +13,30 @@ from flash_rt.models.pi05 import adaptive as A
 from flash_rt.runtime.kernel_graph import KernelGraph
 
 torch = pytest.importorskip("torch")
+
+
+def test_fit_uses_only_ridge_inputs():
+    spec = importlib.util.spec_from_file_location(
+        "local_fit", Path(__file__).resolve().parents[1] / "tools/_pi05_lite_regression.py"
+    )
+    fit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fit)
+    rng = np.random.default_rng(17)
+    x = rng.standard_normal((15, 1070), dtype=np.float32)
+    x[:, 5] = 1
+    y = rng.standard_normal((15, 6), dtype=np.float32)
+    orig = x.copy()
+    w = fit.ridge(x, y)
+    np.testing.assert_array_equal(orig, x)
+    assert w.shape == (6, 1072) and (w[:, -1] == 0).all()
+    centered = x.astype("d") - x.mean(0, dtype="d")
+    centered /= np.maximum(centered.std(0, ddof=1), 1.0e-4)
+    out = y.astype("d")
+    gram = centered @ centered.T
+    pred = gram @ np.linalg.solve(gram + len(x) * np.eye(len(x)), out - out.mean(0)) + out.mean(0)
+    np.testing.assert_allclose(x.astype(np.float64) @ w[:, :1070].T + w[:, 1070], pred, atol=2e-7)
+    with pytest.raises(ValueError):
+        fit.ridge(x[:, :-1], y)
 
 
 def test_mismatched_release(tmp_path):

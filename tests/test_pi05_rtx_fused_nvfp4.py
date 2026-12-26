@@ -43,6 +43,7 @@ torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 from flash_rt.models.pi05 import pipeline_rtx_fused_nvfp4 as P  # noqa: E402
+from flash_rt.models.pi05 import pipeline_rtx_fused_lite as A  # noqa: E402
 from flash_rt.runtime.kernel_graph import _Early  # noqa: E402
 from flash_rt.runtime.kernel_launch import Kernel, parse_parameters  # noqa: E402
 
@@ -81,8 +82,9 @@ def _registered():
 
 def test_the_launch_table_has_every_kernel():
     registered = _registered()
-    assert registered.keys() == P.KERNELS.keys()
-    for name, (_grid, block, _shared) in P.KERNELS.items():
+    assert P.KERNELS.keys().isdisjoint(A.EXTRA_KERNELS)
+    assert registered.keys() == P.KERNELS.keys() | A.EXTRA_KERNELS.keys() == A.KERNELS.keys()
+    for name, (_grid, block, _shared) in A.KERNELS.items():
         threads = registered[name][1]
         assert "::" in threads or eval(threads) == block, name
 
@@ -95,7 +97,7 @@ def test_the_library_has_the_kernels_of_the_sources():
     assert got.keys() == want.keys()
     for name, (parameters, threads) in got.items():
         assert parse_parameters(parameters) == parse_parameters(want[name][0]), name
-        assert threads == P.KERNELS[name][1], name
+        assert threads == A.KERNELS[name][1], name
     with pytest.raises(KeyError):
         fvk.pi05_fused_nvfp4_kernel_handle("no such kernel")
 
@@ -166,6 +168,8 @@ class _Recorder:
     def __init__(self):
         self.nodes, self.kernels = [], {}
         for name, (parameters, _threads) in _registered().items():
+            if name not in P.KERNELS:
+                continue
             grid, block, shared = P.KERNELS[name]
             self.kernels[name] = Kernel(name, None, parse_parameters(parameters), grid or (1, 1, 1), block, shared)
 

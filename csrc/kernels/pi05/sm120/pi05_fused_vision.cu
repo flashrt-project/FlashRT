@@ -454,11 +454,11 @@ FUSED_KERNEL(vision_patches, 256,
 
 // ── The end: the last norm and the projection, into the first rows of the language model ──
 constexpr int PREFIX_WIDTH = 2048;
-using End = Shape<8, 2, 6, 256 + RowSquares<128>::BYTES, 0>;
-FUSED_KERNEL(vision_end, 128,
-             const char* input, const char* weight, float gain, const char* input_squares, float eps, const char* constants,
-             char* residual, const char* scale, char* output, char* squares, uint32_t tiles, uint32_t all_tiles,
-             uint32_t output_tiles) {
+// Both ends project exactly the same packed rows. When only 256 rows survive, four tiles per block keep the grid at 128 CTAs.
+template <class End>
+FUSED_FN void tower_end(const char* input, const char* weight, float gain, const char* input_squares, float eps, const char* constants,
+                        char* residual, const char* scale, char* output, char* squares, uint32_t tiles, uint32_t all_tiles,
+                        uint32_t output_tiles) {
     constexpr int M = End::TILES;
     using R = Ring<End, StripSource<PREFIX_WIDTH / 32>>;
     let_successor_start();
@@ -486,6 +486,20 @@ FUSED_KERNEL(vision_end, 128,
     normed(y, sum, ring, 0, gain * (1.f / kNormUnit), more);
     panels.add(y, 1.f, output, output_tiles, [&](int m, uint32_t row, float s) { rows.add(m * 16 + row, s); });
     rows.through(squares, [&](uint32_t r) { return tile0 * 16 + r; }, M * 16);
+}
+FUSED_KERNEL(vision_end, 128,
+             const char* input, const char* weight, float gain, const char* input_squares, float eps, const char* constants,
+             char* residual, const char* scale, char* output, char* squares, uint32_t tiles, uint32_t all_tiles,
+             uint32_t output_tiles) {
+    tower_end<Shape<8, 2, 6, 256 + RowSquares<128>::BYTES, 0>>(input, weight, gain, input_squares, eps, constants, residual, scale,
+                                                               output, squares, tiles, all_tiles, output_tiles);
+}
+FUSED_KERNEL(lite_vision_end, 128,
+             const char* input, const char* weight, float gain, const char* input_squares, float eps, const char* constants,
+             char* residual, const char* scale, char* output, char* squares, uint32_t tiles, uint32_t all_tiles,
+             uint32_t output_tiles) {
+    tower_end<Shape<4, 2, 6, 256 + RowSquares<64>::BYTES, 0>>(input, weight, gain, input_squares, eps, constants, residual, scale,
+                                                              output, squares, tiles, all_tiles, output_tiles);
 }
 
 }  // namespace vision

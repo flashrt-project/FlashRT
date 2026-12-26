@@ -1088,6 +1088,7 @@ if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
   add_library(pi05_fused_sm120_obj OBJECT
     csrc/kernels/pi05/sm120/pi05_fused_transfers.cu
     csrc/kernels/pi05/sm120/pi05_fused_vision.cu
+    csrc/kernels/pi05/sm120/pi05_fused_rows.cu
     csrc/kernels/pi05/sm120/pi05_fused_language.cu
     csrc/kernels/pi05/sm120/pi05_fused_action.cu)
   set_target_properties(pi05_fused_sm120_obj PROPERTIES

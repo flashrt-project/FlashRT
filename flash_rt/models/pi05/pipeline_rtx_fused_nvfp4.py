@@ -60,7 +60,8 @@ V_COUNTS = 8192  # bytes of a picture's counters
 # Bytes of a layer's keys and values as the language model's attention reads them: 32 in a record, 64 at a time. A layer has room
 # for the longest prompt, so that where a shorter one has none, there are zeros or those of another prompt: whole records, which
 # weigh nothing. (With layers closer together there would be anything, and what weighs nothing times NaN is NaN.)
-LAYER_RECORDS = -(-MAX_TILES // 4) * 2 * 12928
+RECORD_STRIDE = 12928
+LAYER_RECORDS = -(-MAX_TILES // 4) * 2 * RECORD_STRIDE
 EXPERT_OPERAND = 4 * 49152  # bytes: up to four copies of an operand of the expert, apart so that its many readers share them out
 
 # What a call brings: the pictures, the token ids and the noise, each at a multiple of 256 bytes
@@ -127,14 +128,19 @@ BUILD = "a flash_rt_kernels built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_PI05_FUSE
 
 def load_kernels() -> dict:
     """{name: Kernel} of every kernel, in the current CUDA context."""
+    return _load_kernels(KERNELS)
+
+
+def _load_kernels(table) -> dict:
+    """An uncompressed policy can still run on a library without the optional Lite kernels."""
     import flash_rt.flash_rt_kernels as fvk
     from flash_rt.runtime.kernel_launch import load_kernel
     registered = fvk.pi05_fused_nvfp4_kernels() if hasattr(fvk, "pi05_fused_nvfp4_kernels") else {}
-    missing = sorted(KERNELS.keys() - registered.keys())
+    missing = sorted(table.keys() - registered.keys())
     if missing:
         raise RuntimeError(f"the fused NVFP4 Pi0.5 pipeline needs {BUILD}; this one has no {', '.join(missing)}")
     return {name: load_kernel(name, *registered[name], handle=fvk.pi05_fused_nvfp4_kernel_handle, grid=grid or (1, 1, 1),
-                              block=block, shared_bytes=shared) for name, (grid, block, shared) in KERNELS.items()}
+                              block=block, shared_bytes=shared) for name, (grid, block, shared) in table.items()}
 
 
 # ── Prompts ──────────────────────────────────────────────────────────────
@@ -142,6 +148,10 @@ def load_kernels() -> dict:
 class Layout:
     """The language model's rows for a prompt of ``tokens`` tokens: which
     kernels take them and in how many blocks."""
+
+    image_tiles = V_TILES
+    layer_records = LAYER_RECORDS
+    prefix_steps = MAX_STEPS
 
     def __init__(self, tokens: int):
         if not 1 <= tokens <= MAX_TOKENS:
@@ -265,24 +275,30 @@ def policy(graph, kernels: dict, b: dict, w: dict, prompt: dict, layout: Layout,
             memory.
     """
 
-    def add(name, after, **arguments):
+    _policy(graph, kernels, b, w, prompt, layout, host, adaptive, state,
+            _project_vision, _attention_of_language, _rest_of_language_layer)
+
+
+def _policy(graph, kernels, b, w, prompt, layout, host, adaptive, state, project, attention, rest):
+    """Shared schedule. A compact prefix changes only the three builders and the KV strides."""
+    def add(name, after, *, grid=None, **arguments):
         after = after if isinstance(after, list) else [after]
         return graph.add(kernels[name], after=[early(node) for node in after if node is not None],
-                         grid=layout.grids.get(name), **arguments)
+                         grid=grid or layout.grids.get(name), **arguments)
 
     at = add("copy", None, count=INPUT_BYTES // 16, input=host["inputs"], output=b["inputs"])
-    main = _ends_of_vision(add, b, w, layout, at)
+    main = _ends_of_vision(add, b, w, prompt, layout, at, project)
     expert = None
     for i in range(LAYERS):
-        main = _attention_of_language(add, b, w["language"][i], prompt, layout, i, main)
+        main = attention(add, b, w["language"][i], prompt, layout, i, main)
         # The first step's layer beside the rest of this one
-        expert = add("prefix_keys_values", [expert, main], records=b["l_records"] + i * LAYER_RECORDS,
-                     layer_bytes=LAYER_RECORDS, gains=w["key_gains"] + 4 * i, **_prefix(b, i))
+        expert = add("prefix_keys_values", [expert, main], records=b["l_records"] + i * layout.layer_records,
+                     layer_bytes=layout.layer_records, gains=w["key_gains"] + 4 * i, **_prefix(b, i, layout.prefix_steps))
         if i == 0:
             expert = _start_step(add, b, w["expert"], 0, add("expert_start", expert, noise=b["inputs"] + NOISE_AT, x=b["a_x"]))
         expert = _expert_layer(add, b, w["expert"], prompt, layout, 0, i, expert)
         if i < LAYERS - 1:
-            main = _rest_of_language_layer(add, b, w["language"], prompt, layout, i, main)
+            main = rest(add, b, w["language"], prompt, layout, i, main)
     action = w["expert"]
     if adaptive is not None:
         first = _end_step(add, b, action, 0, expert, dt=-1.0)
@@ -303,32 +319,39 @@ def _remaining_steps(add, b, action, prompt, layout, at):
     return at
 
 
-def _ends_of_vision(add, b, w, layout, at):
+def _ends_of_vision(add, b, w, prompt, layout, at, project):
     """From the pictures and the words to the language model's first operand;
     returns the nodes it waits for."""
     front = add("vision_pictures", at, pictures=b["inputs"], output=b["v_patches"], tiles=V_TILES,
                 clear_sums_of=b["v_attention_squares"], clear_prefix_sums=b["l_attention_squares"], prefix_tiles=layout.tiles)
     at = add("vision_patches", front, **w["patches"], input=b["v_patches"], residual=b["v_residual"], output=b["v_operand"],
              squares=b["v_attention_squares"], all_tiles=V_TILES)
-    towers = [_tower(add, b, w["vision"], view, at) for view in range(VIEWS)]
-    end = add("vision_end", towers, **w["vision_end"], input=b["v_operand"], input_squares=b["v_attention_squares"], eps=EPS,
-              residual=b["l_residual"], output=b["l_operand"], squares=b["l_attention_squares"], tiles=V_TILES,
-              all_tiles=V_TILES, output_tiles=layout.tiles)
+    end = project(add, b, w, prompt, layout, at)
     words = add("prefix_words", front, **w["words"], tokens=b["inputs"] + TOKENS_AT, residual=b["l_residual"],
-                output=b["l_operand"], squares=b["l_attention_squares"], first_tile=V_TILES, all_tiles=layout.tiles,
+                output=b["l_operand"], squares=b["l_attention_squares"], first_tile=layout.image_tiles, all_tiles=layout.tiles,
                 rows=layout.rows)
     return [end, words]
 
 
-def _tower(add, b, layers, view, at):
+def _project_vision(add, b, w, prompt, layout, at):
+    towers = [_tower(add, b, w["vision"], view, at) for view in range(VIEWS)]
+    return add("vision_end", towers, **w["vision_end"], input=b["v_operand"], input_squares=b["v_attention_squares"], eps=EPS,
+               residual=b["l_residual"], output=b["l_operand"], squares=b["l_attention_squares"], tiles=V_TILES,
+               all_tiles=V_TILES, output_tiles=layout.tiles)
+
+
+def _tower(add, b, layers, view, at, observe=None):
     tiles = V_TILES // VIEWS
     rows = dict(first_tile=view * tiles, all_tiles=V_TILES)
     counts = b["v_counts"] + view * V_COUNTS
-    for w in layers:
+    for i, w in enumerate(layers):
+        # An optional observer can read the residual beside QKV. Attention clears its squares.
+        read = observe(view, i, at, rows) if observe is not None else None
         at = add("vision_qkv", at, **w["qkv"], **rows, tiles=tiles, input=b["v_operand"], eps=EPS,
                  input_squares=b["v_attention_squares"], queries=b["v_queries"], records=b["v_records"],
                  clear_sums_of=b["v_ffn_squares"])
-        at = add("vision_attention", at, **w["attention"], **rows, tiles=tiles, queries=b["v_queries"], records=b["v_records"],
+        at = add("vision_attention", [at, read] if read is not None else at, **w["attention"], **rows, tiles=tiles,
+                 queries=b["v_queries"], records=b["v_records"],
                  output=b["v_hidden"], clear_sums_of=b["v_attention_squares"])
         at = add("vision_attention_output", at, **w["output"], **rows, tiles=tiles, input=b["v_hidden"],
                  residual=b["v_residual"], output=b["v_operand"], squares=b["v_ffn_squares"])
@@ -366,9 +389,9 @@ def _rest_of_language_layer(add, b, layers, prompt, layout, i, at):
                residual=b["l_residual"], output=b["l_operand"], squares=b["l_attention_squares"], all_tiles=tiles)
 
 
-def _prefix(b, i):
+def _prefix(b, i, steps=MAX_STEPS):
     """A layer's keys and values for the expert."""
-    rows = MAX_STEPS * 32
+    rows = steps * 32
     return {"keys": b["a_keys"] + i * rows * HEAD, "key_scale": b["a_key_scale"] + i * rows * 4,
             "values": b["a_values"] + i * rows * HEAD, "value_scale": b["a_value_scale"] + i * rows * 4}
 
@@ -381,7 +404,7 @@ def _start_step(add, b, w, step, at):
 
 def _expert_layer(add, b, w, prompt, layout, step, i, at):
     styles = w["steps"][step]
-    weights, style, prefix = w["layers"][i], styles["layers"][i], _prefix(b, i)
+    weights, style, prefix = w["layers"][i], styles["layers"][i], _prefix(b, i, layout.prefix_steps)
     last = i == LAYERS - 1
     at = add("expert_qkv", at, **weights["qkv"], **style["qkv"], input=b["a_qkv_operand"],
              input_stats=b["a_attention_stats"], eps=EPS, rope=prompt["rope"], query=b["a_query"], key=b["a_own_key"],

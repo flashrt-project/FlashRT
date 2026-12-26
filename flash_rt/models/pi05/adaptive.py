@@ -50,15 +50,22 @@ def digest(path):
     return h.hexdigest()
 
 
-def readout(directory, checkpoint):
+def readout(directory, checkpoint, *, lite_store=None, stage="a"):
     """Validate both heads against the checkpoint on this machine before uploading."""
     import numpy as np
 
     root = Path(directory)
     ck = Path(checkpoint)
     m = json.loads((root / "manifest.json").read_text())
+    # Both prefixes have the same readout shape. Keep the original calibration
+    # format keys so existing fitted Lite bundles remain usable.
+    if lite_store is not None:
+        if m.get("plan_a_sha256") != digest(lite_store) or m.get("plan_a_stage") != stage:
+            raise ValueError("adaptive readout does not match this Lite store and stage")
+    elif "plan_a_sha256" in m or "plan_a_stage" in m:
+        raise ValueError("a Lite readout requires the matching compressed prefix")
     if (
-        m.get("format") != "pi05-fused-adaptive-v1"
+        m.get("format") != ("pi05-plan-a-adaptive-v1" if lite_store is not None else "pi05-fused-adaptive-v1")
         or m.get("precision") != "nvfp4"
         or m.get("routes") != ["0479", "069"]
         or m.get("features") != 1070
