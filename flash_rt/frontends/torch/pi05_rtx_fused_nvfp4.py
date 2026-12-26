@@ -64,23 +64,13 @@ def _pictures(observation: dict) -> list:
     return pictures
 
 
-class Pi05TorchFrontendRtxFusedNvfp4:
-    """See the module's text.
+class _FusedFrontend:
+    """Shared implementation. Offline fitting and reference tests need individual graph paths."""
 
-    Args:
-        checkpoint_dir: a directory with ``model.safetensors`` (openpi or
-            LeRobot names) and the norm statistics.
-        num_steps: denoising steps.
-        weights: a mapping of the checkpoint's names to tensors, in place of
-            the file; ``checkpoint_dir`` then only locates the norm statistics.
-
-    The other arguments are those of ``Pi05TorchFrontendRtx``; they take the
-    one value the kernels are made for.
-    """
-
-    def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int = 10,
+    def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int | None = None,
                  vision_pool_factor: int = 1, vision_num_layers: "int | None" = None, cache_frames: int = 1,
-                 state_prompt_mode: str = "exact", weights=None):
+                 state_prompt_mode: str = "exact", weights=None, *, denoise_schedule: str = "uniform",
+                 adaptive_readout=None, adaptive_window: int | None = None):
         state_prompt_mode = os.environ.get("FLASHRT_PI05_STATE_PROMPT_MODE", state_prompt_mode)
         for name, value, only in (
                 ("num_views", num_views, P.VIEWS), ("chunk_size", chunk_size, P.HORIZON),
@@ -89,12 +79,15 @@ class Pi05TorchFrontendRtxFusedNvfp4:
                 ("cache_frames", cache_frames, 1), ("state_prompt_mode", state_prompt_mode, "exact")):
             if value != only:
                 raise ValueError(f"the fused NVFP4 Pi0.5 pipeline is made for {name}={only!r}, got {value!r}")
-        if num_steps < 1:
-            raise ValueError(f"num_steps must be positive, got {num_steps}")
+        if adaptive_readout is not None and (weights is not None or denoise_schedule != "adaptive"):
+            raise ValueError("adaptive_readout requires an on-disk checkpoint and the adaptive schedule")
+        if adaptive_window is not None and denoise_schedule != "adaptive":
+            raise ValueError("adaptive_window requires the adaptive schedule")
+        grid = P.denoise_grid(num_steps, denoise_schedule)
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
             raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
         self._lifecycle_lock, self._reload_failed = threading.RLock(), False      # of `serialized`
-        self.num_views, self.chunk_size, self._num_steps = P.VIEWS, P.HORIZON, int(num_steps)
+        self.num_views, self.chunk_size, self._num_steps = P.VIEWS, P.HORIZON, len(grid)
         self.latency_records: list = []
         self.calibrated, self.current_prompt_len = False, 0
         self._kernels = P.load_kernels()
@@ -103,6 +96,15 @@ class Pi05TorchFrontendRtxFusedNvfp4:
         from flash_rt.core.utils.norm_stats import load_norm_stats, pi05_candidates
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.norm_stats = load_norm_stats(pi05_candidates(checkpoint_dir), checkpoint_dir=checkpoint_dir)
+        self._adaptive = None
+        self._state_prompt = False
+        self._outputs = P.HORIZON * P.ACTION_VALUES
+        sizes = dict(P.BUFFERS)
+        if denoise_schedule == "adaptive":
+            from flash_rt.models.pi05.adaptive import BUFFER_BYTES, TAG_VALUES, Adaptive
+            self._adaptive = Adaptive(self.norm_stats, 5 if adaptive_window is None else adaptive_window)
+            sizes["a_x"] = BUFFER_BYTES
+            self._outputs += TAG_VALUES
         self._checkpoint_path = None if weights is not None else str(checkpoint_dir / "model.safetensors")
         if weights is None and not pathlib.Path(self._checkpoint_path).exists():
             raise FileNotFoundError(f"safetensors not found at {self._checkpoint_path}")
@@ -110,16 +112,22 @@ class Pi05TorchFrontendRtxFusedNvfp4:
         import flash_rt.flash_rt_kernels as fvk
         # The weights are what they are, whatever the caller has PyTorch set to: inference mode, autocast.
         with torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False):
+            if adaptive_readout is not None:
+                from flash_rt.models.pi05.adaptive import readout
+                self._adaptive.heads = {
+                    code: torch.from_numpy(head).to(self.device).contiguous()
+                    for code, head in readout(adaptive_readout, checkpoint_dir).items()
+                }
             self._checkpoint = Checkpoint(self._checkpoint_path if weights is None else weights, self.device)
-            self._weights = Weights(self._checkpoint, self._num_steps)
+            self._weights = Weights(self._checkpoint, grid)
             self._buffers = {name: torch.zeros(size, dtype=torch.uint8, device=self.device)
-                             for name, size in P.BUFFERS.items()}
+                             for name, size in sizes.items()}
         self._stream = torch.cuda.Stream(self.device)
-        self._host = fvk.GraphHostCall([(size, False) for size in P.INPUTS], P.HORIZON * P.ACTION_VALUES, bf16_outputs=False)
+        self._host = fvk.GraphHostCall([(size, False) for size in P.INPUTS], self._outputs, bf16_outputs=False)
         # Its thread must not outlive the interpreter, whoever keeps this object: the process would end in a crash.
         self._sleep = weakref.finalize(self, self._host.sleep)
         self._arguments = None
-        # {tokens: (graph, tensors it reads)}. By this name VLAModel.predict knows a frontend it may have to calibrate again.
+        # The adaptive graph also depends on state presence, even at the same token count.
         self._prompt_pipeline_cache: dict = {}
         self._tokens = np.zeros(P.MAX_TOKENS, np.uint32)
         torch.cuda.synchronize()
@@ -130,9 +138,10 @@ class Pi05TorchFrontendRtxFusedNvfp4:
     def set_prompt(self, prompt_text: str, state=None) -> None:
         """The prompt of the calls from here on; ``state``: the normalized
         robot state, for policies that have it in the prompt."""
-        self._set_tokens(_prompt_token_ids(prompt_text, max_len=PI05_STATE_PROMPT_MAX_LEN, state=state))
+        ids = _prompt_token_ids(prompt_text, max_len=PI05_STATE_PROMPT_MAX_LEN, state=state)
+        self._set_tokens(ids, state=state is not None)
 
-    def _set_tokens(self, ids) -> None:
+    def _set_tokens(self, ids, *, state=False) -> None:
         ids = np.asarray(ids, np.int64)
         P.Layout(ids.size)                                   # refuses a length there are no kernels for
         if ids.min() < 0 or ids.max() >= self._weights.vocabulary:
@@ -140,7 +149,8 @@ class Pi05TorchFrontendRtxFusedNvfp4:
         tokens = np.zeros(P.MAX_TOKENS, np.uint32)
         tokens[:ids.size] = ids
         if self.calibrated:
-            self._graph(ids.size)                            # first: where it fails, the prompt before stays in use
+            self._graph(ids.size, state=state)  # Keep the previous prompt if graph creation fails.
+        self._state_prompt = state
         self._tokens, self.current_prompt_len = tokens, ids.size
 
     @serialized
@@ -204,20 +214,24 @@ class Pi05TorchFrontendRtxFusedNvfp4:
 
     # ── The graph ─────────────────────────────────────────────────────────
 
-    def _graph(self, tokens: int):
+    def _graph(self, tokens: int, *, state=None):
         """The call for prompts of so many tokens, made on first use."""
-        if tokens not in self._prompt_pipeline_cache:
+        if state is None:
+            state = self._state_prompt
+        key = tokens if self._adaptive is None else (tokens, state)
+        if key not in self._prompt_pipeline_cache:
             from flash_rt.runtime.kernel_graph import KernelGraph
             layout, host, graph = P.Layout(tokens), self._host, KernelGraph()
             with torch.inference_mode(False), torch.no_grad(), torch.cuda.device(self.device):
                 tables = prompt_tables(layout, self.device)
                 P.policy(graph, self._kernels, {name: t.data_ptr() for name, t in self._buffers.items()}, self._arguments,
                          {name: t.data_ptr() for name, t in tables.items()}, layout,
+                         adaptive=self._adaptive, state=state,
                          host={"inputs": host.input_address(0), "actions": host.output_address, "done": host.done_address})
-                self._prompt_pipeline_cache[tokens] = graph.build(), tables
+                self._prompt_pipeline_cache[key] = graph.build(), tables
                 torch.cuda.synchronize()
                 self._prime()
-        return self._prompt_pipeline_cache[tokens][0]
+        return self._prompt_pipeline_cache[key][0]
 
     def _prime(self) -> None:
         """One early-start launch on the graphs' stream. Replays behind it have
@@ -245,20 +259,29 @@ class Pi05TorchFrontendRtxFusedNvfp4:
             return_noise: the noise under ``"noise"``.
 
         Returns:
-            ``{"actions": fp32 [10, 7]}``, in the robot's units.
+            Physical actions of shape [10, 7] in FP32. The adaptive
+            schedule also returns the chosen path and number of evaluations.
         """
         if not self.calibrated:
             raise RuntimeError("Pi0.5 is not calibrated: call calibrate([observation]) after set_prompt(), or use "
                                "VLAModel.predict() for automatic calibration")
         start = time.perf_counter()
         noise = self._noise(noise, generator)
-        raw = np.empty((P.HORIZON, P.ACTION_VALUES), np.float32)
+        output = np.empty(self._outputs, np.float32)
         self._host.call(self._graph(self.current_prompt_len).executable, self._stream.cuda_stream,
-                        (*_pictures(observation), self._tokens, noise.view(np.uint8)), raw)
+                        (*_pictures(observation), self._tokens, noise.view(np.uint8)), output)
+        raw = output[:P.HORIZON * P.ACTION_VALUES].reshape(P.HORIZON, P.ACTION_VALUES)
         self.latency_records.append((time.perf_counter() - start) * 1000)
         if debug:
             logger.info("Raw actions[0,:5]: %s; latency %.2f ms", raw[0, :5], self.latency_records[-1])
         result = {"actions": unnormalize_actions(raw, self.norm_stats)[:, :LIBERO_ACTION_DIM]}
+        if self._adaptive is not None:
+            paths = self._adaptive.paths[self._state_prompt]
+            branch = int(output[raw.size])
+            if not 0 <= branch < len(paths):
+                raise RuntimeError(f"invalid adaptive branch {branch}")
+            result["path"] = paths[branch]
+            result["steps"] = len(result["path"])
         if return_noise:
             result["noise"] = noise.copy()
         return result
@@ -310,6 +333,28 @@ class Pi05TorchFrontendRtxFusedNvfp4:
                 stream.synchronize()
             except Exception:                # the interpreter is shutting down, or the device failed
                 pass
+
+
+class Pi05TorchFrontendRtxFusedNvfp4(_FusedFrontend):
+    """See the module's text.
+
+    Args:
+        checkpoint_dir: a directory with ``model.safetensors`` (openpi or
+            LeRobot names) and the norm statistics.
+        num_steps: denoising steps.
+        weights: a mapping of the checkpoint's names to tensors, in place of
+            the file; ``checkpoint_dir`` then only locates the norm statistics.
+
+    The other arguments are those of ``Pi05TorchFrontendRtx``; they take the
+    one value the kernels are made for.
+    """
+
+    def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int = 10,
+                 vision_pool_factor: int = 1, vision_num_layers: "int | None" = None, cache_frames: int = 1,
+                 state_prompt_mode: str = "exact", weights=None):
+        super().__init__(checkpoint_dir, num_views=num_views, chunk_size=chunk_size, num_steps=num_steps,
+                         vision_pool_factor=vision_pool_factor, vision_num_layers=vision_num_layers,
+                         cache_frames=cache_frames, state_prompt_mode=state_prompt_mode, weights=weights)
 
 
 __all__ = ["Pi05TorchFrontendRtxFusedNvfp4"]

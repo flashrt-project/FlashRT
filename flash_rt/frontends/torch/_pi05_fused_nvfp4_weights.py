@@ -302,14 +302,14 @@ def _head_pairs(device):
 class Weights:
     """Every weight and constant the kernels read, on the checkpoint's device."""
 
-    def __init__(self, checkpoint: Checkpoint, steps: int):
+    def __init__(self, checkpoint: Checkpoint, grid: tuple):
         self.device, self._kept = checkpoint.device, []
         self._vision = [self._vision_layer(checkpoint.vision_layer(i)) for i in range(P.V_LAYERS)]
         self._patches, self._end = self._patch_embedding(*checkpoint.patches()), self._projection(*checkpoint.vision_end())
         self._language = [self._language_layer(checkpoint.language_layer(i)) for i in range(P.LAYERS)]
         table = checkpoint.token_table()
         self.vocabulary, self._table = table.shape[0], self._keep(table)
-        self._expert = self._expert_model(checkpoint, steps)
+        self._expert = self._expert_model(checkpoint, grid)
         self._scaled: list = []
 
     def _keep(self, tensor) -> int:
@@ -367,13 +367,14 @@ class Weights:
                 "up": self._wide(_in_turns(l["gate"], l["up"])), "down": self._wide(l["down"]),
                 "norm1": l["norm1"], "norm2": l["norm2"]}
 
-    def _expert_model(self, checkpoint, steps) -> dict:
+    def _expert_model(self, checkpoint, grid) -> dict:
         ends, keep = checkpoint.expert_ends(), self._keep
-        styles = _timesteps(ends, steps, self.device)
+        styles = _timesteps(ends, grid, self.device)
         decode, decode_bias = ends["action_out_proj"]
         end = [F.linear(t, *ends["style"]).chunk(3) for t in styles]
-        out = {"layers": [], "steps": [{"layers": [], "scale": keep(1 + scale), "bias": keep(_exact(decode, shift, decode_bias))}
-                                       for scale, shift, _ in end]}
+        out = {"layers": [], "steps": [
+            {"layers": [], "dt": dt, "scale": keep(1 + scale), "bias": keep(_exact(decode, shift, decode_bias))}
+            for (_, dt), (scale, shift, _) in zip(grid, end)]}
         for i in range(P.LAYERS):
             l = checkpoint.expert_layer(i)
             products = {"qkv": torch.cat([l["q"], l["k"], l["v"]]), "output": l["o"], "up": _in_turns(l["gate"], l["up"]),
@@ -446,12 +447,12 @@ def _exact(weight, shift, bias=0.0):
     return (weight.double() @ shift.double()).float() + bias
 
 
-def _timesteps(ends, steps, device) -> list:
+def _timesteps(ends, grid, device) -> list:
     """What the timestep gives the norms' modulations, for every step."""
     period = 4e-3 * (4.0 / 4e-3) ** torch.linspace(0, 1, P.A_WIDTH // 2, dtype=torch.float64, device=device)
     out = []
-    for step in range(steps):
-        angle = (1.0 - step / steps) / period * 2 * math.pi
+    for t_eval, _ in grid:
+        angle = t_eval / period * 2 * math.pi
         t = torch.cat([angle.sin(), angle.cos()]).float()
         out.append(F.silu(F.linear(F.silu(F.linear(t, *ends["time_mlp_in"])), *ends["time_mlp_out"])))
     return out

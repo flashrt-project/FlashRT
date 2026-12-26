@@ -179,7 +179,7 @@ class _Recorder:
         return len(self.nodes) - 1
 
 
-def _addresses(steps):
+def _addresses(steps, schedule="uniform"):
     """Made-up addresses: of the buffers with their sizes between them, of the weights far behind."""
     b, at = {}, 1 << 20
     for name, size in P.BUFFERS.items():
@@ -198,10 +198,11 @@ def _addresses(steps):
                  "down": some("weight", "scale", gain=1.)} for _ in range(P.LAYERS - 1)]
     language.append({"qkv": some("weight", alpha=1., query_gain=1., key_gain=1.)})
     parts = "qkv", "output", "up", "down"
+    grid = P.denoise_grid(steps, schedule)
     expert = {"layers": [{part: some("weight", "weight_scales") for part in parts} for _ in range(P.LAYERS)],
-              "steps": [{"scale": next(count), "bias": next(count), "layers": [
+              "steps": [{"scale": next(count), "bias": next(count), "dt": dt, "layers": [
                   {"scale": next(count), "qkv": some("norm_shift", alpha=1.), "output": some("gain", "output_scale"),
-                   "up": some("norm_shift", alpha=1.), "down": some("gain")} for _ in range(P.LAYERS)]} for _ in range(steps)],
+                   "up": some("norm_shift", alpha=1.), "down": some("gain")} for _ in range(P.LAYERS)]} for _, dt in grid],
               "encode": some("weight", "bias"), "decode": next(count)}
     w = {"patches": some("weight", "column_scales", "table", "scale"), "vision": vision,
          "vision_end": some("weight", "constants", "scale", gain=1.), "words": some("table", "scale", factor=1.),
@@ -209,12 +210,32 @@ def _addresses(steps):
     return b, w
 
 
-def _record(tokens=20, steps=3):
-    g, (b, w) = _Recorder(), _addresses(steps)
+def _record(tokens=20, steps=3, schedule="uniform"):
+    g, (b, w) = _Recorder(), _addresses(steps, schedule)
     prompt = {name: (1 << 39) + i for i, name in enumerate(("plan", "turns", "rope"))}
     host = {name: (1 << 38) + i * 4096 for i, name in enumerate(("inputs", "actions", "done"))}
     assert P.policy(g, g.kernels, b, w, prompt, P.Layout(tokens), host=host) is None
     return g.nodes, b, w, host
+
+
+def test_six_step_tail_uses_the_ten_step_embeddings_and_covers_the_whole_interval():
+    from flash_rt.frontends.torch._pi05_fused_nvfp4_weights import _timesteps
+    grid = P.denoise_grid(None, "035789")
+    full = P.denoise_grid(None, "uniform")
+    assert full == tuple((1 - i / 10, -0.1) for i in range(10))
+    assert grid == P.denoise_grid(6, "035789") != P.denoise_grid(6, "uniform")
+    ends = {"time_mlp_in": (torch.eye(8, 1024), None), "time_mlp_out": (torch.eye(8), None)}
+    baseline = _timesteps(ends, full, "cpu")
+    short = _timesteps(ends, grid, "cpu")
+    ticks = (0, 3, 5, 7, 8, 9)
+    assert len(short) == len(ticks)
+    for (t, _), embedding, i in zip(grid, short, ticks):
+        assert t == full[i][0] and torch.equal(embedding, baseline[i])
+    nodes, _, _, _ = _record(steps=6, schedule="035789")
+    increments = [args["dt"] for name, _, args in nodes if name == "expert_decode"]
+    assert increments == [-0.3, -0.2, -0.2, -0.1, -0.1, -0.1]
+    assert math.fsum(increments) == -1
+    assert len(_record(steps=10)[0]) - len(nodes) == 4 * (2 + 6 * P.LAYERS)
 
 
 @pytest.mark.parametrize("steps", [1, 2, 10])
@@ -695,10 +716,10 @@ class _Reference:
             x = x + self.gated(_rms(x) * (1 + self.w(layer + "post_attention_layernorm.weight")), layer)
         return torch.stack(keys), torch.stack(values)
 
-    def actions(self, keys, values, noise, steps=None, position=0, own=True):
+    def actions(self, keys, values, noise, steps=None, position=0, own=True, widths=None):
         """The denoising from the prefix's keys and values. ``steps``: the times they take, of :data:`STEPS`."""
         x, rows = torch.from_numpy(noise).cuda(), keys.shape[1]
-        for step in range(STEPS) if steps is None else steps:
+        for j, step in enumerate(range(STEPS) if steps is None else steps):
             time_ = (1 - step / STEPS) * 2 * math.pi / (4e-3 * 1e3 ** torch.linspace(0, 1, 512, device="cuda").double())
             t = torch.cat([time_.sin(), time_.cos()]).float()
             t = F.silu(self.linear(F.silu(self.linear(t, "time_mlp_in")), "time_mlp_out"))
@@ -714,7 +735,8 @@ class _Reference:
                 scale, shift, gate = self.linear(t, layer + "post_attention_layernorm.dense").chunk(3)
                 h = h + gate * self.gated(_rms(h) * (1 + scale) + shift, layer)
             scale, shift, _ = self.linear(t, _EXPERT + "norm.dense").chunk(3)
-            x = x - self.linear(_rms(h) * (1 + scale) + shift, "action_out_proj") / STEPS
+            velocity = self.linear(_rms(h) * (1 + scale) + shift, "action_out_proj")
+            x = x - (velocity if widths is None else velocity * widths[j]) / STEPS
         return x
 
 
@@ -733,10 +755,10 @@ def _statistics():
     return folder
 
 
-def _make(steps=STEPS, seed=0):
-    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4
+def _make(steps=STEPS, seed=0, schedule="uniform"):
+    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import _FusedFrontend
     with _statistics() as folder:
-        fe = Pi05TorchFrontendRtxFusedNvfp4(folder, num_steps=steps, weights=_Checkpoint(seed))
+        fe = _FusedFrontend(folder, num_steps=steps, weights=_Checkpoint(seed), denoise_schedule=schedule)
     observation, ids, _ = _frame()
     fe._set_tokens(ids)
     fe.calibrate([observation])
@@ -1146,6 +1168,25 @@ def test_a_prompt_whose_graph_cannot_be_made_leaves_the_one_before(policy):
     assert (policy.infer(observation, noise=noise)["actions"] != want).any()
 
 
+@torch.no_grad()
+def test_six_step_tail_cuda_graph_matches_individual_launches_and_the_reference():
+    _needs_sm120()
+    fe = _make(None, schedule="035789")
+    assert fe._num_steps == 6
+    assert [s["dt"] for s in fe._arguments["expert"]["steps"]] == [-0.3, -0.2, -0.2, -0.1, -0.1, -0.1]
+    reference = _Reference(_Checkpoint())
+    for seed, tokens in ((0, 20), (1, 149)):
+        frame = _frame(seed, tokens)
+        got = _call(fe, frame)
+        _one_at_a_time(fe)
+        assert torch.equal(fe._buffers["a_x"].view(torch.float32).view(10, 32), got)
+        assert torch.equal(_call(fe, frame), got)
+        prefix, noise = _keys_values(fe, 512 + tokens), torch.from_numpy(frame[2]).cuda()
+        with patch.dict(globals(), STEPS=10):
+            want = reference.actions(*prefix, frame[2], steps=(0, 3, 5, 7, 8, 9), widths=(3, 2, 2, 1, 1, 1))
+        assert float(_error(got - noise, want - noise)) < 0.32
+
+
 @pytest.mark.parametrize("steps", [1, 5])
 def test_any_number_of_denoising_steps(steps):
     _needs_sm120()
@@ -1165,22 +1206,25 @@ def test_any_number_of_denoising_steps(steps):
 # ── with a checkpoint ──
 
 @pytest.mark.skipif(not os.path.isdir(CHECKPOINT), reason="needs PI05_LIBERO_PYTORCH_CHECKPOINT")
+@pytest.mark.parametrize("schedule", ["uniform", "035789"])
 @torch.no_grad()
-def test_close_to_the_model_in_fp32_on_real_frames():
+def test_close_to_the_model_in_fp32_on_real_frames(schedule):
     """Calibrated on the first frame, without the state in the prompt and with it."""
     _needs_sm120()
     from safetensors import safe_open
-    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4
+    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import _FusedFrontend
     with np.load(FRAMES, allow_pickle=False) as data:
         frames = [({"image": data[f"img_{i}"], "wrist_image": data[f"wrist_{i}"]}, data[f"state_{i}"])
                   for i in range(int(data["n"]))]
     with safe_open(os.path.join(CHECKPOINT, "model.safetensors"), "pt", device="cuda") as file:
         reference = _Reference({name: file.get_tensor(name) for name in file.keys()})
-    fe, prompt = Pi05TorchFrontendRtxFusedNvfp4(CHECKPOINT), "pick up the black bowl and place it on the plate"
+    fe = _FusedFrontend(CHECKPOINT, denoise_schedule=schedule)
+    prompt = "pick up the black bowl and place it on the plate"
     fe.set_prompt(prompt)
     fe.calibrate(frames[0][0])
     noise = torch.randn(10, 32, generator=torch.Generator().manual_seed(2026)).numpy()
     low, high = (np.asarray(fe.norm_stats["state"][name], np.float32)[:8] for name in ("q01", "q99"))
+    first = fe.infer(frames[0][0], noise=noise)["actions"]
     for with_state in (False, True):
         errors = []
         for observation, state in frames:
@@ -1192,6 +1236,8 @@ def test_close_to_the_model_in_fp32_on_real_frames():
             errors.append(float((got - want)[:, :7].abs().mean()))
         print(with_state, len(ids), errors)
         assert np.mean(errors) < 0.03, (with_state, errors)
+    fe.set_prompt(prompt)
+    assert np.array_equal(fe.infer(frames[0][0], noise=noise)["actions"], first)
 
 
 if __name__ == "__main__":

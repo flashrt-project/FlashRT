@@ -216,9 +216,37 @@ BUFFERS = {
 }
 
 
+FIXED_PATHS = ("069", "0479", "035789", "0123456789")
+
+
+def denoise_grid(num_steps: int | None, schedule: str) -> tuple:
+    """Return (time, signed Euler increment) pairs, fixed for the lifetime of the graph.
+
+    Reference paths visit selected points of the ten-step grid.
+    Integer ticks keep the time embeddings identical to the corresponding
+    ten-step evaluations and make the final interval end at zero.
+    """
+    if schedule == "adaptive":
+        if num_steps is not None:
+            raise ValueError("omit num_steps with the adaptive schedule")
+        # The switch addresses a subset of these precomputed time embeddings.
+        return denoise_grid(10, "uniform")
+    if schedule in FIXED_PATHS:
+        if num_steps not in (None, len(schedule)):
+            raise ValueError(f"denoise_schedule={schedule!r} requires num_steps={len(schedule)} or omitted, got {num_steps}")
+        ticks = (*map(int, schedule), 10)
+        return tuple((1.0 - i / 10, (i - j) / 10) for i, j in zip(ticks, ticks[1:]))
+    if schedule != "uniform":
+        raise ValueError(f"denoise_schedule must be 'uniform', 'adaptive' or one of {FIXED_PATHS}, got {schedule!r}")
+    steps = 10 if num_steps is None else int(num_steps)
+    if steps < 1:
+        raise ValueError(f"num_steps must be positive, got {num_steps}")
+    return tuple((1.0 - i / steps, -1.0 / steps) for i in range(steps))
+
+
 # ── The graph ────────────────────────────────────────────────────────────
 
-def policy(graph, kernels: dict, b: dict, w: dict, prompt: dict, layout: Layout, *, host: dict) -> None:
+def policy(graph, kernels: dict, b: dict, w: dict, prompt: dict, layout: Layout, *, host: dict, adaptive=None, state=False) -> None:
     """Add a whole call to ``graph``.
 
     Args:
@@ -231,6 +259,8 @@ def policy(graph, kernels: dict, b: dict, w: dict, prompt: dict, layout: Layout,
         prompt: addresses of what depends on the length alone: ``plan``,
             ``turns``, ``rope`` (``prompt_tables``).
         layout: the rows.
+        adaptive: optional GPU routing helper. Requires a KernelGraph.
+        state: whether the prompt includes state, for the adaptive schedule.
         host: addresses of ``inputs``, ``actions`` and ``done`` in page-locked
             memory.
     """
@@ -253,14 +283,24 @@ def policy(graph, kernels: dict, b: dict, w: dict, prompt: dict, layout: Layout,
         expert = _expert_layer(add, b, w["expert"], prompt, layout, 0, i, expert)
         if i < LAYERS - 1:
             main = _rest_of_language_layer(add, b, w["language"], prompt, layout, i, main)
-    steps = len(w["expert"]["steps"])
-    expert = _end_step(add, b, w["expert"], 0, steps, expert)
-    for step in range(1, steps):
-        expert = _start_step(add, b, w["expert"], step, expert)
-        for i in range(LAYERS):
-            expert = _expert_layer(add, b, w["expert"], prompt, layout, step, i, expert)
-        expert = _end_step(add, b, w["expert"], step, steps, expert)
+    action = w["expert"]
+    if adaptive is not None:
+        first = _end_step(add, b, action, 0, expert, dt=-1.0)
+        adaptive.finish(graph, kernels, b, action, prompt, layout, host, first, state=state)
+        return
+    expert = _remaining_steps(add, b, action, prompt, layout, expert)
     add("actions_to_host", expert, count=NOISE_BYTES // 16, input=b["a_x"], output=host["actions"], done=host["done"])
+
+
+def _remaining_steps(add, b, action, prompt, layout, at):
+    """Decode the first evaluation and run the remaining steps on the same prefix."""
+    at = _end_step(add, b, action, 0, at)
+    for step in range(1, len(action["steps"])):
+        at = _start_step(add, b, action, step, at)
+        for i in range(LAYERS):
+            at = _expert_layer(add, b, action, prompt, layout, step, i, at)
+        at = _end_step(add, b, action, step, at)
+    return at
 
 
 def _ends_of_vision(add, b, w, layout, at):
@@ -363,6 +403,6 @@ def _expert_layer(add, b, w, prompt, layout, step, i, at):
                output_stats=b["a_end_stats" if last else "a_attention_stats"], clear_stats=b["a_ffn_stats"])
 
 
-def _end_step(add, b, w, step, steps, at):
+def _end_step(add, b, w, step, at, *, dt=None):
     return add("expert_decode", at, weight=w["decode"], bias=w["steps"][step]["bias"], input=b["a_decode_operand"],
-               input_stats=b["a_end_stats"], eps=EPS, x=b["a_x"], dt=-1.0 / steps)
+               input_stats=b["a_end_stats"], eps=EPS, x=b["a_x"], dt=w["steps"][step]["dt"] if dt is None else dt)
