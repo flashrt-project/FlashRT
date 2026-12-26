@@ -77,6 +77,8 @@ def load_model(
     # Keyword-only, GR00T N1.7 RDNA input and graph controls:
     fuse_image_embeds: bool | None = None,
     use_backbone_graph: bool | None = None,
+    # Keyword-only, Pi0.5 torch RTX SM120:
+    pi05_lite: str | os.PathLike | None = None,
 ) -> VLAModel
 ```
 
@@ -124,6 +126,13 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   NVFP4 tier (NVFP4 DiT action head + cross-KV, vectorized backbone
   kernels, FA4 attention when available). It takes no Pi0.5 sub-flags and
   falls back to the FP8 tier when the `flash_rt_fp4` extension is missing.
+- `pi05_lite` points to a fitted [Pi0.5 Lite bundle](pi05_lite.md) with
+  `lite.pt`, `heads/readout.npz` and `heads/manifest.json`. It selects the
+  two-camera torch Fused NVFP4 path on SM120 and enables adaptive denoising.
+  Lite rejects a fixed `num_steps` and always returns ten seven-axis actions.
+  Alternatively, set `FLASHRT_PI05_KERNEL_MODE=lite` and pass `use_fp4=True`
+  to load the bundle from `<checkpoint>/lite`. Existing routing is unchanged
+  when neither option selects Lite.
 - `num_steps`, `vision_pool_factor`, `vision_num_layers`, and
   `cache_frames` apply only to frontends that expose those constructor
   parameters today. The Pi0.5 torch RTX/Orin frontend validates

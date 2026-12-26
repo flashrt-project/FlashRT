@@ -1,5 +1,5 @@
 // The language model of pi0.5 (Gemma, 2048 wide, 8 query heads of 256, one key / value head, gated FFN of 16384) on NVFP4 products
-// (../../fused_sm120/fused_wide_product.cuh), for prompts of 33 to 45 tiles of 16 rows. A product takes the norm in front of it and
+// (../../fused_sm120/fused_wide_product.cuh), for prompts of 33 to 45 tiles of 16 rows or 17 to 29 tiles with Plan A. A product takes the norm in front of it and
 // what follows it along.
 //
 // The first denoising step of the action expert runs beside this. A launch that waits for room lets no other one in, so the kernels
@@ -22,6 +22,7 @@ template <int TILES_, int REST_, int MOST>
 struct GateUp : WideDefaults {
     static constexpr int TILES = TILES_, GROUPS = 6, K = WIDTH, STAGES = K / kStageK, ALL_GROUPS = 2 * FFN / 32;
     static constexpr int REST = REST_, UNITS = TILES - REST, EXTRA = MOST * 32;
+    static constexpr bool LONE = true;                        // whether a block may have a unit of the columns left over
 };
 
 // A unit by itself: its stages, each the unit's input and weight, lie one behind the other. A warp takes two of the 16; the first
@@ -76,13 +77,14 @@ FUSED_FN bool add_up_unit(float (&sum)[1][2][2][4], uint32_t sums) {            
 
 template <class S>
 struct GateUpSource {
-    const char *input_, *weight_; uint32_t all_tiles, passes, pass[4], unit;
-    FUSED_FN GateUpSource(const char* input__, const char* weight__, uint32_t all_tiles_, uint32_t passes_, const uint32_t* plan)
-        : input_(input__), weight_(weight__), all_tiles(all_tiles_), passes(passes_) {
+    const char *input_, *weight_; uint32_t all_tiles, passes, pass[4], unit, all_groups;
+    FUSED_FN GateUpSource(const char* input__, const char* weight__, uint32_t all_tiles_, uint32_t passes_, const uint32_t* plan,
+                          uint32_t all_groups_ = S::ALL_GROUPS)
+        : input_(input__), weight_(weight__), all_tiles(all_tiles_), passes(passes_), all_groups(all_groups_) {
         const uint32_t* mine = plan + blockIdx.x * 5;
 #pragma unroll
         for (int p = 0; p < 4; ++p) pass[p] = mine[p];
-        unit = mine[4];
+        unit = S::LONE ? mine[4] : 0xffffffffu;
     }
     FUSED_FN uint32_t strip(uint32_t p) const { return pass[p] & 4095; }
     FUSED_FN uint32_t first_tile(uint32_t p) const { return (pass[p] >> 12) & 255; }
@@ -99,11 +101,11 @@ struct GateUpSource {
         return input_ + static_cast<uint64_t>(at % S::STAGES * all_tiles + ((word_of(at) >> 12) & 255)) * kInputUnit;
     }
     FUSED_FN const char* weight(uint32_t at) const {
-        return weight_ + static_cast<uint64_t>(at % S::STAGES * S::ALL_GROUPS + (word_of(at) & 4095) * S::GROUPS) * kWeightUnit;
+        return weight_ + static_cast<uint64_t>(at % S::STAGES * all_groups + (word_of(at) & 4095) * S::GROUPS) * kWeightUnit;
     }
     // The unit goes where the last stages were: half of its stages in each of the first two slots to be free, its sums in the third
     FUSED_FN void behind_the_last(uint32_t n, uint32_t to, uint32_t barrier) const {
-        if (unit == 0xffffffffu || n > 2) return;
+        if (!S::LONE || unit == 0xffffffffu || n > 2) return;
         if (n == 2) barrier_arrive(barrier);
         else send_unit(to, input_, weight_, all_tiles, S::ALL_GROUPS, unit & 4095, unit >> 12, n * 8, 8, barrier);
     }
@@ -136,14 +138,15 @@ struct GateTimesUp {
     }
 };
 
-// next_weight: of the next layer's product, or nullptr. clear_counts: those of the product behind this one.
+// next_weight: of the next layer's product, or nullptr. clear_counts: those of the product behind this one. all_groups: of columns, of
+// a weight that has not all of the FFN's.
 template <class S>
 FUSED_FN void ffn_up(const char* input, const char* weight, float alpha, float alpha_up, const char* input_squares, float eps,
                      char* output, const uint32_t* plan, uint32_t all_tiles, uint32_t passes, const char* next_weight,
-                     char* clear_counts) {
+                     char* clear_counts, uint32_t all_groups = S::ALL_GROUPS) {
     using R = Ring<S, GateUpSource<S>>;
     let_successor_start();
-    const R ring(GateUpSource<S>(input, weight, all_tiles, passes, plan));
+    const R ring(GateUpSource<S>(input, weight, all_tiles, passes, plan, all_groups));
     const GateUpSource<S>& source = ring.source;
     const uint32_t warp = threadIdx.x >> 5;
     const GateTimesUp finish(alpha, alpha_up, computed_here(ring.extra()), output, all_tiles);
@@ -186,7 +189,7 @@ FUSED_FN void ffn_up(const char* input, const char* weight, float alpha, float a
     // The unit behind the passes: in the slots that came free, in turn
     const uint32_t slot = w.slot, next = slot == S::RING - 1 ? 0 : slot + 1, last = next == S::RING - 1 ? 0 : next + 1;
     const uint32_t mine = warp < 4 ? slot : next;
-    static_assert(R::L::STAGE_BYTES >= 8 * kLoneStage && R::L::STAGE_BYTES >= kLoneSums, "room for a unit");
+    static_assert(!S::LONE || (R::L::STAGE_BYTES >= 8 * kLoneStage && R::L::STAGE_BYTES >= kLoneSums), "room for a unit");
     float sum[1][2][2][4];
     barrier_wait(ring.full(mine), w.parity ^ (warp >= 4 && next == 0));
     multiply_unit(sum, ring.stage_at(mine) + warp % 4 * 2 * kLoneStage);
@@ -244,17 +247,18 @@ struct Down : WideDefaults {
     static constexpr int TILES = TILES_, GROUPS = 8, K = FFN, STAGES = K / kStageK, ALL_GROUPS = WIDTH / 32;
     static constexpr int BANDS = BANDS_, PARTS = PARTS_, MINE = (TILES + PARTS - 1) / PARTS, EXTRA = RowSquares<16 * MINE>::BYTES;
 };
-// parts [part][group][tile][512 B]; counts [band][group]
+// parts [part][group][tile][512 B]; counts [band][group]. stages: of K, where it is not all of the FFN; first_tile: of the rows
 template <class S>
 FUSED_FN void ffn_down(const char* input, const char* weight, float gain, char* parts, char* counts, char* residual,
-                       const char* scale, char* output, char* squares, uint32_t all_tiles) {
+                       const char* scale, char* output, char* squares, uint32_t all_tiles, uint32_t stages = S::STAGES,
+                       uint32_t first_tile = 0) {
     constexpr int M = S::TILES, P = S::PARTS, MINE = S::MINE, UNIT = 512;
     using Source = StripSource<S::ALL_GROUPS>; using R = Ring<S, Source>;
     let_successor_start();
-    const uint32_t part = blockIdx.x % P, cell = blockIdx.x / P, band = cell % S::BANDS, tile0 = band * M;
-    const uint32_t first = part * S::STAGES / P, tiles = tile0 < all_tiles ? min(uint32_t(M), all_tiles - tile0) : 0u;
+    const uint32_t part = blockIdx.x % P, cell = blockIdx.x / P, band = cell % S::BANDS, tile0 = first_tile + band * M;
+    const uint32_t first = part * stages / P, tiles = tile0 < all_tiles ? min(uint32_t(M), all_tiles - tile0) : 0u;
     const R ring(Source{input, weight, all_tiles, tile0, tiles, cell / S::BANDS * S::GROUPS, first,
-                        (part + 1) * S::STAGES / P - first});
+                        (part + 1) * stages / P - first});
     const uint32_t warp = threadIdx.x >> 5, group = ring.source.group0 + warp;
     const RowSquares<16 * MINE> rows{computed_here(ring.extra())};
     rows.prepare();
@@ -343,13 +347,14 @@ struct Output : Strip<TILES, GROUPS> {
     static constexpr int EXTRA = RowSquares<TILES * 16>::BYTES;
     static constexpr uint32_t LEAVE = 15;
 };
+// first_tile, behind: tiles in front of those it takes, and after them
 template <class S>
 FUSED_FN void attention_output(const char* input, const char* weight, float gain, char* residual, const char* scale, char* output,
-                               char* squares, uint32_t all_tiles) {
+                               char* squares, uint32_t all_tiles, uint32_t first_tile = 0, uint32_t behind = 0) {
     constexpr bool WHOLE = S::TILES % 2 == 0;                 // a warp has whole groups
     constexpr int ACROSS = WHOLE ? 2 : 1, M = S::TILES / ACROSS, T = M * ACROSS;          // panels
     using R = Ring<S, StripSource<WIDTH / 32>>;
-    const R ring(strip_of<S, WIDTH / 32>(input, weight, all_tiles, 0, 0, all_tiles));
+    const R ring(strip_of<S, WIDTH / 32>(input, weight, all_tiles, 0, first_tile, all_tiles - first_tile - behind));
     const uint32_t warp = threadIdx.x >> 5, group = warp >> 1, side = warp & 1;
     const uint32_t tile0 = ring.source.tile0, tiles = ring.source.tiles_;
     const uint32_t first = WHOLE ? side * M : 0, panel = (ring.source.group0 + group) * 2 + (WHOLE ? 0 : side);
@@ -393,14 +398,14 @@ struct Heads : Strip<TILES, GROUPS> {
     static constexpr uint32_t LEAVE = 13;
 };
 // turns: cosine and sine (FP16) of every row and pair of columns, as a panel lies. first_strip: skips the queries.
-template <class S>
+template <class S, bool ZERO_PAD = false>
 FUSED_FN void queries_keys_values(const char* input, const char* weight, float alpha, const char* input_squares, float eps,
                                   const char* turns, float query_gain, float key_gain, char* queries, char* records,
-                                  char* clear_sums_of, uint32_t first_strip, uint32_t all_tiles) {
+                                  char* clear_sums_of, uint32_t first_strip, uint32_t all_tiles, uint32_t first_tile = 0) {
     constexpr int ALL_GROUPS = (HEADS + 2) * HEAD / 32, M = S::TILES;
     constexpr int KEYS = HEADS * HEAD / 16, VALUES = KEYS + HEAD / 16;       // the first panels of either
     using R = Ring<S, StripSource<ALL_GROUPS>>;
-    const R ring(strip_of<S, ALL_GROUPS>(input, weight, all_tiles, first_strip, 0, all_tiles));
+    const R ring(strip_of<S, ALL_GROUPS>(input, weight, all_tiles, first_strip, first_tile, all_tiles - first_tile));
     const uint32_t warp = threadIdx.x >> 5, q = (threadIdx.x & 31) >> 2, panel = ring.source.group0 * 2 + warp;
     const uint32_t tile0 = ring.source.tile0, tiles = ring.source.tiles_;
     const bool is_value = panel >= VALUES, is_key = panel >= KEYS;
@@ -433,8 +438,13 @@ FUSED_FN void queries_keys_values(const char* input, const char* weight, float a
         for (int p = 0; p < M / 2; ++p) {
             float v[2][2][4];
 #pragma unroll
-            for (int i = 0; i < 16; ++i)
-                v[i / 8][i / 4 % 2][i % 4] = y[2 * p + i / 8][i / 4 % 2][i % 4] * gain[2 * p + i / 8][i / 4 % 2];
+            for (int i = 0; i < 16; ++i) {
+                // With an odd number of tiles, no operand arrives for the second tile of the last V record.
+                // A stale NaN times a zero gain is still NaN. Zero it before the shared 32-row scale is computed.
+                const int m = 2 * p + i / 8;
+                v[i / 8][i / 4 % 2][i % 4] = ZERO_PAD && uint32_t(m) >= tiles
+                    ? 0.f : y[m][i / 4 % 2][i % 4] * gain[m][i / 4 % 2];
+            }
             if (2 * p >= tiles) return;
             store_values(v, records + (tile0 / 2 + p) * kKeyRecord + kRecordValues, kRecordScales - kRecordValues, panel - VALUES);
         }
@@ -484,15 +494,18 @@ struct Attention {
     static constexpr float kMiddle = 48.f;
     static_assert(THREADS * SWAP <= RING * STAGE, "the exchange goes where the stages were");
 };
-FUSED_KERNEL(prefix_attention, Attention::THREADS,
-             const char* queries, const char* records, float scale, float gain, char* output, char* clear_sums_of, uint32_t rows) {
+// first_tile: of the rows that ask, first_key: of those that are looked at, a multiple of four. leave: the stage behind which the next
+// launch may come
+FUSED_FN void attention(const char* queries, const char* records, float scale, float gain, char* output, char* clear_sums_of,
+                        uint32_t rows, uint32_t first_tile = 0, uint32_t first_key = 0, uint32_t leave = Attention::LEAVE) {
     using A = Attention;
     const uint32_t shared = shared_address(stages), warp = threadIdx.x >> 5, lane = threadIdx.x & 31, q = lane >> 2, j = lane & 3;
     const uint32_t half = warp & 1, second = warp >> 1;       // of the keys; of the two tiles
-    const uint32_t all_tiles = (rows + 15) / 16, head = blockIdx.x % HEADS, tile0 = blockIdx.x / HEADS * 2, tile = tile0 + second;
+    const uint32_t all_tiles = (rows + 15) / 16, head = blockIdx.x % HEADS, tile0 = first_tile + blockIdx.x / HEADS * 2;
+    const uint32_t tile = tile0 + second;
     // Blocks begin at different keys, so that they do not all ask for the same lines
-    const uint32_t n = (all_tiles + 3) / 4, turn = blockIdx.x * 5 % n;
-    const auto stage_of = [&](uint32_t at) { const uint32_t s = at + turn; return s < n ? s : s - n; };
+    const uint32_t n = (all_tiles + 3) / 4 - first_key / 4, turn = blockIdx.x * 5 % n;
+    const auto stage_of = [&](uint32_t at) { const uint32_t s = at + turn; return first_key / 4 + (s < n ? s : s - n); };
     const auto full = [&](uint32_t slot) { return shared + 8 * slot; };
     const auto readers = [&](uint32_t slot) { return shared + A::READERS_AT + 4 * slot; };
     const auto send = [&](uint32_t at, uint32_t slot) {
@@ -537,7 +550,7 @@ FUSED_KERNEL(prefix_attention, Attention::THREADS,
     uint32_t slot = 0, parity = 0;
 #pragma unroll 1
     for (uint32_t at = 0; at < n; ++at) {
-        if (at == A::LEAVE) let_successor_start();
+        if (at == leave) let_successor_start();
         barrier_wait(full(slot), parity);
         const uint32_t record = shared + A::STAGES_AT + slot * A::STAGE + half * kKeyRecord;
         const uint32_t first_key = stage_of(at) * A::KEYS + half * 32;
@@ -635,6 +648,10 @@ FUSED_KERNEL(prefix_attention, Attention::THREADS,
     for (int b = 0; b < 8; ++b) { factor[b][0] = f0; factor[b][1] = f1; }
     char* const unit = input_unit(output, all_tiles, head * 2 + half, tile);
     store_blocks(y, factor, [&](int b) { return place_in_input(unit, b); }, [&](int) { return tile < all_tiles; });
+}
+FUSED_KERNEL(prefix_attention, Attention::THREADS,
+             const char* queries, const char* records, float scale, float gain, char* output, char* clear_sums_of, uint32_t rows) {
+    attention(queries, records, scale, gain, output, clear_sums_of, rows);
 }
 
 // ── Rows of words ───────────────────────────────────────────────────────────────────
@@ -752,6 +769,77 @@ FUSED_KERNEL(prefix_keys_values, 256,
         store<uint4>(values, to + 16, uint4{w[4], w[5], w[6], w[7]});
     }
 }
+
+// Plan A. Preserve the full-prefix ABI above and use its math with smaller row tiles and actual weight strides.
+// 16128 and 3072 columns divide evenly into 96-column Gate/Up strips and 128-column Down stages. Even the narrowest
+// Down has 24 K stages, enough to prime a three-stage ring in each of seven splits. No CTA gets an empty band of rows.
+#define LITE_QKV(TILES, GROUPS)                                                                                               \
+    FUSED_KERNEL(lite_qkv_##TILES##x##GROUPS, 64 * GROUPS,                                                                    \
+                 const char* input, const char* weight, float alpha, const char* input_squares, float eps, const char* turns, \
+                 float query_gain, float key_gain, char* queries, char* records, char* clear_sums_of, uint32_t first_strip,   \
+                 uint32_t all_tiles, uint32_t first_tile) {                                                                   \
+        queries_keys_values<Heads<TILES, GROUPS>, true>(input, weight, alpha, input_squares, eps, turns, query_gain,          \
+                                                        key_gain, queries, records, clear_sums_of, first_strip, all_tiles,    \
+                                                        first_tile);                                                          \
+    }
+LITE_QKV(2, 4)
+LITE_QKV(4, 4)
+LITE_QKV(2, 2)                                                // keys and values alone, of the last layer
+LITE_QKV(4, 2)
+
+// first_tile: of the rows that ask, first_key: of those that are looked at, a multiple of four
+FUSED_KERNEL(lite_attention, Attention::THREADS,
+             const char* queries, const char* records, float scale, float gain, char* output, char* clear_sums_of, uint32_t rows,
+             uint32_t first_tile, uint32_t first_key, uint32_t leave) {
+    attention(queries, records, scale, gain, output, clear_sums_of, rows, first_tile, first_key, leave);
+}
+
+// Smaller grids for the compact prefix. Plan A uses the same rows throughout (first_tile = first_key = behind = 0).
+#define LITE_ATTENTION_OUTPUT(TILES, GROUPS)                                                                                  \
+    FUSED_KERNEL(lite_attention_output_##TILES##x##GROUPS, 64 * GROUPS,                                                       \
+                 const char* input, const char* weight, float gain, char* residual, const char* scale, char* output,          \
+                 char* squares, uint32_t all_tiles, uint32_t first_tile, uint32_t behind) {                                   \
+        attention_output<Output<TILES, GROUPS>>(input, weight, gain, residual, scale, output, squares, all_tiles, first_tile, \
+                                                behind);                                                                      \
+    }
+LITE_ATTENTION_OUTPUT(3, 4)
+LITE_ATTENTION_OUTPUT(4, 4)
+
+// all_groups: columns, by 32, of the FFN's gate and other factor together. None are left over here. (Nor is a weight fetched ahead: a
+// pass is too short.) Six warps have TILES - REST units, two 3 x REST.
+template <int TILES, int REST>
+struct NarrowUp : GateUp<TILES, REST, 48> { static constexpr bool LONE = false; };
+#define LITE_FFN_UP(TILES, REST)                                                                                              \
+    FUSED_KERNEL(lite_ffn_up_##TILES, 256,                                                                                    \
+                 const char* input, const char* weight, float alpha, float alpha_up, const char* input_squares, float eps,    \
+                 char* output, const uint32_t* plan, uint32_t all_tiles, uint32_t passes, char* clear_counts,                 \
+                 uint32_t all_groups) {                                                                                       \
+        ffn_up<NarrowUp<TILES, REST>>(input, weight, alpha, alpha_up, input_squares, eps, output, plan, all_tiles, passes,    \
+                                      nullptr, clear_counts, all_groups);                                                     \
+    }
+LITE_FFN_UP(4, 1)
+LITE_FFN_UP(5, 1)
+LITE_FFN_UP(6, 1)
+LITE_FFN_UP(7, 1)
+LITE_FFN_UP(8, 2)
+LITE_FFN_UP(9, 2)
+LITE_FFN_UP(10, 2)
+LITE_FFN_UP(11, 2)
+LITE_FFN_UP(12, 3)
+
+// stages: of K, by 128 channels
+#define LITE_FFN_DOWN(TILES, BANDS, PARTS)                                                                                    \
+    FUSED_KERNEL(lite_ffn_down_##TILES##x##BANDS, 256,                                                                        \
+                 const char* input, const char* weight, float gain, char* parts, char* counts, char* residual,                \
+                 const char* scale, char* output, char* squares, uint32_t all_tiles, uint32_t stages, uint32_t first_tile) {  \
+        ffn_down<Down<TILES, BANDS, PARTS>>(input, weight, gain, parts, counts, residual, scale, output, squares, all_tiles,  \
+                                            stages, first_tile);                                                              \
+    }
+LITE_FFN_DOWN(6, 3, 7)
+LITE_FFN_DOWN(7, 3, 7)
+LITE_FFN_DOWN(8, 3, 7)
+LITE_FFN_DOWN(9, 3, 7)
+LITE_FFN_DOWN(10, 3, 7)
 
 }  // namespace language
 }  // namespace pi05

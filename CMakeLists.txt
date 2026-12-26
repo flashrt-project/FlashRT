@@ -1088,6 +1088,7 @@ if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
   add_library(pi05_fused_sm120_obj OBJECT
     csrc/kernels/pi05/sm120/pi05_fused_transfers.cu
     csrc/kernels/pi05/sm120/pi05_fused_vision.cu
+    csrc/kernels/pi05/sm120/pi05_fused_rows.cu
     csrc/kernels/pi05/sm120/pi05_fused_language.cu
     csrc/kernels/pi05/sm120/pi05_fused_action.cu)
   set_target_properties(pi05_fused_sm120_obj PROPERTIES
@@ -1101,6 +1102,18 @@ if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
       ${GPU_GENCODE}
     >
   )
+  # Optional CUDA graph control for the adaptive denoising schedule.
+  # This small target can also be built next to an existing fused extension.
+  add_library(flash_rt_pi05_adaptive SHARED EXCLUDE_FROM_ALL
+    csrc/kernels/pi05/sm120/pi05_adaptive.cu)
+  set_target_properties(flash_rt_pi05_adaptive PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_VISIBILITY_PRESET default
+    CUDA_RUNTIME_LIBRARY Shared
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_compile_options(flash_rt_pi05_adaptive PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false -O3 ${GPU_GENCODE}>)
+  install(TARGETS flash_rt_pi05_adaptive LIBRARY DESTINATION flash_rt OPTIONAL)
 else()
   message(STATUS "Pi0.5 fused NVFP4 kernels: DISABLED")
 endif()

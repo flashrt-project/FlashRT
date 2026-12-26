@@ -367,7 +367,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                compile_mode=None,
                fuse_image_embeds=None,
                use_backbone_graph=None,
-               draft_checkpoint=None):
+               draft_checkpoint=None,
+               pi05_lite=None):
     """Load a FlashRT model.
 
     Args:
@@ -378,6 +379,9 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         use_backbone_graph: GR00T N1.7 on RDNA only. Optional backbone
             graph control, independent of infer(use_dit_graph=...). None keeps
             the frontend default.
+        pi05_lite: directory with the calibrated Lite prefix and readouts.
+            Selects adaptive NVFP4 on Pi0.5 torch SM120. Omit num_steps.
+            See docs/pi05_lite.md.
         draft_checkpoint: Ora only. The DFlash 2 drafter directory paired with
             the policy (text turns are verified by the policy, so the drafter
             changes speed, not the text). None: greedy text turns.
@@ -579,6 +583,15 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     Returns:
         VLAModel instance with .predict() method.
     """
+    pi05_mode = os.environ.get("FLASHRT_PI05_KERNEL_MODE", "").lower()
+    if config == "pi05" and pi05_mode == "lite" and pi05_lite is None:
+        pi05_lite = os.path.join(checkpoint, "lite")
+    if pi05_lite is not None:
+        if (config, framework) != ("pi05", "torch") or use_fp16:
+            raise ValueError("pi05_lite requires Pi0.5 torch fused NVFP4")
+        if num_steps is not None:
+            raise ValueError("Pi0.5 Lite uses adaptive denoising, omit num_steps")
+        use_fp4 = True
     for name, value in (("fuse_image_embeds", fuse_image_embeds),
                         ("use_backbone_graph", use_backbone_graph)):
         if value is not None:
@@ -843,6 +856,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
 
     from flash_rt.hardware import detect_arch, resolve_pipeline_class
     arch = detect_arch() if hardware == "auto" else hardware
+    if pi05_lite is not None and arch != "rtx_sm120":
+        raise ValueError("pi05_lite requires rtx_sm120")
     if config == "groot_n17" and arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4"):
         if use_fp4 or use_fp16:
             raise ValueError(
@@ -1294,12 +1309,12 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         # and the SM120 block-scaled GEMMs), not in the Thor flash_rt_fp4
         # extension. GROOT N1.7 was routed to its NVFP4 frontend above; Pi0.5
         # gets the NVFP4 prefix and decoder tiers on the RTX frontend, or,
-        # with FLASHRT_PI05_KERNEL_MODE=fused, a frontend of its own that has
+        # with Fused or Lite, a frontend of its own that has
         # the whole call on fused NVFP4 kernels.
         _rtx_nvfp4 = True
         use_fp4 = False
         if config == "pi05" and not use_fp16 \
-                and os.environ.get("FLASHRT_PI05_KERNEL_MODE", "").lower() == "fused":
+                and (pi05_lite is not None or pi05_mode == "fused"):
             from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (
                 Pi05TorchFrontendRtxFusedNvfp4,
             )
@@ -1392,6 +1407,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         from types import SimpleNamespace
         sig = SimpleNamespace(parameters=parameters)
     kwargs: dict = {"num_views": num_views}
+    if pi05_lite is not None:
+        kwargs["pi05_lite"] = pi05_lite
     for name, value in (("fuse_image_embeds", fuse_image_embeds),
                         ("use_backbone_graph", use_backbone_graph)):
         if value is None:
