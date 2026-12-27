@@ -18,6 +18,7 @@ import importlib
 BINDINGS = {
     "pi05": "flash_rt.hosts.lerobot.pi05",
     "groot": "flash_rt.hosts.lerobot.groot",
+    "pi0": "flash_rt.hosts.lerobot.pi0",
     "vla_jepa": "flash_rt.hosts.lerobot.vla_jepa",
     "xvla": "flash_rt.hosts.lerobot.xvla",
 }

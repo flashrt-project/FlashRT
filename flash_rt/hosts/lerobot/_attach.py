@@ -45,6 +45,13 @@ def refuse_arguments(kwargs: dict) -> None:
         raise Unsupported(f"predict_action_chunk arguments {used}")
 
 
+def refuse_rtc(policy) -> None:
+    """Refuse a policy set up for real-time chunking (``lerobot-rollout --inference.type=rtc`` does it before it asks
+    the runtime): the chunk would have to continue the one before."""
+    if getattr(policy.config, "rtc_config", None) is not None:
+        raise Unsupported("real-time chunking (rtc_config); the pipeline computes each chunk from its observation alone")
+
+
 def check_model(facts: dict, expected: dict) -> None:
     """Refuse a policy whose model is not the one the pipeline computes, with the first difference."""
     for name, value in expected.items():
