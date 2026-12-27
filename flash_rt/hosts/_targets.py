@@ -66,6 +66,7 @@ MODELS = {
     "vla_jepa": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_qwen3_vl_kernels"), toolkit=(13, 0),
                                      options={**_SLIM, "FLASHRT_ENABLE_VLA_JEPA": "ON", "FLASHRT_BUILD_QWEN3_VL": "ON"})},
     "xvla": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_BUILD_XVLA": "ON"})},
+    "lawam": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_lawam"), options={**_SLIM, "FLASHRT_ENABLE_LAWAM": "ON"})},
 }
 
 

@@ -39,6 +39,7 @@ ADAPTERS = {
     "_pi0_frontend.py": ((FRONTENDS + "pi0_rtx.py", "flash_rt/models/pi0/pipeline_rtx.py"), ()),
     "_vla_jepa_frontend.py": ((FRONTENDS + "vla_jepa_rtx.py", FRONTENDS + "_vla_jepa_rtx_spec.py",
                                "flash_rt/models/vla_jepa/pipeline_rtx.py"), ()),
+    "_lawam_frontend.py": ((FRONTENDS + "lawam_rtx.py", "flash_rt/models/lawam/pipeline_rtx.py"), ()),
     "_xvla_frontend.py": ((FRONTENDS + "xvla_rtx.py", "flash_rt/models/xvla/pipeline_rtx.py"), ()),
 }
 
