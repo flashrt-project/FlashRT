@@ -13,6 +13,7 @@ import functools
 
 import torch
 
+from flash_rt.hosts.lerobot._checkpoint import digest
 from flash_rt.models.groot_n17 import pipeline_rtx_fused as P
 
 OPERANDS = ("text", "image")
@@ -101,7 +102,7 @@ class HostFusedMixin:
 
     def _identity(self) -> dict:
         if self._shared["digest"] is None:
-            self._shared["digest"] = _digest(self._weights_mapping)
+            self._shared["digest"] = digest(self._weights_mapping)
         return {"model": "groot_n17", "frontend": type(self).native.__name__, "embodiment_tag": self.embodiment_tag,
                 "weights": self._shared["digest"]}
 
@@ -125,18 +126,6 @@ class HostFusedMixin:
                                  f"this frontend has {key}={value!r}")
         self._shared["scales"] = {name: float(state["scales"][name]) for name in OPERANDS}
         self._shared["how"] = {key: state.get(key) for key in ("method", "samples", "percentile")}
-
-
-def _digest(weights) -> str:
-    """A digest of the model's tensors: names, shapes, types and the sum of their bits."""
-    import hashlib
-
-    h, ints = hashlib.sha256(), {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
-    for name in sorted(weights.keys()):
-        value = weights[name].detach().contiguous()
-        total = int(value.view(-1).view(ints[value.element_size()]).sum(dtype=torch.int64)) if value.numel() else 0
-        h.update(f"{name}:{tuple(value.shape)}:{value.dtype}:{total};".encode())
-    return h.hexdigest()
 
 
 @functools.lru_cache(maxsize=None)

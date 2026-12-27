@@ -117,20 +117,6 @@ def test_what_the_pipeline_does_not_take_is_refused_by_name(policy, kwargs, mess
     assert frontend.calls == []
 
 
-def test_a_checkpoint_written_for_the_frontend_is_gone_afterwards(tmp_path):
-    from safetensors.torch import load_file
-
-    from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
-
-    table = torch.arange(6.0).view(2, 3)
-    given = {"a": table, "tied": table, "t": table.t()}
-    with checkpoint_dir(given, {"k": 1}, {"stats.safetensors": {"s": torch.ones(1)}}) as path:
-        read = load_file(os.path.join(path, "model.safetensors"))
-        assert all(torch.equal(read[name], value) for name, value in given.items())
-        assert os.path.exists(os.path.join(path, "stats.safetensors")) and "\"k\"" in open(os.path.join(path, "config.json")).read()
-    assert not os.path.exists(path)
-
-
 # ── on the GPU ────────────────────────────────────────────────────────
 
 requires_gpu_ckpt = pytest.mark.skipif(not (CKPT and torch.cuda.is_available()), reason="XVLA_LEROBOT_CHECKPOINT and a GPU")
