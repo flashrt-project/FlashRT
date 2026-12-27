@@ -72,8 +72,9 @@ python -c "from flash_rt.hosts._native import ensure_native_extensions as e; e('
 An installed FlashRT asks the Hub for a component by the device's name, so publishing one is enough: no FlashRT
 release is needed for it to be found. A component is taken when all of this holds:
 
-- its repository is `flashrt/flashrt-<component>-<smXY>`: `core`, `fa2`, `pi05`, `groot-n17` with `sm80`, `sm89`,
-  `sm90`, `sm110`, `sm121` (on `sm110`, `fp4` and `pi05-thor` in place of `fa2`);
+- its repository is `flashrt/flashrt-<component>-<smXY>`: `core`, `fa2` and the model's (`pi05`, `groot-n17`,
+  `groot-n17-fused`, `pi0`, `xvla`, ...) with `sm80`, `sm89`, `sm90`, `sm110`, `sm120`, `sm121` (on `sm110`, `fp4` and
+  `pi05-thor` in place of `fa2`);
 - its version is the `_VERSION` of `flash_rt/hosts/_native.py`, and its `_COMPONENT` is `(_SOURCE, _VERSION, role)`:
   every architecture of a version is built from the same kernel sources;
 - it has a variant for the torch and CUDA in use.
