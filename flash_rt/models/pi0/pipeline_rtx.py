@@ -26,8 +26,7 @@ import logging
 
 import numpy as np
 
-from flash_rt.runtime.cuda_libraries import load_cudart
-from flash_rt.core.cuda_buffer import CudaBuffer
+from flash_rt.core.cuda_buffer import CudaBuffer, _cudart
 from flash_rt.core.cuda_graph import CUDAGraph
 
 logger = logging.getLogger(__name__)
@@ -176,7 +175,9 @@ class Pi0Pipeline:
         # CUDA graph state (set by record_infer_graph)
         self._graph = None
         self._graph_stream = None
-        self._cudart = load_cudart()
+        # the handle with declared signatures: a stream passed as an int is a
+        # pointer, which ctypes would cut to 32 bits otherwise
+        self._cudart = _cudart
 
         # Pre-expand vision position embedding across num_views.
         self._build_pos_embed_expanded()
