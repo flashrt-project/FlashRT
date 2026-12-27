@@ -610,6 +610,34 @@ def test_attach_replaces_the_method_moves_the_weights_and_detach_restores_both()
 
 
 @requires_gpu
+def test_a_chunk_is_computed_alike_whatever_the_callers_loop_has_around_it():
+    """LeRobot's loops call under inference mode, under autocast with use_amp, and from a thread of their own."""
+    import threading
+
+    policy, frontend = _Policy().cuda(), _Frontend()
+    binding.attach(policy, frontend=frontend)
+    batch = {VIEWS: _views(1), TOKENS: torch.ones(1, 2, dtype=torch.long, device="cuda"),
+             MASK: torch.ones(1, 2, dtype=torch.bool, device="cuda")}
+    seen, compute = [], frontend.infer_normalized
+
+    def infer_normalized(*args, **kwargs):
+        seen.append((torch.is_inference_mode_enabled(), torch.is_autocast_enabled("cuda"), torch.is_grad_enabled()))
+        return compute(*args, **kwargs)
+
+    def loop():
+        with torch.inference_mode(), torch.autocast("cuda"):
+            policy.predict_action_chunk(batch)
+
+    frontend.infer_normalized = infer_normalized
+    thread = threading.Thread(target=loop)
+    thread.start()
+    thread.join()
+    policy.predict_action_chunk(batch)
+    assert seen == [(False, False, False)] * 2
+    binding.detach(policy)
+
+
+@requires_gpu
 def test_attach_without_offload_keeps_the_weights_on_the_device():
     policy = _Policy().cuda()
     binding.attach(policy, frontend=_Frontend(), offload_policy=False)

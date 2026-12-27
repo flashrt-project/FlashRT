@@ -987,6 +987,38 @@ def test_the_nvfp4_tier_holds_its_cross_kv_scales_and_shares_its_weights(lerobot
 
 
 @requires_gpu_ckpt
+def test_the_bits_do_not_depend_on_the_loop_around_the_call(lerobot_groot):
+    """The first call from a thread, under inference mode and autocast, then plain ones: LeRobot's loops do all three."""
+    import threading
+
+    policy, pre = lerobot_groot
+    frames = [{k: v.cuda() if torch.is_tensor(v) else v for k, v in _frame(pre, seed, TASKS[1]).items()} for seed in (51, 53)]
+    noise = torch.randn(1, 40, 132, generator=torch.Generator().manual_seed(15)).cuda()
+
+    def chunks():
+        return [policy.predict_action_chunk(frame, noise=noise).clone() for frame in frames]
+
+    def loop():
+        with torch.inference_mode(), torch.autocast("cuda"):
+            under.extend(chunks())
+
+    policy.cuda()
+    try:
+        binding.attach(policy, precision="nvfp4", sample_batch=frames)
+        under = []
+        thread = threading.Thread(target=loop)
+        thread.start()
+        thread.join()
+        with torch.no_grad():
+            plain = chunks()
+        assert len(under) == 2 and all(torch.equal(a, b) for a, b in zip(under, plain))
+        binding.detach(policy)
+    finally:
+        policy.cpu()
+        torch.cuda.empty_cache()
+
+
+@requires_gpu_ckpt
 def test_the_fused_tier(lerobot_groot, tmp_path):
     from flash_rt.hosts.lerobot._groot_fused import HostFusedMixin
 

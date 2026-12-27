@@ -9,6 +9,7 @@ batch, noise=None, **kwargs)``; :func:`attach` wires them into the policy.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib
 import json
@@ -127,6 +128,14 @@ def calibrate_on_first_batch(frontend, samples, *, blank: bool) -> None:
         write_calibration(frontend.calibration_state(), path)
 
 
+@contextlib.contextmanager
+def own_context(device):
+    """What a frontend computes in, whatever the caller's loop has around the call (a thread of its own, autocast,
+    inference mode): ``device`` current, no autocast, and tensors a later call may write to in any mode."""
+    with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False):
+        yield
+
+
 def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=None, calibration_percentile=99.9,
            offload_policy=True, **build_kwargs):
     """Make ``policy.predict_action_chunk`` run on ``binding``'s frontend; returns ``policy``.
@@ -172,7 +181,7 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
         policy._flashrt_device = device
     built = None
     try:
-        with torch.cuda.device(device):
+        with own_context(device):
             built = frontend if frontend is not None else binding.build_frontend(policy, **build_kwargs)
             path = None
             if isinstance(calibration, dict):
@@ -207,7 +216,7 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
             # submodule on each call would cost more than the pipeline's
             # input staging.
             self.eval()
-        with torch.cuda.device(self._flashrt_compute_device):
+        with own_context(self._flashrt_compute_device):
             return binding.predict_chunk(self._flashrt_frontend, self, batch, noise=noise, **kwargs)
 
     policy._flashrt_frontend = frontend
