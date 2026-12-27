@@ -62,6 +62,7 @@ MODELS = {
     # CUDA 12's ptxas refuses the shared memory its SM120 kernels use
     "groot_n17-fused": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_GROOT_N17_FUSED": "ON"}, toolkit=(13, 0)),
                         "rtx_sm89": _and("rtx_sm89", options={"FLASHRT_ENABLE_FUSED_SM89": "ON"})},
+    "xvla": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_BUILD_XVLA": "ON"})},
 }
 
 

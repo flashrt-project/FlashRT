@@ -36,6 +36,7 @@ ADAPTERS = {
     "_pi05_frontend.py": (_PI05, ("_pi05_batch.py",)),
     "_pi05_batch.py": (_PI05, ("_pi05_frontend.py",)),
     "_pi05_thor.py": (_PI05, ()),
+    "_xvla_frontend.py": ((FRONTENDS + "xvla_rtx.py", "flash_rt/models/xvla/pipeline_rtx.py"), ()),
 }
 
 

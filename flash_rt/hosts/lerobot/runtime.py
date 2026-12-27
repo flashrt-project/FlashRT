@@ -18,6 +18,7 @@ import importlib
 BINDINGS = {
     "pi05": "flash_rt.hosts.lerobot.pi05",
     "groot": "flash_rt.hosts.lerobot.groot",
+    "xvla": "flash_rt.hosts.lerobot.xvla",
 }
 
 MODES = ("inference",)
