@@ -31,11 +31,12 @@ More policies, each with kernels of its own that are built on the machine the fi
 | policy | hardware | tiers | what it computes |
 |---|---|---|---|
 | X-VLA | SM120 | nvfp4 (default), fp8, bf16 | the released shape: 50 prompt tokens, two cameras and an empty one, 30 actions of width 20; any domain and any number of denoising steps |
+| VLA-JEPA | SM120 | nvfp4 (default), fp8, bf16 | cameras resized to 224 × 224, a robot state; any chunk size and number of denoising steps; prompts of up to 512 tokens, the pictures' and the action queries' among them |
 
 The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
 `verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
 LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
-π0.5 on SM90 and SM80, X-VLA on SM120. Hardware without a row is refused by name before anything is downloaded or built.
+π0.5 on SM90 and SM80, X-VLA and VLA-JEPA on SM120. Hardware without a row is refused by name before anything is downloaded or built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
