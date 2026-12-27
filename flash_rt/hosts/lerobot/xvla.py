@@ -23,8 +23,7 @@ from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
 
 __all__ = ["Unsupported", "attach", "build_frontend", "check_supported", "detach", "predict_chunk"]
 
-# (the native pipeline's fp8 and bf16 stop in its text encoder, on a buffer only nvfp4 allocates)
-HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4",), "default": "nvfp4", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "nvfp4", "verified": True}}
 FRONTEND = ("flash_rt.frontends.torch.xvla_rtx", "XVLATorchFrontendRtx")
 
 TOKENS, CHUNK, WIDTH, CAMERAS, SIDE = 50, 30, 20, 2, 224
@@ -176,7 +175,7 @@ KERNEL_COMPONENT = "xvla"
 
 def attach(policy, frontend=None, **options):
     """Make ``policy.predict_action_chunk`` run on the native pipeline; returns ``policy``. Options:
-    ``precision`` ("nvfp4"), ``offload_policy`` and those of :func:`build_frontend`."""
+    ``precision`` ("nvfp4", "fp8" or "bf16"), ``offload_policy`` and those of :func:`build_frontend`."""
     import sys
 
     return _attach.attach(sys.modules[__name__], policy, frontend, **options)
