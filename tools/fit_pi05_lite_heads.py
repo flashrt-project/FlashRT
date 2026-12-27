@@ -101,6 +101,7 @@ def main():
         fixture_sha256=digest(args.fixture),
         targets_sha256=targets,
         tokens_sha256={mode: info["tokens_sha256"] for mode, info in metadata.items()},
+        tokenizer_sha256=z["tokenizer_sha256"],
         plan_a_stage="a",
         plan_a_sha256=digest(args.store),
         readout_sha256=digest(args.out / "readout.npz"),
@@ -109,7 +110,7 @@ def main():
         cuda=torch.version.cuda,
     )
     save(args.out / "manifest.json", manifest)
-    verified = readout(args.out, args.checkpoint, lite_store=args.store)
+    verified = readout(args.out, args.checkpoint, lite_store=args.store, tokenizer_sha256=z["tokenizer_sha256"])
     for code, matrix in heads.items():
         np.testing.assert_array_equal(verified[code], matrix)
 

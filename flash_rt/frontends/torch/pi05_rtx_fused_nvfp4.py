@@ -123,9 +123,13 @@ class _FusedFrontend:
         with torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False):
             if adaptive_readout is not None:
                 from flash_rt.models.pi05.adaptive import readout
+                tokenizer_sha256 = None
+                if lite_store is not None:
+                    self._lite_tokenize, tokenizer_sha256 = aw.lite_tokenizer()
+                heads = readout(adaptive_readout, checkpoint_dir, lite_store=lite_store,
+                                tokenizer_sha256=tokenizer_sha256)
                 self._adaptive.heads = {
-                    code: torch.from_numpy(head).to(self.device).contiguous()
-                    for code, head in readout(adaptive_readout, checkpoint_dir, lite_store=lite_store).items()
+                    code: torch.from_numpy(head).to(self.device).contiguous() for code, head in heads.items()
                 }
             self._checkpoint = Checkpoint(self._checkpoint_path if weights is None else weights, self.device)
             if lite_store is None:
@@ -151,7 +155,8 @@ class _FusedFrontend:
     def set_prompt(self, prompt_text: str, state=None) -> None:
         """The prompt of the calls from here on; ``state``: the normalized
         robot state, for policies that have it in the prompt."""
-        ids = _prompt_token_ids(prompt_text, max_len=PI05_STATE_PROMPT_MAX_LEN, state=state)
+        tokenize = getattr(self, "_lite_tokenize", _prompt_token_ids)
+        ids = tokenize(prompt_text, max_len=PI05_STATE_PROMPT_MAX_LEN, state=state)
         self._set_tokens(ids, state=state is not None)
 
     def _set_tokens(self, ids, *, state=False) -> None:

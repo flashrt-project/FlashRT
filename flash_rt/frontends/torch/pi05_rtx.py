@@ -447,15 +447,17 @@ def _get_tokenizer(max_len: int):
     return tok
 
 
-def _prompt_token_ids(prompt_text: str, max_len: int = 48, state=None) -> list:
-    """Token ids for a prompt (host side), via the cached tokenizer."""
-    kind, tok = _get_tokenizer(max_len)
+def _prompt_token_ids(prompt_text: str, max_len: int = 48, state=None, *, tokenizer=None) -> list:
+    """Encode with the cached tokenizer unless a calibrated model pins one."""
+    kind, tok = _get_tokenizer(max_len) if tokenizer is None else tokenizer
     if kind == "openpi":
         try:
             tokens_np, mask_np = tok.tokenize(prompt_text, state=state)
             prompt_len = int(mask_np.sum())
             return [int(t) for t in tokens_np[:prompt_len]]
         except (FileNotFoundError, OSError, RuntimeError):
+            if tokenizer is not None:
+                raise  # A fallback could silently change the calibrated vocabulary.
             _TOKENIZERS.pop(("openpi", int(max_len)), None)
             kind, tok = _get_tokenizer(max_len)
             if kind == "openpi":

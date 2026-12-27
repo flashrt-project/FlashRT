@@ -50,18 +50,21 @@ def digest(path):
     return h.hexdigest()
 
 
-def readout(directory, checkpoint, *, lite_store=None, stage="a"):
+def readout(directory, checkpoint, *, lite_store=None, stage="a", tokenizer_sha256=None):
     """Validate both heads against the checkpoint on this machine before uploading."""
     import numpy as np
 
     root = Path(directory)
     ck = Path(checkpoint)
     m = json.loads((root / "manifest.json").read_text())
-    # Both prefixes have the same readout shape. Keep the original calibration
-    # format keys so existing fitted Lite bundles remain usable.
+    # Both prefixes have the same readout shape. Only Lite requires a fitted store and tokenizer.
     if lite_store is not None:
         if m.get("plan_a_sha256") != digest(lite_store) or m.get("plan_a_stage") != stage:
             raise ValueError("adaptive readout does not match this Lite store and stage")
+        if not m.get("tokenizer_sha256"):
+            raise ValueError("Lite manifest missing tokenizer_sha256. Rebuild the heads with fit_pi05_lite_heads.py.")
+        if not tokenizer_sha256 or m["tokenizer_sha256"] != tokenizer_sha256:
+            raise ValueError("Lite tokenizer digest mismatch. Use the PaliGemma tokenizer used for fitting.")
     elif "plan_a_sha256" in m or "plan_a_stage" in m:
         raise ValueError("a Lite readout requires the matching compressed prefix")
     if (

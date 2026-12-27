@@ -80,6 +80,7 @@ def verify_fit(root, cal, meta):
     match(
         manifest,
         **common,
+        tokenizer_sha256=cal["runtime"]["policy"]["tokenizer"],
         observations=cal["frames"],
         fixture_sha256=meta["fixture_sha256"],
         plan_a_sha256=digest(lite / "lite.pt"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,6 +102,37 @@ def test_bad_second_target_rejected_before_gpu(inputs, tmp_path, monkeypatch, en
     with pytest.raises(ValueError, match=rf"state.npz.*{field}.*regenerate.*pi05_lite_teacher.py"):
         getattr(inputs, entry).main()
     assert not (tmp_path / "heads").exists()
+
+
+def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch):
+    from flash_rt.models.pi05.adaptive import readout
+
+    def save(path, data):
+        if path.suffix == ".npz":
+            np.savez(path, **data)
+        else:
+            path.write_text(json.dumps(data))
+
+    for mode, meta in inputs.meta.items():
+        np.savez(tmp_path / (mode + ".npz"), actions=inputs.actions, **meta)
+    store, fixture, out = tmp_path / "lite.pt", tmp_path / "fixture.npz", tmp_path / "heads"
+    store.write_bytes(b"store")
+    np.savez(fixture, n=0)
+    tokenizer = hashlib.sha256(b"corpus tokenizer").hexdigest()
+    inputs.z["tokenizer_sha256"] = tokenizer
+    model = SimpleNamespace(set_prompt=lambda _: None, calibrate=lambda _: None, _arguments={"expert": {"steps": []}})
+    monkeypatch.setitem(sys.modules, "flash_rt.frontends.torch.pi05_rtx_fused_nvfp4",
+                        SimpleNamespace(_FusedFrontend=lambda *a, **kw: model))
+    monkeypatch.setattr(inputs.data, "deterministic", lambda: None)
+    monkeypatch.setattr(inputs.data, "save", save)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *_: None)
+    monkeypatch.setattr(inputs.heads, "fit_route", lambda *a: (np.zeros((6, 1072), np.float32), 1))
+    monkeypatch.setattr(sys, "argv", inputs.argv + [
+        "--teacher", str(tmp_path), "--store", str(store), "--out", str(out), "--fixture", str(fixture),
+    ])
+    inputs.heads.main()
+    assert json.loads((out / "manifest.json").read_text())["tokenizer_sha256"] == tokenizer
+    assert set(readout(out, tmp_path, lite_store=store, tokenizer_sha256=tokenizer)) == {"0479", "069"}
 
 
 @pytest.mark.parametrize("bad", ["missing", "shape", "dtype", "nan"])

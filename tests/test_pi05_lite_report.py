@@ -99,6 +99,7 @@ def run(tmp_path, monkeypatch):
     write(
         manifest,
         **common,
+        tokenizer_sha256="tok",
         observations=640,
         fixture_sha256="fixture",
         targets_sha256=targets,
@@ -231,6 +232,7 @@ def test_report_refuses_partial_results(run):
     r, root = run
     for file, key, value in (
         ("recordings/replay.json", "episodes", 60),
+        ("lite/heads/manifest.json", "tokenizer_sha256", "different"),
         ("closed/state/summary.json", "full_transfer", False),
     ):
         path = root / file

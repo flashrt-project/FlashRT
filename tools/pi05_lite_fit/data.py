@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from flash_rt.frontends.torch.pi05_rtx import _prompt_token_ids
+from flash_rt.frontends.torch._pi05_fused_lite_weights import lite_tokenizer
 
 from .inputs import FIELDS, validate
 
@@ -84,8 +84,9 @@ def corpus(ck, path):
     ]
     lo, hi = [np.asarray(stats[k], np.float32)[:8] for k in ("q01", "q99")]
     normalized = (z["states"].astype(np.float32) - lo) / (hi - lo + 1.0e-6) * 2 - 1
-    z["ids"] = [_prompt_token_ids(str(t), max_len=200) for t in z["prompts"]]
-    z["state_ids"] = [_prompt_token_ids(str(t), state=s, max_len=200) for t, s in zip(z["prompts"], normalized)]
+    tokenize, z["tokenizer_sha256"] = lite_tokenizer()
+    z["ids"] = [tokenize(str(t), max_len=200) for t in z["prompts"]]
+    z["state_ids"] = [tokenize(str(t), state=s, max_len=200) for t, s in zip(z["prompts"], normalized)]
     z["noise"] = np.stack(
         [
             np.random.default_rng([815208, int(t), int(e), int(j)]).standard_normal(

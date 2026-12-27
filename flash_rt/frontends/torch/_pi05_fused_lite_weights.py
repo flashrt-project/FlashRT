@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -24,6 +25,18 @@ from flash_rt.models.pi05 import pipeline_rtx_fused_lite as plan
 FORMAT = "flashrt.pi05.plan_a.v1"
 PACKED = "flashrt.pi05.plan_a.packed.v1"
 SCORED_IN, QUOTAS, STAGES = plan.SCORE_LAYER, plan.KEEP, plan.STAGES
+
+
+def lite_tokenizer():
+    """Bind prompt encoding and identity to the same in-memory SentencePiece model."""
+    from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
+    from flash_rt.frontends.torch.pi05_rtx import _get_tokenizer, _prompt_token_ids
+
+    tokenizer = _get_tokenizer(PI05_STATE_PROMPT_MAX_LEN)
+    kind, processor = tokenizer
+    sp = processor._tokenizer if kind == "openpi" else processor
+    digest = hashlib.sha256(sp.serialized_model_proto()).hexdigest()
+    return partial(_prompt_token_ids, tokenizer=tokenizer), digest
 
 
 def fingerprint(checkpoint) -> str:

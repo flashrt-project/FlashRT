@@ -54,15 +54,18 @@ def check_policy(tokenizer):
     import sentencepiece
 
     from flash_rt.core.utils.pi05_prompt import format_pi05_prompt
-    from flash_rt.frontends.torch.pi05_rtx import _prompt_token_ids
+    from flash_rt.frontends.torch._pi05_fused_lite_weights import lite_tokenizer
     from flash_rt.models.pi05 import pipeline_rtx_fused_lite as lite
-    from flash_rt.models.pi05.adaptive import Adaptive
+    from flash_rt.models.pi05.adaptive import Adaptive, digest
 
     # Some OpenPI versions expect the caller to pad the eight physical state coordinates.
     text, state = "pick up the black bowl", np.zeros(8, dtype=np.float32)
     sp = sentencepiece.SentencePieceProcessor(model_proto=tokenizer.read_bytes())
     expected = sp.encode(format_pi05_prompt(text, state), add_bos=True)
-    if list(_prompt_token_ids(text, max_len=200, state=state)) != expected:
+    tokenize, tokenizer_sha256 = lite_tokenizer()
+    if tokenizer_sha256 != digest(tokenizer):
+        raise RuntimeError("the active policy tokenizer differs from the supplied PaliGemma model")
+    if list(tokenize(text, max_len=200, state=state)) != expected:
         raise RuntimeError("wrong state tokens, use a separate FlashRT environment and --openpi-python")
     lite.load_kernels()
     Adaptive({"actions": {"q01": [-1.0] * 7, "q99": [1.0] * 7}})

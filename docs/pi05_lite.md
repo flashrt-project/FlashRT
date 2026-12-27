@@ -63,8 +63,15 @@ See `$RUN/RESULTS.md` for the verified results.
 ## Run a fitted bundle
 
 `$LITE` must contain `lite.pt`, `heads/readout.npz` and `heads/manifest.json`.
-The manifest binds the two heads to the compact weights, checkpoint and
-normalization data. [Fit these files locally](#fit-a-bundle) if needed.
+The manifest binds the two heads to the compact weights, checkpoint,
+normalization data and PaliGemma tokenizer. Lite checks `tokenizer_sha256`
+against the SentencePiece model loaded by OpenPI or FlashRT and keeps that
+tokenizer for subsequent prompts. Moving the same model to a new path is fine.
+
+If an older manifest lacks the digest, restore it from the original fit's
+verified tokenizer record or rerun [the head fitting step](#fit-a-bundle)
+with the original inputs and a fresh output directory. A mismatch requires
+the tokenizer used for fitting. Standard Fused inference needs no Lite bundle.
 The repository contains neither the checkpoint nor a fitted bundle.
 
 ```python

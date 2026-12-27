@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -84,6 +86,33 @@ def test_low_risk_uses_both_halves_of_the_chunk_and_excludes_nan(tools):
     np.testing.assert_array_equal(tools[2].low_risk(p, -np.ones(7), 2 * np.ones(7)), [0, 6])
 
 
+@pytest.mark.parametrize("backend", ["sp", "openpi"])
+def test_lite_tokenizer_binds_the_loaded_model(monkeypatch, tmp_path, backend):
+    from flash_rt.frontends.torch import pi05_rtx
+    from flash_rt.frontends.torch._pi05_fused_lite_weights import lite_tokenizer
+
+    # The configured path may differ from the cached processor or OpenPI's model.
+    path = tmp_path / "tokenizer.model"
+    path.write_bytes(b"other")
+    monkeypatch.setenv("FLASH_RT_PALIGEMMA_TOKENIZER", str(path))
+    sp = SimpleNamespace(serialized_model_proto=lambda: b"loaded", bos_id=lambda: 1, Encode=lambda text: [2])
+    tok = sp if backend == "sp" else SimpleNamespace(
+        _tokenizer=sp, tokenize=lambda text, state: (np.array([1, 2, 108]), np.ones(3, bool))
+    )
+    monkeypatch.setattr(pi05_rtx, "_get_tokenizer", lambda max_len: (backend, tok))
+    encode, fingerprint = lite_tokenizer()
+    assert fingerprint == hashlib.sha256(b"loaded").hexdigest()
+    monkeypatch.setattr(pi05_rtx, "_get_tokenizer", lambda _: pytest.fail("replaced the verified tokenizer"))
+    assert encode("pick up") == [1, 2, 108]
+    if backend == "openpi":
+        def fail(text, state):
+            raise RuntimeError("tokenization failed")
+
+        tok.tokenize = fail
+        with pytest.raises(RuntimeError, match="tokenization failed"):
+            encode("pick up")
+
+
 def test_readout_is_tied_to_prefix_stage_and_store(tmp_path):
     ck = tmp_path / "ck"
     stats = ck / "assets/physical-intelligence/libero/norm_stats.json"
@@ -98,12 +127,21 @@ def test_readout_is_tied_to_prefix_stage_and_store(tmp_path):
     manifest = {"format": "pi05-plan-a-adaptive-v1", "precision": "nvfp4", "features": 1070, "routes": ["0479", "069"],
                     "checkpoint_sha256": digest(matrix), "normalization_sha256": digest(stats),
                     "readout_sha256": digest(tmp_path / "readout.npz"), "plan_a_sha256": digest(data), "plan_a_stage": "a"}
-    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
-    assert set(readout(tmp_path, ck, lite_store=data)) == {"0479", "069"}
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    tokenizer = hashlib.sha256(b"calibration").hexdigest()
+    with pytest.raises(ValueError, match="missing tokenizer_sha256"):
+        readout(tmp_path, ck, lite_store=data, tokenizer_sha256=tokenizer)
+    manifest["tokenizer_sha256"] = tokenizer
+    path.write_text(json.dumps(manifest))
+    assert set(readout(tmp_path, ck, lite_store=data, tokenizer_sha256=tokenizer)) == {"0479", "069"}
+    for actual in (None, hashlib.sha256(b"other").hexdigest()):
+        with pytest.raises(ValueError, match="tokenizer digest mismatch"):
+            readout(tmp_path, ck, lite_store=data, tokenizer_sha256=actual)
     with pytest.raises(ValueError, match="Lite"):
         readout(tmp_path, ck)
     with pytest.raises(ValueError, match="Lite"):
-        readout(tmp_path, ck, lite_store=data, stage="body")
+        readout(tmp_path, ck, lite_store=data, stage="body", tokenizer_sha256=tokenizer)
     data.write_bytes(b"different weights")
     with pytest.raises(ValueError, match="Lite"):
-        readout(tmp_path, ck, lite_store=data)
+        readout(tmp_path, ck, lite_store=data, tokenizer_sha256=tokenizer)
