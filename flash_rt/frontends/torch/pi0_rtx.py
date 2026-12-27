@@ -70,6 +70,14 @@ def _interleave_qk(w: torch.Tensor, num_heads: int) -> torch.Tensor:
     )
 
 
+def _stack(layers: list) -> torch.Tensor:
+    """``torch.stack`` that empties the list: the layers' own tensors are not
+    kept beside the stack until the whole checkpoint is converted."""
+    out = torch.stack(layers)
+    layers.clear()
+    return out
+
+
 def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
     """Convert a Pi0 PyTorch safetensors file to the BF16 weight dict.
 
@@ -146,18 +154,18 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
         ln2_w_list.append(g(f"{lp}.layer_norm2.weight"))
         ln2_b_list.append(g(f"{lp}.layer_norm2.bias"))
 
-    ckpt["vision_attn_qkv_w"] = torch.stack(qkv_w_list)
-    ckpt["vision_attn_qkv_b"] = torch.stack(qkv_b_list)
-    ckpt["vision_attn_o_w"] = torch.stack(o_w_list)
-    ckpt["vision_attn_o_b"] = torch.stack(o_b_list)
-    ckpt["vision_ffn_up_w"] = torch.stack(up_w_list)
-    ckpt["vision_ffn_up_b"] = torch.stack(up_b_list)
-    ckpt["vision_ffn_down_w"] = torch.stack(down_w_list)
-    ckpt["vision_ffn_down_b"] = torch.stack(down_b_list)
-    ckpt["vision_pre_attn_norm_w"] = torch.stack(ln1_w_list)
-    ckpt["vision_pre_attn_norm_b"] = torch.stack(ln1_b_list)
-    ckpt["vision_pre_ffn_norm_w"] = torch.stack(ln2_w_list)
-    ckpt["vision_pre_ffn_norm_b"] = torch.stack(ln2_b_list)
+    ckpt["vision_attn_qkv_w"] = _stack(qkv_w_list)
+    ckpt["vision_attn_qkv_b"] = _stack(qkv_b_list)
+    ckpt["vision_attn_o_w"] = _stack(o_w_list)
+    ckpt["vision_attn_o_b"] = _stack(o_b_list)
+    ckpt["vision_ffn_up_w"] = _stack(up_w_list)
+    ckpt["vision_ffn_up_b"] = _stack(up_b_list)
+    ckpt["vision_ffn_down_w"] = _stack(down_w_list)
+    ckpt["vision_ffn_down_b"] = _stack(down_b_list)
+    ckpt["vision_pre_attn_norm_w"] = _stack(ln1_w_list)
+    ckpt["vision_pre_attn_norm_b"] = _stack(ln1_b_list)
+    ckpt["vision_pre_ffn_norm_w"] = _stack(ln2_w_list)
+    ckpt["vision_pre_ffn_norm_b"] = _stack(ln2_b_list)
     ckpt["vision_final_norm_w"] = g(f"{vp}.post_layernorm.weight")
     ckpt["vision_final_norm_b"] = g(f"{vp}.post_layernorm.bias")
 
@@ -194,11 +202,11 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
         enc_up_list.append(up_w.t().to(fp16))
         enc_down_list.append(g(f"{ep}.{i}.mlp.down_proj.weight").t())
 
-    ckpt["encoder_attn_qkv_w"] = torch.stack(enc_qkv_list)
-    ckpt["encoder_attn_o_w"] = torch.stack(enc_o_list)
-    ckpt["encoder_ffn_gate_w"] = torch.stack(enc_gate_list)
-    ckpt["encoder_ffn_up_w"] = torch.stack(enc_up_list)
-    ckpt["encoder_ffn_down_w"] = torch.stack(enc_down_list)
+    ckpt["encoder_attn_qkv_w"] = _stack(enc_qkv_list)
+    ckpt["encoder_attn_o_w"] = _stack(enc_o_list)
+    ckpt["encoder_ffn_gate_w"] = _stack(enc_gate_list)
+    ckpt["encoder_ffn_up_w"] = _stack(enc_up_list)
+    ckpt["encoder_ffn_down_w"] = _stack(enc_down_list)
 
     # ── Decoder (18 Gemma-300M layers) — Pi0 standard RMSNorm fold ──
     dp = "paligemma_with_expert.gemma_expert.model.layers"
@@ -228,11 +236,11 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
         dec_up_list.append(up_w.t().to(fp16))
         dec_down_list.append(g(f"{dp}.{i}.mlp.down_proj.weight").t())
 
-    ckpt["decoder_attn_qkv_w"] = torch.stack(dec_qkv_list)
-    ckpt["decoder_attn_o_w"] = torch.stack(dec_o_list)
-    ckpt["decoder_ffn_gate_w"] = torch.stack(dec_gate_list)
-    ckpt["decoder_ffn_up_w"] = torch.stack(dec_up_list)
-    ckpt["decoder_ffn_down_w"] = torch.stack(dec_down_list)
+    ckpt["decoder_attn_qkv_w"] = _stack(dec_qkv_list)
+    ckpt["decoder_attn_o_w"] = _stack(dec_o_list)
+    ckpt["decoder_ffn_gate_w"] = _stack(dec_gate_list)
+    ckpt["decoder_ffn_up_w"] = _stack(dec_up_list)
+    ckpt["decoder_ffn_down_w"] = _stack(dec_down_list)
 
     # Final norm — fold (1 + w) inline.
     final_norm_raw = g_raw(
