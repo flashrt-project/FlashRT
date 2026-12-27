@@ -54,11 +54,15 @@ class KernelGraph:
     """See the module's text. The graph keeps what it needs of the kernels'
     arguments; the memory they point to is the caller's to keep."""
 
-    def __init__(self):
+    def __init__(self, *, _body=None):
         self._graph, self._executable = ctypes.c_void_p(), ctypes.c_void_p()
         self._edges: dict = {_FULL: [], _PROGRAMMATIC: []}
         self._driver = driver()
-        check(self._driver.cuGraphCreate(ctypes.byref(self._graph), 0), "creating a graph")
+        self._owned = _body is None
+        if self._owned:
+            check(self._driver.cuGraphCreate(ctypes.byref(self._graph), 0), "creating a graph")
+        else:
+            self._graph = ctypes.c_void_p(_body)   # lifetime belongs to the enclosing conditional node
         self.nodes = 0
 
     def _node(self, node: ctypes.c_void_p, after) -> int:
@@ -97,8 +101,29 @@ class KernelGraph:
             driver().cuGraphDestroy(child)
         return self._node(node, after)
 
-    def build(self) -> "KernelGraph":
-        """Connect the nodes and make the graph ready to launch."""
+    def add_external(self, create, *, after=()) -> int:
+        """Add an unconnected node from a native builder, then record the requested edges."""
+        return self._node(create(self._graph), after)
+
+    def add_switch(self, create, cases, *, after=()) -> int:
+        """Build a device decision and populate all child bodies before instantiation.
+
+        The native builder returns two unconnected nodes (predicate and
+        switch) and the non-owning handles of the switch's child graphs.
+        """
+        predicate, switch, handles = create(self._graph)
+        if len(handles) != len(cases):
+            raise ValueError("one graph body per switch case required")
+        decision = self._node(predicate, after)
+        end = self._node(switch, [decision])
+        for handle, populate in zip(handles, cases):
+            child = KernelGraph(_body=handle)
+            populate(child)
+            child._connect()
+            self.nodes += child.nodes
+        return end
+
+    def _connect(self) -> None:
         # One call per kind of edge: a batch that mixes them has been seen to
         # take the first edge's kind for all (driver 580).
         for kind, edges in self._edges.items():
@@ -111,6 +136,12 @@ class KernelGraph:
                       "connecting a graph")
         if self.edges() != {kind: len(edges) for kind, edges in self._edges.items() if edges}:
             raise RuntimeError(f"the driver connected the graph otherwise than asked: {self.edges()}")
+
+    def build(self) -> "KernelGraph":
+        """Connect the nodes and make the graph ready to launch."""
+        if not self._owned:
+            raise RuntimeError("only the parent of a conditional body can be instantiated")
+        self._connect()
         check(driver().cuGraphInstantiateWithFlags(ctypes.byref(self._executable), self._graph, ctypes.c_ulonglong(0)),
               "instantiating a graph")
         return self
@@ -140,7 +171,7 @@ class KernelGraph:
     def __del__(self):
         if self._executable.value:
             self._driver.cuGraphExecDestroy(self._executable)
-        if self._graph.value:
+        if self._graph.value and self._owned:
             self._driver.cuGraphDestroy(self._graph)
 
 

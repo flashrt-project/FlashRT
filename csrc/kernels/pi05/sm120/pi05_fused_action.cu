@@ -446,6 +446,14 @@ FUSED_FN void attention_values(char* memory, const char* value, const char* own_
         static __shared__ __align__(128) char memory[ValuesLayout<UNITS>::SHARED_BYTES];                                      \
         attention_values<UNITS>(memory, value, own_value, weights, output);                                                   \
     }
+// Plan A uses ceil((256 image rows + 1..200 words) / 32) prefix units and the same single-term expert.
+EXPERT_ATTENTION_VALUES(9)
+EXPERT_ATTENTION_VALUES(10)
+EXPERT_ATTENTION_VALUES(11)
+EXPERT_ATTENTION_VALUES(12)
+EXPERT_ATTENTION_VALUES(13)
+EXPERT_ATTENTION_VALUES(14)
+EXPERT_ATTENTION_VALUES(15)
 EXPERT_ATTENTION_VALUES(17)
 EXPERT_ATTENTION_VALUES(18)
 EXPERT_ATTENTION_VALUES(19)
