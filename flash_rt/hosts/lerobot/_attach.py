@@ -10,6 +10,7 @@ batch, noise=None, **kwargs)``; :func:`attach` wires them into the policy.
 from __future__ import annotations
 
 import gc
+import importlib
 import json
 import logging
 import os
@@ -30,6 +31,54 @@ logger = logging.getLogger(__name__)
 
 class Unsupported(RuntimeError):
     """The policy, the batch or the device asks for something this binding does not compute."""
+
+
+def refuse_adapter(policy) -> None:
+    if hasattr(policy, "get_base_model"):
+        raise Unsupported("a PEFT-wrapped policy; merge the adapter (merge_and_unload) first")
+
+
+def refuse_arguments(kwargs: dict) -> None:
+    used = sorted(k for k, v in kwargs.items() if v is not None)
+    if used:
+        raise Unsupported(f"predict_action_chunk arguments {used}")
+
+
+def check_model(facts: dict, expected: dict) -> None:
+    """Refuse a policy whose model is not the one the pipeline computes, with the first difference."""
+    for name, value in expected.items():
+        if facts[name] != value:
+            raise Unsupported(f"model {name} {facts[name]!r}; the pipeline computes {value!r}")
+
+
+def resolve_tier(table: dict, precision: "str | None", hardware: str) -> str:
+    """The tier to run: ``precision`` or the hardware's default, refused where ``table`` (a binding's ``HARDWARE``)
+    does not offer it."""
+    entry = table.get(hardware)
+    if entry is None:
+        raise Unsupported(f"hardware {hardware!r}; this binding runs on {sorted(table)}")
+    tier = entry["default"] if precision is None else precision
+    if tier not in entry["tiers"]:
+        raise Unsupported(f"precision {tier!r} on {hardware}; it offers {list(entry['tiers'])}")
+    return tier
+
+
+def warn_unverified(table: dict, tier: str, hardware: str) -> None:
+    """``verified`` in a binding's table: True, or the tiers compared with LeRobot's own actions on that hardware."""
+    verified = table[hardware]["verified"]
+    if verified is not True and tier not in (verified or ()):
+        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
+                       "against LeRobot there yet; compare its actions before running a robot on it "
+                       "(allow_unverified=True silences this)", tier, hardware)
+
+
+def native_frontend(table: dict, frontend: tuple, precision, hardware, allow_unverified: bool) -> tuple:
+    """(the tier to run, the native frontend class ``frontend`` names as (module, class)) on this hardware."""
+    hardware = hardware or detect_arch()
+    tier = resolve_tier(table, precision, hardware)
+    if not allow_unverified:
+        warn_unverified(table, tier, hardware)
+    return tier, getattr(importlib.import_module(frontend[0]), frontend[1])
 
 
 def read_calibration(path) -> dict:
@@ -102,6 +151,8 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     if frontend is not None and build_kwargs:
         raise Unsupported(f"{sorted(build_kwargs)} are options for building a frontend; "
                           "the frontend given is built already")
+    if calibration is not None and not hasattr(binding, "calibrate"):
+        raise Unsupported(f"calibration={calibration!r}: this pipeline has nothing to calibrate")
     binding.check_supported(policy)
     t0 = time.perf_counter()
     device = next(policy.parameters()).device
@@ -112,8 +163,8 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     if frontend is None:
         with torch.cuda.device(device):
             # what this hardware does not run is refused before anything is downloaded or built for it
-            binding.resolve_tier(build_kwargs.get("precision"), build_kwargs.get("hardware") or detect_arch())
-            ensure_native_extensions(binding.KERNEL_COMPONENT)
+            tier = binding.resolve_tier(build_kwargs.get("precision"), build_kwargs.get("hardware") or detect_arch())
+            ensure_native_extensions(getattr(binding, "TIER_COMPONENTS", {}).get(tier, binding.KERNEL_COMPONENT))
     if offload_policy:
         with torch.cuda.device(device):
             policy.to("cpu")

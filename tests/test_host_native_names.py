@@ -31,6 +31,7 @@ _PI05 = (FRONTENDS + "pi05_rtx.py", FRONTENDS + "pi05_thor.py", FRONTENDS + "pi0
 ADAPTERS = {
     "_groot_frontend.py": (_GROOT, ("_groot_thor.py",)),
     "_groot_thor.py": (_GROOT, ("_groot_frontend.py",)),
+    "_groot_fused.py": ((*_GROOT, FRONTENDS + "groot_n17_rtx_fused*.py", FRONTENDS + "_groot_n17_fused_weights*.py"), ()),
     "_groot_batch.py": (_GROOT, ("_groot_frontend.py",)),
     "_pi05_frontend.py": (_PI05, ("_pi05_batch.py",)),
     "_pi05_batch.py": (_PI05, ("_pi05_frontend.py",)),

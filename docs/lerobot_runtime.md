@@ -13,18 +13,23 @@ lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
 
 | | π0.5 | GR00T N1.7 | prebuilt |
 |---|---|---|---|
-| SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4 | yes |
-| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 | build |
+| SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4, fused | yes, fused: build |
+| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 (default), fused | build |
 | SM90: H100 | bf16 | – | build |
 | SM80: A100, A800 | bf16 | – | build |
 | SM110: Jetson AGX Thor | fp8 (default), nvfp4; 10 denoising steps, one observation at a time | fp8 (default), nvfp4 | build |
 
 On Thor, π0.5's nvfp4 computes the action decoder in NVFP4 for a `chunk_size` of 10 and in FP8 for any other.
 
+GR00T's `fused` (`--policy.runtime_kwargs='{"precision": "fused"}'`) is another pipeline: the whole policy in kernels
+written for one shape, two 256 × 256 pictures and up to 32 text tokens. On an RTX 5090 a chunk takes 3.5 ms, 14 ms in
+fp8. The rows of a batch run one after another, and what does not fit the shape is refused by name. Its kernels are a
+build of their own, which on SM120 needs a PyTorch built with CUDA 13: CUDA 12's assembler does not take them.
+
 The binding's `HARDWARE` table (`flash_rt/hosts/lerobot/pi05.py`, `groot.py`) says what is offered. A row whose
-`verified` is false runs the native pipeline of that hardware but has not been compared with LeRobot's own actions
-there: it logs a warning. Compared so far: both models on SM120, SM89 and Thor, π0.5 on SM90 and SM80. Hardware without a row
-is refused by name before anything is downloaded or built.
+`verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
+LeRobot's own actions there: it logs a warning. Compared so far: both models on SM120, SM89 (GR00T in fp8) and Thor,
+π0.5 on SM90 and SM80. Hardware without a row is refused by name before anything is downloaded or built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
@@ -72,8 +77,9 @@ are built locally.
 
 ## Adding hardware
 
-1. A row in `flash_rt/hosts/_targets.py`: the extension modules its frontends import and the CMake options.
+1. A row in `flash_rt/hosts/_targets.py`: the extension modules its frontends import and the CMake options. Kernels only
+   one model needs go into `MODELS` there, so that nobody else compiles them.
 2. A row in the binding's `HARDWARE`, and the native frontend behind it. One derived from the RTX frontend needs
    nothing else; a frontend of its own (Thor's) gets a host subclass like `_pi05_thor.py`.
-3. Its actions compared with LeRobot's on the device; then `verified`.
+3. Its actions compared with LeRobot's on the device; then `verified` (true, or the tiers compared).
 4. Published components, when they are worth having.

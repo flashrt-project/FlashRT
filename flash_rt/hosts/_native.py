@@ -33,6 +33,7 @@ _MODELS = {"pi05": "pi05", "groot_n17": "groot-n17"}      # a model and its comp
 _lock = Lock()
 _parts = {}
 _models = set()
+_built = None           # the Target of the build made here before that this process uses
 _composed = None        # module name -> the module composed from Hub components
 
 
@@ -88,9 +89,12 @@ def ensure_native_extensions(model):
     """Make ``model``'s native extensions importable: the ones here, else the Hub's, else a build (module docstring)."""
     with _lock:
         if _composed is None:
-            arch, sm, target = _targets.current()
+            arch, sm, target = _targets.current(model)
             present = [name for name in target.modules if _extensions.present(name)]
             if len(present) == len(target.modules):
+                if _built is not None and not _built.options.items() >= target.options.items():
+                    raise ImportError(f"The FlashRT extensions this process loaded were built without {model}'s "
+                                      "kernels; run it in a process of its own.")
                 return
             if present:
                 raise ImportError(f"Incomplete FlashRT build: found only {', '.join(present)}. "
@@ -125,14 +129,16 @@ def ensure_native_extensions(model):
             for name, mod in _composed.items():
                 if sys.modules.get(mod.__name__) is not mod or vars(flash_rt).get(name) is not mod:
                     raise ImportError("FlashRT provider was replaced after installation")
-            _, sm, target = _targets.current()
+            _, sm, target = _targets.current(model)
             _compose(model, sm, target)
 
 
 def _install_build(directory, target):
     """A build's modules as submodules of the package; its shared libraries where the frontends look for them."""
+    global _built
     import flash_rt
 
+    _built = target
     if str(directory) not in flash_rt.__path__:
         flash_rt.__path__.append(str(directory))
     for name in target.libraries:

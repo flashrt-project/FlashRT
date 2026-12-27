@@ -246,7 +246,7 @@ def source(monkeypatch, tmp_path):
     cmake.chmod(0o755)
     monkeypatch.setenv("FLASHRT_SOURCE_DIR", str(tree))
     monkeypatch.delenv("CUTLASS_DIR", raising=False)
-    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
+    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm, oldest: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
     return tree
 
 

@@ -7,7 +7,7 @@ say (``HARDWARE`` in ``flash_rt.hosts.<host>.<model>``).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # for the machine it is built on: no code for other architectures, no kernels of models no host binds
 _SLIM = {"CMAKE_BUILD_TYPE": "Release", "FLASHRT_SLIM_BUILD": "ON", "FA2_ARCH_NATIVE_ONLY": "ON"}
@@ -22,12 +22,14 @@ LIBRARY_VARIABLES = {"libfmha_fp16_strided.so": "FLASHRT_FMHA_LIBRARY"}
 class Target:
     """``modules``: the extensions the frontends import, all needed. ``libraries``: shared libraries they load by path.
     ``components``: the module each shared Kernel Hub component fills; a model's component adds to the first module.
-    ``options``: the CMake options of the build that serves every model a host binds here."""
+    ``options``: the CMake options of the build that serves every model a host binds here. ``toolkit``: the oldest CUDA
+    toolkit that compiles it, where that is not the device's own (``_build.OLDEST_TOOLKIT``)."""
 
     modules: tuple = _RTX
     libraries: tuple = ()
     components: dict = field(default_factory=lambda: {"core": "flash_rt_kernels", "fa2": "flash_rt_fa2"})
     options: dict = field(default_factory=dict)
+    toolkit: tuple = ()
 
     @property
     def build_targets(self) -> tuple:
@@ -50,15 +52,29 @@ TARGETS = {
 }
 
 
-def current():
-    """``(architecture name, "smXY" of the device, its Target)``; ImportError where no host pipeline has a build."""
+def _and(name: str, **more) -> Target:
+    """The shared build of an architecture with more in it."""
+    return replace(TARGETS[name], options={**TARGETS[name].options, **more.pop("options")}, **more)
+
+
+# Models (or a model's tier) whose kernels are options of their own, so that nobody else compiles them.
+MODELS = {
+    # CUDA 12's ptxas refuses the shared memory its SM120 kernels use
+    "groot_n17-fused": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_GROOT_N17_FUSED": "ON"}, toolkit=(13, 0)),
+                        "rtx_sm89": _and("rtx_sm89", options={"FLASHRT_ENABLE_FUSED_SM89": "ON"})},
+}
+
+
+def current(model=None):
+    """``(architecture name, "smXY" of the device, its Target)`` for ``model`` (None: the ones that share a build);
+    ImportError where no host pipeline has a build."""
     import torch
 
     from flash_rt.hardware import detect_arch
 
-    name = detect_arch()
-    if name not in TARGETS:
+    name, targets = detect_arch(), MODELS.get(model, TARGETS)
+    if name not in targets:
         raise ImportError(f"No native extensions are defined for a host's pipelines on {name}; "
-                          f"they exist for {sorted(TARGETS)}.")
+                          f"they exist for {sorted(targets)}.")
     major, minor = torch.cuda.get_device_capability()
-    return name, f"sm{major}{minor}", TARGETS[name]
+    return name, f"sm{major}{minor}", targets[name]

@@ -173,13 +173,16 @@ def _nvcc_version(nvcc: str) -> tuple | None:
     return tuple(map(int, found.groups())) if found else None
 
 
-def find_nvcc(cuda: str, sm: str) -> tuple:
+def find_nvcc(cuda: str, sm: str, oldest: tuple = ()) -> tuple:
     """``(nvcc, None)`` of the toolkit to build with for a torch built with CUDA ``cuda``, or ``(None, why not)``.
 
     The extensions share torch's CUDA runtime and cuBLASLt, so the major version has to be torch's; among several
     toolkits recent enough for the device (:data:`OLDEST_TOOLKIT`) the nearest minor version is taken. One named by CUDACXX or CUDA_HOME is taken or refused."""
     want = tuple(map(int, cuda.split(".")[:2]))
-    oldest = OLDEST_TOOLKIT.get(sm, OLDEST_TOOLKIT["any"])
+    if oldest and want[0] < oldest[0]:
+        return None, (f"PyTorch built with CUDA {oldest[0]} and that toolkit (these kernels do not compile with CUDA "
+                      f"{want[0]}, which this PyTorch has)")
+    oldest = oldest or OLDEST_TOOLKIT.get(sm, OLDEST_TOOLKIT["any"])
     named = os.environ.get("CUDACXX") or (os.environ.get("CUDA_HOME") and os.environ["CUDA_HOME"] + "/bin/nvcc")
     if named:
         candidates = [named]
@@ -195,9 +198,9 @@ def find_nvcc(cuda: str, sm: str) -> tuple:
     return min(fitting, key=lambda p: abs(versions[p][1] - want[1])), None
 
 
-def _toolchain(cuda: str, sm: str) -> dict:
+def _toolchain(cuda: str, sm: str, oldest: tuple = ()) -> dict:
     missing = []
-    nvcc, why = find_nvcc(cuda, sm)
+    nvcc, why = find_nvcc(cuda, sm, oldest)
     if why:
         missing.append(why)
     cmake = _program("cmake")
@@ -308,7 +311,7 @@ def build(target, sm: str) -> pathlib.Path:
     with _locked(directory):
         if _finished(directory):
             return directory
-        tools = _toolchain(torch.version.cuda, sm)
+        tools = _toolchain(torch.version.cuda, sm, target.toolkit)
         if source is None:
             source = _fetch(SOURCE_URL.format(version=_version()),
                             cache_root() / "src" / f"FlashRT-{_version()}", "CMakeLists.txt",

@@ -256,10 +256,8 @@ def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_di
     check_supported(policy)
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
-    if not HARDWARE[hardware]["verified"] and not allow_unverified:
-        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
-                       "against LeRobot there yet; compare its actions before running a robot on it "
-                       "(allow_unverified=True silences this)", tier, hardware)
+    if not allow_unverified:
+        _attach.warn_unverified(HARDWARE, tier, hardware)
     if hardware == "thor":
         return _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs)
     options = _tier_options(tier)
