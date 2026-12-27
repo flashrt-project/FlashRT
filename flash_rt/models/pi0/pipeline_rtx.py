@@ -1078,8 +1078,14 @@ class Pi0Pipeline:
             f"prompt_len {prompt_len} > max_prompt_len {self.max_prompt_len}")
         assert lang_embeds_np.shape[1] == ENC_D
 
+        # A captured graph copies from this buffer's address, so a prompt of
+        # the same length goes into the buffer there is.
         arr = np.ascontiguousarray(lang_embeds_np)
-        self._lang_embeds_buf = CudaBuffer.from_numpy(arr)
+        if (hasattr(self, "_lang_embeds_buf")
+                and self._lang_embeds_buf.nbytes == arr.nbytes):
+            self._lang_embeds_buf.upload(arr)
+        else:
+            self._lang_embeds_buf = CudaBuffer.from_numpy(arr)
         self._current_prompt_len = prompt_len
 
         self._set_decoder_rope_for_prompt(prompt_len)
