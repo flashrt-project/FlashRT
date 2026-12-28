@@ -218,6 +218,21 @@ def test_calibration_tracks_noncontiguous_positions(monkeypatch, tmp_path):
     assert len(weights.measure(Checkpoint(), [(None, ids)], store)["language"]) == 18
 
 
+def test_ffn_fit_disables_grad_after_input_loading(monkeypatch, tmp_path):
+    # Probe the first step after selector_inputs returns, without loading weights or using CUDA.
+    def checkpoint(*args):
+        assert not torch.is_grad_enabled()
+        raise FileNotFoundError("test checkpoint")
+
+    monkeypatch.setattr(fit, "selector_inputs", lambda *_: ([], [], [], {}))
+    monkeypatch.setattr(fused, "Checkpoint", checkpoint)
+    args = SimpleNamespace(rows=None, frames=None, limit=1, checkpoint=tmp_path, device="cpu")
+    with torch.enable_grad():
+        with pytest.raises(FileNotFoundError, match="test checkpoint"):
+            fit.run(args)
+        assert torch.is_grad_enabled()
+
+
 @pytest.mark.parametrize("rows,k", ((9, 16), (16, 16), (31, 16)))
 def test_ridge_agrees_with_direct_normal_equations(rows, k):
     rng = torch.Generator().manual_seed(rows)

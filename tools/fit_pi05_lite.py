@@ -403,7 +403,6 @@ class Replay:
         return entry, report
 
 
-@torch.no_grad()
 def selector_inputs(rows_path, frames_path, limit):
     """Reject a stale selector or frame archive before loading the checkpoint."""
     metrics = json.loads(rows_path.with_name("metrics.json").read_bytes())
@@ -418,6 +417,7 @@ def selector_inputs(rows_path, frames_path, limit):
     return frames, train, valid, hashes
 
 
+@torch.no_grad()
 def run(args):
     started = time.monotonic()
     frames, train, valid, hashes = selector_inputs(args.rows, args.frames, args.limit)
