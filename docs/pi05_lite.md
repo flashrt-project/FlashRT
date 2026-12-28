@@ -45,7 +45,7 @@ It includes checksums for the calibration files and fitted weights.
 
 Start with the original FP32 checkpoint, its tokenizer and the LIBERO
 benchmark assets. [Rebuild and evaluate Pi0.5 Lite](pi05_lite_reproduction.md)
-covers environment setup, recording, fitting, paired timing, OpenPI action
+covers environment setup, sampling, fitting, paired timing, OpenPI action
 comparisons and closed-loop evaluation. The command below runs all stages
 from the repository root after the build and environment setup.
 
@@ -56,9 +56,12 @@ python tools/reproduce_pi05_lite.py --checkpoint "$CK" --out "$RUN" \
 export LITE="$RUN/lite"
 ```
 
-The runner creates the observations from fresh Fused rollouts. It needs
-no existing recording, Lite weights, teacher targets or evaluation traces.
-See `$RUN/RESULTS.md` for the verified results.
+Calibration uses 800 observations from 200 LIBERO training demonstrations.
+The runner downloads the selected data at a pinned revision. Pass
+`--dataset /path/to/libero` to read a local copy. Only replay and closed-loop
+evaluation generate simulator trajectories. See `$RUN/RESULTS.md` for the
+standard report and follow the [four-suite controls](pi05_lite_reproduction.md#libero-10-and-openpi-fp32-controls)
+to reproduce the comparison with OpenPI FP32 below.
 
 ## Run a fitted bundle
 
@@ -68,10 +71,10 @@ normalization data and PaliGemma tokenizer. Lite checks `tokenizer_sha256`
 against the SentencePiece model loaded by OpenPI or FlashRT and keeps that
 tokenizer for subsequent prompts. Moving the same model to a new path is fine.
 
-If an older manifest lacks the digest, restore it from the original fit's
-verified tokenizer record or rerun [the head fitting step](#fit-a-bundle)
-with the original inputs and a fresh output directory. A mismatch requires
-the tokenizer used for fitting. Standard Fused inference needs no Lite bundle.
+If the tokenizer digest is missing or mismatched, verify the original
+tokenizer and regenerate the bundle with the
+[calibration and fitting commands](#fit-a-bundle). Standard Fused inference
+needs no Lite bundle.
 The repository contains neither the checkpoint nor a fitted bundle.
 
 ```python
@@ -105,45 +108,26 @@ is to set `FLASHRT_PI05_KERNEL_MODE=lite` and call
 
 ## Fit a bundle
 
-Use a fresh output directory, the FP32 LIBERO checkpoint with
-`model.safetensors` and `assets/physical-intelligence/libero/norm_stats.json`,
-and a LIBERO-10 calibration recording. The commands below require at
-least 640 observations for patch scoring. The reference recording had 796.
-The eight example frames alone cannot fit the model.
-
-| NPZ field | Shape | Contents |
-|---|---|---|
-| `images` | `[N, 2, 224, 224, 3]` | uint8 RGB, front then wrist |
-| `states` | `[N, 8]` | Finite raw numeric state values |
-| `prompts` | `[N]` | NumPy Unicode strings |
-| `task`, `episode`, `query` | Each `[N]` | Integer task, initial state and nonnegative query index |
-
-Use all 80 combinations of tasks 0–9 and episodes 4, 6, 8, 10, 12, 16, 18
-and 20, with no other starts. Each `(task, episode, query)` must be unique.
-The calibration stage extracts these six fields from `recordings/cal.npz`
-into `recordings/observations.npz`. For an existing recording, skip the
-collection command and run
-`python tools/prepare_pi05_lite.py /path/to/cal.npz "$WORK/observations.npz"`
-and use that file below in place of `"$WORK/recordings/observations.npz"`.
-The FP32 teacher produces targets for both prompt modes and scores the
-visual patches. Fit the patch
-selector, compact FFNs and correction heads in that order.
+Use the original FP32 LIBERO checkpoint and a fresh directory. Calibration
+samples the training split without a simulator. Each of the 40 tasks
+contributes five demonstrations, with one observation per quarter of
+each demonstration. The sampler excludes the eight episodes that contain
+the examples used for activation calibration.
 
 ```bash
-export WORK=/path/to/fresh-fit
-mkdir -p "$WORK" "$LITE"
-python tools/reproduce_pi05_lite.py --stage cal --checkpoint "$CK" --out "$WORK" \
-  --libero-root "$LIBERO_ROOT" --sim-python "$SIM_PYTHON" --jobs 8
-python tools/pi05_lite_teacher.py --checkpoint "$CK" --observations "$WORK/recordings/observations.npz" \
-  --out "$WORK/teacher" --count 640 --probes 3
-python tools/fit_pi05_selector.py --checkpoint "$CK" --observations "$WORK/recordings/observations.npz" \
-  --sensitivity "$WORK/teacher/sensitivity.npz" --out "$WORK/select" --frames 256
-python tools/fit_pi05_lite.py --checkpoint "$CK" --rows "$WORK/select/rows.pt" \
-  --frames "$WORK/select/frames.pt" --out "$LITE/lite.pt" \
-  --limit 192 --max-rows 16384 --target fp32 --ridge 0.03 0.3 2.0
-python tools/fit_pi05_lite_heads.py --checkpoint "$CK" --observations "$WORK/recordings/observations.npz" \
-  --teacher "$WORK/teacher" --store "$LITE/lite.pt" --out "$LITE/heads"
+export RUN=/path/to/fresh-fit
+python -m pip install pyarrow "Pillow>=9.1" huggingface_hub
+python tools/reproduce_pi05_lite.py --stage cal --out "$RUN"
+python tools/reproduce_pi05_lite.py --stage fit --checkpoint "$CK" --out "$RUN"
+export LITE="$RUN/lite"
 ```
+
+Keep `observations.npz`, `observations.json` and `sample-index.csv` together
+in `$RUN/recordings`. The archive contains camera pairs, raw states, prompts
+and the training task, episode and frame indices. The FP32 teacher generates
+the target actions. The runner fits the patch selector, compact FFNs and
+correction heads in order. See the [sampling and verification details](pi05_lite_reproduction.md#rebuild-and-verify-the-bundle-only)
+for the pinned dataset and checksums.
 
 ## Check inference
 
@@ -159,20 +143,46 @@ done
 
 ## Accuracy and latency
 
-Earlier same-card tests of this policy used an RTX 5090 with driver
-595.99.02. The table compares upstream Fused (`28cd2c8`) with Lite. Latency
-is the median of three host P50s from paired images in memory to physical
-actions, with 4,800 text-only and 1,200 state-prompt requests per round.
-The eight-frame check above uses different inputs.
+We measured single-request latency on RTX 5090 from the two images in
+host memory to the actions returned to the host. Each value is the median of
+three rounds of 4,800 text-only or 1,200 state-prompt requests per round.
 
-| Prompt | Fused → Lite P50 | P90 relative L2 vs OpenPI FP32 | LIBERO successes per 1,200 starts |
-|---|---:|---:|---:|
-| Text only | 3.928 → 2.442 ms | 4.56% → 5.08% | 1,180 → 1,181 |
-| Text and state | 4.466 → 2.778 ms | 5.44% → 5.97% | 1,160 → 1,155 |
+| State in prompt | OpenPI FP32 P50 | Fused P50 | Lite P50 | P90 relative L2 vs OpenPI FP32, Fused → Lite |
+|---|---:|---:|---:|---:|
+| No | 237.943 ms | 4.070 ms | 2.524 ms | 4.56% → 5.02% |
+| Yes | 248.580 ms | 4.684 ms | 2.911 ms | 5.44% → 5.92% |
 
-The error measurements cover 14,400 and 3,600 regular action blocks respectively.
-The simulations used paired starts in LIBERO Spatial, Object and Goal, with
-replanning every five actions. Both paired 95% intervals for the success
-rate difference included zero. These results do not establish equivalent
-accuracy. No physical robot was tested. Check motion and gripper transitions
-on your target tasks before deployment.
+The action errors cover 14,400 and 3,600 regular replay chunks with
+matched noise. OpenPI ran in eager FP32 with ten denoising steps.
+
+### Closed-loop success
+
+For each prompt mode, we ran all 50 starts per task in each of the four
+suites. Each policy replanned every five actions. The 2,000 starts include
+all 600 replay starts. Each suite accounts for one quarter of the total.
+
+| State in prompt | Suite | Starts | OpenPI FP32 | `fused` | `lite` |
+|---|---|---:|---:|---:|---:|
+| No | LIBERO-10 | 500 | 466 (93.20%) | 465 (93.00%) | 463 (92.60%) |
+| No | Spatial | 500 | 487 (97.40%) | 492 (98.40%) | 492 (98.40%) |
+| No | Object | 500 | 497 (99.40%) | 492 (98.40%) | 497 (99.40%) |
+| No | Goal | 500 | 487 (97.40%) | 491 (98.20%) | 481 (96.20%) |
+| No | Overall | 2,000 | 1,937 (96.85%) | 1,940 (97.00%) | 1,933 (96.65%) |
+| Yes | LIBERO-10 | 500 | 443 (88.60%) | 459 (91.80%) | 455 (91.00%) |
+| Yes | Spatial | 500 | 489 (97.80%) | 483 (96.60%) | 482 (96.40%) |
+| Yes | Object | 500 | 495 (99.00%) | 492 (98.40%) | 488 (97.60%) |
+| Yes | Goal | 500 | 460 (92.00%) | 475 (95.00%) | 462 (92.40%) |
+| Yes | Overall | 2,000 | 1,887 (94.35%) | 1,909 (95.45%) | 1,887 (94.35%) |
+
+The following differences use percentage points. The paired 95% intervals
+come from 30,000 bootstrap draws stratified by suite and task.
+
+| State in prompt | Lite − OpenPI FP32 | Lite − Fused |
+|---|---:|---:|
+| No | -0.20 [-1.10, +0.70] | -0.35 [-1.25, +0.55] |
+| Yes | +0.00 [-1.20, +1.15] | -1.10 [-2.20, +0.00] |
+
+Calibration covers all 40 tasks. These results describe simulation on
+familiar tasks. Follow the
+[protocol and controls](pi05_lite_reproduction.md#libero-10-and-openpi-fp32-controls)
+to extend the default three-suite run and write `FULL_CLOSED.md`.
