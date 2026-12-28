@@ -443,7 +443,9 @@ class Pi05TorchFrontendThor:
         # diverging the prefix K/V and the action decision on borderline frames.
         inv_freq = 1.0 / (10000 ** (torch.arange(0, 256, 2, dtype=torch.float32, device='cuda') / 256))
         inv_freq = inv_freq.to(torch.bfloat16).to(torch.float32)
-        kp = inv_freq[None, :] * torch.arange(1200, device='cuda')[:, None].float()
+        # the prefix and the action rows behind it, whatever the number of views
+        positions = max(1200, Se_max + 256)
+        kp = inv_freq[None, :] * torch.arange(positions, device='cuda')[:, None].float()
         self._kc_t = torch.cos(kp).to(fp16)
         self._ks_t = torch.sin(kp).to(fp16)
         self._enc_rope = torch.empty(Se_max, 256, dtype=fp16, device='cuda')

@@ -53,6 +53,12 @@ def _fp16_tensor_from_ptr(ptr: int, shape, strides=None, offset: int = 0):
     return torch.as_tensor(owner, device="cuda")
 
 
+# The softmax of ``attention_qkv_fp16``, ``_seqused`` and ``_state_masked``
+# normalises the first 1024 keys of a row and leaves the others as they are.
+# ``attention_qkv_fp16_seqused_v2`` takes a row of any width.
+SOFTMAX_MAX_KEYS = 1024
+
+
 class ThorFlashAttnBackend(AttentionBackendBase):
     """Pi0.5 attention backend on Thor (SM110).
 
@@ -196,6 +202,7 @@ class ThorFlashAttnBackend(AttentionBackendBase):
         self._enc_seqused_ptr = self._device_ptr(self.enc_seqused)
         self._dec_seqused_ptr = self._device_ptr(self.dec_seqused)
         self._dec_devpos_ptr = self._device_ptr(self.dec_devpos)
+        self._see_every_key()
 
     @staticmethod
     def _device_ptr(obj) -> int:
@@ -268,6 +275,17 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 "Thor fixed-shape attention requires enc_seqused, "
                 "dec_seqused, and dec_devpos device scalars")
         self._fixed_shape = bool(enabled)
+        if not self._fixed_shape:
+            self._see_every_key()
+
+    def _see_every_key(self) -> None:
+        """The valid lengths of a prompt captured at its own length: all of it.
+
+        Only rows wider than ``SOFTMAX_MAX_KEYS`` read them in that mode.
+        """
+        wide = (self._spec.site("decoder").max_kv_seq > SOFTMAX_MAX_KEYS)
+        if wide and self._enc_seqused_ptr and self._dec_seqused_ptr:
+            self.set_fixed_valid_len(self._spec.site("encoder").max_kv_seq)
 
     def set_fixed_valid_len(self, valid_prefix_len: int) -> None:
         """Update device-side valid prefix length for fixed-shape replay."""
@@ -413,6 +431,10 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 raise ValueError(
                     f"site {site!r} uses state_masked kernel but no "
                     f"state_nk was provided to run()")
+            if kv_seq > SOFTMAX_MAX_KEYS:
+                raise NotImplementedError(
+                    f"state-masked attention takes at most {SOFTMAX_MAX_KEYS} "
+                    f"keys, got {kv_seq}")
             if not (0 < int(state_nk) <= kv_seq):
                 raise ValueError(
                     f"state_nk={state_nk} out of range (kv_seq={kv_seq})")
@@ -443,14 +465,19 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                         num_splits=1, pack_gqa=True, out=output)
                     q_tensor.copy_(output)
                 return int(s["Q_O"])
-            if self._fixed_shape and site in ("encoder", "decoder"):
+            wide = kv_seq > SOFTMAX_MAX_KEYS
+            if self._fixed_shape or wide:
                 seqused = (self._enc_seqused_ptr if site == "encoder"
                            else self._dec_seqused_ptr)
+                if not seqused:
+                    raise RuntimeError(
+                        f"attention over {kv_seq} keys requires the "
+                        "enc_seqused and dec_seqused device scalars")
                 # v2 folds the seqused mask into the softmax kernel
                 # (one fewer launch per call); numerics identical.
                 attn_seqused = (
                     fvk.attention_qkv_fp16_seqused_v2
-                    if getattr(self, "use_fused_softmax", False)
+                    if wide or getattr(self, "use_fused_softmax", False)
                     else fvk.attention_qkv_fp16_seqused)
                 attn_seqused(
                     self._ctx_cpp,

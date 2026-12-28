@@ -46,6 +46,37 @@ def _measure_scale_gpu_bf16(fvk_mod, bf16_ptr, n_elements, d_scale_ptr,
                                  n_elements, stream)
 
 
+# The softmax of attention_qkv_fp16 and its padded variant normalises the
+# first 1024 keys of a row and leaves the others as they are.
+SOFTMAX_MAX_KEYS = 1024
+
+
+def wide_attention(fvk, q, k, v, scratch, rows, keys, heads, width, scale, stream):
+    """Attention over more than SOFTMAX_MAX_KEYS keys (one K/V head), FP16.
+
+    The result takes the place of the queries, as attention_qkv_fp16 is used
+    here. ``scratch`` is the logits buffer: it holds rows * heads * keys values,
+    of which the result and the row sums take rows * heads * (width + 2).
+    """
+    try:
+        from flash_rt import flash_rt_fa2 as fa2
+    except ImportError as e:
+        raise NotImplementedError(
+            f"attention over {keys} keys (more than {SOFTMAX_MAX_KEYS}) needs "
+            "the flash_rt_fa2 extension") from e
+    values = rows * heads * width
+    fa2.fwd_fp16(
+        q, k, v, scratch, scratch + values * 2,
+        batch=1, seqlen_q=rows, seqlen_k=keys,
+        num_heads_q=heads, num_heads_kv=1, head_dim=width,
+        q_strides=(values, heads * width, width),
+        k_strides=(keys * width, width, width),
+        v_strides=(keys * width, width, width),
+        o_strides=(values, heads * width, width),
+        softmax_scale=scale, stream=stream)
+    fvk.gpu_copy(q, scratch, values * 2, stream)
+
+
 # ==================================================================
 # Prefill Forward (18 layers, ALL layers complete — no last-layer skip)
 # ==================================================================
@@ -148,8 +179,12 @@ def prefill_forward_pi0fast(gemm, fvk, bufs, weights, dims, stream=0):
         # 4. Attention (FP16)
         K_ptr = weights['Kc'] + kv_elem_off * 2
         V_ptr = weights['Vc'] + kv_elem_off * 2
-        fvk.attention_qkv_fp16(bufs['ctx'], attn_out, K_ptr, V_ptr,
-                                logits, attn_out, Se, Se, NH, HD, attn_scale, stream)
+        if Se > SOFTMAX_MAX_KEYS:
+            wide_attention(fvk, attn_out, K_ptr, V_ptr, logits,
+                           Se, Se, NH, HD, attn_scale, stream)
+        else:
+            fvk.attention_qkv_fp16(bufs['ctx'], attn_out, K_ptr, V_ptr,
+                                    logits, attn_out, Se, Se, NH, HD, attn_scale, stream)
 
         # 5. O proj → BF16 (output may exceed FP16 at deep layers)
         fvk.quantize_fp8_static_fp16(attn_out, o_fp8, as_o, Se * D, stream)
@@ -282,7 +317,10 @@ def decode_step_pi0fast(ctx, fvk, bufs, weights, dims, step, stream=0):
         #    S_kv may be odd (prefill_len + step + 1) → use padded variant
         K_ptr = weights['Kc'] + l * total_keys_max * HD * 2
         V_ptr = weights['Vc'] + l * total_keys_max * HD * 2
-        if S_kv % 2 == 0:
+        if S_kv > SOFTMAX_MAX_KEYS:
+            wide_attention(fvk, attn_out, K_ptr, V_ptr, logits,
+                           1, S_kv, NH, HD, attn_scale, stream)
+        elif S_kv % 2 == 0:
             fvk.attention_qkv_fp16(ctx, attn_out, K_ptr, V_ptr,
                                     logits, attn_out,
                                     1, S_kv, NH, HD, attn_scale, stream)
@@ -439,7 +477,10 @@ def decode_step_pi0fast_bf16(ctx, fvk, bufs, weights, dims, step, stream=0):
         # 4. Attention Q[1] × K[S_kv] (FP16, KV cache stays FP16)
         K_ptr = weights['Kc'] + l * total_keys_max * HD * 2
         V_ptr = weights['Vc'] + l * total_keys_max * HD * 2
-        if S_kv % 2 == 0:
+        if S_kv > SOFTMAX_MAX_KEYS:
+            wide_attention(fvk, attn_out, K_ptr, V_ptr, logits,
+                           1, S_kv, NH, HD, attn_scale, stream)
+        elif S_kv % 2 == 0:
             fvk.attention_qkv_fp16(ctx, attn_out, K_ptr, V_ptr,
                                     logits, attn_out,
                                     1, S_kv, NH, HD, attn_scale, stream)
@@ -602,9 +643,13 @@ def prefill_calibrate_pi0fast(gemm, fvk_mod, bufs, weights, dims,
         # 4. Attention (FP16)
         K_ptr = weights['Kc'] + kv_off * 2
         V_ptr = weights['Vc'] + kv_off * 2
-        fvk_mod.attention_qkv_fp16(bufs['ctx'], attn_out, K_ptr, V_ptr,
-                                    logits, attn_out,
-                                    Se, Se, NH, HD, attn_scale, stream)
+        if Se > SOFTMAX_MAX_KEYS:
+            wide_attention(fvk_mod, attn_out, K_ptr, V_ptr, logits,
+                           Se, Se, NH, HD, attn_scale, stream)
+        else:
+            fvk_mod.attention_qkv_fp16(bufs['ctx'], attn_out, K_ptr, V_ptr,
+                                        logits, attn_out,
+                                        Se, Se, NH, HD, attn_scale, stream)
 
         # 5. O proj: measure → FP8 → GEMM with BF16 output
         _measure_scale_gpu(fvk_mod, attn_out, Se * Q_dim, d_scale, fp8_scratch, stream)

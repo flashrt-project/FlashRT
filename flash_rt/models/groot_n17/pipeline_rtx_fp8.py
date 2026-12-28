@@ -31,6 +31,13 @@ traffic).
 
 from __future__ import annotations
 
+# cuBLASLt has no FP8 algorithm for the VL self-attention's fc2 product
+# (8192 -> 2048) with 128 rows or fewer, which is what one camera and a short
+# instruction make. Such a prompt runs the product with this many rows; the
+# product's input and output buffers hold at least that many, and the rows
+# past the prompt are never read.
+VLSA_FC2_MIN_ROWS = 129
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Stage 4: VLLN — LayerNorm on backbone_features (no FP8; identical to thor)
@@ -342,8 +349,9 @@ def vl_self_attn_forward(gemm, fvk, bufs, weights, dims,
 
     Q/K/V each have their OWN weight scale (separate projections, not fused).
 
-    bufs:       h, xn (fp16 T×D); xn_fp8 (fp8 T×D); o_proj_out (fp16 T×D);
-                fc1_out (fp16 T×FF); fc1_fp8 (fp8 T×FF)
+    bufs:       h, xn (fp16 T×D); xn_fp8 (fp8 T×D); o_proj_out (fp16 R×D);
+                fc1_out (fp16 T×FF); fc1_fp8 (fp8 R×FF);
+                R = max(T, VLSA_FC2_MIN_ROWS)
     weights:    norm1/3_w/b; q/k/v/o_w, q/k/v/o_b; fc1/fc2_w, fc1/fc2_b (fp8);
                 q/k/v/o_ws, fc1/fc2_ws (weight-scale dev ptrs)
     scales_dev: act_qkv, act_o, act_fc1, act_fc2
@@ -408,6 +416,7 @@ def vl_self_attn_forward(gemm, fvk, bufs, weights, dims,
         fvk.gelu_inplace_fp16(fc1_out_ptr, T * FF, int(stream))
         fvk.quantize_fp8_static_fp16(fc1_out_ptr, fc1_fp8_ptr, a_fc2, T * FF, int(stream))
         gemm.fp8_descale_fp16(fc1_fp8_ptr, int(weights["fc2_w"][li]), o_proj_out,
-                              T, D, FF, a_fc2, int(weights["fc2_ws"][li]), int(stream))
+                              max(T, VLSA_FC2_MIN_ROWS), D, FF, a_fc2,
+                              int(weights["fc2_ws"][li]), int(stream))
         fvk.add_bias_fp16(o_proj_out, int(weights["fc2_b"][li]), T, D, int(stream))
         fvk.residual_add_fp16(h_ptr, o_proj_out, T * D, int(stream))

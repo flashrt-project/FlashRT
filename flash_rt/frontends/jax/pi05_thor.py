@@ -362,7 +362,8 @@ class Pi05JaxFrontendThor:
 
         # RoPE: keep as numpy for set_prompt computation
         inv_freq = 1.0 / (10000 ** (np.arange(0, 256, 2, dtype=np.float64) / 256))
-        pos = np.arange(1200, dtype=np.float64)
+        # the prefix and the action rows behind it, whatever the number of views
+        pos = np.arange(max(1200, Se_max + 256), dtype=np.float64)
         kp = pos[:, None] * inv_freq[None, :]
         self._kc_t = np.cos(kp).astype(fp16)
         self._ks_t = np.sin(kp).astype(fp16)
