@@ -110,6 +110,8 @@ class Pi0Pipeline:
         Decoder FP8 (fold ``(1 + rms_w)`` into QKV/GateUp like encoder):
             fp8.decoder_attn_qkv_w_{0..17}, fp8.decoder_attn_o_w_{0..17},
             fp8.decoder_ffn_gate_up_w_{0..17}, fp8.decoder_ffn_down_w_{0..17}
+        fp8_layout: ``"kn"`` (default) or ``"nk"``, the layout of all FP8
+            weights above.
         Language:
             language_embeds_ptr — rebound per-prompt by frontend.
     """
@@ -127,6 +129,11 @@ class Pi0Pipeline:
         self._ctx = fvk.FvkContext()
         self.attn = attn_backend
         self.weights = weights
+        # How the FP8 weights are stored: "kn" [K, N], or "nk" [N, K] where
+        # cuBLASLt has no FP8 kernels for the former (SM89).
+        self.fp8_layout = weights.get("fp8_layout", "kn")
+        if self.fp8_layout not in ("kn", "nk"):
+            raise ValueError(f"unsupported FP8 layout: {self.fp8_layout!r}")
 
         self.num_views = int(num_views)
         self.max_prompt_len = int(max_prompt_len)
@@ -354,6 +361,18 @@ class Pi0Pipeline:
         buf = small if act_n <= (small.nbytes // 1) else large
         return buf.ptr.value, scratch_scale.ptr.value
 
+    def _fp8_matmul(self, act_fp8_ptr, w_fp8_ptr, out_fp16_ptr, M, N, K,
+                    act_scale_ptr, w_scale_ptr, stream):
+        """The FP8 GEMM of the weights' layout."""
+        if self.fp8_layout == "nk":
+            self.gemm.fp8_nt_dev_fp16(
+                act_fp8_ptr, w_fp8_ptr, out_fp16_ptr,
+                M, N, K, act_scale_ptr, w_scale_ptr, stream)
+        else:
+            self.fvk.fp8_gemm_descale_fp16(
+                act_fp8_ptr, w_fp8_ptr, out_fp16_ptr,
+                M, N, K, act_scale_ptr, w_scale_ptr, stream)
+
     def _fp8_gemm(self, act_bf16_ptr, act_n, weight_name,
                   out_bf16_ptr, M, N, K, stream):
         fvk = self.fvk
@@ -364,7 +383,7 @@ class Pi0Pipeline:
             fvk.quantize_fp8_static_fp16(
                 act_bf16_ptr, act_fp8_ptr, static_scale_ptr, act_n,
                 stream=stream)
-            self.fvk.fp8_gemm_descale_fp16(
+            self._fp8_matmul(
                 act_fp8_ptr, w_fp8_ptr, out_bf16_ptr,
                 M, N, K, static_scale_ptr, w_scale_ptr, stream)
         else:
@@ -372,14 +391,14 @@ class Pi0Pipeline:
             fvk.quantize_fp8_device_fp16(
                 act_bf16_ptr, act_fp8_ptr, layer_scale.ptr.value, act_n,
                 stream=stream)
-            self.fvk.fp8_gemm_descale_fp16(
+            self._fp8_matmul(
                 act_fp8_ptr, w_fp8_ptr, out_bf16_ptr,
                 M, N, K, layer_scale.ptr.value, w_scale_ptr, stream)
 
     def _fp8_gemm_fused(self, act_fp8_ptr, weight_name,
                         out_bf16_ptr, M, N, K, act_scale_ptr, stream):
         w_fp8_ptr, w_scale_ptr = self._weight_fp8(weight_name)
-        self.fvk.fp8_gemm_descale_fp16(
+        self._fp8_matmul(
             act_fp8_ptr, w_fp8_ptr, out_bf16_ptr,
             M, N, K, act_scale_ptr, w_scale_ptr, stream)
 
