@@ -14,10 +14,13 @@ pytest.importorskip("safetensors")
 from flash_rt.hosts.lerobot import _checkpoint  # noqa: E402
 
 
-def test_what_the_frontend_reads_is_what_was_given_and_is_gone_afterwards():
+@pytest.mark.parametrize("in_memory, part", [(True, _checkpoint.PART), (True, 16), (False, 16)])
+def test_what_the_frontend_reads_is_what_was_given_and_is_gone_afterwards(monkeypatch, in_memory, part):
     from safetensors import safe_open
     from safetensors.torch import load_file
 
+    monkeypatch.setattr(_checkpoint, "PART", part)
+    monkeypatch.setattr(_checkpoint, "_place", lambda size: _checkpoint.SHARED_MEMORY if in_memory else None)
     table = torch.arange(6.0).view(2, 3)
     given = {"a": table, "tied": table, "turned": table.t(), "part": table[:, 1], "scalar": torch.tensor(2.5),
              "none": torch.zeros(0, 3), "odd": torch.arange(3, dtype=torch.uint8), "flag": torch.tensor([True, False]),
@@ -53,6 +56,30 @@ with _checkpoint.checkpoint_dir({{"w": torch.ones(1 << 20)}}) as path:
     child.send_signal(signal.SIGKILL)
     child.wait()
     assert sum(os.lstat(os.path.join(root, name)).st_size for root, _, names in os.walk(tmp_path) for name in names) < 4096
+
+
+def test_a_disk_that_is_too_full_is_an_error_before_anything_is_written(monkeypatch):
+    def full(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(_checkpoint, "_place", lambda size: None)
+    monkeypatch.setattr(_checkpoint.os, "posix_fallocate", full)
+    with pytest.raises(OSError, match="No space left"), _checkpoint.checkpoint_dir({"w": torch.ones(4)}):
+        pass
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_weights_the_device_is_still_computing_are_waited_for():
+    from safetensors.torch import load_file
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        weights = torch.randn(4096, 4096, device="cuda")
+        for _ in range(50):
+            weights = (weights @ weights).clamp(-1, 1)
+    with _checkpoint.checkpoint_dir({"w": weights, "turned": weights.t()}) as path:
+        read = load_file(os.path.join(path, "model.safetensors"))
+    assert torch.equal(read["w"], weights.cpu()) and torch.equal(read["turned"], weights.t().cpu())
 
 
 def test_shared_memory_is_used_only_where_there_is_plenty(monkeypatch):
