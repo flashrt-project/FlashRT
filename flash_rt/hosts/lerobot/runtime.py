@@ -22,6 +22,7 @@ BINDINGS = {
     "vla_jepa": "flash_rt.hosts.lerobot.vla_jepa",
     "xvla": "flash_rt.hosts.lerobot.xvla",
     "lawam": "flash_rt.hosts.lerobot.lawam",
+    "molmoact2": "flash_rt.hosts.lerobot.molmoact2",
 }
 
 MODES = ("inference",)
