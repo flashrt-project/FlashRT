@@ -233,9 +233,6 @@ def chameleon_forward(
                                  o_proj_out_ptr, Se, D, D, dyn_o, d_w_o,
                                  int(stream))
 
-            # Residual 1.
-            fvk.residual_add_fp16(x_ptr, o_proj_out_ptr, Se * D, int(stream))
-
             # ── FFN: decoupled NVFP4 (opt-in) or dynamic FP8 ──
             # DECOUPLED mode keeps attention on dynamic FP8 (above) but runs the
             # FFN in NVFP4 W4A16 for FP4-eligible layers — isolating FFN
@@ -246,8 +243,11 @@ def chameleon_forward(
                 and int(weights['gu_w_fp4'][li]) != 0
             )
             if _use_fp4_ffn:
-                # Post-attn RMSNorm -> FP16 xn (no FP8 quantize needed here;
-                # the FP4 path quantizes xn_ptr directly below).
+                # Post-attn residual add, then RMSNorm -> FP16 xn (no FP8
+                # quantize needed here; the FP4 path quantizes xn_ptr
+                # directly below).
+                fvk.residual_add_fp16(x_ptr, o_proj_out_ptr, Se * D,
+                                      int(stream))
                 fvk.rms_norm_fp16(x_ptr, int(weights['post_ln_w'][li]), xn_ptr,
                                   Se, D, 1e-5, int(stream))
                 # NOTE: intended for SHALLOW layers only. Unlike the FP8 branch
@@ -689,10 +689,7 @@ def chameleon_decode_step(
                              o_proj_out_ptr, 1, D, D, dyn_o, d_w_o,
                              int(stream))
 
-        # Residual 1.
-        fvk.residual_add_fp16(x_ptr, o_proj_out_ptr, D, int(stream))
-
-        # FFN: residual add + RMSNorm + dynamic FP8 quantize (fused).
+        # Residual 1 + RMSNorm + dynamic FP8 quantize (fused).
         fvk.residual_add_rms_norm_quantize_dynamic_fp8_fp16(
             x_ptr, o_proj_out_ptr, int(weights['post_ln_w'][li]),
             xn_ptr, xn_fp8_ptr, dyn_gu, 1, D, 1e-5, int(stream))
