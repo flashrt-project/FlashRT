@@ -16,6 +16,7 @@ from collections import OrderedDict
 import torch
 
 from flash_rt.frontends.torch import vla_jepa_rtx as native_module
+from flash_rt.frontends.torch._qwen3_vl_vision_rtx import Qwen3VlVisionRtx
 from flash_rt.models.vla_jepa.pipeline_rtx import VlaJepaRtxPipeline
 
 PROMPTS = 16        # prompts kept on the device
@@ -54,10 +55,19 @@ class HostVlaJepaMixin:
 
     holds_calibration = True        # nothing to calibrate: activation scales are computed in the graph
 
-    def __init__(self, checkpoint_dir: str, **kwargs):
-        super().__init__(checkpoint_dir, qwen_dir=checkpoint_dir, device=f"cuda:{torch.cuda.current_device()}", **kwargs)
-        self._options = kwargs
+    def __init__(self, checkpoint_dir: str, *, bf16_vision: bool = False, **kwargs):
+        """``bf16_vision``: the vision tower in BF16 too (the native pipeline runs it in NVFP4 whatever the precision
+        of the rest)."""
+        super().__init__(checkpoint_dir, qwen_dir=checkpoint_dir, device=f"cuda:{torch.cuda.current_device()}",
+                         **kwargs)
+        self._options = {**kwargs, "bf16_vision": bf16_vision}
         self.pipe.__class__ = _Pipeline
+        if bf16_vision:
+            native = self.pipe.vision
+            self.pipe.vision = None
+            self.pipe.vision = Qwen3VlVisionRtx(checkpoint_dir, device=native.device, fp8=False,
+                                                attention_backend=native._attention_backend,
+                                                bf16_backend=native._bf16_backend)
         self._prompts, self._staged, self._graphs = OrderedDict(), None, {}
 
     def lengthen(self, checkpoint_dir: str, seq_len: int) -> None:

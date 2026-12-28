@@ -6,8 +6,8 @@ token ids and the places of the queries among them, the patch rows of the pictur
 model, the action rate and the noise. The output is what the policy's method returns, the normalised actions; the
 postprocessor un-normalises them.
 
-The pipeline computes LaWAM in the shape the released checkpoints have: Qwen3-VL-2B cut to 16 layers, a main and a
-wrist camera of 256 x 256, no robot state. It predicts up to 24 actions, in any number of denoising steps, for the
+The pipeline computes LaWAM in the shape the released checkpoints have: Qwen3-VL-2B cut to 16 layers, cameras of
+256 x 256 (any number), no robot state. It predicts up to 24 actions, in any number of denoising steps, for the
 robot (``embodiment_id``) the policy is configured for. The rows of a batch run one after another at their own prompt
 lengths, each with the same result as alone. There is nothing to calibrate.
 """
@@ -33,7 +33,7 @@ TIERS = {
     "bf16": {"dit": "bf16", "dit_ffn": None, "dit_qkv": None, "lam_mod": "fp16", "llm_attn": "bf16", "dit_impl": "chain"},
 }
 
-CAMERAS, HORIZON, WIDTH = 2, 24, 32
+HORIZON, WIDTH = 24, 32
 PREFIX = "model.policy_backend."
 _UNREAD = ("lam.encoder.", "lam.state_decoder.", "lam.vq.")      # the latent action model's training half
 
@@ -50,7 +50,7 @@ _CONFIG = {
     "flow_attend_text_every_n_blocks": 2, "flow_use_action_positional_embeddings": True,
 }
 _MODEL = {
-    **_CONFIG, "lam_image_hw": (256, 256), "future tokens": 0, "cameras": CAMERAS,
+    **_CONFIG, "lam_image_hw": (256, 256), "future tokens": 0,
     "llm": (16, 2048, 16, 8, 128, 6144), "vit": (24, 1024, 16, 4096, 16, 2, (5, 11, 17)),
 }
 
@@ -61,12 +61,15 @@ def _model_facts(policy) -> dict:
     return {
         **{name: getattr(config, name) for name in _CONFIG}, "lam_image_hw": tuple(config.lam_image_hw),
         "future tokens": max(0, int(config.flow_num_target_vision_tokens)),
-        "cameras": len(config.primary_image_features or ()) + len(config.wrist_image_features or ()),
         "llm": (len(vlm.model.language_model.layers), text.hidden_size, text.num_attention_heads,
                 text.num_key_value_heads, text.head_dim, text.intermediate_size),
         "vit": (vision.depth, vision.hidden_size, vision.num_heads, vision.intermediate_size, vision.patch_size,
                 vision.spatial_merge_size, tuple(vision.deepstack_visual_indexes)),
     }
+
+
+def cameras(config) -> int:
+    return len(config.primary_image_features) + len(config.wrist_image_features)
 
 
 def check_supported(policy) -> None:
@@ -109,7 +112,8 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     with checkpoint_dir(tensors, native_config(policy, tier),
                         {"policy_postprocessor_step_0_unnormalizer_processor.safetensors": unit}) as path:
         frontend = host_frontend_class(native)(
-            path, horizon=policy.config.action_horizon, device=f"cuda:{torch.cuda.current_device()}",
+            path, views=cameras(policy.config), horizon=policy.config.action_horizon,
+            device=f"cuda:{torch.cuda.current_device()}",
             precision=TIERS[tier], **frontend_kwargs)
     frontend.lerobot_tier = tier
     return frontend
@@ -138,10 +142,10 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
     """``policy.predict_action_chunk(batch, noise=noise)`` computed by ``frontend``."""
     _attach.refuse_arguments(kwargs)
     config, picture, grid = policy.config, batch["primary_image"], batch["image_grid_thw"]
-    rows = batch["input_ids"].shape[0]
-    if grid.tolist() != [[1, 16, 16]] * (CAMERAS * rows) or tuple(picture.shape) != (rows, 3, 256, 256):
+    rows, views = batch["input_ids"].shape[0], frontend.num_views
+    if grid.tolist() != [[1, 16, 16]] * (views * rows) or tuple(picture.shape) != (rows, 3, 256, 256):
         raise Unsupported(f"pictures of {tuple(picture.shape)} and patches {grid.tolist()}; the pipeline takes "
-                          f"{CAMERAS} cameras of 256 x 256 a row")
+                          f"{views} cameras of 256 x 256 a row")
     robots = set(batch["embodiment_id"].tolist())
     if robots != {config.embodiment_id}:
         raise Unsupported(f"embodiment_id {sorted(robots)}; the frontend has the weights of {config.embodiment_id}, the "
@@ -152,7 +156,7 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
     if tuple(noise.shape) != shape:
         raise Unsupported(f"noise shaped {tuple(noise.shape)}, expected {shape}")
     noise = noise.to(picture.device)
-    patches = batch["pixel_values"].view(rows, CAMERAS * 256, -1)
+    patches = batch["pixel_values"].view(rows, views * 256, -1)
     out = [frontend.predict(ids, patches[row], picture[row], noise[row], hz)
            for row, (ids, hz) in enumerate(zip(prompts(batch), batch["action_hz"].tolist()))]
     return torch.stack(out)[..., :config.action_feature.shape[0]]

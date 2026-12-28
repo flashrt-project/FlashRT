@@ -4,10 +4,10 @@
 :func:`detach` puts the policy's own method back. The inputs are LeRobot's, unchanged: the token ids and types, the
 pictures as its processor scaled them, and the noise (drawn as the policy draws it when none is given).
 
-What it takes: 1 or 2 cameras, prompts as long as the policy's tokenizer allows (up to 1024 tokens, the pictures'
-included), any action width the model has, the number of denoising steps the policy is configured for. The rows of a
-batch run one after another, each with the same result as alone. A conditioning action prefix is refused. The scales
-of the static products are a calibration, loaded from a file or measured on samples or on the first batch.
+What it takes: any number of cameras, prompts as long as the policy's tokenizer allows, any action width the model
+has, the number of denoising steps the policy is configured for. The rows of a batch run one after another, each with
+the same result as alone. A conditioning action prefix is refused. The scales of the static products are a calibration,
+loaded from a file or measured on samples or on the first batch.
 """
 
 from __future__ import annotations
@@ -26,7 +26,8 @@ __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_suppor
 HARDWARE = {"rtx_sm120": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True}}
 FRONTEND = ("flash_rt.frontends.torch.dm05_rtx", "Dm05TorchFrontendRtx")
 
-SIDE, VIEW_TOKENS, PROMPT = 448, 256, 1024
+SIDE, VIEW_TOKENS = 448, 256
+TEXT = 512                  # room for a prompt's text where the policy sets no limit
 
 # The model the pipeline computes, as read from the policy; one that differs is refused with the first difference.
 _TEXT = (34, 2560, 10240, 8, 4, 256)
@@ -56,8 +57,8 @@ def check_supported(policy) -> None:
     if policy.config.type != "dm05":
         raise Unsupported(f"policy type {policy.config.type!r}; this binding computes dm05")
     _attach.check_model(_model_facts(policy), _MODEL)
-    if cameras(policy) not in (1, 2):
-        raise Unsupported(f"{cameras(policy)} camera views; the pipeline takes 1 or 2")
+    if not cameras(policy):
+        raise Unsupported("no camera")
 
 
 def resolve_tier(precision, hardware: str) -> str:
@@ -73,7 +74,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     config = policy.config
     frontend = host_frontend_class(native)(
         policy.model, tier=tier, num_views=cameras(policy), num_steps=config.diffusion_steps, chunk=config.chunk_size,
-        max_prompt=min(config.tokenizer_max_length or PROMPT, PROMPT), width=_action_width(policy))
+        max_prompt=config.tokenizer_max_length or cameras(policy) * VIEW_TOKENS + TEXT, width=_action_width(policy))
     frontend.lerobot_tier = tier
     return frontend
 
@@ -146,6 +147,6 @@ def attach(policy, frontend=None, **options):
     ("fp8", the default, or "nvfp4") and :func:`flash_rt.hosts.lerobot._attach.attach`'s (``calibration``,
     ``sample_batch``, ``offload_policy``, ...)."""
     device = policy.config.device
-    _attach.attach(sys.modules[__name__], policy, frontend, **options)
+    policy = _attach.attach(sys.modules[__name__], policy, frontend, **options)
     policy.config.device = device           # DM05Policy.to() writes there where its weights went: the host's memory
     return policy

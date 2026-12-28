@@ -23,6 +23,7 @@ from flash_rt.frontends.torch.groot_n17_rtx_fp8 import (
     _GrootN17FP8BackboneMixin,
 )
 from flash_rt.frontends.torch.groot_n17_thor_fp8 import GrootN17TorchFrontendThorFP8
+from flash_rt.hosts.lerobot import _rtc
 
 
 def _amax_keys():
@@ -50,6 +51,45 @@ class HostGrootMixin:
     def set_prompt(self, *, aux: dict, prompt: "str | None" = None) -> None:
         self._host["prompted"].add(self)
         super().set_prompt(aux=aux, prompt=prompt)
+
+    # ── a chunk that continues the one before (flash_rt.hosts.lerobot._rtc) ──
+
+    def infer(self, state_normalized, *, guidance=None, **kwargs):
+        """The native call; with ``guidance`` it replays the action head's graph that has a blend behind every step."""
+        if guidance is None:
+            return super().infer(state_normalized, **kwargs)
+        self.prepare_guidance()
+        blend, graph = self._guided[1:]
+        blend.load(guidance, kwargs["initial_noise"].reshape(blend.state.shape).to(blend.state.device))
+        native, self._k_dit_graph = self._k_dit_graph, graph
+        try:
+            return super().infer(state_normalized, **kwargs)
+        finally:
+            self._k_dit_graph = native
+
+    _guided = None
+
+    def prepare_guidance(self) -> None:
+        """Capture that graph, if it is not there yet. The action head is built at the first inference, not before."""
+        if not hasattr(self, "_k_dit_graph"):
+            raise RuntimeError("a frontend continues a chunk after its first inference")
+        if self._guided is not None and self._guided[0] is self._k_dit_graph:
+            return
+        encode_state, denoise = self._kdit_fwd
+        blend = _rtc.Blend(self._k_actions, self._k_nsteps)
+        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream(self.device)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stream):
+            handle = stream.cuda_stream
+            graph.capture_begin()
+            self._cross_kv_fwd(handle)
+            encode_state(handle)
+            for step in range(blend.steps):
+                denoise(step, handle)
+                blend.step(step)
+            graph.capture_end()
+        torch.cuda.synchronize()
+        self._guided = (self._k_dit_graph, blend, graph)
 
     # ── a held calibration where the native frontend measures ──
 

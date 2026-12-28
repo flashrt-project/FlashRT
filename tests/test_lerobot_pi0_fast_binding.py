@@ -45,11 +45,10 @@ def _policy(**config):
 
 @pytest.mark.parametrize("config, message", [
     ({"type": "pi0"}, "policy type 'pi0'"),
-    ({"temperature": 0.5}, "temperature 0.5"),
     ({"paligemma_variant": "gemma_300m"}, "paligemma_variant"),
     ({"image_resolution": (448, 448)}, "image_resolution"),
     ({"rtc_config": object()}, "rtc_config"),
-    ({"image_features": dict.fromkeys("abcd")}, "4 camera views"),
+    ({"image_features": {}}, "no camera"),
 ])
 def test_a_policy_the_pipeline_does_not_compute_is_refused_by_name(config, message):
     with pytest.raises(binding.Unsupported, match=message):
@@ -70,8 +69,8 @@ class _Frontend:
     def __init__(self):
         self.calls = []
 
-    def generate(self, images, ids, steps):
-        self.calls.append((float(images[0, 0, 0, 0]), ids, steps))
+    def generate(self, images, ids, steps, temperature):
+        self.calls.append((float(images[0, 0, 0, 0]), ids, steps, temperature))
         return [len(ids)] * (len(ids) - 1)
 
 
@@ -82,16 +81,15 @@ def inputs(monkeypatch):
 
 
 def test_each_row_runs_with_its_own_prompt_and_the_policy_reads_the_tokens(inputs):
-    frontend, policy = _Frontend(), _policy()
+    frontend, policy = _Frontend(), _policy(temperature=0.5)
     views = torch.arange(2.0).view(2, 1, 1, 1, 1).expand(2, 2, 224, 224, 3)
     out = binding.predict_chunk(frontend, policy, (views, [[11, 12], [13]]))
-    assert frontend.calls == [(0.0, [11, 12, BOS], 6), (1.0, [13, BOS], 6)]
+    assert frontend.calls == [(0.0, [11, 12, BOS], 6, 0.5), (1.0, [13, BOS], 6, 0.5)]
     assert policy.calls == [([[3, 3, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0]], 10, 7)]          # zeros behind the end
     assert out.shape == (2, 10, 7)
 
 
 @pytest.mark.parametrize("views, tokens, kwargs, message", [
-    (3, 4, {}, "3 camera views"),
     (2, 256, {}, "257 prompt tokens"),
     (2, 4, {"noise": torch.zeros(1)}, "noise"),
     (2, 4, {"prev_chunk_left_over": 1}, "prev_chunk_left_over"),
@@ -126,7 +124,30 @@ def test_a_token_outside_the_likely_ones_is_found_by_the_whole_vocabulary():
     for likely in (list(range(12)), [3, 4, 5, END], [END, 0]):
         assert Frontend(likely)._decode(600, 20) == [3, 7, 4, 8, 5, END]
         assert Frontend(likely)._decode(600, 4) == [3, 7, 4, 8]           # the policy's step limit
-    assert Frontend(list(range(12))).end == END
+
+
+def test_an_answer_of_other_tokens_than_the_likely_ones_is_decoded_once():
+    """What a policy writes about black pictures: not one of the tokens is a likely one."""
+    pytest.importorskip("flash_rt.flash_rt_kernels", exc_type=ImportError)
+    from flash_rt.hosts.lerobot._pi0_fast_frontend import STEPS_AHEAD, HostPi0FastMixin
+
+    steps, vocabulary = 250, 300
+    head = torch.eye(vocabulary)
+
+    class Frontend(HostPi0FastMixin):
+        def __init__(self):
+            self.end, self.embedding_weight, self.fed = 0, head, 0
+            self._likely, self._likely_head = torch.arange(20), head[:20]
+            self._hidden = torch.zeros(steps + 1, vocabulary)
+            self._hidden[0] = head[20]
+
+        def _feed(self, token, rows, step):
+            self.fed += 1
+            self._hidden[step + 1] = head[token + 1 if token >= 20 else 299]
+
+    frontend = Frontend()
+    assert frontend._decode(600, steps) == list(range(20, 20 + steps))
+    assert frontend.fed < steps + 2 * STEPS_AHEAD
 
 
 def test_an_fp8_product_is_computed_on_the_weights_it_was_rounded_from():
@@ -179,13 +200,16 @@ def _follow(policy, batch, tokens):
 
 
 @requires_gpu_ckpt
-def test_against_the_policys_own_tokens_and_actions():
+@pytest.mark.parametrize("cameras", [2, 4])     # with four the text attends to more than 1024 keys
+def test_against_the_policys_own_tokens_and_actions(cameras):
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.pi0_fast.modeling_pi0_fast import PI0FastPolicy
 
     config = PreTrainedConfig.from_pretrained(CKPT)
     config.device, config.compile_model, config.trust_remote_code = "cuda", False, True
     config.max_decoding_steps = 40              # on ramps the policy need not come to an end
+    views = [f"observation.images.{name}" for name in ("image", "image2", "image3", "image4")][:cameras]
+    config.input_features.update(dict.fromkeys(views, config.input_features[views[0]]))
     policy = PI0FastPolicy.from_pretrained(CKPT, config=config).eval()
     written, own_method = [], policy.detokenize_actions
 
@@ -203,7 +227,7 @@ def test_against_the_policys_own_tokens_and_actions():
     g = torch.Generator().manual_seed(0)
     ramp = torch.linspace(0, 1, 256).expand(3, 256, 256)
     image = lambda: (ramp * torch.rand(3, 1, 1, generator=g))[None].cuda()  # noqa: E731
-    views, batches, moved = ("observation.images.image", "observation.images.image2"), [], []
+    batches, moved = [], []
     for task in ("put the bowl on the plate", "open the drawer", "pick up the red mug and place it in the basket"):
         state = " ".join(map(str, torch.randint(100, 156, (8,), generator=g).tolist()))
         ids = policy._paligemma_tokenizer.encode(f"Task: {task}, State: {state};\n")

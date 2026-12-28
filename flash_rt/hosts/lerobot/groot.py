@@ -48,7 +48,7 @@ import sys
 
 import torch
 
-from flash_rt.hosts.lerobot import _attach
+from flash_rt.hosts.lerobot import _attach, _rtc
 from flash_rt.hosts.lerobot._groot_frontend import host_frontend_class
 from flash_rt.hosts.lerobot._attach import (
     Unsupported,
@@ -160,15 +160,12 @@ def check_supported(policy) -> None:
     """Raise :class:`Unsupported` naming the first thing the pipeline does not compute."""
     from flash_rt.models.groot_n17.embodiments import EMBODIMENT_TAG_TO_INDEX
 
-    if hasattr(policy, "get_base_model"):
-        raise Unsupported("a PEFT-wrapped policy; merge the adapter (merge_and_unload) first")
+    _attach.refuse_adapter(policy)
     config = policy.config
     if getattr(config, "type", "groot") != "groot":
         raise Unsupported(f"policy type {config.type!r}; this binding computes groot")
     if not hasattr(policy, "_groot_model") or type(policy._groot_model).__name__ != "GR00TN17":
         raise Unsupported("a GR00T model other than N1.7; this binding computes N1.7")
-    if int(getattr(config, "lora_rank", 0) or 0) > 0:
-        raise Unsupported(f"LoRA layers (lora_rank={config.lora_rank}); merge them into the weights first")
     if config.embodiment_tag not in EMBODIMENT_TAG_TO_INDEX:
         raise Unsupported(f"embodiment {config.embodiment_tag!r}; the pipeline has {sorted(EMBODIMENT_TAG_TO_INDEX)}")
     facts = _model_facts(policy)
@@ -247,6 +244,20 @@ class Frontends:
             entry = self.layouts[row["key"]] = frontend
         return entry
 
+    def _with_action_head(self, frontend, row: dict) -> None:
+        """The action head is built at a frontend's first inference (the fused one's with its prompt)."""
+        if self.lerobot_tier == "fused" or hasattr(frontend, "_k_dit_graph"):
+            return
+        with self._rng_kept():
+            frontend.infer(row["state"], aux=row["aux"], initial_noise=torch.zeros(1, ACTION_HORIZON, ACTION_WIDTH),
+                           num_inference_timesteps=self.steps)
+
+    def prepare_guidance(self, row: dict) -> None:
+        """Have the frontend of this row's layout ready for a chunk that continues another."""
+        frontend = self.for_row(row)
+        self._with_action_head(frontend, row)
+        frontend.prepare_guidance()
+
     def batch_for(self, rows: list):
         """The batched pass for ``rows`` (one image layout), or None where
         the build or the frontend does not offer one."""
@@ -260,12 +271,7 @@ class Frontends:
         ref = self.for_row(rows[0])
         if batched.refusal(ref, ran=False) is not None:
             return None
-        if not hasattr(ref, "_k_dit_graph"):
-            # the action head is built at a frontend's first inference
-            row = rows[0]
-            with self._rng_kept():
-                ref.infer(row["state"], aux=row["aux"], initial_noise=torch.zeros(1, ACTION_HORIZON, ACTION_WIDTH),
-                          num_inference_timesteps=self.steps)
+        self._with_action_head(ref, rows[0])
         if batched.refusal(ref) is not None:
             return None
         capacity = len(rows) if entry is None else min(BATCH_ROWS_MAX, max(len(rows), 2 * entry.capacity))
@@ -454,12 +460,11 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
     at its real prompt length; with ``batching`` "auto" the rows of one image
     layout run as one batched pass (at most ``BATCH_ROWS_MAX`` a pass; a row
     whose layout's pass is refused runs on its frontend), with "rows" one
-    after another. Real-time chunking (``inference_delay``,
-    ``prev_chunk_left_over``) is refused.
+    after another. With ``prev_chunk_left_over`` (and ``inference_delay``)
+    the chunks continue it as the policy's own do (real-time chunking), the
+    rows one after another.
     """
-    used = sorted(k for k, v in kwargs.items() if v is not None)
-    if used:
-        raise Unsupported(f"predict_action_chunk arguments {used} (real-time chunking)")
+    given = _rtc.split(kwargs)
     config = policy.config
     rows = model_rows(frontends, batch)
     device = torch.device(frontends.base.device)
@@ -477,7 +482,10 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
     horizon = frontends.horizon
     out = torch.empty((len(rows), horizon, action_dim), dtype=torch.float32, device=device)
     alone = list(range(len(rows)))
-    if getattr(frontends, "lerobot_batching", "auto") == "auto":
+    guidance = _rtc.overlapped(policy, given, batch["state"], noise, steps=frontends.steps)
+    if guidance is not None:
+        noise = torch.stack([guide.chunk for guide in guidance])        # what overlaps starts from the chunk before
+    elif getattr(frontends, "lerobot_batching", "auto") == "auto":
         groups: dict = {}
         for b, row in enumerate(rows):
             groups.setdefault(row["key"][1:], []).append(b)
@@ -494,9 +502,18 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
     for b in sorted(alone):
         row = rows[b]
         frontend = frontends.for_row(row)
+        more = {}
+        if guidance is not None:
+            frontends.prepare_guidance(row)
+            more["guidance"] = guidance[b]
         actions = frontend.infer(row["state"], aux=row["aux"], initial_noise=noise[b:b + 1],
-                                 num_inference_timesteps=frontends.steps)
+                                 num_inference_timesteps=frontends.steps, **more)
         out[b] = actions[0, :horizon, :action_dim]
+        if guidance is not None:
+            guidance[b].settle(out[b])
+    if guidance is None and _rtc.enabled(policy) and not getattr(config, "use_relative_actions", False):
+        for row in rows:                # now, not in the call that continues these chunks
+            frontends.prepare_guidance(row)
     return out
 
 

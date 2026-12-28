@@ -93,7 +93,7 @@ def _policy(**overrides):
     config = ns(type=facts["type"], embodiment_tag=facts["embodiment_tag"], lora_rank=facts["lora_rank"],
                 image_features={"observation.images.image": None, "observation.images.wrist_image": None},
                 output_features={"action": ns(shape=(7,))})
-    return ns(config=config, _groot_model=model)
+    return ns(config=config, _groot_model=model, _prepare_n1_7_rtc_inputs=lambda inputs, **given: (inputs, None))
 
 
 class _Fork:
@@ -168,7 +168,6 @@ def test_the_n17_libero_model_passes():
 
 @pytest.mark.parametrize("overrides, words", [
     ({"type": "pi05"}, "policy type"),
-    ({"lora_rank": 8}, "LoRA"),
     ({"embodiment_tag": "my_robot"}, "embodiment"),
     ({"action_horizon": 16}, "action_horizon"),
     ({"num_timestep_buckets": 100}, "num_timestep_buckets"),
@@ -315,12 +314,12 @@ def test_rows_run_with_their_own_noise_cut_to_the_horizon_and_action_dim():
         assert torch.equal(out[b], noise[b, :16, :7] + float(batch["state"][b].sum()))
 
 
-def test_real_time_chunking_is_refused_and_its_absence_passes():
+def test_arguments_the_pipeline_does_not_take_are_refused_and_their_absence_passes():
     fe = _frontends()
     noise = torch.zeros(1, 40, 132)
     binding.predict_chunk(fe, _policy(), _batch([[7]]), noise=noise, inference_delay=None, prev_chunk_left_over=None)
-    with pytest.raises(binding.Unsupported, match="real-time chunking"):
-        binding.predict_chunk(fe, _policy(), _batch([[7]]), noise=noise, inference_delay=2)
+    with pytest.raises(binding.Unsupported, match="num_steps"):
+        binding.predict_chunk(fe, _policy(), _batch([[7]]), noise=noise, num_steps=2)
 
 
 def test_a_noise_of_the_wrong_shape_is_refused():

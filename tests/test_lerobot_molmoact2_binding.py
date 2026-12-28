@@ -33,6 +33,7 @@ def _policy(part="", hf=None, mode="continuous", steps=None, rtc=False, **change
         setattr(getattr(config, part) if part else config, name, value)
     values = {"type": "molmoact2", "use_peft": False, "chunk_size": ROWS, "n_action_steps": ROWS,
               "num_inference_steps": steps, "inference_action_mode": mode, "image_features": {"a": 0, "b": 0},
+              "image_keys": [],
               "action_feature": types.SimpleNamespace(shape=(WIDTH,)), **changes}
     weight = types.SimpleNamespace(weight=torch.zeros(1, dtype=torch.bfloat16))
     flow_sees = lambda *, input_ids, attention_mask: attention_mask & (input_ids != EOS)  # noqa: E731
@@ -50,10 +51,12 @@ def _policy(part="", hf=None, mode="continuous", steps=None, rtc=False, **change
     ({"chunk_size": 32}, None),
     ({"type": "pi05"}, "policy type 'pi05'"),
     ({"mode": "discrete"}, "inference_action_mode 'discrete'"),
-    ({"rtc": True}, "real-time chunking"),
     ({"chunk_size": 50}, "chunk_size 50"),
     ({"steps": 24}, "num_inference_steps 24"),
-    ({"image_features": {"a": 0, "b": 0, "c": 0}}, r"cameras \['a', 'b', 'c'\]"),
+    ({"rtc": True}, None),
+    ({"image_features": {"a": 0, "b": 0, "c": 0}}, None),
+    ({"image_keys": ["a"]}, None),
+    ({"image_features": {}}, "no camera"),
     ({"part": "text_config", "hf": {"num_hidden_layers": 28}}, "text_config num_hidden_layers 28"),
     ({"part": "adapter_config", "hf": {"hidden_act": "gelu"}}, "adapter_config hidden_act 'gelu'"),
     ({"hf": {"action_expert_depth_gate": True}}, "action_expert_depth_gate True"),
@@ -112,14 +115,14 @@ def test_the_scales_are_held_with_room(frontend_module, monkeypatch):
                 self.fp8_scales.setdefault(name, Scale()).value = value
 
     out = object.__new__(frontend_module.HostMolmoAct2Mixin)
-    out.precision, out._scales = "nvfp4", None
+    out.precision, out._scales, out._room = "nvfp4", None, 704
     out.pipeline = Pipeline(fp8_scales={}, lay_out=lambda layout: None)
     out._drop_layouts, out._new_layout = lambda: None, lambda prompt: None
     out._write = lambda ids, patches, noise: setattr(out.pipeline, "sample", patches)
     out._install = lambda scales: setattr(out, "_scales", scales)
     monkeypatch.setattr(frontend_module.HostMolmoAct2Mixin, "_stream_int", 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
-    samples = [types.SimpleNamespace(prompt=types.SimpleNamespace(ids=None), patches=values, noise=None)
+    samples = [types.SimpleNamespace(prompt=types.SimpleNamespace(ids=()), patches=values, noise=None)
                for values in ({"a": 1.0, "b": 3.0}, {"a": 2.0, "b": 0.5})]
     out.calibrate_samples(samples[:1])
     assert out._scales == {"a": 2.0, "b": 6.0} and out._how["method"] == "single_sample"
@@ -127,18 +130,27 @@ def test_the_scales_are_held_with_room(frontend_module, monkeypatch):
     assert out._scales == {"a": 4.0, "b": 6.0} and out._how["samples"] == 2
 
 
-def test_lora_layers_are_refused_with_the_way_to_merge_them():
-    policy = _policy()
-    policy.model = types.SimpleNamespace(merge_and_unload=None)
-    with pytest.raises(binding.Unsupported, match="merge_and_unload"):
-        binding.check_supported(policy)
+def test_the_policys_own_lora_layers_are_merged_into_its_model(monkeypatch):
+    """With ``train_mode_vlm="lora"`` the policy wraps its model itself."""
+    peft = pytest.importorskip("peft")
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8))
+    x = torch.randn(4, 8)
+    wrapped = peft.get_peft_model(model, peft.LoraConfig(r=2, target_modules=["0"], init_lora_weights=False)).eval()
+    policy, own = _policy(), wrapped(x)
+    policy.model = wrapped
+    policy._backbone = lambda: None
+    with pytest.raises(binding.Unsupported, match="LoRA layers"):
+        binding.build_frontend(policy)
+    monkeypatch.setattr(_attach, "attach", lambda module, policy, *a, **k: policy)
+    assert type(binding.attach(policy).model) is torch.nn.Sequential
+    assert torch.allclose(policy.model(x), own, atol=1e-6)
 
 
-def _batch(paddings=(0, 3), between=4, picture=binding.PICTURE):
-    """A prompt: a first token (the end token's id), two pictures with ``between`` tokens between them, text with an
+def _batch(paddings=(0, 3), between=4, picture=binding.PICTURE, views=2):
+    """A prompt: a first token (the end token's id), the pictures with ``between`` tokens between them, text with an
     end token in it. Each row is padded on the left."""
     image = [START] + [PATCH] * (picture - 2) + [END]
-    tokens = [EOS, 11, 12] + image + [20 + i for i in range(between)] + image + [31, 32, EOS, 33, 34]
+    tokens = [EOS, 11, 12] + image + ([20 + i for i in range(between)] + image) * (views - 1) + [31, 32, EOS, 33, 34]
     marked = [t in (START, PATCH, END) for t in tokens]
     width, rows = len(tokens) + max(paddings), len(paddings)
     fill = lambda values, pad: torch.tensor([[pad] * (width - len(values) - 0) + values for _ in paddings])  # noqa: E731
@@ -149,8 +161,8 @@ def _batch(paddings=(0, 3), between=4, picture=binding.PICTURE):
         types_[row, padding:padding + len(tokens)] = torch.tensor(marked)
         kept[row, padding:padding + len(tokens)] = 1
     return {"input_ids": ids, "attention_mask": kept, "token_type_ids": types_,
-            "pixel_values": torch.arange(2.0 * rows)[:, None, None].expand(-1, *binding.PATCHES) / 255 * 2 - 1,
-            "image_grids": torch.tensor([binding.GRID] * (2 * rows)),
+            "pixel_values": torch.arange(float(views * rows))[:, None, None].expand(-1, *binding.PATCHES) / 255 * 2 - 1,
+            "image_grids": torch.tensor([binding.GRID] * (views * rows)),
             "action_dim_is_pad": torch.tensor([[i >= WIDTH for i in range(32)]] * rows)}
 
 
@@ -176,7 +188,7 @@ def test_a_prompt_is_its_tokens_without_the_padding_its_pictures_and_what_the_fl
 @pytest.mark.parametrize("changes, message", [
     ({"between": 0}, "row 0 has pictures at tokens"),
     ({"picture": 100}, "row 0 has pictures at tokens"),
-    ({"between": 400}, "a prompt of 804 tokens; the pipeline takes up to 704"),
+    ({"views": 3}, "the pipeline takes 2 of 198 tokens"),
 ])
 def test_a_prompt_the_pipeline_does_not_take_is_refused(frontend_module, changes, message):
     with pytest.raises(binding.Unsupported, match=message):
@@ -189,7 +201,7 @@ class _Frontend:
     def __init__(self):
         self.calls, self.samples = [], None
 
-    def predict(self, prompt, patches, noise):
+    def predict(self, prompt, patches, noise, guidance=None):
         self.calls.append((len(prompt.ids), tuple(patches.shape), round(float((patches[0, 0] + 1) / 2 * 255), 3)))
         return noise
 
@@ -207,6 +219,9 @@ def test_each_row_runs_with_its_own_prompt_pictures_and_noise(frontend_module):
     assert noise[..., WIDTH:].abs().sum() > 0                                  # the caller's noise is left alone
     size = 12 + 2 * binding.PICTURE
     assert frontend.calls == [(size, (1458, 588), 0.0), (size, (1458, 588), 2.0)]
+    three = _policy(image_features=dict.fromkeys("abc"))
+    binding.predict_chunk(frontend, three, _batch(views=3), noise=noise)
+    assert frontend.calls[2:] == [(size + 4 + binding.PICTURE, (2187, 588), first) for first in (0.0, 3.0)]
     drawn = binding.predict_chunk(frontend, _policy(), _batch())
     expected = torch.randn(2, ROWS, 32, generator=torch.Generator().manual_seed(5), dtype=torch.bfloat16)
     assert torch.equal(drawn, expected[..., :WIDTH].float())
@@ -235,7 +250,7 @@ def test_the_first_batch_calibrates_and_a_blank_one_only_for_now(frontend_module
     ({}, {"noise": torch.zeros(2, 30, 32)}, "noise shaped"),
     ({}, {"num_steps": 4}, "num_steps 4; the frontend was built for 10"),
     ({}, {"inference_action_mode": "discrete"}, "inference_action_mode 'discrete'"),
-    ({}, {"prev_chunk_left_over": 1}, "prev_chunk_left_over"),
+    ({}, {"enable_depth": True}, "enable_depth"),
 ])
 def test_what_the_pipeline_does_not_take_is_refused_by_name(frontend_module, batch, kwargs, message):
     frontend = _Frontend()
@@ -278,10 +293,10 @@ def test_the_native_frontend_and_pipeline_are_made_for_the_policy_s_cameras(fron
     monkeypatch.setattr(frontend_module.native_module, "fvk", types.SimpleNamespace(GemmRunner=lambda: None))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     frontend_module.host_frontend_class(Native)(
-        {}, **binding.TIERS["nvfp4"], action_rows=ROWS, action_dim=7, num_steps=4, tokens={})
-    assert given == {"precision": "nvfp4", "nvfp4_scope": "tvp", "num_steps": 4, "num_views": 2}
-    assert made == {"prompt_len": frontend_module.PROMPT_MAX, "num_steps": 4, "use_fp8": False, "act_dim": 7,
-                    "action_horizon": ROWS, "vis_fused": True, "num_views": 2, "weights": {"w": 1}}
+        {}, **binding.TIERS["nvfp4"], action_rows=ROWS, action_dim=7, num_steps=4, tokens={}, num_views=4)
+    assert given == {"precision": "nvfp4", "nvfp4_scope": "tvp", "num_steps": 4, "num_views": 4}
+    assert made == {"prompt_len": frontend_module.CONTEXT_MAX, "num_steps": 4, "use_fp8": False, "act_dim": 7,
+                    "action_horizon": ROWS, "vis_fused": True, "num_views": 4, "weights": {"w": 1}}
 
 
 # ── on the GPU ────────────────────────────────────────────────────────

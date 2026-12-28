@@ -136,7 +136,7 @@ class _Frontend:
         self.calls.append(("prompt", list(ids)))
         self.prompts.append(list(ids))
 
-    def infer_normalized(self, observation, *, noise=None, generator=None):
+    def infer_normalized(self, observation, *, noise=None, generator=None, guidance=None):
         self.views.append(observation["image_tensors"].clone())
         self.noises.append(noise.clone())
         return noise.to(torch.bfloat16) + len(self.prompts)
@@ -167,12 +167,10 @@ def test_view_gives_the_loader_the_nested_siglip_names():
 @pytest.mark.parametrize("overrides, words", [
     ({"use_visual_memory": True}, "visual memory"),
     ({"use_proprioceptive_memory": True}, "proprioceptive memory"),
-    ({"rtc_config": object()}, "real-time chunking"),
     ({"n_obs_steps": 2}, "observation step"),
-    ({"use_relative_actions": True}, "relative actions"),
     ({"image_resolution": (256, 256)}, "image_resolution"),
     ({"max_action_dim": 24}, "max_action_dim"),
-    ({"image_features": {}}, "camera views"),
+    ({"image_features": {}}, "no camera"),
     ({"type": "pi0"}, "policy type"),
     ({"min_period": 1e-3}, "time embedding"),
     ({"max_period": 8.0}, "time embedding"),
@@ -206,7 +204,9 @@ def test_a_peft_wrapped_policy_is_refused():
 
 
 def test_the_plain_policy_passes():
-    binding.check_supported(_Policy())
+    for overrides in ({}, {"use_relative_actions": True}, {"rtc_config": object()},
+                      {"image_features": dict.fromkeys("abcde")}):
+        binding.check_supported(_Policy(_config(**overrides)))
 
 
 # ── inputs and rows ───────────────────────────────────────────────────
@@ -442,15 +442,15 @@ def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypa
     monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor",
                         types.SimpleNamespace(HostPi05Thor=Thor, HostPi05ThorFP4=ThorFP4))
     frontend = binding.build_frontend(_Policy(), hardware="thor", batching="auto")
-    assert built == {"num_views": 2, "chunk_size": 50}
+    assert built == {"num_views": 2, "chunk_size": 50, "num_steps": 10}
     assert type(frontend) is Thor and frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
     with caplog.at_level("INFO"):
         binding.build_frontend(_Policy(_config(chunk_size=10)), hardware="thor", precision="nvfp4")
         assert not caplog.records
         assert type(binding.build_frontend(_Policy(), hardware="thor", precision="nvfp4")) is ThorFP4
     assert "chunk_size of 50 runs the action decoder in fp8" in caplog.text
-    with pytest.raises(binding.Unsupported, match="takes 10"):
-        binding.build_frontend(_Policy(_config(num_inference_steps=5)), hardware="thor")
+    binding.build_frontend(_Policy(_config(num_inference_steps=5)), hardware="thor")
+    assert built["num_steps"] == 5
     with pytest.raises(binding.Unsupported, match="options on thor"):
         binding.build_frontend(_Policy(), hardware="thor", prompt_mode="exact")
 
@@ -601,7 +601,7 @@ def test_attach_replaces_the_method_moves_the_weights_and_detach_restores_both()
     assert out.device.type == "cuda" and out.shape == (1, 50, 7)
     assert frontend.views[0].device.type == "cuda"
     with pytest.raises(binding.Unsupported, match="arguments"):
-        policy.predict_action_chunk(batch, inference_delay=2)
+        policy.predict_action_chunk(batch, subtask="open")
     with pytest.raises(RuntimeError, match="already attached"):
         binding.attach(policy, frontend=frontend)
     binding.detach(policy)

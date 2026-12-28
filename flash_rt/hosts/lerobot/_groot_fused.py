@@ -10,9 +10,11 @@ pipeline keeps nothing from a frame, so there is nothing to hold.
 from __future__ import annotations
 
 import functools
+import sys
 
 import torch
 
+from flash_rt.hosts.lerobot import _rtc
 from flash_rt.hosts.lerobot._checkpoint import digest
 from flash_rt.models.groot_n17 import pipeline_rtx_fused as P
 
@@ -57,11 +59,74 @@ class HostFusedMixin:
         self._weights = dict(self._weights)         # the addresses of this layout's scales are written into it
 
     def set_prompt(self, *, aux: dict, prompt: "str | None" = None) -> None:
+        self._blend = None
         super().set_prompt(aux=aux, prompt=prompt, num_inference_timesteps=self._shared["steps"])
         if self._keeps_scales and self._shared["scales"] is not None:
             for name, scale in zip(OPERANDS, self._operand_scales):
                 scale.fill_(self._shared["scales"][name])
             self._image_alpha.copy_(self._operand_scales[1] * self._image_kv[3])
+
+    # ── a chunk that continues the one before (flash_rt.hosts.lerobot._rtc) ──
+
+    _blend, _guiding = None, False
+
+    def infer(self, state_normalized, *, guidance=None, **kwargs):
+        """The native call; with ``guidance`` its graph has a blend behind every denoising step."""
+        if guidance is None:
+            return super().infer(state_normalized, **kwargs)
+        blend = self._own_blend()
+        torch.cuda.current_stream(self.device).wait_stream(self._stream)        # the call before may still read it
+        blend.load(guidance, kwargs["initial_noise"].reshape(blend.state.shape).to(self.device))
+        self._guiding = True
+        try:
+            return super().infer(state_normalized, **kwargs)
+        finally:
+            self._guiding = False
+
+    def prepare_guidance(self) -> None:
+        """Make that graph, if it is not there yet."""
+        self._own_blend()
+        self._guiding = True
+        try:
+            self._graph("device")
+        finally:
+            self._guiding = False
+
+    def _own_blend(self):
+        if self._blend is None:
+            self._blend = _rtc.Blend(self._buffers["actions"].view(P.HORIZON, P.ACTION_VALUES), self._shared["steps"])
+        return self._blend
+
+    def _graph(self, source: str):
+        if not self._guiding:
+            return super()._graph(source)
+        name = f"{source}, guided"
+        if name not in self._graphs:
+            pipeline = sys.modules[type(self).native.__module__].P
+            action_step, native = pipeline.action_step, self._graphs.pop(source, None)
+
+            def step_and_blend(g, k, b, w, dims, *, step, **rest):
+                def launch(_stream):
+                    with torch.cuda.stream(self._stream):
+                        self._blend.step(step)
+
+                last = action_step(g, k, b, w, dims, step=step, **rest)
+                last = g.add_captured(launch, stream=self._stream.cuda_stream, after=[last])
+                if "clear_tile_words" in k:
+                    # the next step starts early behind a kernel, which a captured node is not: one that does nothing
+                    last = g.add(k["clear_tile_words"], after=[last], words=b["v_tile_words"], count=0)
+                return last
+
+            pipeline.action_step = step_and_blend
+            try:
+                made = super()._graph(source)
+            finally:
+                pipeline.action_step = action_step
+                self._graphs.pop(source, None)
+                if native is not None:
+                    self._graphs[source] = native
+            self._graphs[name] = made
+        return self._graphs[name]
 
     # ── the two scales as a calibration ──
 

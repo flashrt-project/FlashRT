@@ -35,8 +35,36 @@ class Unsupported(RuntimeError):
 
 
 def refuse_adapter(policy) -> None:
+    """A frontend is built from a policy's own tensors; :func:`attach` merges an adapter into them first."""
     if hasattr(policy, "get_base_model"):
-        raise Unsupported("a PEFT-wrapped policy; merge the adapter (merge_and_unload) first")
+        raise Unsupported("a PEFT-wrapped policy; attach() merges its adapter, building a frontend from it does not "
+                          "(policy.merge_and_unload())")
+
+
+def merged(policy, check_supported):
+    """``policy``, with the adapter of a PEFT wrapper (LoRA and its kin) merged into the weights: the policy itself, as
+    LeRobot's own classes hold it. The pipelines compute one set of weights, and the merged ones give the actions of
+    the weights plus the adapter. What the pipeline does not compute is refused before anything is merged. The wrapper
+    given is used up: PEFT merges in place."""
+    if not hasattr(policy, "get_base_model"):
+        return policy
+    check_supported(policy.get_base_model())
+    return merge_adapter(policy)
+
+
+def merge_adapter(wrapper):
+    """The module inside a PEFT wrapper, the adapter merged into its weights. In host memory: a layer's change is a
+    matrix of the layer's size in fp32, for a table of tokens gigabytes that a card holding the policy may not have."""
+    merge = getattr(wrapper, "merge_and_unload", None)
+    if merge is None:
+        kinds = sorted({str(getattr(c.peft_type, "value", c.peft_type)) for c in wrapper.peft_config.values()})
+        raise Unsupported(f"a PEFT adapter of type {', '.join(kinds)}: it cannot be merged into the weights")
+    t0, device = time.perf_counter(), next(wrapper.parameters()).device
+    with torch.no_grad():
+        wrapper.to("cpu")
+        module = merge().to(device)
+    logger.info("FlashRT: merged the policy's PEFT adapter into its weights in %.1f s", time.perf_counter() - t0)
+    return module
 
 
 def refuse_arguments(kwargs: dict) -> None:
@@ -47,9 +75,9 @@ def refuse_arguments(kwargs: dict) -> None:
 
 def refuse_rtc(policy) -> None:
     """Refuse a policy set up for real-time chunking (``lerobot-rollout --inference.type=rtc`` does it before it asks
-    the runtime): the chunk would have to continue the one before."""
+    the runtime) where LeRobot's own policy does not compute it either."""
     if getattr(policy.config, "rtc_config", None) is not None:
-        raise Unsupported("real-time chunking (rtc_config); the pipeline computes each chunk from its observation alone")
+        raise Unsupported(f"real-time chunking (rtc_config); LeRobot's {policy.config.type} has none")
 
 
 def check_model(facts: dict, expected: dict) -> None:
@@ -147,6 +175,9 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
            offload_policy=True, **build_kwargs):
     """Make ``policy.predict_action_chunk`` run on ``binding``'s frontend; returns ``policy``.
 
+    Of a policy in a PEFT wrapper the adapter is merged first (:func:`merged`), and the policy returned is the one
+    without the wrapper.
+
     ``frontend`` is reused when given (no ``build_kwargs`` then), else built
     by the binding's ``build_frontend`` with ``build_kwargs``.
 
@@ -169,6 +200,7 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
                           "the frontend given is built already")
     if calibration is not None and not hasattr(binding, "calibrate"):
         raise Unsupported(f"calibration={calibration!r}: this pipeline has nothing to calibrate")
+    policy = merged(policy, binding.check_supported)
     binding.check_supported(policy)
     t0 = time.perf_counter()
     device = next(policy.parameters()).device

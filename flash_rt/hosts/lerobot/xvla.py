@@ -5,10 +5,10 @@
 (prepared by the policy's own method: resizing, padding), the state, the domain and the noise. The output is what the
 policy's method returns, its action space's postprocessing included.
 
-The pipeline computes X-VLA in the shape the released checkpoints have: 50 prompt tokens, two cameras and one empty
-one, 30 actions of width 20. Any domain, any action space that is that wide, any state up to 20 values and any number
-of denoising steps. The rows of a batch run one after another, each with the same result as alone. There is nothing to
-calibrate.
+The pipeline computes X-VLA in the sizes the released checkpoints have, with actions of width 20: any number of
+cameras (and of empty ones behind them), any chunk size and prompt length, any domain, any action space that is that
+wide, any state up to 20 values and any number of denoising steps. The rows of a batch run one after another, each with
+the same result as alone. There is nothing to calibrate.
 """
 
 from __future__ import annotations
@@ -26,13 +26,13 @@ __all__ = ["Unsupported", "attach", "build_frontend", "check_supported", "detach
 HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "nvfp4", "verified": True}}
 FRONTEND = ("flash_rt.frontends.torch.xvla_rtx", "XVLATorchFrontendRtx")
 
-TOKENS, CHUNK, WIDTH, CAMERAS, SIDE = 50, 30, 20, 2, 224
+WIDTH, SIDE = 20, 224
 
 # The model the pipeline computes, as read from the policy; one that differs is refused with the first difference.
 _MODEL = {
-    "chunk_size": CHUNK, "action width": WIDTH, "state width": WIDTH, "hidden_size": 1024, "depth": 24, "num_heads": 16,
+    "action width": WIDTH, "state width": WIDTH, "hidden_size": 1024, "depth": 24, "num_heads": 16,
     "mlp_ratio": 4.0, "len_soft_prompts": 32, "dim_time": 32, "use_hetero_proj": False, "use_proprio": True,
-    "views": CAMERAS + 1, "vision": ((256, 512, 1024, 2048), (1, 1, 9, 1), (8, 16, 32, 64), 12, 1024),
+    "vision": ((256, 512, 1024, 2048), (1, 1, 9, 1), (8, 16, 32, 64), 12, 1024),
     "text": (12, 16, 4096, 1024),
 }
 
@@ -76,24 +76,14 @@ def native_tensors(state_dict) -> dict:
     return out
 
 
-def trained_views(config) -> int:
-    """The camera slots the model was made with. LeRobot writes an empty camera into the saved input features and,
-    when it reads them back, counts it a second time (one more slot of zeros behind the last)."""
-    views, saved = config.num_image_views, sum("empty_camera" in name for name in config.image_features)
-    if saved and views == len(config.image_features) + config.empty_cameras:
-        views -= min(saved, config.empty_cameras)
-    return views
-
-
 def _model_facts(policy) -> dict:
     config, model = policy.config, policy.model
     vision, text = model.vlm.config.vision_config, model.vlm.config.text_config
     return {
-        "chunk_size": config.chunk_size, "action width": model.dim_action, "state width": model.dim_proprio,
+        "action width": model.dim_action, "state width": model.dim_proprio,
         "hidden_size": config.hidden_size, "depth": config.depth, "num_heads": config.num_heads,
         "mlp_ratio": float(config.mlp_ratio), "len_soft_prompts": config.len_soft_prompts, "dim_time": config.dim_time,
         "use_hetero_proj": config.use_hetero_proj, "use_proprio": config.use_proprio,
-        "views": trained_views(config),
         "vision": (tuple(vision.embed_dim), tuple(vision.depths), tuple(vision.num_heads), vision.window_size,
                    vision.projection_dim),
         "text": (text.encoder_layers, text.encoder_attention_heads, text.encoder_ffn_dim, text.d_model),
@@ -150,14 +140,15 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
     given = policy._build_model_inputs(batch)
     ids, images, mask, state = (given[k] for k in ("input_ids", "image_input", "image_mask", "proprio"))
     rows = ids.shape[0]
-    if ids.shape[1] != TOKENS:
-        raise Unsupported(f"{ids.shape[1]} prompt tokens; the pipeline takes {TOKENS} (the tokenizer step's max_length)")
-    if mask.tolist() != [[view < CAMERAS for view in range(mask.shape[1])]] * rows:
-        raise Unsupported(f"cameras {mask.tolist()[0]}; the pipeline takes {CAMERAS}, the empty ones behind them")
+    slots = mask.shape[1]
+    cameras = int(mask[0].sum())
+    if not cameras or mask.tolist() != [[view < cameras for view in range(slots)]] * rows:
+        raise Unsupported(f"cameras {mask.tolist()}; the pipeline takes the same of every row, the empty ones behind "
+                          "them")
     if tuple(images.shape[-2:]) != (SIDE, SIDE):
         raise Unsupported(f"pictures of {tuple(images.shape[-2:])}; the pipeline takes {SIDE} x {SIDE}: set "
                           f"resize_imgs_with_padding=({SIDE}, {SIDE})")
-    shape = (rows, CHUNK, WIDTH)
+    shape = (rows, policy.config.chunk_size, WIDTH)
     if noise is None:
         noise = torch.randn(shape, device=images.device, dtype=policy.config.dtype)
     if tuple(noise.shape) != shape:
@@ -166,7 +157,7 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
     out = []
     for row, domain in enumerate(given["domain_id"].tolist()):
         frontend.set_domain(domain)
-        out.append(frontend.chunk(ids[row], images[row, :CAMERAS], state[row], noise[row]))
+        out.append(frontend.chunk(ids[row], images[row, :cameras], state[row], noise[row], slots))
     return policy.model.action_space.postprocess(torch.stack(out))
 
 

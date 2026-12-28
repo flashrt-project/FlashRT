@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import torch
 
-from flash_rt.hosts.lerobot import _attach, pi05
+from flash_rt.hosts.lerobot import _attach, _rtc, pi05
 from flash_rt.hosts.lerobot._attach import (
     Unsupported,
     calibrate_on_first_batch,
@@ -37,10 +37,9 @@ FRONTEND = ("flash_rt.frontends.torch.pi0_rtx", "Pi0TorchFrontendRtx")
 TIERS = {"fp8": {"use_fp8": True, "use_fp8_decoder": False}, "fp16": {"use_fp8": False, "use_fp8_decoder": False}}
 
 WIDTH = 32                      # of the state and the actions the model computes
-STEPS = 10
-_MODEL = {"paligemma_variant": "gemma_2b", "action_expert_variant": "gemma_300m", "num_inference_steps": STEPS,
-          "max_state_dim": WIDTH, "max_action_dim": WIDTH, "image_resolution": (224, 224), "min_period": 4e-3,
-          "max_period": 4.0, "n_obs_steps": 1, "use_relative_actions": False}
+_MODEL = {"paligemma_variant": "gemma_2b", "action_expert_variant": "gemma_300m", "max_state_dim": WIDTH,
+          "max_action_dim": WIDTH, "image_resolution": (224, 224), "min_period": 4e-3, "max_period": 4.0,
+          "n_obs_steps": 1}
 
 
 def check_supported(policy) -> None:
@@ -49,11 +48,10 @@ def check_supported(policy) -> None:
     config = policy.config
     if config.type != "pi0":
         raise Unsupported(f"policy type {config.type!r}; this binding computes pi0")
-    _attach.refuse_rtc(policy)
     facts = {name: getattr(config, name, value) for name, value in _MODEL.items()}
     _attach.check_model({**facts, "image_resolution": tuple(config.image_resolution)}, _MODEL)
-    if not 1 <= pi05.camera_views(config) <= 3:
-        raise Unsupported(f"{pi05.camera_views(config)} camera views; the pipeline takes 1 to 3")
+    if not pi05.camera_views(config):
+        raise Unsupported("no camera")
 
 
 def resolve_tier(precision, hardware: str) -> str:
@@ -79,8 +77,9 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
                           "fp8 tier only")
     config = policy.config
     with checkpoint_dir(native_tensors(policy.state_dict())) as path:
-        frontend = host_frontend_class(native)(path, num_views=pi05.camera_views(config), chunk_size=config.chunk_size,
-                                               max_prompt_len=config.tokenizer_max_length, **options)
+        frontend = host_frontend_class(native, config.num_inference_steps)(
+            path, num_views=pi05.camera_views(config), chunk_size=config.chunk_size,
+            max_prompt_len=config.tokenizer_max_length, **options)
     frontend.lerobot_tier = tier
     return frontend
 
@@ -109,8 +108,9 @@ def calibrate(frontend, policy, batches, *, percentile=99.9, save_to=None) -> di
 
 @torch.no_grad()
 def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
-    """``policy.predict_action_chunk(batch, noise=noise)`` computed by ``frontend``."""
-    _attach.refuse_arguments(kwargs)
+    """``policy.predict_action_chunk(batch, noise=noise)`` computed by ``frontend``, with the policy's arguments for
+    real-time chunking where its config has that on."""
+    given = _rtc.split(kwargs)
     config = policy.config
     samples = calibration_samples(policy, batch)
     views = samples[0]["image_tensors"]
@@ -126,8 +126,13 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
     if not frontend.holds_calibration or frontend.calibration_provisional:
         flat = torch.stack([sample["image_tensors"].flatten(1) for sample in samples])
         calibrate_on_first_batch(frontend, samples, blank=bool((flat.amax(-1) == flat.amin(-1)).all()))
-    out = [frontend.chunk(sample["prompt_tokens"], sample["image_tensors"], sample["state"], noise[row].to(views.device))
+    guidance = _rtc.guided(policy, given, rows=len(samples), horizon=shape[1], width=WIDTH,
+                           steps=config.num_inference_steps)
+    out = [frontend.chunk(sample["prompt_tokens"], sample["image_tensors"], sample["state"],
+                          noise[row].to(views.device), guidance and guidance[row])
            for row, sample in enumerate(samples)]
+    if guidance is None and _rtc.enabled(policy):
+        frontend.prepare_guidance()     # now, not in the call that continues this chunk
     return torch.stack(out)[:, :, :config.output_features[pi05.ACTION].shape[0]]
 
 

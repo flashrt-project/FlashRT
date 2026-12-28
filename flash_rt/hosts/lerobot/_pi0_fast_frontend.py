@@ -27,6 +27,7 @@ from flash_rt.frontends.torch import pi0fast as native_module
 from flash_rt.models.pi0fast import pipeline as P
 
 HEAD_ROWS = 32              # rows of the whole-vocabulary product at a time (its output is 0.5 MB a row)
+STEPS_AHEAD = 64            # decoded before the whole vocabulary is asked; a chunk of actions has 25 to 45 tokens
 
 
 def _copy(to: int, start: int, size: int, stream: int) -> None:
@@ -243,10 +244,11 @@ class HostPi0FastMixin:
         return rows
 
     def _prefill(self, rows: int) -> None:
+        padded = rows if rows > P.SOFTMAX_MAX_KEYS else rows + rows % 2     # wide rows take any number of keys
         self._kernels.valid = rows
         try:
             P.prefill_forward_pi0fast(self._gemm, self._kernels, self._prefill_buffers, self._language_weights,
-                                      self._dims(Se=rows + rows % 2), stream=torch.cuda.current_stream().cuda_stream)
+                                      self._dims(Se=padded), stream=torch.cuda.current_stream().cuda_stream)
         finally:
             self._kernels.valid = None
 
@@ -265,29 +267,46 @@ class HostPi0FastMixin:
 
     def _decode(self, rows: int, steps: int) -> list:
         """The policy's greedy tokens. Each step picks among the likely ids (the FAST range and what surrounds it), a
-        hundredth of the vocabulary; the whole of it is asked once at the end, for all steps in one product, and
-        where it disagrees the decoding goes on from there with its token."""
-        tokens, checked = [], 0
+        hundredth of the vocabulary; the whole of it is asked once at the end (or after ``STEPS_AHEAD`` of them), for
+        all steps in one product, and where it disagrees the decoding goes on from there with its token. From then on
+        it is asked after one step, two, four and so on: a prompt the policy answers with anything else does not
+        decode its rest again and again."""
+        tokens, checked, ahead = [], 0, STEPS_AHEAD
         while True:
-            while len(tokens) < steps and (not tokens or tokens[-1] != self.end):
+            last = min(steps, checked + ahead)
+            while len(tokens) < last and (not tokens or tokens[-1] != self.end):
                 if tokens:
                     self._feed(tokens[-1], rows, len(tokens) - 1)
                 tokens.append(int(self._likely[(self._hidden[len(tokens)] @ self._likely_head.T).argmax()]))
             for at, token in enumerate(self._most_likely(checked, len(tokens)), checked):
                 if token != tokens[at]:
                     tokens[at:] = [token]
-                    checked = at + 1
+                    checked, ahead = at + 1, 1
                     break
             else:
-                return tokens
+                checked, ahead = len(tokens), 2 * ahead
+                if checked == steps or tokens[-1] == self.end:
+                    return tokens
+
+    def _sample(self, rows: int, steps: int, temperature: float) -> list:
+        """Tokens drawn as the policy draws them, from the softmax of the whole vocabulary's logits."""
+        tokens = []
+        while len(tokens) < steps and (not tokens or tokens[-1] != self.end):
+            if tokens:
+                self._feed(tokens[-1], rows, len(tokens) - 1)
+            at = len(tokens)
+            logits = (self._hidden[at:at + 1] @ self.embedding_weight.T).float()
+            tokens.append(int(torch.multinomial(torch.softmax(logits / temperature, dim=-1), num_samples=1)))
+        return tokens
 
     @torch.no_grad()
-    def generate(self, images, ids, steps: int) -> list:
-        """The tokens the policy generates after pictures [views, 224, 224, 3] in [-1, 1] and token ids."""
-        rows = self._prefix(images, ids)
+    def generate(self, images, ids, steps: int, temperature: float = 0.0) -> list:
+        """The tokens the policy generates after pictures [views, 224, 224, 3] in [-1, 1] and token ids: the most
+        likely ones, or at a ``temperature`` above 0 sampled ones."""
+        rows, steps = self._prefix(images, ids), min(steps, self.max_decode_steps)
         self._prefill(rows)
         self._hidden[0].copy_(self._enc_xn[rows - 1])
-        return self._decode(rows, min(steps, self.max_decode_steps))
+        return self._sample(rows, steps, temperature) if temperature > 0 else self._decode(rows, steps)
 
 
 @functools.lru_cache(maxsize=None)
