@@ -24,6 +24,7 @@ FRONTENDS = {
     "torch-pi05-nvfp4-optimized": ("flash_rt.frontends.torch.pi05_thor_fp4", "Pi05TorchFrontendThorFP4Optimized"),
     "torch-pi0": ("flash_rt.frontends.torch.pi0_thor", "Pi0TorchFrontendThor"),
     "jax-pi05": ("flash_rt.frontends.jax.pi05_thor", "Pi05JaxFrontendThor"),
+    "jax-pi05-nvfp4": ("flash_rt.frontends.jax.pi05_thor_fp4", "Pi05JaxFrontendThorFP4"),
     "jax-pi0": ("flash_rt.frontends.jax.pi0_thor", "Pi0JaxFrontendThor"),
 }
 
@@ -165,7 +166,9 @@ def test_recalibration_puts_the_encoder_input_back(monkeypatch, host, frontend):
         address = fe.enc_x.ptr.value
         vars(fe).update(_CudaBuffer=HostBuffer, _fvk=kernels, _stream=ctypes.c_void_p(), ew=[spare_buffer] * 8,
                         enc_buf=[spare_buffer] * 12, _cudart=types.SimpleNamespace(cudaStreamSynchronize=lambda s: None),
-                        _build_ae_dicts=lambda stream: ({}, {}, {}))
+                        _build_ae_dicts=lambda stream: ({}, {}, {}),
+                        use_awq=True, _fp4_layers={0, 1}, _awq_calibrated=False, enc_alpha_host=[1.0] * LAYERS * 4,
+                        _requant_fp4_weights_with_awq_jax=lambda gate_up, down: None)
     else:
         fe._enc_x = seen.view(SE, DE).clone()
         address = fe._enc_x.data_ptr()
