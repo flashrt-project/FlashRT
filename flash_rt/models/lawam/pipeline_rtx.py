@@ -61,9 +61,10 @@ _F16 = ("fp16", "f16acc")
 # GELU / SwiGLU fused into the epilogue) or "cublas" (lawam.gemm_f16acc).
 # F16ACC_SPLIT: tile / serial split-K of the CUTLASS GEMMs: "tuned" (the
 # F16ACC_PLANS table measured on RTX 5060 Ti for the production shapes, so every
-# process runs the same plans and FP16 sums; other shapes are timed on their
-# first call), "timed" (time every shape) or "cublas" (the cuBLASLt plan's
-# split: the same FP16 sums as lawam.gemm_f16acc).
+# process runs the same plans and FP16 sums; another prompt length or number of
+# cameras takes the plan of the nearest measured one, and a product that is not
+# in the table is timed on its first call), "timed" (time every shape) or
+# "cublas" (the cuBLASLt plan's split: the same FP16 sums as lawam.gemm_f16acc).
 F16ACC_KERNEL = "cutlass"
 F16ACC_SPLIT = "tuned"
 _F16ACC_SPLIT = {}
@@ -104,9 +105,13 @@ F16ACC_PLANS = {
 
 
 def _plan_for(M, N, K, act, bias):
+    """The plan measured for this product, or for the same product at the nearest number of rows (another prompt
+    length or number of cameras); None: this product was not measured."""
     if F16ACC_SPLIT != "tuned":
         return None
-    return F16ACC_PLANS.get(((M + 63) // 64, N, K, act, bool(bias)))
+    product, rows = (N, K, act, bool(bias)), (M + 63) // 64
+    measured = [key for key in F16ACC_PLANS if key[1:] == product]
+    return F16ACC_PLANS[min(measured, key=lambda key: (abs(key[0] - rows), key[0]))] if measured else None
 
 
 def _split_for(key):
