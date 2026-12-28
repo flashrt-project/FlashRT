@@ -122,6 +122,8 @@ class GrootN17TorchFrontendThor:
 
     def _load_fmha_strided(self) -> None:
         import flash_rt.flash_rt_kernels as fvk
+        from flash_rt.hardware.thor.vision_attention import load_strided_fmha
+
         candidates = [
             "/workspace/libfmha_fp16_strided.so",
             *([str(pathlib.Path(self.checkpoint_path).parent / "libfmha_fp16_strided.so")]
@@ -129,16 +131,7 @@ class GrootN17TorchFrontendThor:
             str(pathlib.Path(__file__).parent.parent.parent / "libfmha_fp16_strided.so"),
             str(pathlib.Path(__file__).parent.parent.parent.parent / "build" / "libfmha_fp16_strided.so"),
         ]
-        for p in candidates:
-            if os.path.exists(p):
-                try:
-                    fvk.load_fmha_strided_library(p)
-                    return
-                except Exception as e:
-                    warnings.warn(f"load_fmha_strided_library({p}) failed: {e}")
-        warnings.warn(
-            "libfmha_fp16_strided.so not found; multi-view ViT FMHA will be a "
-            "no-op (cos test will fail). Build it from source/3rd-party.")
+        load_strided_fmha(fvk, candidates)
 
     def _load_weights(self) -> None:
         """Run WEIGHT_SPEC against all ckpt shards; slice per-embodiment dense
