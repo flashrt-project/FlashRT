@@ -57,16 +57,16 @@ def _and(name: str, **more) -> Target:
     return replace(TARGETS[name], options={**TARGETS[name].options, **more.pop("options")}, **more)
 
 
-# Models (or a model's tier) whose kernels are options of their own, so that nobody else compiles them.
+# Models (or a model's tier) whose kernels are options of their own, so that nobody else compiles them. ``toolkit``
+# 13.0: a kernel of theirs takes more shared memory than CUDA 12's ptxas allows on SM120.
 MODELS = {
-    # CUDA 12's ptxas refuses the shared memory its SM120 kernels use
     "groot_n17-fused": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_GROOT_N17_FUSED": "ON"}, toolkit=(13, 0)),
                         "rtx_sm89": _and("rtx_sm89", options={"FLASHRT_ENABLE_FUSED_SM89": "ON"})},
-    # (its attention kernel too)
     "vla_jepa": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_qwen3_vl_kernels"), toolkit=(13, 0),
                                      options={**_SLIM, "FLASHRT_ENABLE_VLA_JEPA": "ON", "FLASHRT_BUILD_QWEN3_VL": "ON"})},
     "xvla": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_BUILD_XVLA": "ON"})},
-    "lawam": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_lawam"), options={**_SLIM, "FLASHRT_ENABLE_LAWAM": "ON"})},
+    "lawam": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_lawam"), toolkit=(13, 0),
+                                  options={**_SLIM, "FLASHRT_ENABLE_LAWAM": "ON"})},
     "molmoact2": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_ENABLE_MOLMOACT2": "ON"}, toolkit=(13, 0))},
     "dm05": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_DM05": "ON"}, modules=(*_RTX, "flash_rt_dm05"))},
 }

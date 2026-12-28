@@ -31,7 +31,7 @@ SIDE = 224
 END = "|"                   # the policy cuts its tokens there
 PREFIX = "Action: "         # what the policy writes before the action tokens
 
-_MODEL = {"paligemma_variant": "gemma_2b", "image_resolution": (SIDE, SIDE), "rtc_config": None, "n_obs_steps": 1}
+_MODEL = {"paligemma_variant": "gemma_2b", "image_resolution": (SIDE, SIDE), "n_obs_steps": 1}
 _WRAP = "model.paligemma_with_expert."
 
 
@@ -47,6 +47,7 @@ def check_supported(policy) -> None:
     config = policy.config
     if config.type != "pi0_fast":
         raise Unsupported(f"policy type {config.type!r}; this binding computes pi0_fast")
+    _attach.refuse_rtc(policy)
     _attach.check_model({**{name: getattr(config, name) for name in _MODEL},
                          "image_resolution": tuple(config.image_resolution)}, _MODEL)
     if config.temperature != 0:
