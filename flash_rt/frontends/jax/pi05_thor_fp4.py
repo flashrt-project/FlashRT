@@ -362,6 +362,7 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
         if self.use_p1_split_gu:
             self._fp4_scratch_p1_gate = FP4BufferCB(Se_max, He)
             self._fp4_scratch_p1_up   = FP4BufferCB(Se_max, He)
+            sc['p1_combiner'] = 'lut_native'
             sc['p1_gate_p4']  = self._fp4_scratch_p1_gate.packed_ptr
             sc['p1_gate_sfa'] = self._fp4_scratch_p1_gate.sfa_ptr
             sc['p1_up_p4']    = self._fp4_scratch_p1_up.packed_ptr
