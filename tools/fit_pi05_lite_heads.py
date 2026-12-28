@@ -68,6 +68,11 @@ def main():
         path = args.teacher / (mode + ".npz")
         references[mode] = load_targets(path, metadata[mode], len(z["images"]))
         targets[mode] = digest(path)
+    # A store from a different calibration run can use the same FP32 checkpoint.
+    store = torch.load(args.store, map_location="cpu", weights_only=True, mmap=True)
+    if store.get("fit", {}).get("demo_manifest_sha256") != common["demo_manifest_sha256"]:
+        raise ValueError("Lite weights and teacher targets use different demonstration manifests")
+    del store
     deterministic()
     torch.cuda.set_per_process_memory_fraction(0.85)
     from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (

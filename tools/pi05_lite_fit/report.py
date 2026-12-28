@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pi05_lite_fit import closed_loop, collect, evaluate, reference, rollout
+from pi05_lite_fit import closed_loop, collect, evaluate, inputs, reference, rollout
 from pi05_lite_fit.reference import digest
 
 MODES = ("plain", "state")
@@ -40,35 +40,32 @@ def read(path):
 
 
 def recording(root, split):
-    base = root / "recordings" / ("observations" if split == "cal" else split)
-    info = read(base.with_suffix(".json"))
-    path = base.with_suffix(".npz")
-    starts = collect.plan(split)
-    match(info, split=split, episodes=len(starts), sha256=digest(path))
+    """Validate either the training demonstrations or the separate Fused replay."""
+    if split == "cal":
+        _, info, _, manifest_sha = inputs.load_train(root / "recordings/observations.npz")
+        return info, manifest_sha
+    check(split == "replay", "expected calibration or replay")
+    path = root / "recordings/replay.npz"
+    info = read(path.with_suffix(".json"))
+    starts = collect.plan("replay")
+    match(info, split="replay", episodes=len(starts), sha256=digest(path))
     runtime = dict(info["runtime"])
     match(runtime, mode="plain", capture=True, signature=info["signature"])
     check(runtime.pop("signature") == rollout.digest(rollout.encoded(runtime)), "recording protocol")
     check("manifest" not in runtime["policy"], "collection must use Fused")
     with np.load(path, allow_pickle=False) as data:
-        fields = collect.FIELDS if split == "cal" else collect.REPLAY_FIELDS
-        check(set(data.files) == set(fields), split)
-        z = {name: data[name] for name in fields if name not in ("images", "states", "prompts", "rollout_noise")}
+        check(set(data.files) == set(collect.REPLAY_FIELDS), "replay fields")
+        z = {name: data[name] for name in ("cohort", "task", "episode", "query", "uniform")}
     n = len(z["query"])
-    match(info, frames=n)
-    cohort = z.get("cohort", np.full(n, -1))
-    keys = list(zip(cohort, z["task"], z["episode"], strict=True))
-    check(list(dict.fromkeys(keys)) == [(c, t, e) for (_, t, e), c in starts.items()], f"{split} starts")
-    check(len(set(zip(keys, z["query"]))) == n, f"{split} query count")
-    if split == "cal":
-        match(info, raw_sha256=digest(root / "recordings/cal.npz"))
-        check(n >= 640, "calibration observations")
-    else:
-        match(info, uniform=int(z["uniform"].sum()))
-        check(info["uniform"] == 8 * len(starts), "full replay requires eight regular queries per start")
+    match(info, frames=n, uniform=int(z["uniform"].sum()))
+    keys = list(zip(z["cohort"], z["task"], z["episode"], strict=True))
+    check(list(dict.fromkeys(keys)) == [(c, t, e) for (_, t, e), c in starts.items()], "replay starts")
+    check(len(set(zip(keys, z["query"]))) == n, "replay query count")
+    check(info["uniform"] == 8 * len(starts), "full replay requires eight regular queries per start")
     return info, z
 
 
-def verify_fit(root, cal, meta):
+def verify_fit(root, cal, demo_manifest, meta, tokenizer):
     teacher, selector, lite = root / "fit/teacher", root / "fit/select", root / "lite"
     manifest = read(lite / "heads/manifest.json")
     common = {
@@ -76,11 +73,13 @@ def verify_fit(root, cal, meta):
         "checkpoint_sha256": meta["checkpoint_sha256"],
         "normalization_sha256": meta["norm_sha256"],
         "noise_sha256": manifest["noise_sha256"],
+        "demo_manifest_sha256": demo_manifest,
+        "demo_tokenizer_sha256": tokenizer,
     }
     match(
         manifest,
         **common,
-        tokenizer_sha256=cal["runtime"]["policy"]["tokenizer"],
+        tokenizer_sha256=tokenizer,
         observations=cal["frames"],
         fixture_sha256=meta["fixture_sha256"],
         plan_a_sha256=digest(lite / "lite.pt"),
@@ -97,14 +96,17 @@ def verify_fit(root, cal, meta):
     with np.load(sensitivity, allow_pickle=False) as data:
         match(data, **common, probes=3)
         check(data["scores"].shape == (640, 512), "sensitivity")
+    exports = {"frames_sha256": digest(selector / "frames.pt"), "selector_sha256": digest(selector / "rows.pt")}
     match(
         read(selector / "metrics.json"),
+        **exports,
+        demo_manifest_sha256=demo_manifest,
         calibration_sha256=cal["sha256"],
         fixture_sha256=meta["fixture_sha256"],
         sensitivity_sha256=digest(sensitivity),
     )
     fit = read(lite / "lite.json")
-    match(fit, frames_sha256=digest(selector / "frames.pt"), selector_sha256=digest(selector / "rows.pt"))
+    match(fit, **exports, demo_manifest_sha256=demo_manifest)
     check([layer["width"] for layer in fit["layers"]] == [16128] * 16 + [3072], "compact FFNs")
 
 
@@ -133,7 +135,7 @@ def closed(root, mode, policy, meta):
 
 
 def report(root):
-    cal, _ = recording(root, "cal")
+    cal, demo_manifest = recording(root, "cal")
     replay, z = recording(root, "replay")
     data = read(root / "eval/summary.json")
     meta = data["metadata"]
@@ -146,9 +148,8 @@ def report(root):
         "tokenizer": base["tokenizer"],
         "kernels": meta["kernels_sha256"],
     }
-    for rec in (cal, replay):
-        match(rec["runtime"]["policy"], **policy)
-    verify_fit(root, cal, meta)
+    match(base, **policy)
+    verify_fit(root, cal, demo_manifest, meta, policy["tokenizer"])
     indices = reference.selection(z)
     frames = np.concatenate(indices)
     draws = np.where(z["cohort"][frames] < 3, 4, 2)
@@ -177,7 +178,10 @@ def report(root):
     lines = [
         "# Pi0.5 Lite results",
         "",
-        f"{cal['frames']:,} calibration frames. Each latency percentile is the median of three rounds.",
+        f"The fit used {cal['frames']:,} observations from {cal['episodes']:,} demonstrations in the "
+        "physical-intelligence/libero train split across all 40 tasks.",
+        "The simulator evaluations cover tasks represented in the fitting data.",
+        "Each latency percentile is the median of three rounds.",
         f"Relative L2 error compares each 10 × 7 action chunk with {label}.",
         "Closed-loop trials cover LIBERO-Spatial, LIBERO-Object and LIBERO-Goal.",
         "",
@@ -226,6 +230,25 @@ def report(root):
             f"of relative error was {stats[0]['relative_l2_p90']:.2%} for Fused and "
             f"{stats[1]['relative_l2_p90']:.2%} for Lite."
         )
+    # The pooled replay weights LIBERO-10 more heavily than the training sampler.
+    notes.extend([
+        "",
+        "## Regular replay by suite",
+        "",
+        "| State in prompt | Suite | Action chunks | Fused error p90 | Lite error p90 |",
+        "|---|---|---:|---:|---:|",
+    ])
+    names = ["LIBERO-10"] * len(collect.TEN_STARTS) + [s.title() for s in collect.TRANSFER]
+    suites = np.asarray(names)[z["cohort"][np.repeat(frames, draws)]]
+    for has_state in (False, True):
+        for suite in dict.fromkeys(names):
+            mask = uniform & (state == has_state) & (suites == suite)
+            if not mask.any():
+                continue
+            fused, lite = (evaluate.errors(pred[arm][mask], target[mask])["relative_l2_p90"] for arm in ARMS)
+            notes.append(
+                f"| {'Yes' if has_state else 'No'} | {suite} | {mask.sum():,} | {fused:.3%} | {lite:.3%} |"
+            )
     return "\n".join([*lines, "", *notes, ""])
 
 

@@ -1,10 +1,9 @@
 """Fit the compact FFNs of Pi0.5 Lite with actual SM120 operands.
 
-The input to --frames is torch.save(list_of_frames, path). Each frame has
-'pictures': uint8 [2,224,224,3], 'ids': integer [1..200] and optionally
-'importance': nonnegative sensitivities [512] or [512+tokens] in original
-row order. --rows accepts a torch.save dictionary with 'direction': float32
-[1152] or [2,1152] and optional 'bias': float, at the input of V24.
+Use the paired --frames and --rows files and metrics.json from fit_pi05_selector.py.
+Each frame carries the demonstration manifest digest, its episode ID and
+the validation flag shared with the selector. The camera images, prompt
+tokens and per-row importance weights stay in their original order.
 
 The output is a weights_only-compatible store. It contains a checkpoint
 digest, the selector and retained FFN indices, the exact packed Down weights
@@ -60,10 +59,14 @@ def save(path, data):
     print("SAVED", path, digest(path), flush=True)
 
 
-def split(frames, fraction):
-    """Split by picture bytes to keep the two prompt modes of a scene together."""
-    keys = []
-    for item in frames:
+def split(frames):
+    """Keep every demonstration on the same side of the selector and FFN split."""
+    manifests = {item.get("demo_manifest_sha256") for item in frames}
+    if not frames or len(manifests) != 1 or not frames[0].get("demo_manifest_sha256"):
+        raise ValueError("missing or mixed demonstration manifests")
+    train, valid = [], []
+    episodes, pictures = {}, {}
+    for i, item in enumerate(frames):
         image = item["pictures"]
         ids = item["ids"]
         if image.dtype != torch.uint8 or image.shape != (P.VIEWS, P.SIDE, P.SIDE, 3):
@@ -76,13 +79,18 @@ def split(frames, fraction):
             if (s.ndim != 1 or s.numel() not in (P.IMAGE_TOKENS, P.IMAGE_TOKENS + len(ids))
                     or s.min() < 0 or not torch.isfinite(s).all()):
                 raise ValueError("invalid original-position row importance")
-        keys.append(hashlib.sha256(image.contiguous().numpy()).digest())
-    unique = sorted(set(keys))
-    if len(unique) < 2 or not 0 < fraction < 1:
-        raise ValueError("need at least two distinct calibration images and a holdout fraction in (0,1)")
-    count = min(len(unique) - 1, max(1, round(len(unique) * fraction)))
-    held = set(unique[:count])
-    return ([i for i, key in enumerate(keys) if key not in held], [i for i, key in enumerate(keys) if key in held])
+        held, episode = item.get("demo_validation"), item.get("demo_episode")
+        if type(held) is not bool or type(episode) is not int:
+            raise ValueError("missing demonstration split")
+        if episodes.setdefault(episode, held) != held:
+            raise ValueError("one episode appears in both demonstration splits")
+        key = hashlib.sha256(image.contiguous().numpy()).digest()
+        if pictures.setdefault(key, held) != held:
+            raise ValueError("expected disjoint training and validation images")
+        (valid if held else train).append(i)
+    if not train or not valid:
+        raise ValueError("expected both training and validation demonstrations")
+    return train, valid
 
 
 def channel_indices(hidden, down, keep, *, group=16, importance=None):
@@ -396,19 +404,31 @@ class Replay:
 
 
 @torch.no_grad()
+def selector_inputs(rows_path, frames_path, limit):
+    """Reject a stale selector or frame archive before loading the checkpoint."""
+    metrics = json.loads(rows_path.with_name("metrics.json").read_bytes())
+    hashes = {"frames_sha256": digest(frames_path), "selector_sha256": digest(rows_path)}
+    for key, value in hashes.items():
+        if metrics.get(key) != value:
+            raise ValueError(f"selector {key} mismatch, regenerate the selector and frames together")
+    frames = torch.load(frames_path, map_location="cpu", weights_only=True)[:limit]
+    train, valid = split(frames)
+    if frames[0]["demo_manifest_sha256"] != metrics.get("demo_manifest_sha256"):
+        raise ValueError("selector and FFN frames use different demonstration manifests")
+    return frames, train, valid, hashes
+
+
 def run(args):
     started = time.monotonic()
-    frames = torch.load(args.frames, map_location="cpu", weights_only=True)
-    if args.limit is not None:
-        frames = frames[:args.limit]
-    train, valid = split(frames, args.holdout)
+    frames, train, valid, hashes = selector_inputs(args.rows, args.frames, args.limit)
     ck = args.checkpoint / "model.safetensors" if args.checkpoint.is_dir() else args.checkpoint
     checkpoint = fused.Checkpoint(str(ck), torch.device(args.device))
     store = weights.Store(args.rows, args.device, stage="rows")
     fingerprint = weights.fingerprint(checkpoint)
-    report = {"frames_sha256": digest(args.frames), "selector_sha256": digest(args.rows), "checkpoint": fingerprint,
+    report = {**hashes, "checkpoint": fingerprint,
               "source": args.source, "target": args.target, "seed": args.seed, "max_rows": args.max_rows,
               "fit_frames": train, "val_frames": valid, "gain_frames": train[:args.gain_frames], "layers": []}
+    report["demo_manifest_sha256"] = frames[0]["demo_manifest_sha256"]
     result = {"format": weights.FORMAT, "checkpoint": fingerprint, "rows": store.rows, "scored_in": A.SCORE_LAYER,
               "quotas": A.KEEP, "attention": store.attention, "ffn": {}}
     print("READY", len(train), len(valid), "checkpoint", fingerprint, flush=True)
@@ -441,20 +461,19 @@ def main():
     parser.add_argument("--pruned-out", type=Path)
     parser.add_argument("--source", default="cuda", choices=("cuda",))
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--limit", type=int)
-    parser.add_argument("--max-rows", type=int, default=8192, help="Total rows across fit and selection frames")
+    parser.add_argument("--limit", type=int, default=192)
+    parser.add_argument("--max-rows", type=int, default=16384, help="Total rows across fit and selection frames")
     parser.add_argument("--gain-frames", type=int, default=8)
     parser.add_argument("--seed", type=int, default=381136)
-    parser.add_argument("--holdout", type=float, default=0.2)
     parser.add_argument("--target", choices=("fp32", "fused"), default="fp32")
     parser.add_argument("--group", choices=("auto", "1", "16"), default="auto")
-    parser.add_argument("--ridge", nargs="*", type=float, default=[0.03, 0.3],
+    parser.add_argument("--ridge", nargs="*", type=float, default=[0.03, 0.3, 2.0],
                         help="Positive damping factors tested beside direct pruning. Empty for pruning only.")
     args = parser.parse_args()
     paths = [args.out, args.out.with_suffix(".json")] + ([args.pruned_out] if args.pruned_out else [])
     if len(set(paths)) != len(paths) or any(p.exists() for p in paths):
         parser.error("choose distinct, unused output paths for the stores and metrics")
-    if (args.max_rows < 2 or args.gain_frames < 1 or args.limit is not None and args.limit < 2
+    if (args.max_rows < 2 or args.gain_frames < 1 or args.limit < 2
             or any(not math.isfinite(d) or d <= 0 for d in args.ridge)):
         parser.error("invalid row, sample or damping parameters")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")

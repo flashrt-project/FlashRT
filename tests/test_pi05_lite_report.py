@@ -1,5 +1,6 @@
 """Exercise the cross-stage Lite report without a checkpoint, robot or GPU."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -30,66 +31,104 @@ def run(tmp_path, monkeypatch):
     }
     runtime = {"mode": "plain", "capture": True, "policy": policy}
     signature = r.rollout.digest(r.rollout.encoded(runtime))
-    # Keep the full calibration plan. Shrink the test replay to one episode in each domain.
-    original = r.collect.plan
-    small = {("libero_10", 0, 11): 0, ("spatial", 0, 2): 3}
-    monkeypatch.setattr(r.collect, "plan", lambda split: original(split) if split == "cal" else small)
-    for split in ("cal", "replay"):
-        plan = r.collect.plan(split)
-        n = len(plan) * 8
-        z = {
-            "task": np.repeat([t for _, t, _ in plan], 8),
-            "episode": np.repeat([e for _, _, e in plan], 8),
-            "query": np.tile(np.arange(8), len(plan)),
-            "images": [],
-            "states": [],
-            "prompts": ["do not disclose"],
-        }
-        if split == "replay":
-            z.update(
-                cohort=np.repeat(list(plan.values()), 8), uniform=np.ones(n, bool), frame_sha=[], rollout_noise=[]
-            )
-        path = root / "recordings" / ("observations.npz" if split == "cal" else "replay.npz")
-        extra = {}
-        if split == "cal":
-            raw = root / "recordings/cal.npz"
-            raw.write_bytes(b"raw")
-            extra["raw_sha256"] = r.digest(raw)
-        np.savez(path, **z)
-        write(
-            path.with_suffix(".json"),
-            **extra,
-            split=split,
-            frames=n,
-            episodes=len(plan),
-            sha256=r.digest(path),
-            uniform=n,
-            signature=signature,
-            runtime=dict(runtime, signature=signature),
-        )
+    # Shrink only the pixel arrays and pin a synthetic plan. The shared loader
+    # still verifies the archive, field digests, task balance and sample index.
+    recordings = root / "recordings"
+    index = recordings / "sample-index.csv"
+    index.write_text("sample\n" + "".join(f"{i}\n" for i in range(800)))
+    observations = recordings / "observations.npz"
+    turn = np.repeat(np.arange(20), 40)
+    tasks = (np.arange(800) % 40) ^ (turn % 2)
+    demos = dict(
+        images=np.zeros((800, 2, 1, 1, 3), np.uint8),
+        states=np.zeros((800, 8), np.float32),
+        prompts=tasks.astype(str),
+        task=tasks,
+        episode=tasks * 5 + turn % 5,
+        query=turn // 5,
+    )
+    np.savez(observations, **demos)
+    cal = r.digest(observations)
+    training = dict(
+        source=r.inputs.TRAIN_SOURCE,
+        revision=r.inputs.TRAIN_REVISION,
+        split="train",
+        sampler=r.inputs.TRAIN_SAMPLER,
+        seed=r.inputs.TRAIN_SEED,
+        frames=800,
+        episodes=200,
+        sha256=cal,
+        sample_index_sha256=r.digest(index),
+        validation_episodes=list(range(1, 200, 5)),
+        reserved_episodes=list(range(200, 240)),
+        fields_sha256={k: hashlib.sha256(v).hexdigest() for k, v in demos.items()},
+    )
+    write(observations.with_suffix(".json"), **training)
+    demo_manifest = r.digest(observations.with_suffix(".json"))
+    monkeypatch.setattr(r.inputs, "TRAIN_PLAN_SHA256", r.inputs.train_plan_digest(demos, training))
+    monkeypatch.setattr(r.inputs, "_validate_fields", lambda d: list(zip(d["task"], d["episode"], d["query"])))
 
-    cal = r.digest(root / "recordings/observations.npz")
+    # Keep one replay episode from each domain.
+    plan = {("libero_10", 0, 11): 0, ("spatial", 0, 2): 3}
+
+    def replay_plan(split):
+        assert split == "replay"
+        return plan
+
+    monkeypatch.setattr(r.collect, "plan", replay_plan)
+    n = len(plan) * 8
+    z = {
+        "task": np.repeat([t for _, t, _ in plan], 8),
+        "episode": np.repeat([e for _, _, e in plan], 8),
+        "query": np.tile(np.arange(8), len(plan)),
+        "images": [],
+        "states": [],
+        "prompts": ["do not disclose"],
+        "cohort": np.repeat(list(plan.values()), 8),
+        "uniform": np.ones(n, bool),
+        "frame_sha": [],
+        "rollout_noise": [],
+    }
+    path = recordings / "replay.npz"
+    np.savez(path, **z)
+    write(
+        path.with_suffix(".json"),
+        split="replay",
+        frames=n,
+        episodes=len(plan),
+        sha256=r.digest(path),
+        uniform=n,
+        signature=signature,
+        runtime=dict(runtime, signature=signature),
+    )
+
     common = {
         "observations_sha256": cal,
         "checkpoint_sha256": "ck",
         "normalization_sha256": "norm",
         "noise_sha256": "noise",
+        "demo_manifest_sha256": demo_manifest,
+        "demo_tokenizer_sha256": "tok",
     }
     teacher, sel, lite = root / "fit/teacher", root / "fit/select", root / "lite"
     targets = {}
     for mode in r.MODES:
         path = teacher / (mode + ".npz")
-        np.savez(path, **common, prompt_mode=mode, tokens_sha256=mode, actions=np.zeros((640, 2, 10, 7)))
+        np.savez(path, **common, prompt_mode=mode, tokens_sha256=mode, actions=np.zeros((800, 2, 10, 7), np.float32))
         targets[mode] = r.digest(path)
     np.savez(teacher / "sensitivity.npz", **common, probes=3, scores=np.zeros((640, 512), np.float32))
     write(
         sel / "metrics.json",
+        frames_sha256=r.digest(sel / "frames.pt"),
+        selector_sha256=r.digest(sel / "rows.pt"),
+        demo_manifest_sha256=demo_manifest,
         calibration_sha256=cal,
         fixture_sha256="fixture",
         sensitivity_sha256=r.digest(teacher / "sensitivity.npz"),
     )
     write(
         lite / "lite.json",
+        demo_manifest_sha256=demo_manifest,
         frames_sha256=r.digest(sel / "frames.pt"),
         selector_sha256=r.digest(sel / "rows.pt"),
         layers=[{"width": w} for w in [16128] * 16 + [3072]],
@@ -100,7 +139,7 @@ def run(tmp_path, monkeypatch):
         manifest,
         **common,
         tokenizer_sha256="tok",
-        observations=640,
+        observations=800,
         fixture_sha256="fixture",
         targets_sha256=targets,
         tokens_sha256={m: m for m in r.MODES},
@@ -212,7 +251,7 @@ def test_report_verifies_references_and_omits_inputs(run):
 @pytest.mark.parametrize(
     "file",
     [
-        "recordings/cal.npz",
+        "recordings/sample-index.csv",
         "recordings/observations.npz",
         "recordings/replay.npz",
         "fit/select/rows.pt",
@@ -231,6 +270,8 @@ def test_report_refuses_mixed_artifacts(run, file):
 def test_report_refuses_partial_results(run):
     r, root = run
     for file, key, value in (
+        ("recordings/observations.json", "frames", 796),
+        ("recordings/observations.json", "episodes", 80),
         ("recordings/replay.json", "episodes", 60),
         ("lite/heads/manifest.json", "tokenizer_sha256", "different"),
         ("closed/state/summary.json", "full_transfer", False),
@@ -246,4 +287,45 @@ def test_report_refuses_partial_results(run):
         arrays = dict(data)
     np.savez(ref, **{**arrays, "completed": 1})
     with pytest.raises(ValueError, match="completed"):
+        r.report(root)
+
+
+def test_report_rejects_simulator_calibration(run):
+    r, root = run
+    write(root / "recordings/observations.json", split="cal", frames=796, episodes=80)
+    with pytest.raises(ValueError, match="training demonstration manifest"):
+        r.report(root)
+
+
+def test_demo_report_requires_verified_calibration_and_separate_replay(run):
+    r, root = run
+    text = r.report(root)
+    assert "800 observations from 200 demonstrations" in text
+    assert "physical-intelligence/libero train" in text
+    assert "| No | LIBERO-10 | 32 | 0.000% | 100.000% |" in text
+    assert "| Yes | Spatial | 4 | 0.000% | 100.000% |" in text
+    original = root / "recordings/observations.npz"
+    original.write_bytes(original.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="sha256"):
+        r.report(root)
+    original.write_bytes(original.read_bytes()[:-7])
+    path = root / "recordings/replay.json"
+    info = r.read(path)
+    info["runtime"]["policy"]["kernels"] = "different"
+    write(path, **info)
+    with pytest.raises(ValueError, match="recording protocol"):
+        r.report(root)
+
+
+@pytest.mark.parametrize("location,key", [
+    ("recordings/observations.json", "note"),
+    ("lite/heads/manifest.json", "demo_tokenizer_sha256"),
+    ("fit/select/metrics.json", "demo_manifest_sha256"),
+    ("lite/lite.json", "demo_manifest_sha256"),
+])
+def test_demo_report_rejects_stale_fit_metadata(run, location, key):
+    r, root = run
+    path = root / location
+    write(path, **{**r.read(path), key: "changed"})
+    with pytest.raises(ValueError, match="demo_"):
         r.report(root)

@@ -250,11 +250,15 @@ def test_projection_energy_within_groups(group):
 
 def test_prompt_modes_never_split_between_train_and_holdout():
     records = [{"pictures": torch.full((2, 224, 224, 3), j % 4, dtype=torch.uint8),
-                "ids": torch.arange(13 if j < 4 else 149)} for j in range(8)]
-    train, valid = fit.split(records, 0.25)
-    assert len(train) == 6 and len(valid) == 2 and valid[1] - valid[0] == 4
-    with pytest.raises(ValueError, match="distinct calibration"):
-        fit.split([records[0], records[4]], 0.2)
+                "ids": torch.arange(13 if j < 4 else 149), "demo_episode": j % 4,
+                "demo_validation": j % 4 == 2, "demo_manifest_sha256": "demo"} for j in range(8)]
+    train, valid = fit.split(records)
+    assert train == [0, 1, 3, 4, 5, 7] and valid == [2, 6]
+    with pytest.raises(ValueError, match="both training and validation"):
+        fit.split([records[0], records[4]])
+    records[2]["pictures"] = records[0]["pictures"]
+    with pytest.raises(ValueError, match="disjoint"):
+        fit.split(records)
 
 
 def test_runtime_gate_up_pairing_and_packed_down(tmp_path):
