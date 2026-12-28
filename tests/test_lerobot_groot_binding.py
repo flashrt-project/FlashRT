@@ -497,6 +497,33 @@ def test_the_fused_tier_has_kernels_of_its_own(monkeypatch):
     assert path is None and "PyTorch built with CUDA 13" in why
 
 
+def test_what_the_fused_tier_does_not_run_on_is_refused_before_its_kernels_are_asked_for(monkeypatch):
+    from flash_rt.hosts.lerobot import _attach
+
+    asked, card = [], types.SimpleNamespace(name="a card", major=8, minor=9, multi_processor_count=58)
+    monkeypatch.setattr(_attach, "ensure_native_extensions", asked.append)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: card)
+    monkeypatch.setattr(binding, "build_frontend", lambda policy, **kw: _frontends())
+
+    def attach(hardware, cameras=2, precision="fused"):
+        policy = _policy()
+        policy.config.image_features = dict.fromkeys(range(cameras))
+        policy.parameters = lambda: iter([types.SimpleNamespace(device=torch.device("cuda", 0))])
+        binding.attach(policy, offload_policy=False, precision=precision, hardware=hardware)
+
+    with pytest.raises(binding.Unsupported, match="1 cameras"):
+        attach("rtx_sm120", cameras=1)
+    with pytest.raises(binding.Unsupported, match="RTX 4090.*58"):
+        attach("rtx_sm89")
+    assert asked == []
+    attach("rtx_sm89", cameras=1, precision="fp8")
+    card.multi_processor_count = 128
+    attach("rtx_sm89")
+    assert asked == ["groot_n17", "groot_n17-fused"]
+
+
 def _fused(keeps_scales=True):
     """The host mixin over a stand-in for the native fused frontend."""
     from flash_rt.hosts.lerobot._groot_fused import HostFusedMixin

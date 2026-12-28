@@ -32,7 +32,7 @@ __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_suppor
            "read_calibration"]
 
 HARDWARE = {"rtx_sm120": {"tiers": ("fp8", "fp16"), "default": "fp8", "verified": True},
-            "rtx_sm89": {"tiers": ("fp8", "fp16"), "default": "fp8", "verified": False}}
+            "rtx_sm89": {"tiers": ("fp8", "fp16"), "default": "fp8", "verified": True}}
 FRONTEND = ("flash_rt.frontends.torch.pi0_rtx", "Pi0TorchFrontendRtx")
 TIERS = {"fp8": {"use_fp8": True, "use_fp8_decoder": False}, "fp16": {"use_fp8": False, "use_fp8_decoder": False}}
 

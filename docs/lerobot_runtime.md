@@ -14,7 +14,7 @@ lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
 | | π0.5 | GR00T N1.7 | prebuilt |
 |---|---|---|---|
 | SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4, fused | yes, fused: build |
-| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 (default), fused | build |
+| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 (default), fused on the RTX 4090 | build |
 | SM90: H100 | bf16 | – | build |
 | SM80: A100, A800 | bf16 | – | build |
 | SM110: Jetson AGX Thor | fp8 (default), nvfp4; one observation at a time | fp8 (default), nvfp4 | build |
@@ -60,8 +60,8 @@ These run on the kernels all RTX pipelines share:
 The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
 `verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
 LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
-π0.5 on SM90 and SM80, the others on SM120. Hardware without a row is refused by name before anything is downloaded or
-built.
+π0 on SM120 and SM89, π0.5 on SM90 and SM80, the others on SM120. Hardware without a row is refused by name before
+anything is downloaded or built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded

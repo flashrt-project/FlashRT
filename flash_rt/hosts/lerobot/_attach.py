@@ -211,7 +211,10 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     if frontend is None:
         with torch.cuda.device(device):
             # what this hardware does not run is refused before anything is downloaded or built for it
-            tier = binding.resolve_tier(build_kwargs.get("precision"), build_kwargs.get("hardware") or detect_arch())
+            hardware = build_kwargs.get("hardware") or detect_arch()
+            tier = binding.resolve_tier(build_kwargs.get("precision"), hardware)
+            if hasattr(binding, "check_tier"):
+                binding.check_tier(policy, tier, hardware)
             ensure_native_extensions(getattr(binding, "TIER_COMPONENTS", {}).get(tier, binding.KERNEL_COMPONENT))
     if offload_policy:
         with torch.cuda.device(device):

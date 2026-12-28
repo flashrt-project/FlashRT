@@ -179,6 +179,24 @@ def resolve_tier(precision: str | None, hardware: str) -> str:
     return _attach.resolve_tier(HARDWARE, precision, hardware)
 
 
+def check_tier(policy, tier: str, hardware: str) -> None:
+    """Refuse the policy or the device ``tier`` does not run; asked before its kernels are downloaded or built."""
+    if tier != "fused":
+        return
+    from flash_rt.hosts.lerobot._groot_fused import P
+
+    cameras = len(policy.config.image_features)
+    if cameras != P.VIEWS:
+        raise Unsupported(f"{cameras} cameras; the fused pipeline takes {P.VIEWS}")
+    if hardware == "rtx_sm89":
+        from flash_rt.frontends.torch._fused_sm89_device import check_device
+
+        try:
+            check_device("GR00T N1.7", torch.cuda.current_device())
+        except RuntimeError as exc:
+            raise Unsupported(str(exc)) from None
+
+
 class Frontends:
     """What the binding computes with: the frontend built from the policy's
     weights (it holds the calibration) and a fork of it per prompt layout."""
@@ -305,6 +323,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     check_supported(policy)
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
+    check_tier(policy, tier, hardware)
     if not allow_unverified:
         _attach.warn_unverified(HARDWARE, tier, hardware)
     on_thor, fused = hardware == "thor", tier == "fused"
@@ -316,8 +335,6 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     if fused:
         from flash_rt.hosts.lerobot import _groot_fused
 
-        if len(config.image_features) != _groot_fused.P.VIEWS:
-            raise Unsupported(f"{len(config.image_features)} cameras; the fused pipeline takes {_groot_fused.P.VIEWS}")
         cls = _groot_fused.host_frontend_class(native)
         frontend_kwargs["steps"] = model.action_head.num_inference_timesteps
     else:
