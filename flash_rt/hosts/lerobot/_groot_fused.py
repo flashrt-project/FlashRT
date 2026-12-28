@@ -10,6 +10,7 @@ pipeline keeps nothing from a frame, so there is nothing to hold.
 from __future__ import annotations
 
 import functools
+import inspect
 import sys
 
 import torch
@@ -17,6 +18,7 @@ import torch
 from flash_rt.hosts.lerobot import _rtc
 from flash_rt.hosts.lerobot._checkpoint import digest
 from flash_rt.models.groot_n17 import pipeline_rtx_fused as P
+from flash_rt.runtime.kernel_graph import KernelGraph
 
 OPERANDS = ("text", "image")
 
@@ -29,6 +31,26 @@ def refusal(row: dict) -> "str | None":
     except ValueError as exc:
         return str(exc)
     return None
+
+
+class StepEnds:
+    """Mixed in front of a graph the native ``policy`` is recorded into: ``behind(graph, node, step)`` adds what
+    follows the kernel that ends a denoising step and returns the node the rest of the call waits for."""
+
+    def __init__(self, last_kernel, behind):
+        super().__init__()
+        self._last_kernel, self._behind, self.steps = last_kernel, behind, 0
+
+    def add(self, kernel, **arguments):
+        node = super().add(kernel, **arguments)
+        if kernel is self._last_kernel:
+            node = self._behind(self, node, self.steps)
+            self.steps += 1
+        return node
+
+
+class GuidedGraph(StepEnds, KernelGraph):
+    pass
 
 
 class HostFusedMixin:
@@ -102,31 +124,42 @@ class HostFusedMixin:
             return super()._graph(source)
         name = f"{source}, guided"
         if name not in self._graphs:
-            pipeline = sys.modules[type(self).native.__module__].P
-            action_step, native = pipeline.action_step, self._graphs.pop(source, None)
-
-            def step_and_blend(g, k, b, w, dims, *, step, **rest):
-                def launch(_stream):
-                    with torch.cuda.stream(self._stream):
-                        self._blend.step(step)
-
-                last = action_step(g, k, b, w, dims, step=step, **rest)
-                last = g.add_captured(launch, stream=self._stream.cuda_stream, after=[last])
-                if "clear_tile_words" in k:
-                    # the next step starts early behind a kernel, which a captured node is not: one that does nothing
-                    last = g.add(k["clear_tile_words"], after=[last], words=b["v_tile_words"], count=0)
-                return last
-
-            pipeline.action_step = step_and_blend
-            try:
-                made = super()._graph(source)
-            finally:
-                pipeline.action_step = action_step
-                self._graphs.pop(source, None)
-                if native is not None:
-                    self._graphs[source] = native
-            self._graphs[name] = made
+            self._graphs[name] = self._guided_graph(source)
         return self._graphs[name]
+
+    def _guided_graph(self, source: str):
+        """The native ``policy`` as the native ``_graph`` records it, into a graph that puts the blend behind every
+        denoising step."""
+        if source == "host":
+            raise RuntimeError("a call with guidance has its inputs on the device")
+        kernels, stream, blend = self._kernels, self._stream, self._blend
+
+        def behind(graph, node, step):
+            def launch(_stream):
+                with torch.cuda.stream(stream):
+                    blend.step(step)
+
+            node = graph.add_captured(launch, stream=stream.cuda_stream, after=[node])
+            if "clear_tile_words" in kernels:
+                # the next step starts early behind a kernel, which a captured node is not: one that does nothing
+                node = graph.add(kernels["clear_tile_words"], after=[node], count=0,
+                                 words=self._buffers.pointers["v_tile_words"])
+            return node
+
+        policy = sys.modules[type(self).native.__module__].P.policy
+        arguments = {"frame": source == "device"}
+        if "captured" in inspect.signature(policy).parameters:
+            arguments.update(captured=self._captured(), stream=stream.cuda_stream)
+        with torch.cuda.device(self.device):
+            graph = GuidedGraph(kernels["action_decode_out"], behind)
+            policy(graph, kernels, self._buffers.pointers, self._weights, self._dims, **arguments)
+            if graph.steps != blend.steps:
+                raise RuntimeError(f"the native call ends {graph.steps} denoising steps, expected {blend.steps}")
+            graph.build()
+            if "clear_tile_words" in kernels:
+                self._prime()
+            torch.cuda.synchronize()
+        return graph
 
     # ── the two scales as a calibration ──
 

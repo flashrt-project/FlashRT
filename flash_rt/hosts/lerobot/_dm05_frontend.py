@@ -98,27 +98,6 @@ def model_view(core):
                                  precompute_suffix_modulations=functools.partial(time_modulations, model))
 
 
-class _VisionKernels:
-    """The kernels module as the vision tower's uncalibrated pass needs it: that pass gives the second norm of a layer
-    no output (a null pointer; the kernel faults), and the product behind it reads ``xn``."""
-
-    def __init__(self, module, xn: int):
-        self._module, self._xn = module, xn
-
-    def __getattr__(self, name):
-        return getattr(self._module, name)
-
-    def layer_norm(self, x, weight, bias, out, rows, width, eps, stream):
-        self._module.layer_norm(x, weight, bias, out or self._xn, rows, width, eps, stream)
-
-
-def _uncalibrated_vision(vision, stream: int) -> None:
-    """``vision.forward(stream)`` with :class:`_VisionKernels`, the native module left as it is."""
-    forward = type(vision).forward
-    names = {**forward.__globals__, "fvk": _VisionKernels(forward.__globals__["fvk"], vision.xn.data_ptr())}
-    types.FunctionType(forward.__code__, names)(vision, stream)
-
-
 class HostDm05Mixin:
     """See the module's text; mixed in front of the native class, whose constructor needs the training package."""
 
@@ -205,7 +184,7 @@ class HostDm05Mixin:
             self._bind(sample)
             # every one of these products is in the vision tower or the prefix
             stream = torch.cuda.current_stream().cuda_stream
-            _uncalibrated_vision(native.vision, stream)
+            native.vision.forward(stream)
             native.prefix.forward(native.vision.out, stream)
             measured.append(self._measured())
         names = list(measured[0])

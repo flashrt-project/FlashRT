@@ -9,14 +9,10 @@ value. :class:`ThorHost` is mixed in front of the native classes and reads their
 from __future__ import annotations
 
 import base64
-import contextlib
 import ctypes
 import gc
 import hashlib
-import itertools
-import tempfile
-import threading
-from pathlib import Path
+import re
 
 import numpy as np
 import torch
@@ -25,68 +21,12 @@ from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
 from flash_rt.frontends.torch.pi05_thor_fp4 import Pi05TorchFrontendThorFP4Optimized
 from flash_rt.hosts.lerobot import _rtc
+from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
 from flash_rt.hosts.lerobot._pi05_frontend import check_identity, check_token_ids, check_views
-from flash_rt.models.pi05 import pipeline_thor
+from flash_rt.hosts.lerobot._thor_steps import capture_with_steps
 
 IMAGE_SHAPE = (224, 224, 3)
 ACTION_WIDTH = 32
-_loading = threading.Lock()
-
-
-class _Handle:
-    """A mapping of tensors read as ``safetensors.safe_open`` reads a file."""
-
-    def __init__(self, weights):
-        self._weights = weights
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return None
-
-    def keys(self):
-        return list(self._weights.keys())
-
-    def get_tensor(self, name):
-        return self._weights[name].to("cuda")
-
-
-@contextlib.contextmanager
-def _file_reads_as(path: Path, weights):
-    """While the native loader runs, ``path`` opens as ``weights``; every other file opens as it is."""
-    import safetensors
-
-    with _loading:
-        opened = safetensors.safe_open
-
-        def safe_open(name, *args, **kwargs):
-            return _Handle(weights) if str(name) == str(path) else opened(name, *args, **kwargs)
-
-        safetensors.safe_open = safe_open
-        try:
-            yield
-        finally:
-            safetensors.safe_open = opened
-
-
-@contextlib.contextmanager
-def _behind_every_step(blend):
-    """While the native decoder is captured, a blend behind each of its denoising steps: it calls ``_copy_rtc_prefix``
-    before and behind each (with a prefix of no rows, nothing to do)."""
-    calls = itertools.count()
-
-    def around_a_step(bufs, dims, stream, prefix_len):
-        call = next(calls) % (2 * blend.steps)
-        if call % 2:
-            blend.step(call // 2)
-
-    with _loading:
-        native, pipeline_thor._copy_rtc_prefix = pipeline_thor._copy_rtc_prefix, around_a_step
-        try:
-            yield
-        finally:
-            pipeline_thor._copy_rtc_prefix = native
 
 
 class ThorHost:
@@ -101,12 +41,9 @@ class ThorHost:
         self._applied = None
         self._guided = None
         self._weights, self._digest = weights, _digest(weights)
-        with tempfile.TemporaryDirectory(prefix="flashrt-") as directory:
-            self._weights_path = Path(directory) / "model.safetensors"
-            self._weights_path.touch()                      # the native constructor looks for the file
-            with _file_reads_as(self._weights_path, weights):
-                super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0, num_steps=num_steps,
-                                 state_prompt_mode="fixed", **self._native_options())
+        with checkpoint_dir({name: weights[name] for name in weights.keys()}) as directory:
+            super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0, num_steps=num_steps,
+                             state_prompt_mode="fixed", **self._native_options())
 
     def _native_options(self) -> dict:
         """The native constructor's options beyond those every tier here takes."""
@@ -315,8 +252,8 @@ class ThorHost:
         blend, native = _rtc.Blend(self._g_noise, self.steps), dict(self.__dict__)
         finished = _rtc.FinishedRows(self._styles())
         try:
-            with _generators_kept(), _behind_every_step(blend):
-                self._capture_enc_ae_graph()
+            with _generators_kept():
+                capture_with_steps(self._capture_enc_ae_graph, blend.step, blend.steps)
             graph, reads = self._enc_ae_graph, dict(self.__dict__)      # buffers the native method made for this graph
         finally:
             self.__dict__.clear()
@@ -358,6 +295,7 @@ class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
 
     MAXIMA = ("gate_up", "down", "vision_up")
     FP4_DECODER_ROWS = 10
+    ENCODER_FFN = re.compile(r"paligemma\.model\.language_model\.layers\.\d+\.(mlp|post_attention_layernorm)\.")
 
     def __init__(self, weights, **sizes):
         super().__init__(weights, **sizes)
@@ -405,10 +343,20 @@ class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
             # in place: the captured graphs read the same addresses
             gate_up, down, vision_up = ({layer: torch.from_numpy(v).cuda() for layer, v in self._held["maxima"][n].items()}
                                         for n in self.MAXIMA)
-            with _file_reads_as(self._weights_path, self._weights):
-                self._requant_fp4_weights_with_awq(gate_up, down)
+            self._requantize_from_file(gate_up, down)
             self._requant_sig_fp4_weights_with_awq(vision_up)
         super()._apply()
+
+    def _requantize_from_file(self, gate_up: dict, down: dict) -> None:
+        """The native method, which reads the encoder's feed-forward weights from the checkpoint's file again."""
+        read = {name: self._weights[name] for name in self._weights.keys() if self.ENCODER_FFN.search(name)}
+        path = self._checkpoint_path
+        with checkpoint_dir(read) as directory:
+            self._checkpoint_path = f"{directory}/model.safetensors"
+            try:
+                self._requant_fp4_weights_with_awq(gate_up, down)
+            finally:
+                self._checkpoint_path = path
 
     def _more_to_save(self) -> dict:
         return {"maxima": {name: {str(layer): base64.b64encode(v.astype("<f4").tobytes()).decode()

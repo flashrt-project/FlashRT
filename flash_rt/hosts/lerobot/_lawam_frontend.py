@@ -15,7 +15,6 @@ launches), so a change there is followed here.
 from __future__ import annotations
 
 import collections
-import contextlib
 import functools
 import math
 import types
@@ -28,8 +27,6 @@ from flash_rt.models.lawam import pipeline_rtx as P
 FLOW_ROWS = 24              # the action rows the flow's kernel computes
 QUERY = -1                  # stands for a query's place in the token ids a prompt is given as
 LAYOUTS_MAX = 16            # prompt layouts kept, about 100 MB each
-PROMPT_BUCKET = 4           # the prompt lengths (in 64 rows, rounded up) the native GEMM plans were measured for
-VIEWS = 2                   # and the cameras: 256 rows of the vision tower and 64 of its merger each
 
 
 class _Kernels:
@@ -44,23 +41,6 @@ class _Kernels:
     def preprocess_u8(self, *args) -> int:
         """The pictures come as patch rows: they are written where this kernel would write them."""
         return 0
-
-
-@contextlib.contextmanager
-def _plans(rows: int, views: int):
-    """The native GEMM plans, also for a prompt of ``rows`` tokens and for ``views`` cameras. The native table has the
-    shapes it was measured for and times the kernels of any other on first use, so two processes could compute with
-    different ones."""
-    plans = P.F16ACC_PLANS
-    buckets = {PROMPT_BUCKET: (rows + 63) // 64, 4 * VIEWS: 4 * views, VIEWS: views}
-    added = {(buckets[key[0]], *key[1:]): plan for key, plan in plans.items() if key[0] in buckets}
-    added = {key: plan for key, plan in added.items() if key not in plans}
-    plans.update(added)
-    try:
-        yield
-    finally:
-        for key in added:
-            del plans[key]
 
 
 def action_times(rows: int, width: int, hz: float) -> torch.Tensor:
@@ -118,7 +98,7 @@ class HostLawamMixin:
     def _capture(self) -> None:
         stream = torch.cuda.Stream(self.device)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(stream), _plans(self.Se, self.num_views):
+        with torch.cuda.stream(stream):
             self._forward(stream.cuda_stream, host_io=False)
             stream.synchronize()
             graph.capture_begin()

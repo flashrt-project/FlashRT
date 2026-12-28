@@ -21,7 +21,6 @@ from flash_rt.hosts.lerobot import _rtc
 from flash_rt.hosts.lerobot._checkpoint import digest
 from flash_rt.hosts.lerobot._pi05_frontend import check_identity, check_token_ids, check_views
 from flash_rt.hosts.lerobot._same_bits import same_bits_runner
-from flash_rt.hosts.lerobot._shapes import with_constants
 
 
 class HostPi0Mixin:
@@ -264,12 +263,8 @@ class HostPi0Mixin:
 
 
 @functools.lru_cache(maxsize=None)
-def host_frontend_class(native: type, steps: int = native_module.NUM_STEPS_DEFAULT) -> type:
-    """The native π0 frontend class ``native`` as LeRobot drives it, denoising in ``steps`` steps."""
+def host_frontend_class(native: type) -> type:
+    """The native π0 frontend class ``native`` as LeRobot drives it."""
     if not (isinstance(native, type) and issubclass(native, native_module.Pi0TorchFrontendRtx)):
         raise TypeError(f"{native!r} is not a pi0 RTX frontend")
-    if steps != native_module.NUM_STEPS_DEFAULT:
-        module = with_constants(native.__module__, NUM_STEPS_DEFAULT=steps)
-        module.Pi0Pipeline = functools.partial(module.Pi0Pipeline, num_steps=steps)
-        native = getattr(module, native.__name__)
     return type(f"Host{native.__name__}", (HostPi0Mixin, native), {"__module__": __name__, "native": native})

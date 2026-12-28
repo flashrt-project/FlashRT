@@ -77,9 +77,9 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
                           "fp8 tier only")
     config = policy.config
     with checkpoint_dir(native_tensors(policy.state_dict())) as path:
-        frontend = host_frontend_class(native, config.num_inference_steps)(
+        frontend = host_frontend_class(native)(
             path, num_views=pi05.camera_views(config), chunk_size=config.chunk_size,
-            max_prompt_len=config.tokenizer_max_length, **options)
+            max_prompt_len=config.tokenizer_max_length, num_steps=config.num_inference_steps, **options)
     frontend.lerobot_tier = tier
     return frontend
 

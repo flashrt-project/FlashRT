@@ -3,8 +3,8 @@
 The native frontend is written for one robot: LIBERO's domain, its end-effector action space, two raw 256x256 frames,
 30 actions and a noise that is zero. :class:`HostXVLAMixin` takes from the caller what differs between robots: the
 domain, the pictures as the policy prepares them, the state at its width, the channels the action space zeroes, the
-number of denoising steps and the noise. The sizes (:class:`Shape`) are constants of the native module, so each has a
-pipeline from a copy of it; the weights are one set. The class reads the native frontend's and pipeline's internals
+number of denoising steps and the noise. Each size a call comes in (:class:`Shape`) has a native pipeline of its own; the
+weights are one set. The class reads the native frontend's and pipeline's internals
 (``W``, ``B``, the kernels the pipeline launches), so a change there is followed here.
 """
 
@@ -17,7 +17,6 @@ from typing import NamedTuple
 import torch
 
 from flash_rt.frontends.torch import xvla_rtx as native_module
-from flash_rt.hosts.lerobot._shapes import with_constants
 from flash_rt.models.xvla import pipeline_rtx as P
 
 NATIVE_DOMAIN = 3           # the row the native loader takes of every per-domain table
@@ -63,43 +62,6 @@ class _Kernels:
     def xvla_finalize_bf16(self, *args):
         *args, _, _, stream = args
         self._module.xvla_finalize_bf16(*args, -1, -1, stream)      # the action space's own step follows
-
-
-def _tiles(rows: int) -> int:
-    return (rows + 127) // 128 * 128
-
-
-@functools.lru_cache(maxsize=None)
-def _pipeline_class(shape: Shape) -> type:
-    """The native pipeline for ``shape``."""
-    # the native tower runs on all of its views but the last, the empty one; the slots behind the pictures are the
-    # auxiliary views it does not count there
-    module = with_constants(P.__name__, N_VIEWS=shape.cameras + 1, AUX_VIEWS=shape.slots - 1, TEXT_LEN=shape.text,
-                            CHUNK=shape.chunk, FP4OUT_M=_tiles(shape.positions + P.N_SOFT),
-                            FP4OUT_M_LAST=_tiles(shape.chunk))
-
-    class HostXVLAPipeline(module.XVLARTXPipeline):
-        def __init__(self, *args, steps: int, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.times = P.denoise_schedule(steps)
-            self.B["time_tab"] = P.timestep_table(self.times, P.DIM_TIME)
-
-        def _allocate(self) -> None:
-            super()._allocate()
-            held = self.B["vision_tokens"]
-            self.B["vision_tokens"] = held.new_zeros(shape.slots, *held.shape[1:])
-
-        def _gemm_bias(self, a, *args, **kwargs) -> None:
-            if len(a):                                      # no auxiliary view, nothing to project
-                super()._gemm_bias(a, *args, **kwargs)
-
-        def denoise_forward(self) -> None:
-            for step in range(len(self.times)):
-                self.denoise_step(step)
-            self.fvk.xvla_finalize_bf16(self._p(self.B["action"]), self._p(self.B["out"]), shape.chunk, P.ACTION_DIM,
-                                        P.ACTION_DIM, *P.GRIPPER, self._st())
-
-    return HostXVLAPipeline
 
 
 class HostXVLAMixin:
@@ -161,7 +123,8 @@ class HostXVLAMixin:
                 self._pipelines.popitem(last=False)
                 self.pipeline = self.B = self._graph = None
             weights = {**self.W, "text_emb": self.W["text_emb"].new_zeros(shape.text, P.HIDDEN)}
-            pipeline = _pipeline_class(shape)(self.gemm, self._kernels, native_module.fa2, weights, **self._options)
+            pipeline = P.XVLARTXPipeline(self.gemm, self._kernels, native_module.fa2, weights, cameras=shape.cameras,
+                                         views=shape.slots, text=shape.text, chunk=shape.chunk, **self._options)
             self._pipelines[shape] = pipeline, None
         self._pipelines.move_to_end(shape)
         self.pipeline, self._graph = self._pipelines[shape]

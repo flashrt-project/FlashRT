@@ -1,16 +1,11 @@
 """What every LeRobot binding does with a policy that is not the released checkpoint's: an adapter is merged into the
-weights (:func:`flash_rt.hosts.lerobot._attach.merged`), a native module with a shape written into it is run again with
-the policy's (:mod:`flash_rt.hosts.lerobot._shapes`). On the CPU."""
-
-import sys
-import textwrap
+weights (:func:`flash_rt.hosts.lerobot._attach.merged`). On the CPU."""
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from flash_rt.hosts.lerobot import _attach  # noqa: E402
-from flash_rt.hosts.lerobot._shapes import with_constants  # noqa: E402
 
 
 class _Policy(torch.nn.Module):
@@ -64,29 +59,3 @@ def test_an_adapter_that_is_not_a_change_of_the_weights_is_refused():
 def test_a_binding_is_given_a_policy_not_its_wrapper():
     with pytest.raises(_attach.Unsupported, match="merge_and_unload"):
         _attach.refuse_adapter(type("Wrapper", (), {"get_base_model": None})())
-
-
-@pytest.fixture
-def native(tmp_path, monkeypatch):
-    (tmp_path / "shaped_sizes.py").write_text("STEPS = 10\n")
-    (tmp_path / "shaped_native.py").write_text(textwrap.dedent('''
-        from shaped_sizes import STEPS
-        CAMERAS = 2
-        PATCHES = CAMERAS * 256
-
-        def rows(patches=PATCHES, steps=STEPS):
-            return patches, steps, CAMERAS
-    '''))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    yield __import__("shaped_native")
-    for name in ("shaped_native", "shaped_sizes"):
-        sys.modules.pop(name, None)
-
-
-def test_a_module_with_other_constants_is_a_copy_and_what_follows_from_them_follows(native):
-    copy = with_constants("shaped_native", CAMERAS=3, STEPS=4)
-    assert copy.rows() == (768, 4, 3) and copy.PATCHES == 768
-    assert native.rows() == (512, 10, 2) and sys.modules["shaped_native"] is native
-    assert with_constants("shaped_native").rows() == native.rows()
-    with pytest.raises(RuntimeError, match="does not assign .'VIEWS'"):
-        with_constants("shaped_native", VIEWS=3)

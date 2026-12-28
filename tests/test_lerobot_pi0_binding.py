@@ -111,12 +111,13 @@ def test_the_tiers_say_what_is_computed_in_fp8(monkeypatch, tmp_path):
     monkeypatch.setattr(binding, "check_supported", lambda policy: None)
     monkeypatch.setattr(binding._attach, "native_frontend", lambda table, where, tier, *rest: (tier or "fp8", object))
     monkeypatch.setattr(_pi0_frontend, "host_frontend_class",
-                        lambda native, steps: lambda path, **kwargs: built.append(kwargs) or types.SimpleNamespace())
+                        lambda native: lambda path, **kwargs: built.append(kwargs) or types.SimpleNamespace())
     policy = _policy()
     policy.state_dict = dict
     for options, fp8 in (({}, (True, False)), ({"use_fp8_decoder": True}, (True, True)), ({"precision": "fp16"}, (False, False))):
         binding.build_frontend(policy, **options)
         assert (built[-1]["use_fp8"], built[-1]["use_fp8_decoder"]) == fp8
+        assert built[-1]["num_steps"] == policy.config.num_inference_steps
     with pytest.raises(binding.Unsupported, match="use_fp8_decoder in the fp16 tier"):
         binding.build_frontend(policy, precision="fp16", use_fp8_decoder=True)
 

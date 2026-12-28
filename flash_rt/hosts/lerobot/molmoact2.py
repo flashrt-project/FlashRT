@@ -117,12 +117,12 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
                           "(policy.model = policy.model.merge_and_unload())")
     tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
     model = policy._hf_model()
-    frontend = host_frontend_class(native, cameras(policy.config))(
+    frontend = host_frontend_class(native)(
         model.state_dict(), **TIERS[tier], action_rows=policy.config.chunk_size,
         action_dim=policy.config.action_feature.shape[0], num_steps=_steps(policy),
         tokens={name: getattr(model.config, name)
                 for name in ("num_state_tokens", "state_token_start_id", "image_patch_id")},
-        device=f"cuda:{torch.cuda.current_device()}", **frontend_kwargs)
+        num_views=cameras(policy.config), device=f"cuda:{torch.cuda.current_device()}", **frontend_kwargs)
     frontend.lerobot_tier = tier
     return frontend
 
