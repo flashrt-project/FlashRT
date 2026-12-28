@@ -113,8 +113,9 @@ def verify_fit(root, cal, demo_manifest, meta, tokenizer):
 def closed(root, mode, policy, meta):
     folder = root / "closed" / mode
     saved = read(folder / "summary.json")
-    match(saved, full_transfer=True, mode=mode, per_task=40, seed=closed_loop.SEED, bootstrap=closed_loop.REPS)
-    starts = closed_loop.starts(closed_loop.SUITES, range(10), 40)
+    match(saved, full_transfer=True, mode=mode, seed=closed_loop.SEED, bootstrap=closed_loop.REPS)
+    check(saved["per_task"] in (40, 50), "expected 40 or 50 transfer starts per task")
+    starts = closed_loop.starts(closed_loop.SUITES, range(10), saved["per_task"])
     results = []
     for arm in ARMS:
         protocol, episodes = closed_loop._arm(
@@ -189,9 +190,15 @@ def report(root):
         "|---|---|---:|---:|---:|---:|---:|",
     ]
     notes = []
+    expected_count = None
     with np.load(root / "eval/latency.npz", allow_pickle=False) as times:
         for i, mode in enumerate(MODES):
             totals = closed(root, mode, policy, meta)
+            if expected_count is None:
+                expected_count = totals["n"]
+                if expected_count == 1500:
+                    notes.append("The 50-start comparison includes the ten replay starts per task.")
+            check(totals["n"] == expected_count, "prompt modes use different starts")
             rows = indices[i][z["uniform"][indices[i]]]
             match(times, **{mode + "_frames": rows})
             for arm in ARMS:

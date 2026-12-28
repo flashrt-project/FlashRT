@@ -13,7 +13,8 @@ def write(path, **data):
 
 
 @pytest.fixture
-def run(tmp_path, monkeypatch):
+def run(tmp_path, monkeypatch, request):
+    per_task = getattr(request, "param", 40)
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
     from pi05_lite_fit import report as r
 
@@ -208,11 +209,11 @@ def run(tmp_path, monkeypatch):
             "input_sha": ["noise"],
             "paths": ["0479"],
         }
-        for row in loop.starts(loop.SUITES, range(10), 40)
+        for row in loop.starts(loop.SUITES, range(10), per_task)
     }
 
     def arm(args, path, starts, mode, name):
-        assert args.report_only and len(starts) == 1200
+        assert args.report_only and len(starts) == 30 * per_task
         inputs = dict(policy)
         if name == "lite":
             inputs.update(manifest=r.digest(manifest), switch="switch")
@@ -225,7 +226,7 @@ def run(tmp_path, monkeypatch):
             root / "closed" / mode / "summary.json",
             full_transfer=True,
             mode=mode,
-            per_task=40,
+            per_task=per_task,
             seed=loop.SEED,
             bootstrap=loop.REPS,
             comparisons=[totals],
@@ -329,3 +330,10 @@ def test_demo_report_rejects_stale_fit_metadata(run, location, key):
     write(path, **{**r.read(path), key: "changed"})
     with pytest.raises(ValueError, match="demo_"):
         r.report(root)
+
+
+@pytest.mark.parametrize("run", [50], indirect=True)
+def test_expanded_transfer_report(run):
+    r, root = run
+    text = r.report(root)
+    assert "1,500 / 1,500" in text and "ten replay starts per task" in text

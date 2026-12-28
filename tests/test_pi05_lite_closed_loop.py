@@ -43,6 +43,36 @@ def test_transfer_plan_and_noise(closed, roll):
         assert not np.array_equal(z, roll.draw(suite, 4, 6, 0))
 
 
+def test_libero_10_is_a_separate_full_benchmark(closed):
+    opts = ["--checkpoint", "ck", "--lite-dir", "lite", "--out", "results"]
+    ten = [*opts, "--suite", "libero_10"]
+    assert closed.parse_args(opts).per_task == 40
+    args = closed.parse_args(ten)
+    assert args.per_task == 50
+    plan = closed.starts((args.suite,), args.tasks, args.per_task)
+    assert plan == [("libero_10", t, e) for e in range(50) for t in range(10)]
+    assert plan[:20] == closed.starts((args.suite,), args.tasks, 2)
+    with pytest.raises(ValueError, match="separately"):
+        closed.starts((args.suite, "goal"), args.tasks, 10)
+    for argv, count in [(ten, 51), (ten, 0), (opts, 51)]:
+        with pytest.raises(SystemExit):
+            closed.parse_args([*argv, "--per-task", str(count)])
+
+
+def test_full_suite_appends_only_the_replay_starts(closed):
+    from pi05_lite_fit import collect
+
+    flags = ["--checkpoint", "ck", "--lite-dir", "lite", "--out", "results", "--per-task", "50"]
+    assert closed.parse_args(flags).per_task == 50
+    original = closed.starts(closed.SUITES, range(10), 40)
+    full = closed.starts(closed.SUITES, range(10), 50)
+    assert full[:1200] == original
+    assert len(full) == len(set(full)) == 1500
+    assert set(full[1200:]) == {row for row in collect.plan("replay") if row[0] in closed.SUITES}
+    ten = closed.starts(("libero_10",), range(10), 50)
+    assert set(full + ten) == {(s, t, e) for s in closed.LIMITS for t in range(10) for e in range(50)}
+
+
 def test_paired_stratified_bootstrap(closed):
     rows = [{"suite": "goal", "task": i // 2, "fused": int(i < 2), "lite": int(i >= 2)} for i in range(4)]
     result = closed.comparison(rows)
@@ -191,6 +221,9 @@ def test_closed_loop_resume_report_and_tamper(closed, roll, tmp_path, monkeypatc
     args = ["--out", str(tmp_path), "--checkpoint", "ck", "--lite-dir", "lite", "--suite", "goal", "--tasks", "1"]
     pilot = args + ["--per-task", "1"]
     closed.main(pilot)
+    assert len(called) == 4
+    with pytest.raises(ValueError, match="separate output"):
+        closed.main([*pilot, "--suite", "libero_10", "--resume"])
     assert len(called) == 4
     with pytest.raises(FileExistsError, match="resume"):
         closed.main(pilot)

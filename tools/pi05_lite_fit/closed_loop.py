@@ -1,8 +1,10 @@
-"""Compare Pi0.5 Fused and Lite from paired LIBERO transfer starts.
+"""Compare Pi0.5 Fused and Lite from paired LIBERO starts.
 
 The simulator controls both policies from the same initial state with
 identical per-query noise. Later observations may diverge. New episodes are
-saved independently. Use --resume to extend a pilot and --report-only to
+saved independently. The default covers the three transfer suites. Run
+LIBERO-10 separately with --suite libero_10 and a separate output directory.
+Use --resume to extend a pilot and --report-only to
 recompute the comparison from completed episodes without GPU or simulator.
 """
 
@@ -38,13 +40,22 @@ PRIOR = range(2, 50, 5)
 
 
 def starts(suites, tasks, per_task):
-    """Order fixed starts by rank so larger balanced runs include all pilot starts."""
+    """Order starts by rank so larger runs include all pilot starts."""
+    if not 1 <= per_task <= 50:
+        raise ValueError("expected between 1 and 50 starts per task")
+    if "libero_10" in suites:
+        if len(suites) != 1:
+            raise ValueError("run LIBERO-10 separately from the transfer suites")
+        # Use the full set of benchmark starts, including previously evaluated ones.
+        return [("libero_10", task, e) for e in range(per_task) for task in sorted(tasks)]
     selections = []
     for suite in suites:
         for task in tasks:
             fresh = [i for i in range(50) if i not in PRIOR]
             fresh.sort(key=lambda e: digest(encoded(["transfer-fresh-v1", SEED, suite, task, e])))
-            for rank, e in enumerate(fresh[:per_task]):
+            # Preserve the original 40-start prefix for --resume. The last ten
+            # starts are also used for replay, in the original replay order.
+            for rank, e in enumerate((fresh + list(PRIOR))[:per_task]):
                 selections.append((rank, task, SUITES.index(suite), (suite, task, e)))
     return [row for _, _, _, row in sorted(selections)]
 
@@ -220,6 +231,10 @@ def evaluate(args):
     for mode in ("plain", "state") if args.mode == "both" else (args.mode,):
         dest = args.out / mode
         dest.mkdir(exist_ok=True)
+        # The two protocols share arm names and summary filenames.
+        ten = args.suite == "libero_10"
+        if any(p.name.startswith("libero_10-") != ten for p in (dest / "fused").glob("*-t*-e*.json")):
+            raise ValueError("use separate output directories for LIBERO-10 and transfer results")
         base, fused = _arm(args, dest / "fused", selected, mode, "fused")
         trial, lite = _arm(args, dest / "lite", selected, mode, "lite")
         for key in ("simulator", "render_all", "script", "capture"):
@@ -240,11 +255,17 @@ def evaluate(args):
             "per_task": args.per_task,
             "seed": SEED,
             "bootstrap": REPS,
-            "full_transfer": len(rows) == 1200,
+            "full_transfer": args.suite == "all" and len(args.tasks) == 10 and args.per_task in (40, 50),
             "comparisons": comparisons,
             "fused_signature": base["signature"],
             "lite_signature": trial["signature"],
-            "note": "Paired within suite and task. Intervals for pilot runs are descriptive only.",
+            "note": (
+                "LIBERO-10 includes previously evaluated starts."
+                if args.suite == "libero_10"
+                else "Includes replay starts. All policies replan from their own observations."
+                if args.per_task > 40
+                else "Paired within suite and task. Intervals for pilot runs are descriptive only."
+            ),
         }
         _table(dest / "pairs.csv", rows)
         _table(dest / "comparisons.csv", comparisons)
@@ -257,13 +278,20 @@ def parse_args(argv=None):
     add_runtime_args(p)
     p.add_argument("--lite-dir", type=Path, required=True, help="Fitted bundle in the policy environment")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--per-task", type=int, choices=range(1, 41), metavar="N", default=40)
+    p.add_argument("--per-task", type=int, metavar="N", help="Defaults to 50 for LIBERO-10 and 40 for transfer")
     p.add_argument("--tasks", type=int, nargs="+", choices=range(10), default=list(range(10)))
-    p.add_argument("--suite", choices=("all", *SUITES), default="all")
+    p.add_argument(
+        "--suite", choices=("all", *SUITES, "libero_10"), default="all",
+        help="'all' runs the three transfer suites. Choose libero_10 for a separate benchmark.",
+    )
     p.add_argument("--mode", choices=("plain", "state", "both"), default="both")
     p.add_argument("--resume", action="store_true", help="Validate existing episodes and run missing starts")
     p.add_argument("--report-only", action="store_true", help="Recompute the tables without starting any workers")
     args = p.parse_args(argv)
+    if args.per_task is None:
+        args.per_task = 50 if args.suite == "libero_10" else 40
+    if not 1 <= args.per_task <= 50:
+        p.error("--per-task must be between 1 and 50")
     if args.jobs < 1 or len(set(args.tasks)) != len(args.tasks):
         p.error("use a positive worker count and unique tasks")
     return args
