@@ -44,7 +44,6 @@ the same scales.
 from __future__ import annotations
 
 import gc
-import logging
 import sys
 
 import torch
@@ -59,7 +58,6 @@ from flash_rt.hosts.lerobot._attach import (
     write_calibration,
 )
 
-logger = logging.getLogger(__name__)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach",
            "predict_chunk", "read_calibration", "write_calibration"]
@@ -71,15 +69,23 @@ ACTION_WIDTH = 132
 # Per hardware: the tiers offered, the default, and whether this binding has
 # been checked against LeRobot on that hardware.
 HARDWARE = {
-    "rtx_sm120": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
+    "rtx_sm120": {"tiers": ("fp8", "nvfp4", "fused"), "default": "fp8", "verified": True},
+    "rtx_sm89": {"tiers": ("fp8", "fused"), "default": "fp8", "verified": ("fp8",)},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
 }
 
 # Each tier as the frontend class computing it. Both have the FP8 backbone (the
 # image path's ViT in FP16); "fp8" runs the DiT in bf16 with FP8 FFN and
-# self-attention QKV, "nvfp4" runs the DiT and its cross K/V on NVFP4.
+# self-attention QKV, "nvfp4" runs the DiT and its cross K/V on NVFP4. "fused" is another pipeline: the whole policy
+# in kernels made for two 256 x 256 views and up to 32 text tokens, a row at a time.
 TIERS = {
     "fp8": ("flash_rt.frontends.torch.groot_n17_rtx_fp8", "GrootN17TorchFrontendRtxFP8"),
     "nvfp4": ("flash_rt.frontends.torch.groot_n17_rtx_fp4", "GrootN17TorchFrontendRtxFP4"),
+}
+# Thor's own frontends: the same split, its ViT in FP8 on the image path too.
+THOR_TIERS = {
+    "fp8": ("flash_rt.frontends.torch.groot_n17_thor_fp8", "GrootN17TorchFrontendThorFP8"),
+    "nvfp4": ("flash_rt.frontends.torch.groot_n17_thor_fp4", "GrootN17TorchFrontendThorFP4"),
 }
 
 # The model the pipeline computes, as read from the policy's model config;
@@ -92,6 +98,11 @@ _MODEL = {
     "dit": (32, 32, 48, True, 1024), "vl_self_attention": (4, 32, 64),
     "llm": (16, 2048, 16, 8, 128), "mrope": ((24, 20, 20), 5_000_000.0, True),
     "vit": (24, (5, 11, 17), 16, 2, 2, 1024, 2048),
+}
+
+FUSED = {
+    "rtx_sm120": ("flash_rt.frontends.torch.groot_n17_rtx_fused", "GrootN17TorchFrontendRtxFused"),
+    "rtx_sm89": ("flash_rt.frontends.torch.groot_n17_rtx_fused_sm89", "GrootN17TorchFrontendRtxFusedSm89"),
 }
 
 PREFIX = "_groot_model."
@@ -168,15 +179,7 @@ def check_supported(policy) -> None:
 
 def resolve_tier(precision: str | None, hardware: str) -> str:
     """The tier to run: ``precision`` or the hardware's default, refused where it is not offered."""
-    entry = HARDWARE.get(hardware)
-    if entry is None:
-        raise Unsupported(f"hardware {hardware!r}; this binding runs on {sorted(HARDWARE)}")
-    tier = entry["default"] if precision is None else precision
-    if tier not in TIERS:
-        raise Unsupported(f"precision {tier!r}; the tiers are {sorted(TIERS)}")
-    if tier not in entry["tiers"]:
-        raise Unsupported(f"precision {tier!r} on {hardware}; it offers {list(entry['tiers'])}")
-    return tier
+    return _attach.resolve_tier(HARDWARE, precision, hardware)
 
 
 class Frontends:
@@ -232,6 +235,12 @@ class Frontends:
         """The frontend of this row's layout (a fork built the first time the layout appears)."""
         entry = self.layouts.get(row["key"])
         if entry is None:
+            if self.lerobot_tier == "fused":
+                from flash_rt.hosts.lerobot._groot_fused import refusal
+
+                why = refusal(row)
+                if why is not None:
+                    raise Unsupported(f'{why}; the other precisions take it')
             frontend = self.base.fork()
             with self._rng_kept():
                 frontend.set_prompt(aux=row["aux"])
@@ -290,16 +299,25 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     check_supported(policy)
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
-    if not HARDWARE[hardware]["verified"] and not allow_unverified:
-        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
-                       "against LeRobot there yet; compare its actions before running a robot on it "
-                       "(allow_unverified=True silences this)", tier, hardware)
-    module, name = TIERS[tier]
-    cls = host_frontend_class(getattr(importlib.import_module(module), name))
+    if not allow_unverified:
+        _attach.warn_unverified(HARDWARE, tier, hardware)
+    on_thor, fused = hardware == "thor", tier == "fused"
+    module, name = FUSED[hardware] if fused else (THOR_TIERS if on_thor else TIERS)[tier]
+    native = getattr(importlib.import_module(module), name)
     config = policy.config
     model = policy._groot_model
     frontend_kwargs = dict(frontend_kwargs)
-    frontend_kwargs.setdefault("image_embeds_from_pixels", True)    # LeRobot's processor gives pixel values
+    if fused:
+        from flash_rt.hosts.lerobot import _groot_fused
+
+        if len(config.image_features) != _groot_fused.P.VIEWS:
+            raise Unsupported(f"{len(config.image_features)} cameras; the fused pipeline takes {_groot_fused.P.VIEWS}")
+        cls = _groot_fused.host_frontend_class(native)
+        frontend_kwargs["steps"] = model.action_head.num_inference_timesteps
+    else:
+        cls = host_frontend_class(native)
+        if not on_thor:         # its frontends have no such option: they always take pixel values here
+            frontend_kwargs.setdefault("image_embeds_from_pixels", True)    # LeRobot's processor gives pixel values
     base = cls(None, weights=_ModelNames(policy.state_dict()), num_views=len(config.image_features),
                embodiment_tag=config.embodiment_tag, device=f"cuda:{torch.cuda.current_device()}",
                **frontend_kwargs)
@@ -485,6 +503,7 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
 # ── attach / detach ───────────────────────────────────────────────────
 
 KERNEL_COMPONENT = "groot_n17"
+TIER_COMPONENTS = {"fused": "groot_n17-fused"}
 
 
 def attach(policy, frontend=None, **options):

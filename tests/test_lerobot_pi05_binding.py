@@ -9,7 +9,8 @@ What this file protects:
   * the refusals: every policy option the pipeline does not compute is
     refused by name before anything is built;
   * the inputs: the views come from the policy's own image preparation,
-    the prompt is the ids under each row's mask, a masked camera is refused;
+    the prompt is the ids under each row's mask; an empty camera slot is left
+    out, a view missing otherwise is refused;
   * the rows: a batch runs row by row, each row with its own prompt and
     noise, cut to the action dimension; or, where the frontend offers it
     and batching is "auto", as one batched pass of every row (one row, or
@@ -104,6 +105,7 @@ class _Frontend:
     """Records what the binding asks of the frontend."""
 
     calibrated = True
+    num_views = 2
 
     def __init__(self, holds_calibration=True, fp8=True):
         self.prompts, self.views, self.noises = [], [], []
@@ -111,6 +113,10 @@ class _Frontend:
         self.fp8 = fp8
         self.calls = []
         self.state = {"format": 1, "identity": {}, "scales": {"a": 1.0}, "method": "stand-in"}
+
+    def set_num_views(self, views):
+        self.calls.append(("views", views))
+        self.num_views = views
 
     def calibrate_samples(self, samples, percentile=99.9):
         self.calls.append(("calibrate", [list(s["prompt_tokens"]) for s in samples], percentile))
@@ -163,7 +169,6 @@ def test_view_gives_the_loader_the_nested_siglip_names():
     ({"use_proprioceptive_memory": True}, "proprioceptive memory"),
     ({"rtc_config": object()}, "real-time chunking"),
     ({"n_obs_steps": 2}, "observation step"),
-    ({"empty_cameras": 1}, "empty camera"),
     ({"use_relative_actions": True}, "relative actions"),
     ({"image_resolution": (256, 256)}, "image_resolution"),
     ({"max_action_dim": 24}, "max_action_dim"),
@@ -177,6 +182,20 @@ def test_view_gives_the_loader_the_nested_siglip_names():
 def test_options_the_pipeline_does_not_compute_are_refused(overrides, words):
     with pytest.raises(binding.Unsupported, match=words):
         binding.check_supported(_Policy(_config(**overrides)))
+
+
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_the_token_embeddings_are_those_lerobot_embeds_with(prefix):
+    """LeRobot trains ``embed_tokens`` and leaves ``lm_head``, which the loader reads, as it was."""
+    trained, stale = torch.ones(3, 2), torch.zeros(3, 2)
+    head = prefix + "paligemma_with_expert.paligemma.lm_head.weight"
+    embeddings = prefix + "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+    expert = prefix + "paligemma_with_expert.gemma_expert.lm_head.weight"
+    for source in ({head: stale, embeddings: trained, expert: stale}, {embeddings: trained, head: stale},
+                   {embeddings: trained}):
+        assert binding._PipelineNames(source)[head] is trained
+    assert binding._PipelineNames({head: stale})[head] is stale         # openpi's checkpoints have only this one
+    assert binding._PipelineNames({embeddings: trained, expert: stale})[expert] is stale
 
 
 def test_a_peft_wrapped_policy_is_refused():
@@ -228,11 +247,50 @@ def test_ids_outside_the_embedding_table_are_refused_before_anything_changes():
     assert taken == [[0, 9]] and frontend._last_prompt_call == ("tokens", (0, 9), True)
 
 
-def test_a_masked_camera_is_refused():
-    policy = _Policy()
-    policy._preprocess_images = lambda batch: (_views(1), [torch.ones(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool)])
-    with pytest.raises(binding.Unsupported, match="masked camera"):
-        binding.model_inputs(policy, {TOKENS: torch.ones(1, 3, dtype=torch.long), MASK: torch.ones(1, 3, dtype=torch.bool)})
+def _given(policy, *views):
+    """``policy`` prepares these (view, mask) pairs, as LeRobot does: the views it has, then a masked blank for each
+    camera it names and does not have."""
+    policy._preprocess_images = lambda batch: ([v for v, _ in views], [m for _, m in views])
+    rows = views[0][0].shape[0]
+    return {TOKENS: torch.ones(rows, 3, dtype=torch.long), MASK: torch.ones(rows, 3, dtype=torch.bool)}
+
+
+ON, OFF = torch.ones(2, dtype=torch.bool), torch.zeros(2, dtype=torch.bool)
+
+
+def test_a_camera_the_robot_does_not_have_is_left_out():
+    names = ["observation.images.a", "observation.images.b", "observation.images.empty_camera_0"]
+    policy = _Policy(_config(empty_cameras=1, image_features=dict.fromkeys(names)))
+    binding.check_supported(policy)
+    assert binding.camera_views(policy.config) == 2
+    a, b = _views(2)
+    blank = -torch.ones_like(a)
+    views, _ = binding.model_inputs(policy, _given(policy, (a, ON), (b, ON), (blank, OFF)))
+    assert views.shape[1] == 2 and torch.equal(views[:, 1], b.permute(0, 2, 3, 1))
+    with pytest.raises(binding.Unsupported, match="some rows"):
+        binding.model_inputs(policy, _given(policy, (a, ON), (b, torch.tensor([True, False])), (blank, OFF)))
+
+
+def test_the_first_observations_say_how_many_cameras_there_are():
+    policy, (a, b) = _Policy(), _views(2)
+    one = _given(policy, (a, ON), (-torch.ones_like(b), OFF))
+    frontend = _Frontend(holds_calibration=False)
+    binding.predict_chunk(frontend, policy, one)
+    assert [c[0] for c in frontend.calls[:2]] == ["views", "calibrate"] and frontend.num_views == 1
+    binding.predict_chunk(frontend, policy, one)
+    assert [c[0] for c in frontend.calls].count("views") == 1
+    with pytest.raises(binding.Unsupported, match="2 camera views in the batch; the pipeline is calibrated on 1"):
+        binding.predict_chunk(frontend, policy, _given(policy, (a, ON), (b, ON)))
+
+
+def test_a_calibration_brings_its_camera_count_to_a_frontend_without_one():
+    from flash_rt.hosts.lerobot._pi05_frontend import check_identity
+    mine = {"weights": "w", "num_views": 3}
+    check_identity({"weights": "w", "num_views": 2}, mine, any_views=True)
+    for theirs, any_views in (({"weights": "w", "num_views": 2}, False), ({"weights": "x", "num_views": 2}, True),
+                              ({"weights": "w"}, True), ({"weights": "w", "num_views": 3, "precision": "nvfp4"}, True)):
+        with pytest.raises(ValueError, match="calibration was measured with"):
+            check_identity(theirs, mine, any_views=any_views)
 
 
 def test_rows_run_one_by_one_with_their_own_prompt_and_noise():
@@ -350,6 +408,7 @@ def test_each_hardware_has_its_default_tier(hardware, default):
 
 
 def test_unverified_hardware_runs_with_a_warning(monkeypatch, caplog):
+    monkeypatch.setitem(binding.HARDWARE, "rtx_sm89", {**binding.HARDWARE["rtx_sm89"], "verified": False})
     def reached(hardware):
         raise LookupError(hardware)
 
@@ -366,17 +425,30 @@ def test_unverified_hardware_runs_with_a_warning(monkeypatch, caplog):
     assert not caplog.text
 
 
-def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypatch):
+def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypatch, caplog):
     built = {}
 
     class Thor:
         def __init__(self, weights, **options):
             built.update(options)
 
-    monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor", types.SimpleNamespace(HostPi05Thor=Thor))
+        def effective_precision(self):
+            return {"decoder": "fp8"}
+
+    class ThorFP4(Thor):
+        def effective_precision(self):
+            return {"decoder": "nvfp4" if built["chunk_size"] == 10 else "fp8"}
+
+    monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor",
+                        types.SimpleNamespace(HostPi05Thor=Thor, HostPi05ThorFP4=ThorFP4))
     frontend = binding.build_frontend(_Policy(), hardware="thor", batching="auto")
     assert built == {"num_views": 2, "chunk_size": 50}
-    assert frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
+    assert type(frontend) is Thor and frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
+    with caplog.at_level("INFO"):
+        binding.build_frontend(_Policy(_config(chunk_size=10)), hardware="thor", precision="nvfp4")
+        assert not caplog.records
+        assert type(binding.build_frontend(_Policy(), hardware="thor", precision="nvfp4")) is ThorFP4
+    assert "chunk_size of 50 runs the action decoder in fp8" in caplog.text
     with pytest.raises(binding.Unsupported, match="takes 10"):
         binding.build_frontend(_Policy(_config(num_inference_steps=5)), hardware="thor")
     with pytest.raises(binding.Unsupported, match="options on thor"):
@@ -538,6 +610,34 @@ def test_attach_replaces_the_method_moves_the_weights_and_detach_restores_both()
 
 
 @requires_gpu
+def test_a_chunk_is_computed_alike_whatever_the_callers_loop_has_around_it():
+    """LeRobot's loops call under inference mode, under autocast with use_amp, and from a thread of their own."""
+    import threading
+
+    policy, frontend = _Policy().cuda(), _Frontend()
+    binding.attach(policy, frontend=frontend)
+    batch = {VIEWS: _views(1), TOKENS: torch.ones(1, 2, dtype=torch.long, device="cuda"),
+             MASK: torch.ones(1, 2, dtype=torch.bool, device="cuda")}
+    seen, compute = [], frontend.infer_normalized
+
+    def infer_normalized(*args, **kwargs):
+        seen.append((torch.is_inference_mode_enabled(), torch.is_autocast_enabled("cuda"), torch.is_grad_enabled()))
+        return compute(*args, **kwargs)
+
+    def loop():
+        with torch.inference_mode(), torch.autocast("cuda"):
+            policy.predict_action_chunk(batch)
+
+    frontend.infer_normalized = infer_normalized
+    thread = threading.Thread(target=loop)
+    thread.start()
+    thread.join()
+    policy.predict_action_chunk(batch)
+    assert seen == [(False, False, False)] * 2
+    binding.detach(policy)
+
+
+@requires_gpu
 def test_attach_without_offload_keeps_the_weights_on_the_device():
     policy = _Policy().cuda()
     binding.attach(policy, frontend=_Frontend(), offload_policy=False)
@@ -689,6 +789,22 @@ def test_in_memory_weights_convert_to_what_the_file_converts_to():
             assert tensor.dtype == other.dtype and torch.equal(tensor, other), name
         else:
             assert tensor == from_memory[name], name
+
+
+@requires_gpu_ckpt
+def test_the_converted_model_embeds_with_the_table_lerobot_trains():
+    from safetensors.torch import load_file
+    from flash_rt.frontends.torch.pi05_rtx import convert_pi05_safetensors
+    _release()
+    weights = load_file(os.path.join(CKPT_PI05, "model.safetensors"))
+    head, = (name for name in weights if name.endswith(binding._LM_HEAD))
+    trained = weights[head] * 1.5
+    converted = {}
+    for name, source in {"trained": {**weights, head.removesuffix(binding._LM_HEAD) + binding._EMBEDDINGS: trained},
+                         "one table": {**weights, head: trained}}.items():
+        _release()
+        converted[name] = convert_pi05_safetensors(binding._PipelineNames(source))["embedding_weight"].cpu()
+    assert torch.equal(converted["trained"], converted["one table"])
 
 
 @requires_gpu_ckpt

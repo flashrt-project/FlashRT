@@ -193,13 +193,55 @@ def test_another_gr00t_model_is_refused():
 def test_tiers_per_hardware():
     assert binding.resolve_tier(None, "rtx_sm120") == "fp8"
     assert binding.resolve_tier("nvfp4", "rtx_sm120") == "nvfp4"
+    assert binding.resolve_tier(None, "rtx_sm89") == binding.resolve_tier(None, "thor") == "fp8"
+    assert binding.resolve_tier("nvfp4", "thor") == "nvfp4"
+    assert binding.resolve_tier("fused", "rtx_sm120") == binding.resolve_tier("fused", "rtx_sm89") == "fused"
+    with pytest.raises(binding.Unsupported, match="precision"):
+        binding.resolve_tier("fused", "thor")
+    with pytest.raises(binding.Unsupported, match="precision"):
+        binding.resolve_tier("nvfp4", "rtx_sm89")
     with pytest.raises(binding.Unsupported, match="hardware"):
-        binding.resolve_tier(None, "thor")
+        binding.resolve_tier(None, "rtx_sm90")
     with pytest.raises(binding.Unsupported, match="precision"):
         binding.resolve_tier("bf16", "rtx_sm120")
 
 
 # ── inputs ────────────────────────────────────────────────────────────
+
+def test_a_thor_frontend_takes_a_frame_as_the_host_has_it():
+    """The native Thor class behind ThorFrames: a prompt from token ids and pixels alone, another prompt of the layout
+    embedded per frame, and the frame's features before the action head."""
+    from flash_rt.hosts.lerobot._groot_thor import ThorFrames
+
+    class Native:
+        device = "cpu"
+
+        def __init__(self):
+            self._embed_tokens_w = torch.arange(20, dtype=torch.float16)[:, None].repeat(1, 4)
+            self.seen = []
+
+        def set_prompt(self, *, aux, prompt=None):
+            self.seen.append(aux)
+            self._kbb_llm_base = torch.zeros(aux["llm_input_embeds"].shape[1], 4, dtype=torch.float16)
+
+        def run_backbone_graph(self, aux):
+            return self._kbb_llm_base.clone()
+
+        def infer(self, state, **kwargs):
+            return self._backbone_features, kwargs
+
+    class Host(ThorFrames, Native):
+        def _use_merger_fp16(self):
+            pass
+
+    host = Host()
+    frame = {"input_ids": torch.tensor([[3, 1, 2]]), "pixel_values": torch.zeros(4, 1536)}
+    host.set_prompt(aux=frame)
+    assert host.seen[0]["pixel_values"] is frame["pixel_values"]
+    for ids in ([3, 1, 2], [5, 6, 7]):
+        features, passed = host.infer(None, aux={**frame, "input_ids": torch.tensor([ids])}, initial_noise="noise")
+        assert features[:, 0].tolist() == ids and passed == {"initial_noise": "noise"}
+
 
 def test_rows_are_the_ids_at_their_real_length_with_their_own_images():
     fe = _frontends()
@@ -406,6 +448,107 @@ def test_batching_is_an_option_of_a_given_frontend_and_a_calibration_change_drop
     fe.batches["layout"] = object()
     fe.load_calibration_state({"format": 1})
     assert fe.batches == {}
+
+
+# ── the fused tier ────────────────────────────────────────────────────
+
+def _row(text, side=16, views=2):
+    n = views * (side // 2) ** 2
+    return {"key": (n + text, tuple(range(2, 2 + n)), ((1, side, side),) * views)}
+
+
+def test_the_fused_tier_says_what_it_does_not_compute():
+    from flash_rt.hosts.lerobot import _groot_fused
+
+    assert _groot_fused.refusal(_row(32)) is None
+    assert "32 text tokens" in _groot_fused.refusal(_row(33))
+    assert _groot_fused.refusal(_row(16, side=14)) and _groot_fused.refusal(_row(16, views=1))
+    fe = binding.Frontends(_Base(True), tier="fused", image_token_id=IMG, horizon=16, steps=4)
+    with pytest.raises(binding.Unsupported, match="33.*the other precisions take it"):
+        fe.for_row(_row(33))
+    assert fe.base.forks == []
+
+
+def test_a_tier_nobody_compared_on_that_hardware_warns(caplog):
+    from flash_rt.hosts.lerobot import _attach
+
+    for tier, hardware, warned in (("fused", "rtx_sm120", False), ("fp8", "rtx_sm89", False), ("fused", "rtx_sm89", True)):
+        caplog.clear()
+        _attach.warn_unverified(binding.HARDWARE, tier, hardware)
+        assert ("not been checked" in caplog.text) is warned, (tier, hardware)
+
+
+def test_the_fused_tier_has_kernels_of_its_own(monkeypatch):
+    from flash_rt.hosts import _build, _targets
+    from flash_rt.hosts.lerobot import _attach
+
+    asked = []
+    monkeypatch.setattr(_attach, "ensure_native_extensions", lambda model: asked.append(model))
+    monkeypatch.setattr(_attach, "detect_arch", lambda: "rtx_sm120")
+    monkeypatch.setattr(binding, "build_frontend", lambda policy, **kw: _frontends())
+    for precision in (None, "nvfp4", "fused"):
+        policy = _policy()
+        policy.parameters = lambda: iter([types.SimpleNamespace(device=torch.device("cuda", 0))])
+        monkeypatch.setattr(torch.cuda, "device", lambda device: __import__("contextlib").nullcontext())
+        binding.attach(policy, offload_policy=False, precision=precision)
+    assert asked == ["groot_n17", "groot_n17", "groot_n17-fused"]
+    shared, fused = _targets.TARGETS["rtx_sm120"], _targets.MODELS["groot_n17-fused"]["rtx_sm120"]
+    assert fused.options.items() > shared.options.items()       # its build serves the other precisions too
+    path, why = _build.find_nvcc("12.8", "sm120", fused.toolkit)
+    assert path is None and "PyTorch built with CUDA 13" in why
+
+
+def _fused(keeps_scales=True):
+    """The host mixin over a stand-in for the native fused frontend."""
+    from flash_rt.hosts.lerobot._groot_fused import HostFusedMixin
+
+    class Native:
+        def __init__(self, weights):
+            self._weights_mapping, self.embodiment_tag, self.made, self.latency_records = weights, "libero_sim", [], []
+
+        def _make_weights(self, position, steps):
+            self.made.append(steps)
+            self._weights, self._weights_held = {"w": 1}, ["held"]
+            self._image_kv = (None, None, None, torch.tensor([2.0]))
+
+        def set_prompt(self, *, aux, prompt=None, num_inference_timesteps=4):
+            self._make_weights(None, num_inference_timesteps)
+            self._operand_scales = [torch.tensor([float(v)]) for v in aux["scales"]]
+            self._image_alpha = self._operand_scales[1] * self._image_kv[3]
+            self._weights["text_gs"] = id(self._operand_scales[0])
+
+    cls = type("Host", (HostFusedMixin, Native), {"native": Native, "_DIT_QUANT": "nvfp4_fused" if keeps_scales else "int4"})
+    return cls({"a": torch.arange(4.0)}, steps=3)
+
+
+def test_the_fused_layouts_share_one_set_of_weights_and_one_calibration():
+    base = _fused()
+    assert not base.holds_calibration
+    base.calibrate_samples([{"scales": (1.0, 5.0)}])
+    a, b = base.fork(), base.fork()
+    a.set_prompt(aux={"scales": (7.0, 7.0)})
+    b.set_prompt(aux={"scales": (8.0, 8.0)})
+    assert base.made == [3]                                                 # once, for the policy's steps
+    assert a._weights_held is b._weights_held and a._weights is not b._weights
+    for layout in (a, b):                                                   # not the frame each was prepared on
+        assert [float(s) for s in layout._operand_scales] == [1.0, 5.0] and float(layout._image_alpha) == 10.0
+
+
+def test_the_fused_calibration_is_a_value_of_these_weights():
+    base = _fused()
+    base.calibrate_samples([{"scales": (1.0, 5.0)}, {"scales": (3.0, 4.0)}], percentile=100.0)
+    state = json.loads(json.dumps(base.calibration_state()))
+    assert state["scales"] == {"text": 3.0, "image": 5.0} and state["samples"] == 2
+    other = _fused()
+    other.load_calibration_state(state)
+    assert other.calibration_state() == state
+    changed = _fused()
+    changed._weights_mapping["a"][0] = 9.0
+    with pytest.raises(ValueError, match="weights"):
+        changed.load_calibration_state(state)
+    with pytest.raises(ValueError, match="not a calibration"):
+        other.load_calibration_state({"format": 1, "scales": {"backbone": {}}})
+    assert _fused(keeps_scales=False).holds_calibration                     # SM89 keeps nothing from a frame
 
 
 # ── GPU: the policy's own tables, prompt switches, the calibration artifact ──
@@ -838,6 +981,81 @@ def test_the_nvfp4_tier_holds_its_cross_kv_scales_and_shares_its_weights(lerobot
     assert [torch.equal(binding.predict_chunk(fe, policy, b, noise=noise), o) for b, o in zip(batches, outs)] == [True] * 2
     fe.lerobot_batching = "auto"
     assert [torch.equal(binding.predict_chunk(fe, policy, b, noise=noise), o) for b, o in zip(batches, passed)] == [True] * 2
+    del fe
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+@requires_gpu_ckpt
+def test_the_bits_do_not_depend_on_the_loop_around_the_call(lerobot_groot):
+    """The first call from a thread, under inference mode and autocast, then plain ones: LeRobot's loops do all three."""
+    import threading
+
+    policy, pre = lerobot_groot
+    frames = [{k: v.cuda() if torch.is_tensor(v) else v for k, v in _frame(pre, seed, TASKS[1]).items()} for seed in (51, 53)]
+    noise = torch.randn(1, 40, 132, generator=torch.Generator().manual_seed(15)).cuda()
+
+    def chunks():
+        return [policy.predict_action_chunk(frame, noise=noise).clone() for frame in frames]
+
+    def loop():
+        with torch.inference_mode(), torch.autocast("cuda"):
+            under.extend(chunks())
+
+    policy.cuda()
+    try:
+        binding.attach(policy, precision="nvfp4", sample_batch=frames)
+        under = []
+        thread = threading.Thread(target=loop)
+        thread.start()
+        thread.join()
+        with torch.no_grad():
+            plain = chunks()
+        assert len(under) == 2 and all(torch.equal(a, b) for a, b in zip(under, plain))
+        binding.detach(policy)
+    finally:
+        policy.cpu()
+        torch.cuda.empty_cache()
+
+
+@requires_gpu_ckpt
+def test_the_fused_tier(lerobot_groot, tmp_path):
+    from flash_rt.hosts.lerobot._groot_fused import HostFusedMixin
+
+    policy, pre = lerobot_groot
+    try:
+        import flash_rt.flash_rt_kernels as fvk
+    except ImportError:
+        pytest.skip("needs the native extensions")
+    if not (hasattr(fvk, "groot_n17_fused_kernels") or hasattr(fvk, "fused_sm89_kernels")):
+        pytest.skip("needs a build with the fused GR00T N1.7 kernels")
+    # Pictures where no precision is near closing or opening the gripper: on others (seeds 50 and 52)
+    # rounding alone turns one step of it over, in any tier.
+    batches = [_frame(pre, 51, TASKS[1]), _frame(pre, 53, TASKS[3 % len(TASKS)])]
+    noise = torch.randn(1, 40, 132, generator=torch.Generator().manual_seed(15)).cuda()
+    fe = _frontends_of(policy, "fused")
+    assert isinstance(fe.base, HostFusedMixin)
+    binding.calibrate(fe, policy, batches, save_to=tmp_path / "fused.json")
+    outs = [binding.predict_chunk(fe, policy, b, noise=noise).clone() for b in batches]
+    first, second = fe.layouts.values()
+    assert first._weights_held is second._weights_held
+    del first, second, fe
+    gc.collect()
+    torch.cuda.empty_cache()
+    policy.cuda()
+    try:
+        for b, out in zip(batches, outs):
+            b = {k: v.cuda() if torch.is_tensor(v) else v for k, v in b.items()}
+            with torch.no_grad():
+                own = policy.predict_action_chunk(b, noise=noise)[:, :out.shape[1], :out.shape[2]]
+            assert _cos(out, own) > 0.998
+    finally:
+        policy.cpu()
+        torch.cuda.empty_cache()
+    fe = _frontends_of(policy, "fused")
+    fe.load_calibration_state(binding.read_calibration(tmp_path / "fused.json"))
+    again = [binding.predict_chunk(fe, policy, b, noise=noise) for b in reversed(batches)][::-1]
+    assert [torch.equal(a, o) for a, o in zip(again, outs)] == [True, True]
     del fe
     gc.collect()
     torch.cuda.empty_cache()

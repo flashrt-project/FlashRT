@@ -13,16 +13,77 @@ lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
 
 | | π0.5 | GR00T N1.7 | prebuilt |
 |---|---|---|---|
-| SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4 | yes |
-| SM89: RTX 4090 | fp8 (default), bf16 | – | build |
+| SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4, fused | yes, fused: build |
+| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 (default), fused | build |
 | SM90: H100 | bf16 | – | build |
 | SM80: A100, A800 | bf16 | – | build |
-| SM110: Jetson AGX Thor | fp8, 10 denoising steps, one observation at a time | – | build |
+| SM110: Jetson AGX Thor | fp8 (default), nvfp4; 10 denoising steps, one observation at a time | fp8 (default), nvfp4 | build |
 
-The binding's `HARDWARE` table (`flash_rt/hosts/lerobot/pi05.py`, `groot.py`) says what is offered. A row whose
-`verified` is false runs the native pipeline of that hardware but has not been compared with LeRobot's own actions
-there: it logs a warning. SM120, SM80 (A800) and Thor have been compared; SM89 and SM90 have not. Hardware without a
-row is refused by name before anything is downloaded or built.
+On Thor, π0.5's nvfp4 computes the action decoder in NVFP4 for a `chunk_size` of 10 and in FP8 for any other.
+
+GR00T's `fused` (`--policy.runtime_kwargs='{"precision": "fused"}'`) is another pipeline: the whole policy in kernels
+written for one shape, two 256 × 256 pictures and up to 32 text tokens. On an RTX 5090 a chunk takes 3.5 ms, 14 ms in
+fp8. The rows of a batch run one after another, and what does not fit the shape is refused by name. Its kernels are a
+build of their own, which on SM120 needs a PyTorch built with CUDA 13: CUDA 12's assembler does not take them.
+
+More policies, each with kernels of its own that are built on the machine the first time:
+
+| policy | hardware | tiers | what it computes |
+|---|---|---|---|
+| X-VLA | SM120 | nvfp4 (default), fp8, bf16 | the released shape: 50 prompt tokens, two cameras and an empty one, 30 actions of width 20; any domain and any number of denoising steps |
+| VLA-JEPA | SM120, with a PyTorch built with CUDA 13 | fp8 (default), nvfp4, bf16 | cameras resized to 224 × 224, a robot state; any chunk size and number of denoising steps; prompts of up to 512 tokens, the pictures' and the action queries' among them |
+| LaWAM | SM120, with a PyTorch built with CUDA 13 | w8a16 (default), bf16 | the released model (Qwen3-VL-2B cut to 16 layers): two cameras of 256 × 256, no robot state, up to 24 actions; any prompt, action rate and number of denoising steps |
+| MolmoAct2 | SM120, with a PyTorch built with CUDA 13 | nvfp4_fp8 (default), nvfp4, bf16 | the continuous actions of the released model: two cameras, prompts of up to 704 tokens, up to 32 actions, up to 23 denoising steps; no discrete actions, no real-time chunking, LoRA layers merged first |
+| DM05 | SM120 | fp8 (default), nvfp4 | 1 or 2 cameras, up to 1024 prompt tokens with the pictures', any chunk length and number of denoising steps; a chunk of more than 16 actions has its action expert in bfloat16, a shorter one in INT8 |
+
+These run on the kernels all RTX pipelines share:
+
+| policy | hardware | tiers | what it computes |
+|---|---|---|---|
+| π0 | SM120, SM89 | fp8 (default), fp16 | 1 to 3 cameras, 10 denoising steps, any chunk size. In fp8 the action expert stays in FP16; `"use_fp8_decoder": true` computes it in FP8 too, faster and further from LeRobot's actions |
+| π0-FAST | SM120 | bf16 | the policy's greedy tokens, for 1 to 3 cameras and up to 255 prompt tokens. The native pipeline's own FP8 is not offered: with it a third of the tokens are not the policy's |
+
+The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
+`verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
+LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
+π0.5 on SM90 and SM80, the others on SM120. Hardware without a row is refused by name before anything is downloaded or
+built.
+
+The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
+three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
+calibration decide the count, 1 to 3; once the pipeline is calibrated, another count is refused.
+
+LeRobot embeds the prompt with `embed_tokens` and trains that table alone, so a π0.5 or π0 fine-tuned there keeps the
+table it started from in `lm_head`. That is where these pipelines' own loaders read it, since openpi's checkpoints have
+one table under both names. The bindings give the loaders the trained one; the loaders know nothing of LeRobot, so run
+such a checkpoint through this runtime.
+
+## Against LeRobot's own actions
+
+`predict_action_chunk` on one observation, LeRobot's own (eager, the dtype of the checkpoint's config) and the default
+tier's; the cosine of the two action chunks is the worst of 8 LIBERO frames.
+
+| policy | card | LeRobot | `flashrt` | cosine |
+|---|---|---|---|---|
+| π0.5 | RTX 5090 | 99.9 ms | 15.5 ms, fp8 | 0.999 |
+| GR00T N1.7 | RTX 5090 | 59.8 ms | 14.0 ms, fp8 | 0.999 |
+| π0 | RTX 5060 Ti | 132 ms | 56.9 ms, fp8 | 0.9997 |
+| π0-FAST | RTX 5060 Ti | 552 ms | 310 ms, bf16 | 0.985, see below |
+| X-VLA | RTX 5060 Ti | 284 ms | 22.6 ms, nvfp4 | 0.9996 |
+| VLA-JEPA | RTX 5060 Ti | 69 ms | 18.5 ms, fp8 | 0.998 |
+| LaWAM | RTX 5060 Ti | 145 ms | 20.0 ms, w8a16 | 0.9999 |
+| MolmoAct2 | RTX 5060 Ti | 257 ms | 50.1 ms, nvfp4_fp8 | 0.9995 |
+| DM05 | RTX 5060 Ti | 361 ms | 85.6 ms, fp8 | 0.999 |
+
+π0-FAST writes its actions as tokens, and one token chosen otherwise changes the ones behind it. The pipeline's tokens
+differ from the policy's as often as the policy's own do between bfloat16 and float32, where the cosine falls to 0.977.
+
+The other tiers: DM05's and MolmoAct2's `nvfp4` take about an eighth less time and are further away (0.975 and 0.993);
+VLA-JEPA's `nvfp4` takes 9.0 ms, at 0.991.
+
+A tier with a calibration takes it from the first observation unless it is given one (`sample_batch`, `calibration`).
+What one frame shows is not the largest a policy will see, so the pipelines whose error grows with it hold their scales
+at twice the measured value.
 
 ## Where the native extensions come from
 
@@ -34,9 +95,10 @@ In order, for the device the policy is on:
 
 If none works, the error gives the reason for each. The runtime never falls back to the policy's own forward pass.
 
-The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]` (cmake, ninja, pybind11). It
-downloads the sources of the installed FlashRT version and CUTLASS, takes 6 minutes on a desktop with an RTX 5090 and
-longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it ahead of time:
+The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]`
+(cmake, ninja, pybind11). It downloads the sources of the installed FlashRT version and CUTLASS, takes 6 to 14 minutes a
+model on a desktop and longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it
+beforehand:
 
 ```bash
 python -c "from flash_rt.hosts._native import ensure_native_extensions as e; e('pi05')"
@@ -55,8 +117,9 @@ python -c "from flash_rt.hosts._native import ensure_native_extensions as e; e('
 An installed FlashRT asks the Hub for a component by the device's name, so publishing one is enough: no FlashRT
 release is needed for it to be found. A component is taken when all of this holds:
 
-- its repository is `flashrt/flashrt-<component>-<smXY>`: `core`, `fa2`, `pi05`, `groot-n17` with `sm80`, `sm89`,
-  `sm90`, `sm110`, `sm121` (on `sm110`, `fp4` in place of `fa2`);
+- its repository is `flashrt/flashrt-<component>-<smXY>`: `core`, `fa2` and the model's (`pi05`, `groot-n17`,
+  `groot-n17-fused`, `pi0`, `xvla`, ...) with `sm80`, `sm89`, `sm90`, `sm110`, `sm120`, `sm121` (on `sm110`, `fp4` and
+  `pi05-thor` in place of `fa2`);
 - its version is the `_VERSION` of `flash_rt/hosts/_native.py`, and its `_COMPONENT` is `(_SOURCE, _VERSION, role)`:
   every architecture of a version is built from the same kernel sources;
 - it has a variant for the torch and CUDA in use.
@@ -66,8 +129,9 @@ are built locally.
 
 ## Adding hardware
 
-1. A row in `flash_rt/hosts/_targets.py`: the extension modules its frontends import and the CMake options.
+1. A row in `flash_rt/hosts/_targets.py`: the extension modules its frontends import and the CMake options. Kernels only
+   one model needs go into `MODELS` there, so that nobody else compiles them.
 2. A row in the binding's `HARDWARE`, and the native frontend behind it. One derived from the RTX frontend needs
    nothing else; a frontend of its own (Thor's) gets a host subclass like `_pi05_thor.py`.
-3. Its actions compared with LeRobot's on the device; then `verified`.
+3. Its actions compared with LeRobot's on the device; then `verified` (true, or the tiers compared).
 4. Published components, when they are worth having.
