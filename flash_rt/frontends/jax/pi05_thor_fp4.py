@@ -36,6 +36,7 @@ from typing import Iterable
 import numpy as np
 
 from flash_rt.frontends.jax.pi05_thor import Pi05JaxFrontendThor
+from flash_rt.hardware.thor.shared_primitives import _gpu_copy
 from flash_rt.executors.fp4_utils_cb import (
     FP4ActScratchCB,
     FP4BufferCB,
@@ -222,6 +223,14 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
             import gc
             gc.collect()
 
+        if self.use_awq:
+            # Quantized again by the first calibration on a real frame.
+            self._awq_refit_src = {
+                layer: {name: w.astype(np.float16, copy=False)
+                        for name, w in weights.items()}
+                for layer, weights in src.items()
+            }
+
         # ── 2. Per-layer quantize (+ optional AWQ + P1) ──────────────
         for l in sorted(self._fp4_layers):
             gu_fp16 = src[l]['gate_up'].astype(np.float16, copy=False)
@@ -362,6 +371,7 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
         if self.use_p1_split_gu:
             self._fp4_scratch_p1_gate = FP4BufferCB(Se_max, He)
             self._fp4_scratch_p1_up   = FP4BufferCB(Se_max, He)
+            sc['p1_combiner'] = 'lut_native'
             sc['p1_gate_p4']  = self._fp4_scratch_p1_gate.packed_ptr
             sc['p1_gate_sfa'] = self._fp4_scratch_p1_gate.sfa_ptr
             sc['p1_up_p4']    = self._fp4_scratch_p1_up.packed_ptr
@@ -468,21 +478,21 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
         Q_dim = NHe * HDe; K_dim = HDe
         attn_scale = 1.0 / math.sqrt(float(HDe))
 
-        # Snapshot buffers (CudaBuffer) reused across samples; allocate once.
+        # Snapshot buffers (CudaBuffer), sized for the current prompt.
         # Use MANAGED memory so download() goes through memmove — device memcpy
         # has a ~16 MB single-shot limit on Thor and Se*He*fp16 can exceed it.
-        if not hasattr(self, "_awq_x_snap"):
-            self._awq_x_snap = {l: CudaBuffer.empty(Se * De, np.float16)
-                                for l in self._fp4_layers}
-            self._awq_h_snap = {l: CudaBuffer.empty(Se * He, np.float16)
-                                for l in self._fp4_layers}
-
-        x_snap = self._awq_x_snap
-        h_snap = self._awq_h_snap
+        x_snap = {l: CudaBuffer.empty(Se * De, np.float16)
+                  for l in self._fp4_layers}
+        h_snap = {l: CudaBuffer.empty(Se * He, np.float16)
+                  for l in self._fp4_layers}
 
         # All pointers as ints (shared_primitives-style).
         enc_bufs, enc_weights, enc_dims = self._build_enc_dicts(0)
-        x        = int(self.enc_x.ptr.value)
+        # The pass updates its residual in place, and the inference that
+        # follows on this frame reads enc_x: run on a copy.
+        residual = CudaBuffer.device_empty(Se * De, np.float16)
+        x        = int(residual.ptr.value)
+        _gpu_copy(x, self.enc_x.ptr.value, Se * De * 2, 0)
         x_fp8    = enc_bufs['x_fp8']
         qkv_buf  = enc_bufs['qkv']
         logits   = enc_bufs['logits']
@@ -588,10 +598,10 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
 
         De = int(self.De); He = int(self.He)
 
-        # Reload fp16 source weights from Orbax — same as Chunk 2's
-        # stash-or-reload logic, but we need them again since the stash
-        # is cleared after construction.
-        if not hasattr(self, "_awq_refit_src") or self._awq_refit_src is None:
+        # The first refit has the fp16 source weights from construction. They
+        # take gigabytes of host memory, so they are let go below, and a later
+        # refit reloads them from Orbax.
+        if getattr(self, "_awq_refit_src", None) is None:
             from flash_rt.core.weights.loader import load_weights, detect_format
             from flash_rt.core.weights.transformer import transform_jax_weights
             fmt = detect_format(self._checkpoint_path)
@@ -611,7 +621,7 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
             del engine_w
             import gc; gc.collect()
 
-        src = self._awq_refit_src
+        src, self._awq_refit_src = self._awq_refit_src, None
 
         for l in sorted(self._fp4_layers):
             gu_fp16 = src[l]['gate_up']
@@ -652,6 +662,27 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
                     u_cb, {'packed_cb': self._fp4_weights[l]['up']['packed_cb'],
                            'sfb_cb':    self._fp4_weights[l]['up']['sfb_cb'],
                            'N': He, 'K': De})
+
+    # ------------------------------------------------------------------
+    # Single-frame calibration — FP8 scales, then AWQ on the same frame
+    # ------------------------------------------------------------------
+    def _recalibrate_with_real_data(self) -> None:
+        """Base FP8 recalibration, then one AWQ pass and in-place refit.
+
+        The AWQ statistics are kept once collected: a new prompt measures the
+        FP8 scales again, not these.
+
+        Parallel of :meth:`Pi05TorchFrontendThorFP4._recalibrate_with_real_data`.
+        """
+        super()._recalibrate_with_real_data()
+        if not (self.use_awq and self._fp4_layers) or self._awq_calibrated:
+            return
+        logger.info(
+            "Running AWQ activation-aware calibration on %d FP4 layers...",
+            len(self._fp4_layers))
+        self._requant_fp4_weights_with_awq_jax(
+            *self._collect_awq_activation_amax_jax())
+        self._awq_calibrated = True
 
     # ------------------------------------------------------------------
     # Multi-frame calibration — two-phase just like the torch side
@@ -878,5 +909,5 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
     # ------------------------------------------------------------------
     # Public API surface otherwise inherited:
     #   set_prompt, infer, calibrate_with_real_data,
-    #   precision_spec, _recalibrate_with_real_data.
+    #   precision_spec.
     # ------------------------------------------------------------------

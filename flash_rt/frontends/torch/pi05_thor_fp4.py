@@ -997,7 +997,8 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
         K_dim = HDe
         attn_scale = 1.0 / math.sqrt(float(HDe))
 
-        x = self._enc_x            # fp16 [Se, De]   — current SigLIP output
+        # fp16 [Se, De] — current SigLIP output, kept for the inference that follows
+        x = self._enc_x[:Se].clone()
         x_fp8 = self._enc_x_fp8
         qkv = self._enc_qkv_buf
         attn_out = self._enc_attn
@@ -2907,7 +2908,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         Q_dim = NHe * HDe
         K_dim = HDe
         attn_scale = 1.0 / math.sqrt(float(HDe))
-        x = self._enc_x
+        x = self._enc_x[:Se].clone()
         x_fp8 = self._enc_x_fp8
         qkv = self._enc_qkv_buf
         attn_out = self._enc_attn

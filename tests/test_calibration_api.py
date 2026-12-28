@@ -78,3 +78,25 @@ def test_groot_n17_calibrate_accepts_public_max_samples_kwarg():
         "percentile": None,
     }]
     assert frontend._precision_spec == calls[0]
+
+
+def test_recalibrate_collects_the_awq_statistics_again(monkeypatch):
+    from flash_rt import api
+    from flash_rt.core.quant import calibrator
+
+    monkeypatch.setattr(calibrator, "clear_calibration", lambda path: None)
+
+    class Frontend:
+        _checkpoint_path = "unused"
+        calibrated = _real_data_calibrated = _awq_calibrated = _sig_awq_calibrated = True
+
+    class PlainFrontend:
+        _checkpoint_path = "unused"
+        calibrated = _real_data_calibrated = True
+
+    pipe, plain = Frontend(), PlainFrontend()
+    for frontend in (pipe, plain):
+        api.VLAModel(frontend, "torch").recalibrate()
+        assert not (frontend.calibrated or frontend._real_data_calibrated)
+    assert not (pipe._awq_calibrated or pipe._sig_awq_calibrated)
+    assert not hasattr(plain, "_awq_calibrated")

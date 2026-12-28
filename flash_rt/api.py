@@ -308,6 +308,10 @@ class VLAModel:
             clear_weight_cache(self._pipe._checkpoint_path)
         self._pipe.calibrated = False
         self._pipe._real_data_calibrated = False
+        # The NVFP4 tiers collect their AWQ statistics once per calibration.
+        for collected in ("_awq_calibrated", "_sig_awq_calibrated"):
+            if hasattr(self._pipe, collected):
+                setattr(self._pipe, collected, False)
         self._current_prompt = None  # force re-set_prompt
         logger.info("Caches cleared. Next predict() will recalibrate.")
 
