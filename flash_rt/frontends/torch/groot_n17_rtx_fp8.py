@@ -758,11 +758,12 @@ class _GrootN17FP8BackboneMixin:
         vlsa_scales = {
             "act_qkv": adv(self._vlsa_act_qkv_dev), "act_o": adv(self._vlsa_act_o_dev),
             "act_fc1": adv(self._vlsa_act_fc1_dev), "act_fc2": adv(self._vlsa_act_fc2_dev)}
+        fc2_rows = max(Se, P.VLSA_FC2_MIN_ROWS)
         vlsa_bufs = {"h": vlsa_h.data_ptr(), "xn": buf(Se, 2048).data_ptr(),
                      "xn_fp8": buf8(Se, 2048).data_ptr(),
-                     "o_proj_out": buf(Se, 2048).data_ptr(),
+                     "o_proj_out": buf(fc2_rows, 2048).data_ptr(),
                      "fc1_out": buf(Se, 8192).data_ptr(),
-                     "fc1_fp8": buf8(Se, 8192).data_ptr()}
+                     "fc1_fp8": buf8(fc2_rows, 8192).zero_().data_ptr()}
         P.vl_self_attn_forward(
             gemm=gemm, fvk=fvkm, bufs=vlsa_bufs,
             weights=vsw, scales_dev=vlsa_scales,
@@ -1051,9 +1052,10 @@ class _GrootN17FP8BackboneMixin:
         # ═══ vlln + VL self-attn (4L) ═══
         vlsa_h = buf(Se, 2048)
         vsw, vlsa_scales = W["vlsa"], W["vlsa_scales"]
+        fc2_rows = max(Se, P.VLSA_FC2_MIN_ROWS)
         vlsa_bufs = {"h": vlsa_h.data_ptr(), "xn_fp8": ptr(Se, 2048, dtype=_U8),
-                     "o_out": ptr(Se, 2048), "fc1_out": ptr(Se, 8192),
-                     "fc1_fp8": ptr(Se, 8192, dtype=_U8)}
+                     "o_out": ptr(fc2_rows, 2048), "fc1_out": ptr(Se, 8192),
+                     "fc1_fp8": buf(fc2_rows, 8192, dtype=_U8).zero_().data_ptr()}
         vlsa_dims = {"T": Se, "D": 2048, "NH": 32, "HD": 64, "ff_inner": 8192}
         def _kbb_forward(stream=0):
             scell[0] = stream

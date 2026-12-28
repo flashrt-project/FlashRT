@@ -19,6 +19,8 @@ backbone records into one CUDA graph.
 
 from __future__ import annotations
 
+from flash_rt.models.groot_n17.pipeline_rtx_fp8 import VLSA_FC2_MIN_ROWS
+
 
 def _ck(rc, what):
     if rc:
@@ -177,8 +179,8 @@ def vlln_vl_self_attn_forward(gemm, fvk, bufs, weights, dims, scales_dev, *, att
     """vlln LayerNorm of the LLM output (+ its pending residual) into the VL
     stream, then the 4-layer VL self-attention transformer.
 
-    bufs:    h (fp16 T×D, the VL stream / backbone features), xn_fp8, o_out,
-             fc1_out (fp16 T×FF), fc1_fp8
+    bufs:    h (fp16 T×D, the VL stream / backbone features), xn_fp8, o_out (fp16 R×D),
+             fc1_out (fp16 T×FF), fc1_fp8 (R×FF); R = max(T, VLSA_FC2_MIN_ROWS)
     weights: vlln_w/b; norm1/3_w/b; q/k/v/o_w, q/k/v/o_b, q/k/v/o_ws;
              fc1/fc2_w, fc1/fc2_b, fc1/fc2_ws; k_mul, v_mul unused (separate GEMMs)
     """
@@ -213,7 +215,7 @@ def vlln_vl_self_attn_forward(gemm, fvk, bufs, weights, dims, scales_dev, *, att
                               int(weights["fc1_ws"][li]), st)
         _ck(fvk.fp8_bias_gelu_quant(fc1, FF, int(weights["fc1_b"][li]), fc1_8, a_fc2, T, FF, st),
             "vlsa gelu")
-        gemm.fp8_descale_fp16(fc1_8, int(weights["fc2_w"][li]), o_out, T, D, FF, a_fc2,
-                              int(weights["fc2_ws"][li]), st)
+        gemm.fp8_descale_fp16(fc1_8, int(weights["fc2_w"][li]), o_out, max(T, VLSA_FC2_MIN_ROWS), D, FF,
+                              a_fc2, int(weights["fc2_ws"][li]), st)
         pend = (o_out, int(weights["fc2_b"][li]))
     residual(fvk, h, pend[0], pend[1], T, D, st)
