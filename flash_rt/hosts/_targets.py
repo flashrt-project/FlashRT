@@ -68,6 +68,7 @@ MODELS = {
     "xvla": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_BUILD_XVLA": "ON"})},
     "lawam": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_lawam"), options={**_SLIM, "FLASHRT_ENABLE_LAWAM": "ON"})},
     "molmoact2": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_ENABLE_MOLMOACT2": "ON"}, toolkit=(13, 0))},
+    "dm05": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_DM05": "ON"}, modules=(*_RTX, "flash_rt_dm05"))},
 }
 
 

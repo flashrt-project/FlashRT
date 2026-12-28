@@ -17,6 +17,7 @@ import importlib
 # policy type -> the binding module that computes it
 BINDINGS = {
     "pi05": "flash_rt.hosts.lerobot.pi05",
+    "dm05": "flash_rt.hosts.lerobot.dm05",
     "groot": "flash_rt.hosts.lerobot.groot",
     "pi0": "flash_rt.hosts.lerobot.pi0",
     "vla_jepa": "flash_rt.hosts.lerobot.vla_jepa",

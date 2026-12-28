@@ -34,6 +34,7 @@ More policies, each with kernels of its own that are built on the machine the fi
 | VLA-JEPA | SM120, with a PyTorch built with CUDA 13 | nvfp4 (default), fp8, bf16 | cameras resized to 224 × 224, a robot state; any chunk size and number of denoising steps; prompts of up to 512 tokens, the pictures' and the action queries' among them |
 | LaWAM | SM120 | w8a16 (default), bf16 | the released model (Qwen3-VL-2B cut to 16 layers): two cameras of 256 × 256, no robot state, up to 24 actions; any prompt, action rate and number of denoising steps |
 | MolmoAct2 | SM120, with a PyTorch built with CUDA 13 | nvfp4_fp8 (default), nvfp4, bf16 | the continuous actions of the released model: two cameras, prompts of up to 704 tokens, up to 32 actions, up to 23 denoising steps; no discrete actions, no real-time chunking, LoRA layers merged first |
+| DM05 | SM120 | fp8 (default), nvfp4 | 1 or 2 cameras, up to 1024 prompt tokens with the pictures', any chunk length and number of denoising steps; a chunk of more than 16 actions has its action expert in bfloat16, a shorter one in INT8 |
 
 These run on the kernels all RTX pipelines share:
 
@@ -44,7 +45,7 @@ These run on the kernels all RTX pipelines share:
 The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
 `verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
 LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
-π0.5 on SM90 and SM80, X-VLA, VLA-JEPA, π0, LaWAM and MolmoAct2 on SM120. Hardware without a row is refused by name before anything is downloaded or built.
+π0.5 on SM90 and SM80, X-VLA, VLA-JEPA, π0, LaWAM, MolmoAct2 and DM05 on SM120. Hardware without a row is refused by name before anything is downloaded or built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
