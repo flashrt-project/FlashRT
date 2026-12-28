@@ -31,7 +31,8 @@ from dataclasses import dataclass, field
 
 import torch
 
-# ── Geometry, fixed by lerobot/xvla-libero/config.json ──
+# ── Geometry of lerobot/xvla-libero/config.json; the cameras, the prompt, the chunk and the denoising steps are the
+# defaults of XVLADims, the rest is fixed ──
 HIDDEN = 1024
 ACT_HEADS = 16
 ACT_MLP = 4096
@@ -91,7 +92,6 @@ FUSED_STAGES = {int(x) for x in _FUSED_SCOPE.split(",") if x.strip()}
 # GEMMs, the FA2 tiles and the fused norms start their launch and prologue
 # under the previous node's tail (csrc/kernels/pdl_switch.cuh).
 USE_PDL = os.environ.get("XVLA_PDL", "1") == "1"
-FP4OUT_M = 384  # ceil(SEQ / 128) * 128
 # The action decoder reads only the CHUNK action rows of the last block's
 # output, and every op after the last block's attention is row-local (GEMM rows,
 # LayerNorm, the per-16 NVFP4 scales). So that block's attention takes CHUNK
@@ -99,7 +99,6 @@ FP4OUT_M = 384  # ceil(SEQ / 128) * 128
 # each kept row is computed by exactly the same instructions, so the action
 # chunk is bit-identical. The last block's K/V still need every token.
 PRUNE_LAST_BLOCK = os.environ.get("XVLA_PRUNE_LAST", "1") == "1"
-FP4OUT_M_LAST = 128  # ceil(CHUNK / 128) * 128
 # The action-transformer and encoder NVFP4 GEMMs (M = 262 / 100 / 30) on the
 # small-M kernels in csrc/kernels/xvla_fp4_gemm_sm120.cu instead of the 128x128
 # CUTLASS tile: same operands, bit-identical outputs, M tiles of 32-112 rows.
@@ -133,8 +132,49 @@ VIS_HALF = False  # DaViT runs bf16: its block GEMMs take the SM120 block-128 FP
 
 @dataclass
 class XVLADims:
+    """The sizes of one pipeline. ``views`` counts the camera slots of the model, ``cameras`` the first of them that
+    hold a picture: the tower runs on those, the tokens of the others stay zero."""
+
     img: int = 224
     vision: list[tuple[int, int, int]] = field(default_factory=list)
+    cameras: int = N_VIEWS - 1
+    views: int = N_VIEWS
+    text: int = TEXT_LEN
+    chunk: int = CHUNK
+    steps: int = N_DENOISE
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.cameras <= self.views:
+            raise ValueError(f"expected 1 to {self.views} cameras, got {self.cameras}")
+        if min(self.text, self.chunk, self.steps) < 1:
+            raise ValueError(f"text, chunk and steps must be positive, got {self.text}, {self.chunk}, {self.steps}")
+
+    @property
+    def enc_seq(self) -> int:
+        """Rows of the text encoder: the first view's tokens and the prompt's."""
+        return VISION_TOKENS + self.text
+
+    @property
+    def aux_tokens(self) -> int:
+        return (self.views - 1) * VISION_TOKENS
+
+    @property
+    def prefix(self) -> int:
+        """Rows of the action transformer that have a position."""
+        return self.chunk + self.enc_seq + self.aux_tokens
+
+    @property
+    def seq(self) -> int:
+        return self.prefix + N_SOFT
+
+    @property
+    def fp4out_rows(self) -> int:
+        """``seq`` in whole 128-row tiles, for the fp4-out FFN epilogue; ``fp4out_rows_last``: ``chunk``."""
+        return (self.seq + 127) // 128 * 128
+
+    @property
+    def fp4out_rows_last(self) -> int:
+        return (self.chunk + 127) // 128 * 128
 
 
 def vision_stage_shapes(img: int) -> list[tuple[int, int, int]]:
@@ -195,6 +235,11 @@ class XVLARTXPipeline:
         img: int = 224,
         use_fp8: bool = False,
         use_fp4: bool = False,
+        cameras: int = N_VIEWS - 1,
+        views: int = N_VIEWS,
+        text: int = TEXT_LEN,
+        chunk: int = CHUNK,
+        steps: int = N_DENOISE,
     ) -> None:
         self.gemm = gemm
         self.fvk = fvk
@@ -204,7 +249,8 @@ class XVLARTXPipeline:
         self.img = img
         self.use_fp8 = use_fp8
         self.use_fp4 = use_fp4
-        self.dims = XVLADims(img=img, vision=vision_stage_shapes(img))
+        self.dims = XVLADims(img=img, vision=vision_stage_shapes(img), cameras=cameras, views=views, text=text,
+                             chunk=chunk, steps=steps)
         self.smallm_fp4 = USE_SMALLM_FP4_GEMM and hasattr(fvk, "xvla_fp4_gemm_bias_bf16out")
         self.fa2_m32 = USE_FA2_M32 and hasattr(fa2, "fwd_bf16_tile64m32w2_qnvfp4")
         self.use_pdl = USE_PDL
@@ -219,7 +265,7 @@ class XVLARTXPipeline:
         these values persist across graph replays; each block has its own q/k/v
         region."""
         V = self.W["vision"]
-        nv = N_VIEWS - 1
+        nv = self.dims.cameras
         st = self._st()
         for ci in range(4):
             c, h, w = self.dims.vision[ci]
@@ -236,14 +282,15 @@ class XVLARTXPipeline:
     def _allocate(self) -> None:
         dev = torch.device("cuda")
         bf = torch.bfloat16
+        d = self.dims
         B: dict[str, torch.Tensor] = {}
 
-        vn = N_VIEWS - 1  # camera views the tower batches over
+        vn = d.cameras  # camera views the tower batches over
         B["images"] = torch.zeros(vn, 3, SRC_IMG, SRC_IMG, dtype=torch.float32, device=dev)
         # DaViT works in NHWC; the reference's NCHW<->NHWC permutes around each
         # LayerNorm are pure layout and are folded away here.
         B["vimg"] = torch.zeros(vn, self.img, self.img, 3, dtype=bf, device=dev)
-        sh = self.dims.vision
+        sh = d.vision
         nmax = max(h * w for _, h, w in sh)
         nv = max(h * w * c for c, h, w in sh) * vn  # token stream, [view*rows, C]
         wmax = max(_window_tokens(c, h, w) for c, h, w in sh) * vn
@@ -284,54 +331,54 @@ class XVLARTXPipeline:
         # Packed projector input: 1 pooled + 49 patch tokens at the DaViT width.
         B["v_proj"] = torch.zeros(VISION_TOKENS, VIS_OUT_DIM, dtype=bf, device=dev)
         B["v_tok_h"] = torch.zeros(VISION_TOKENS, VIS_TOK_DIM, dtype=bf, device=dev)
-        B["vision_tokens"] = torch.zeros(N_VIEWS, VISION_TOKENS, VIS_TOK_DIM, dtype=bf, device=dev)
-        B["enc_x"] = torch.zeros(ENC_SEQ, HIDDEN, dtype=bf, device=dev)
-        B["enc_h"] = torch.zeros(ENC_SEQ, HIDDEN, dtype=bf, device=dev)
-        B["enc_qkv"] = torch.zeros(ENC_SEQ, 3 * HIDDEN, dtype=bf, device=dev)
-        B["enc_attn"] = torch.zeros(ENC_SEQ, HIDDEN, dtype=bf, device=dev)
-        B["enc_mlp"] = torch.zeros(ENC_SEQ, ENC_MLP, dtype=bf, device=dev)
-        B["enc_lse"] = torch.zeros(1, ENC_HEADS, ENC_SEQ, dtype=torch.float32, device=dev)
+        B["vision_tokens"] = torch.zeros(d.views, VISION_TOKENS, VIS_TOK_DIM, dtype=bf, device=dev)
+        B["enc_x"] = torch.zeros(d.enc_seq, HIDDEN, dtype=bf, device=dev)
+        B["enc_h"] = torch.zeros(d.enc_seq, HIDDEN, dtype=bf, device=dev)
+        B["enc_qkv"] = torch.zeros(d.enc_seq, 3 * HIDDEN, dtype=bf, device=dev)
+        B["enc_attn"] = torch.zeros(d.enc_seq, HIDDEN, dtype=bf, device=dev)
+        B["enc_mlp"] = torch.zeros(d.enc_seq, ENC_MLP, dtype=bf, device=dev)
+        B["enc_lse"] = torch.zeros(1, ENC_HEADS, d.enc_seq, dtype=torch.float32, device=dev)
         # Block-128 split-K partials: [k_split, M, N] fp32.
-        B["splitk_scratch"] = torch.zeros(4, ENC_SEQ, HIDDEN, dtype=torch.float32, device=dev)
+        B["splitk_scratch"] = torch.zeros(4, d.enc_seq, HIDDEN, dtype=torch.float32, device=dev)
 
-        B["act_tok"] = torch.zeros(CHUNK, ACTION_DIM + DIM_PROPRIO + DIM_TIME, dtype=bf, device=dev)
-        B["x1"] = torch.zeros(CHUNK, ACTION_DIM, dtype=bf, device=dev)
-        B["action"] = torch.zeros(CHUNK, ACTION_DIM, dtype=bf, device=dev)
-        B["act_x"] = torch.zeros(SEQ, HIDDEN, dtype=bf, device=dev)
+        B["act_tok"] = torch.zeros(d.chunk, ACTION_DIM + DIM_PROPRIO + DIM_TIME, dtype=bf, device=dev)
+        B["x1"] = torch.zeros(d.chunk, ACTION_DIM, dtype=bf, device=dev)
+        B["action"] = torch.zeros(d.chunk, ACTION_DIM, dtype=bf, device=dev)
+        B["act_x"] = torch.zeros(d.seq, HIDDEN, dtype=bf, device=dev)
         # SoftPromptedTransformer is stateless across denoising steps: every
         # step rebuilds the sequence from the freshly projected prefix. This
         # buffer holds that prefix (rows CHUNK..SEQ) pristine, and each step
         # restores it before running the blocks.
-        B["act_prefix"] = torch.zeros(SEQ - CHUNK, HIDDEN, dtype=bf, device=dev)
-        B["act_h"] = torch.zeros(SEQ, HIDDEN, dtype=bf, device=dev)
-        B["act_qkv"] = torch.zeros(SEQ, 3 * HIDDEN, dtype=bf, device=dev)
-        B["act_attn"] = torch.zeros(SEQ, HIDDEN, dtype=bf, device=dev)
-        B["act_mlp"] = torch.zeros(SEQ, ACT_MLP, dtype=bf, device=dev)
-        B["act_lse"] = torch.zeros(1, ACT_HEADS, SEQ, dtype=torch.float32, device=dev)
-        B["out"] = torch.zeros(CHUNK, ACTION_DIM, dtype=torch.float32, device=dev)
+        B["act_prefix"] = torch.zeros(d.seq - d.chunk, HIDDEN, dtype=bf, device=dev)
+        B["act_h"] = torch.zeros(d.seq, HIDDEN, dtype=bf, device=dev)
+        B["act_qkv"] = torch.zeros(d.seq, 3 * HIDDEN, dtype=bf, device=dev)
+        B["act_attn"] = torch.zeros(d.seq, HIDDEN, dtype=bf, device=dev)
+        B["act_mlp"] = torch.zeros(d.seq, ACT_MLP, dtype=bf, device=dev)
+        B["act_lse"] = torch.zeros(1, ACT_HEADS, d.seq, dtype=torch.float32, device=dev)
+        B["out"] = torch.zeros(d.chunk, ACTION_DIM, dtype=torch.float32, device=dev)
         if self.use_fp8 or self.use_fp4:
             # Activation quantization scratch for the four quantized transformer
             # GEMMs (K is 1024 or 4096).
             for k in (HIDDEN, ACT_MLP):
-                B[f"a8_{k}"] = torch.empty(SEQ, k, dtype=torch.uint8, device=dev)
-                B[f"asc_{k}"] = torch.empty(SEQ, k // 128, dtype=torch.float32, device=dev)
+                B[f"a8_{k}"] = torch.empty(d.seq, k, dtype=torch.uint8, device=dev)
+                B[f"asc_{k}"] = torch.empty(d.seq, k // 128, dtype=torch.float32, device=dev)
         if self.use_fp4:
             for k in (HIDDEN, ACT_MLP):
-                B[f"a4_{k}"] = torch.empty(SEQ, k // 2, dtype=torch.uint8, device=dev)
-                B[f"asf4_{k}"] = torch.empty(self.fvk.nvfp4_sf_swizzled_bytes(SEQ, k),
+                B[f"a4_{k}"] = torch.empty(d.seq, k // 2, dtype=torch.uint8, device=dev)
+                B[f"asf4_{k}"] = torch.empty(self.fvk.nvfp4_sf_swizzled_bytes(d.seq, k),
                                              dtype=torch.uint8, device=dev)
         if self.use_fp4 and USE_FP4OUT_FFN:
-            # Padded to FP4OUT_M rows; the pad rows are never written and cost
+            # Padded to whole tiles; the pad rows are never written and cost
             # nothing extra (262 rows already need three 128-row tiles).
-            B["a4m_1024"] = torch.zeros(FP4OUT_M, HIDDEN // 2, dtype=torch.uint8, device=dev)
-            B["mlp_pack"] = torch.zeros(FP4OUT_M, ACT_MLP // 2, dtype=torch.uint8, device=dev)
+            B["a4m_1024"] = torch.zeros(d.fp4out_rows, HIDDEN // 2, dtype=torch.uint8, device=dev)
+            B["mlp_pack"] = torch.zeros(d.fp4out_rows, ACT_MLP // 2, dtype=torch.uint8, device=dev)
             B["mlp_sf"] = torch.zeros(
-                self.fvk.nvfp4_sf_swizzled_bytes(FP4OUT_M, ACT_MLP),
+                self.fvk.nvfp4_sf_swizzled_bytes(d.fp4out_rows, ACT_MLP),
                 dtype=torch.uint8, device=dev)
         # Raw proprio staging: the reference's pad_vector / gripper zeroing run
         # natively in xvla_proprio_bf16, straight from this fp32 reading.
         B["state_in"] = torch.zeros(DIM_PROPRIO, dtype=torch.float32, device=dev)
-        self.times = denoise_schedule(N_DENOISE)
+        self.times = denoise_schedule(d.steps)
         B["time_tab"] = timestep_table(self.times, DIM_TIME)
 
         self.B = B
@@ -443,7 +490,7 @@ class XVLARTXPipeline:
             self._p(sf if sf is not None else self.B[f"asf4_{cols}"]),
             rows, cols, LN_EPS, self._st())
 
-    def _ffn_fp4(self, L: dict, h_out, rows: int = SEQ) -> None:
+    def _ffn_fp4(self, L: dict, h_out, rows: int | None = None) -> None:
         """fc1 + bias + GELU, then quantize, then fc2.
 
         `a4_{HIDDEN}` already holds the packed fc1 input: `denoise_step` folds
@@ -454,6 +501,7 @@ class XVLARTXPipeline:
         entry, which is bit-identical and half the time at 4096 columns.
         """
         fvk, W, B = self.fvk, self.W, self.B
+        rows = self.dims.seq if rows is None else rows
         fc1_p, fc1_sf, fc1_a = L["fp4"]["fc1"]
         fc2_p, fc2_sf, fc2_a = L["fp4"]["fc2"]
         st = self._st()
@@ -476,28 +524,28 @@ class XVLARTXPipeline:
             fvk.fp4_w4a16_gemm_bias_gelu_fp4out_sm120(
                 self._p(B["a4m_1024"]), self._p(fc1_p), self._p(B["asf4_1024"]),
                 self._p(fc1_sf), self._p(L["fc1_b"]), self._p(B["mlp_pack"]),
-                self._p(B["mlp_sf"]), FP4OUT_M if rows > CHUNK else FP4OUT_M_LAST,
+                self._p(B["mlp_sf"]), self.dims.fp4out_rows if rows > self.dims.chunk else self.dims.fp4out_rows_last,
                 ACT_MLP, HIDDEN, fc1_a, st)
             self._gemm_fc2(fc2_p, fc2_sf, fc2_a, L["fc2_b"], h_out, B["mlp_pack"],
                            B["mlp_sf"], rows)
             return
-        if rows != SEQ:
+        if rows != self.dims.seq:
             raise ValueError(
-                f"the non-fp4out FFN path expects the full sequence ({SEQ} rows), "
+                f"the non-fp4out FFN path expects the full sequence ({self.dims.seq} rows), "
                 f"got {rows}"
             )
         fvk.fp4_w4a16_gemm_bias_gelu_bf16out_sm120(
             self._p(B[f"a4_{HIDDEN}"]), self._p(fc1_p),
             self._p(B[f"asf4_{HIDDEN}"]), self._p(fc1_sf), self._p(L["fc1_b"]),
-            self._p(B["act_mlp"]), SEQ, ACT_MLP, HIDDEN, fc1_a, st)
+            self._p(B["act_mlp"]), self.dims.seq, ACT_MLP, HIDDEN, fc1_a, st)
         fvk.quantize_bf16_to_nvfp4_swizzled_v3(
             self._p(B["act_mlp"]), self._p(B[f"a4_{ACT_MLP}"]),
-            self._p(B[f"asf4_{ACT_MLP}"]), SEQ, ACT_MLP, st)
+            self._p(B[f"asf4_{ACT_MLP}"]), self.dims.seq, ACT_MLP, st)
         self._gemm_fc2(fc2_p, fc2_sf, fc2_a, L["fc2_b"], h_out,
                        B[f"a4_{ACT_MLP}"], B[f"asf4_{ACT_MLP}"])
 
     def _gemm_fc2(self, packed, sfb, alpha, bias, out, a_packed, a_sfa,
-                  rows: int = SEQ) -> None:
+                  rows: int | None = None) -> None:
         """The FFN down projection: N=HIDDEN (1024), K=ACT_MLP (4096).
 
         Measured against the other two SM120 NVFP4 entrants at this exact shape,
@@ -506,8 +554,8 @@ class XVLARTXPipeline:
         so the schedule stays per shape. The header of the tile module documents
         these as explicit opt-ins for exactly this A/B.
         """
-        self._fp4_gemm(a_packed, packed, out, bias, rows, HIDDEN, ACT_MLP, a_sfa, sfb, alpha,
-                       schedule="bias")
+        self._fp4_gemm(a_packed, packed, out, bias, self.dims.seq if rows is None else rows, HIDDEN, ACT_MLP,
+                       a_sfa, sfb, alpha, schedule="bias")
 
     def _fp4_gemm(self, a_packed, packed, out, bias, M: int, N: int, K: int, a_sfa, sfb,
                   alpha: float, schedule: str = "pingpong_bias") -> None:
@@ -590,8 +638,8 @@ class XVLARTXPipeline:
     def encode_forward(self) -> None:
         """``[vision(cam0) ++ text] -> 100 x 1024``, in place on ``enc_x``."""
         fvk, W, B, st = self.fvk, self.W, self.B, self._st()
-        x, h = B["enc_x"], B["enc_h"]
-        n = ENC_SEQ * HIDDEN
+        x, h, d = B["enc_x"], B["enc_h"], self.dims
+        n = d.enc_seq * HIDDEN
 
         fvk.xvla_add2_bf16(self._p(x), self._p(W["enc_pos"]), self._p(h), n, st)
         self._ln(h, W["enc_ln_embed_w"], W["enc_ln_embed_b"], x)
@@ -616,7 +664,7 @@ class XVLARTXPipeline:
         for li in range(ENC_LAYERS):
             L = W["enc"][li]
             enc_gemm(x, "qkv", L["qkv_b"], B["enc_qkv"])
-            self._attn(B["enc_qkv"], B["enc_attn"], B["enc_lse"], ENC_SEQ, ENC_HEADS,
+            self._attn(B["enc_qkv"], B["enc_attn"], B["enc_lse"], d.enc_seq, ENC_HEADS,
                        fp4_out=((a4, asf, HIDDEN) if enc_ln_fused else None))
             enc_gemm(B["enc_attn"], "proj", L["proj_b"], h, splitk=1,
                      prequant=enc_ln_fused)
@@ -628,19 +676,19 @@ class XVLARTXPipeline:
                 fvk.xvla_add_ln_quant_norm_bf16(
                     self._p(x), self._p(h), self._p(x), self._p(L["ln1_w"]),
                     self._p(L["ln1_b"]), self._p(a4), self._p(asf),
-                    ENC_SEQ, HIDDEN, LN_EPS, st)
+                    d.enc_seq, HIDDEN, LN_EPS, st)
             else:
                 fvk.residual_add_pdl(self._p(x), self._p(h), n, st)
                 self._ln(x, L["ln1_w"], L["ln1_b"], x)
 
             enc_gemm(x, "fc1", L["fc1_b"], B["enc_mlp"], prequant=enc_ln_fused)
-            fvk.gelu_erf_bf16(self._p(B["enc_mlp"]), ENC_SEQ * ENC_MLP, st)
+            fvk.gelu_erf_bf16(self._p(B["enc_mlp"]), d.enc_seq * ENC_MLP, st)
             enc_gemm(B["enc_mlp"], "fc2", L["fc2_b"], h, splitk=4)
             if enc_ln_fused:
                 fvk.xvla_add_ln_quant_norm_bf16(
                     self._p(x), self._p(h), self._p(x), self._p(L["ln2_w"]),
                     self._p(L["ln2_b"]), self._p(a4), self._p(asf),
-                    ENC_SEQ, HIDDEN, LN_EPS, st)
+                    d.enc_seq, HIDDEN, LN_EPS, st)
             else:
                 fvk.residual_add_pdl(self._p(x), self._p(h), n, st)
                 self._ln(x, L["ln2_w"], L["ln2_b"], x)
@@ -650,7 +698,7 @@ class XVLARTXPipeline:
         fvk, B, st = self.fvk, self.B, self._st()
         fvk.xvla_copy_bf16(self._p(B["vision_tokens"][0]), self._p(B["enc_x"]), VISION_TOKENS * HIDDEN, st)
         fvk.xvla_copy_bf16(self._p(self.W["text_emb"]), self._p(B["enc_x"][VISION_TOKENS]),
-                           TEXT_LEN * HIDDEN, st)
+                           self.dims.text * HIDDEN, st)
 
     # ── stage 3: flow-matching denoise loop ──────────────────────────────
 
@@ -662,17 +710,18 @@ class XVLARTXPipeline:
         the soft prompts *after* the position add, so they carry no position.
         """
         fvk, W, B, st = self.fvk, self.W, self.B, self._st()
-        pre = B["act_prefix"]
+        pre, d = B["act_prefix"], self.dims
 
-        self._gemm_bias(B["enc_x"], W["vlm_proj_w"], W["vlm_proj_b"], pre[:ENC_SEQ])
-        self._gemm_bias(B["vision_tokens"][1:].reshape(AUX_TOKENS, VIS_TOK_DIM),
-                        W["aux_proj_w"], W["aux_proj_b"], pre[ENC_SEQ:PREFIX - CHUNK])
-        fvk.xvla_copy_bf16(self._p(W["soft"]), self._p(pre[PREFIX - CHUNK]), N_SOFT * HIDDEN, st)
-        fvk.xvla_proprio_bf16(self._p(B["state_in"]), self._p(B["act_tok"]), CHUNK,
+        self._gemm_bias(B["enc_x"], W["vlm_proj_w"], W["vlm_proj_b"], pre[:d.enc_seq])
+        if d.aux_tokens:
+            self._gemm_bias(B["vision_tokens"][1:].reshape(d.aux_tokens, VIS_TOK_DIM),
+                            W["aux_proj_w"], W["aux_proj_b"], pre[d.enc_seq:d.prefix - d.chunk])
+        fvk.xvla_copy_bf16(self._p(W["soft"]), self._p(pre[d.prefix - d.chunk]), N_SOFT * HIDDEN, st)
+        fvk.xvla_proprio_bf16(self._p(B["state_in"]), self._p(B["act_tok"]), d.chunk,
                               ACTION_DIM + DIM_PROPRIO + DIM_TIME, ACTION_DIM,
                               DIM_PROPRIO, W["n_state"], GRIPPER[0], GRIPPER[1], st)
-        fvk.xvla_add2_bf16(self._p(pre), self._p(W["pos_emb"][CHUNK]), self._p(pre),
-                           (PREFIX - CHUNK) * HIDDEN, st)
+        fvk.xvla_add2_bf16(self._p(pre), self._p(W["pos_emb"][d.chunk]), self._p(pre),
+                           (d.prefix - d.chunk) * HIDDEN, st)
 
     def _n2dst(self):
         """Destination for the n2 fold-norm-quantize: the padded fc1 pack input
@@ -683,12 +732,12 @@ class XVLARTXPipeline:
 
     def denoise_step(self, step: int) -> None:
         fvk, W, B, st = self.fvk, self.W, self.B, self._st()
-        x, h = B["act_x"], B["act_h"]
-        n = SEQ * HIDDEN
+        x, h, d = B["act_x"], B["act_h"], self.dims
+        n = d.seq * HIDDEN
 
         # Rebuild the stateless sequence: the prefix is the same fresh
         # projection every step, only the action segment changes.
-        fvk.xvla_copy_bf16(self._p(B["act_prefix"]), self._p(x[CHUNK]), (SEQ - CHUNK) * HIDDEN, st)
+        fvk.xvla_copy_bf16(self._p(B["act_prefix"]), self._p(x[d.chunk]), (d.seq - d.chunk) * HIDDEN, st)
 
         # Euler step folded into the action-token assembly: act_tok[:, :20]
         # becomes x_t with the gripper channels zeroed; proprio and the time
@@ -696,32 +745,32 @@ class XVLARTXPipeline:
         tok_stride = ACTION_DIM + DIM_PROPRIO + DIM_TIME
         fvk.xvla_flow_step_bf16(
             self._p(B["x1"]), self._p(B["action"]), self._p(B["act_tok"]),
-            self._p(B["time_tab"][step]), self.times[step], CHUNK,
+            self._p(B["time_tab"][step]), self.times[step], d.chunk,
             ACTION_DIM, tok_stride, GRIPPER[0], GRIPPER[1],
             ACTION_DIM + DIM_PROPRIO, DIM_TIME, st)
         self._gemm_bias(B["act_tok"], W["action_encoder_w"], W["action_encoder_b"], h)
-        fvk.xvla_add2_bf16(self._p(h), self._p(W["pos_emb"]), self._p(x), CHUNK * HIDDEN, st)
+        fvk.xvla_add2_bf16(self._p(h), self._p(W["pos_emb"]), self._p(x), d.chunk * HIDDEN, st)
 
         for li in range(ACT_LAYERS):
             L = W["act"][li]
             # Rows the block must produce: all SEQ, except the last block when
             # only the action rows are read afterwards (PRUNE_LAST_BLOCK).
-            rows = (CHUNK if self.use_fp4 and PRUNE_LAST_BLOCK and li == ACT_LAYERS - 1
-                    else SEQ)
+            rows = (d.chunk if self.use_fp4 and PRUNE_LAST_BLOCK and li == ACT_LAYERS - 1
+                    else d.seq)
             if self.use_fp4:
                 # `h` still holds the previous block's fc2 output, so the
                 # residual add that would have run at the end of that block
                 # folds into this norm. The first block has no pending addend.
                 if li == 0:
-                    self._norm_quant_fp4(x, L["n1w"], L["n1b"], SEQ, HIDDEN)
+                    self._norm_quant_fp4(x, L["n1w"], L["n1b"], d.seq, HIDDEN)
                 else:
-                    self._add_norm_quant_fp4(x, h, L["n1w"], L["n1b"], SEQ, HIDDEN)
+                    self._add_norm_quant_fp4(x, h, L["n1w"], L["n1b"], d.seq, HIDDEN)
                 self._gemm_fp4_prequant(HIDDEN, L, "qkv", L["qkv_b"], B["act_qkv"],
-                                        SEQ, 3 * HIDDEN, HIDDEN)
+                                        d.seq, 3 * HIDDEN, HIDDEN)
             else:
                 self._ln(x, L["n1w"], L["n1b"], h)
                 self._gemm_bias(h, L["qkv_w"], L["qkv_b"], B["act_qkv"], fp8=L["fp8"].get("qkv") if self.use_fp8 else None)
-            self._attn(B["act_qkv"], B["act_attn"], B["act_lse"], SEQ, ACT_HEADS,
+            self._attn(B["act_qkv"], B["act_attn"], B["act_lse"], d.seq, ACT_HEADS,
                        fp4_out=((B["a4_1024"], B["asf4_1024"], HIDDEN)
                                 if self.use_fp4 else None), q_rows=rows)
             self._gemm_bias(B["act_attn"], L["proj_w"], L["proj_b"], h, m=rows,
@@ -737,30 +786,30 @@ class XVLARTXPipeline:
                 fvk.residual_add_pdl(self._p(x), self._p(h), n, st)
                 self._ln(x, L["n2w"], L["n2b"], h)
                 self._gemm_bias(h, L["fc1_w"], L["fc1_b"], B["act_mlp"], fp8=L["fp8"].get("fc1") if self.use_fp8 else None)
-                fvk.gelu_inplace(self._p(B["act_mlp"]), SEQ * ACT_MLP, st)
+                fvk.gelu_inplace(self._p(B["act_mlp"]), d.seq * ACT_MLP, st)
                 self._gemm_bias(B["act_mlp"], L["fc2_w"], L["fc2_b"], h, fp8=L["fp8"].get("fc2") if self.use_fp8 else None)
                 fvk.residual_add_pdl(self._p(x), self._p(h), n, st)
 
         if self.use_fp4:
             # The last block's fc2 output has no following norm to fold into.
             fvk.residual_add_pdl(self._p(x), self._p(h),
-                             CHUNK * HIDDEN if PRUNE_LAST_BLOCK else n, st)
-        self._ln(x[:CHUNK], W["norm_w"], W["norm_b"], h)
+                             d.chunk * HIDDEN if PRUNE_LAST_BLOCK else n, st)
+        self._ln(x[:d.chunk], W["norm_w"], W["norm_b"], h)
         if USE_DECODER_GEMV:
             fvk.xvla_action_decoder_gemv(
                 self._p(h), self._p(W["action_decoder_w"]),
                 self._p(W["action_decoder_b"]), self._p(B["action"]),
-                CHUNK, ACTION_DIM, HIDDEN, self._st())
+                d.chunk, ACTION_DIM, HIDDEN, self._st())
         else:
             self._gemm_bias(h, W["action_decoder_w"], W["action_decoder_b"], B["action"],
-                            m=CHUNK, wt=W["action_decoder_wt"])
+                            m=d.chunk, wt=W["action_decoder_wt"])
 
     def denoise_forward(self) -> None:
         B = self.B
-        for step in range(N_DENOISE):
+        for step in range(self.dims.steps):
             self.denoise_step(step)
         self.fvk.xvla_finalize_bf16(self._p(B["action"]), self._p(B["out"]),
-                                    CHUNK, ACTION_DIM, ACTION_DIM,
+                                    self.dims.chunk, ACTION_DIM, ACTION_DIM,
                                     GRIPPER[0], GRIPPER[1], self._st())
 
     # ── stage 1: DaViT vision tower ──────────────────────────────────────
@@ -817,7 +866,7 @@ class XVLARTXPipeline:
         cin = prev[0]
         k, stride, pad = VIS_KS[ci], VIS_STRIDE[ci], VIS_PAD[ci]
         rows = h * w
-        nv = N_VIEWS - 1
+        nv = self.dims.cameras
         nrm = B["v_b"]
 
         # Stage 0 normalizes after the conv, the rest before it.
@@ -845,7 +894,7 @@ class XVLARTXPipeline:
         fvk, V, B, st = self.fvk, self.W["vision"], self.B, self._st()
         S = blk[sub]
         rows = h * w
-        nv = N_VIEWS - 1
+        nv = self.dims.cameras
 
         fvk.xvla_vision_dwconv3x3_res(self._p(B["v_a"]), self._p(S["conv1_w"]),
                                       self._p(S["conv1_b"]), self._p(B["v_b"]), h, w,
@@ -963,7 +1012,7 @@ class XVLARTXPipeline:
         kernels run once rather than once per camera.
         """
         fvk, V, B, st = self.fvk, self.W["vision"], self.B, self._st()
-        nv = N_VIEWS - 1
+        nv = self.dims.cameras
 
         fvk.xvla_vision_resize(self._p(B["images"]), self._p(B["vimg"]), nv, 3,
                                SRC_IMG, SRC_IMG, self.img, self.img, VIS_HALF, st)

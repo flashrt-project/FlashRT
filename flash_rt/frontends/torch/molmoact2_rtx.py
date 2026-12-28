@@ -89,7 +89,7 @@ from flash_rt.models.molmoact2.pipeline_rtx import (
     ACT_D, ACT_H, ACT_HD, ACT_LAYERS, ACT_MAX_DIM, ACT_NH, ACT_STEPS,
     CONTEXT_DIM, EPS, GRID, IMG_H, IMG_W, MolmoAct2Pipeline, NUM_VIEWS,
     PATCH, PATCH_DIM, PATCH_DIM_PAD, POOL, POOL_GRID, POOL_TOKENS, POOL_WINDOW, POS_TOKENS,
-    TILE, TOTAL_PATCHES, TOTAL_POOLED, TXT_D, TXT_FFN, TXT_HD, TXT_KV_DIM,
+    TILE, TXT_D, TXT_FFN, TXT_HD, TXT_KV_DIM,
     TXT_LAYERS, TXT_NH, TXT_NKV, TXT_Q_DIM, TXT_QKV_DIM, VIS_D, VIS_FFN,
     VIS_FFN_PAD, VIS_HD, VIS_LAYERS, VIS_NH,
 )
@@ -219,7 +219,9 @@ class MolmoAct2TorchFrontendRtx:
                  norm_tag: str = "yam_dual_molmoact2",
                  use_cuda_graph: bool = True,
                  fp8_layout: Optional[str] = None,
-                 hardware: Optional[str] = None):
+                 hardware: Optional[str] = None,
+                 num_views: int = NUM_VIEWS,
+                 nvfp4_scope: Optional[str] = None):
         _require_kernels()
         self.checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.device = torch.device(device)
@@ -228,6 +230,9 @@ class MolmoAct2TorchFrontendRtx:
             raise ValueError(
                 f"precision must be 'bf16', 'fp8' or 'nvfp4', got {precision!r}")
         self.num_steps = int(num_steps)
+        self.num_views = int(num_views)
+        if self.num_views < 1:
+            raise ValueError(f"num_views must be positive, got {num_views}")
         self.norm_tag = str(norm_tag)
         self.use_cuda_graph = bool(use_cuda_graph)
         self.fp8_layout = select_fp8_layout(hardware, fp8_layout)
@@ -254,8 +259,9 @@ class MolmoAct2TorchFrontendRtx:
         self._act_fused = os.environ.get(
             "FLASHRT_MOLMO_ACT_FUSED", "1") == "1"
         self._bias: dict[str, int] = {}
-        self._nvfp4_scope = os.environ.get(
-            "FLASHRT_MOLMO_NVFP4_SCOPE", "tvp").strip().lower()
+        if nvfp4_scope is None:
+            nvfp4_scope = os.environ.get("FLASHRT_MOLMO_NVFP4_SCOPE", "tvp")
+        self._nvfp4_scope = nvfp4_scope.strip().lower()
         self._vis_fused_layers = self._parse_layer_set(
             os.environ.get("FLASHRT_MOLMO_VIS_FUSED",
                            "all" if self._nvfp4_scope == "tvp" else "0"))
@@ -297,7 +303,7 @@ class MolmoAct2TorchFrontendRtx:
 
         # Pinned host staging (captured into the graph).
         self._host_images = torch.empty(
-            NUM_VIEWS * IMG_H * IMG_W * 3, dtype=torch.uint8, pin_memory=True)
+            self.num_views * IMG_H * IMG_W * 3, dtype=torch.uint8, pin_memory=True)
         self._state_dim = len(self._stats["state_q01"])
         self._host_state = torch.empty(
             self._state_dim, dtype=torch.float32, pin_memory=True)
@@ -312,7 +318,7 @@ class MolmoAct2TorchFrontendRtx:
         self._host_noise_np = self._host_noise.numpy().view(np.uint16)
         self._host_actions_np = self._host_actions.numpy()
         self._images_buf = CudaBuffer.empty(
-            NUM_VIEWS * IMG_H * IMG_W * 3, np.uint8)
+            self.num_views * IMG_H * IMG_W * 3, np.uint8)
 
     # ══════════════════════════════════════════════════════════════════
     #  Checkpoint / stats
@@ -770,7 +776,7 @@ class MolmoAct2TorchFrontendRtx:
             discrete_state_string=state_str,
             setup_type=self._stats["setup_type"],
             control_mode=self._stats["control_mode"],
-            num_images=NUM_VIEWS,
+            num_images=self.num_views,
         )
         text = text.replace(IMAGE_PROMPT, img_tokens)
         ids = self._tokenizer.encode(text).ids
@@ -789,12 +795,13 @@ class MolmoAct2TorchFrontendRtx:
                 f"{self._state_dim} tokens (found {state_pos.tolist()})")
         patch_id = int(self._image_patch_id)
         patch_pos = np.nonzero(ids_arr == patch_id)[0]
-        if patch_pos.size != TOTAL_POOLED:
+        pooled = self.num_views * POOL_TOKENS
+        if patch_pos.size != pooled:
             raise RuntimeError(
-                f"expected {TOTAL_POOLED} image patch tokens, got "
+                f"expected {pooled} image patch tokens, got "
                 f"{patch_pos.size}")
         starts = []
-        for v in range(NUM_VIEWS):
+        for v in range(self.num_views):
             block = patch_pos[v * POOL_TOKENS:(v + 1) * POOL_TOKENS]
             if not np.all(np.diff(block) == 1):
                 raise RuntimeError("image patch tokens are not contiguous")
@@ -826,10 +833,10 @@ class MolmoAct2TorchFrontendRtx:
                 np.asarray(a, dtype=np.float32).astype(ml_dtypes.bfloat16))
 
         pre: dict[str, Any] = {}
-        # Expanded positional embedding: 3 identical 27x27 grids.
+        # Expanded positional embedding: one 27x27 grid per view, all equal.
         pos = self._pos_emb.astype(np.float32)
-        pos = np.tile(pos[None], (NUM_VIEWS, 1, 1)).reshape(
-            TOTAL_PATCHES, VIS_D)
+        pos = np.tile(pos[None], (self.num_views, 1, 1)).reshape(
+            self.num_views * POS_TOKENS, VIS_D)
         pre["pos_emb_expanded"] = bf16(pos)
 
         # 2x2 pooling index map: pad 27x27 to 28x28 with -1 exactly like the
@@ -843,7 +850,7 @@ class MolmoAct2TorchFrontendRtx:
         # offset by v * POS_TOKENS (matches build_batched_images).
         pool_idx = np.concatenate(
             [np.where(base >= 0, base + v * POS_TOKENS, -1)
-             for v in range(NUM_VIEWS)], axis=0)
+             for v in range(self.num_views)], axis=0)
         pre["pool_idx"] = np.ascontiguousarray(pool_idx.astype(np.int32))
 
         # Flow-matching modulation tables (static: fixed timesteps + weights).
@@ -960,7 +967,7 @@ class MolmoAct2TorchFrontendRtx:
             use_fp8=(self.precision in ("fp8", "nvfp4")),
             act_dim=int(self._stats["action_q01"].shape[0]),
             action_horizon=int(self._stats["action_horizon"]),
-            vis_fused=bool(self._vis_fused_layers))
+            vis_fused=bool(self._vis_fused_layers), num_views=self.num_views)
         ids_buf = self.pipeline.bufs["ids"]
         ids_np = np.ascontiguousarray(ids.astype(np.int64))
         ids_buf.upload(ids_np)

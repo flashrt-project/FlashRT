@@ -25,14 +25,14 @@ __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_suppor
 HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4_fp8", "nvfp4", "bf16"), "default": "nvfp4_fp8", "verified": True}}
 FRONTEND = ("flash_rt.frontends.torch.molmoact2_rtx", "MolmoAct2TorchFrontendRtx")
 
-# The native frontend's precision and, for nvfp4, its FLASHRT_MOLMO_NVFP4_SCOPE. "nvfp4" is the native default. It has
+# The native frontend's precision and, for nvfp4, its ``nvfp4_scope``. "nvfp4" is the native default. It has
 # the vision tower and the pooling in NVFP4 too, where most of its distance from LeRobot's actions comes from;
 # "nvfp4_fp8" has all of them but the tower's first MLP projection in FP8. The native "fp8" stops at its first
 # calibrated text layer.
 TIERS = {
-    "nvfp4_fp8": {"precision": "nvfp4", "scope": "tvm"},
-    "nvfp4": {"precision": "nvfp4", "scope": "tvp"},
-    "bf16": {"precision": "bf16", "scope": None},
+    "nvfp4_fp8": {"precision": "nvfp4", "nvfp4_scope": "tvm"},
+    "nvfp4": {"precision": "nvfp4", "nvfp4_scope": "tvp"},
+    "bf16": {"precision": "bf16", "nvfp4_scope": None},
 }
 
 CAMERAS, WIDTH = 2, 32
