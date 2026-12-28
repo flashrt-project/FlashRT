@@ -72,15 +72,6 @@ def test_every_tier_offered_names_its_native_precision():
         binding.resolve_tier("fp8", "rtx_sm120")
 
 
-def test_the_scope_is_set_for_the_native_constructor_only(frontend_module, monkeypatch):
-    name = "FLASHRT_MOLMO_NVFP4_SCOPE"
-    for before in (None, "tv"):
-        monkeypatch.delenv(name, raising=False) if before is None else monkeypatch.setenv(name, before)
-        with frontend_module._nvfp4_scope("tvm"):
-            assert os.environ[name] == "tvm"
-        assert os.environ.get(name) == before
-
-
 def test_a_calibration_of_another_tier_is_refused(frontend_module):
     def frontend(nvfp4, fp8):
         out = object.__new__(frontend_module.HostMolmoAct2Mixin)
@@ -269,12 +260,28 @@ def test_the_rows_the_flow_sees_fill_the_places_of_the_others(frontend_module, m
     assert (layout(()).context, layout(()).moves) == (20, [])
 
 
-def test_the_native_modules_keep_their_three_cameras(frontend_module):
-    from flash_rt.models.molmoact2 import pipeline_rtx as native
+def test_the_native_frontend_and_pipeline_are_made_for_the_policy_s_cameras(frontend_module, monkeypatch):
+    given, made = {}, {}
 
-    copy = frontend_module._of_two_cameras(native.__name__)
-    assert (copy.NUM_VIEWS, copy.TOTAL_PATCHES, copy.TOTAL_POOLED, copy.VIS_PAD) == (2, 1458, 392, 1536)
-    assert (native.NUM_VIEWS, native.TOTAL_PATCHES, native.TOTAL_POOLED, native.VIS_PAD) == (3, 2187, 588, 2304)
+    class Native(frontend_module.native_module.MolmoAct2TorchFrontendRtx):
+        def __init__(self, root, **kwargs):
+            given.update(kwargs)
+            self.precision, self.device, self.num_views, self._vis_fused_layers = "bf16", "cpu", kwargs["num_views"], {0}
+
+        def set_prompt(self, task):
+            ids, _, pictures = self._prompt_ids(task, None)
+            self.pipeline = types.SimpleNamespace(weights={"w": 1}, S=len(ids), num_steps=given["num_steps"], use_fp8=False,
+                                                  act_dim=7, horizon=ROWS, num_views=len(pictures))
+
+    monkeypatch.setattr(frontend_module, "HostPipeline", lambda gemm, fvk, fa2, weights, **sizes: made.update(
+        sizes, weights=weights))
+    monkeypatch.setattr(frontend_module.native_module, "fvk", types.SimpleNamespace(GemmRunner=lambda: None))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    frontend_module.host_frontend_class(Native)(
+        {}, **binding.TIERS["nvfp4"], action_rows=ROWS, action_dim=7, num_steps=4, tokens={})
+    assert given == {"precision": "nvfp4", "nvfp4_scope": "tvp", "num_steps": 4, "num_views": 2}
+    assert made == {"prompt_len": frontend_module.PROMPT_MAX, "num_steps": 4, "use_fp8": False, "act_dim": 7,
+                    "action_horizon": ROWS, "vis_fused": True, "num_views": 2, "weights": {"w": 1}}
 
 
 # ── on the GPU ────────────────────────────────────────────────────────

@@ -129,6 +129,8 @@ MolmoAct2TorchFrontendRtx(
     use_cuda_graph: bool = True,
     fp8_layout: str | None = None,  # only the "kn" weight layout ships
     hardware: str | None = None,
+    num_views: int = 3,             # camera pictures in the prompt
+    nvfp4_scope: str | None = None, # which stages "nvfp4" covers
 )
 ```
 
@@ -144,11 +146,13 @@ MolmoAct2TorchFrontendRtx(
 | `use_cuda_graph` | bool | Capture the full steady-state pipeline (default). |
 | `fp8_layout` | `"kn"` | Weight layout; only `kn` (`bf16_nn`/`fp8_nn_dev`) is implemented. |
 | `hardware` | str | Optional layout hint; the default resolves the same `kn` layout. |
+| `num_views` | int | Camera pictures the prompt has and `infer` takes. The checkpoint's robot has 3. |
+| `nvfp4_scope` | str | The stages the `"nvfp4"` tier covers; `None` reads `FLASHRT_MOLMO_NVFP4_SCOPE` (default `tvp`). |
 
 Methods:
 
 * `set_prompt(task, *, state=None, norm_tag=None)` — tokenize the fixed task,
-  discretize the state, count the 3×196 image tokens, and allocate every
+  discretize the state, count the 196 image tokens of every camera, and allocate every
   static buffer.
 * `calibrate(samples)` — run the real observations through the pipeline to
   collect the static FP8/NVFP4 scales, then freeze them. Required before

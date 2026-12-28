@@ -6,9 +6,8 @@ un-normalises afterwards: :class:`HostMolmoAct2Mixin` takes the token ids, the p
 flow's sample. One pipeline, made for the longest prompt, serves every prompt; a graph is captured for each layout (the
 prompt's length and where the pictures sit in it).
 
-Four things LeRobot's model does and the native pipeline does not are done here:
+Three things LeRobot's model does and the native pipeline does not are done here:
 
-- two cameras: the native modules have three written in, so this module works on a copy of them with two;
 - a token of a picture sees every token of both pictures, also those behind it (``token_type_ids``); the native
   prefill is causal throughout. The attention of the text layers is put together from blocks here, in 16 bits;
 - the flow does not see the prompt's end tokens (``action_mode`` "both");
@@ -21,12 +20,9 @@ The class reads the native frontend's and pipeline's internals (the buffers in `
 from __future__ import annotations
 
 import collections
-import contextlib
 import functools
 import hashlib
-import importlib.util
 import json
-import os
 import pathlib
 import tempfile
 import types
@@ -35,6 +31,7 @@ import numpy as np
 import torch
 
 from flash_rt.core.cuda_buffer import CudaBuffer
+from flash_rt.frontends.torch import molmoact2_rtx as native_module
 from flash_rt.models.molmoact2 import action_mk
 from flash_rt.models.molmoact2 import pipeline_rtx as P
 
@@ -157,16 +154,8 @@ class HostPipelineMixin:
                 self._memcpy2d_d2d(table + hidden * row, pad * row, table + taken * row, pad * row, row, blocks, stream)
 
 
-def _of_two_cameras(name: str) -> types.ModuleType:
-    """A copy of the native module ``name`` for :data:`CAMERAS` cameras; the module itself stays as it is."""
-    spec = importlib.util.find_spec(name)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.NUM_VIEWS = CAMERAS
-    module.TOTAL_PATCHES = CAMERAS * P.POS_TOKENS
-    module.TOTAL_POOLED = CAMERAS * P.POOL_TOKENS
-    module.VIS_PAD = (module.TOTAL_PATCHES + 127) // 128 * 128
-    return module
+class HostPipeline(HostPipelineMixin, P.MolmoAct2Pipeline):
+    """The native pipeline as the host drives it."""
 
 
 class _Weights:
@@ -190,21 +179,6 @@ class _Weights:
         return digest(OnDevice({name: self.tensors[name] for name in self.used}))
 
 
-@contextlib.contextmanager
-def _nvfp4_scope(scope: "str | None"):
-    """The native constructor reads from the environment which stages nvfp4 covers, and derives more from it."""
-    name = "FLASHRT_MOLMO_NVFP4_SCOPE"
-    before = os.environ.get(name)
-    if scope is not None:
-        os.environ[name] = scope
-    try:
-        yield
-    finally:
-        os.environ.pop(name, None)
-        if before is not None:
-            os.environ[name] = before
-
-
 Prompt = collections.namedtuple("Prompt", "ids pictures hidden")
 Prompt.__doc__ = """A row's tokens without the padding: ids on the device, the (first, last + 1) rows of each picture,
 the rows the flow does not see."""
@@ -218,17 +192,16 @@ class HostMolmoAct2Mixin:
     # to the next, and what is above its scale is cut off; one bit of FP8's exponent less costs nothing.
     ROOM = 2.0
 
-    def __init__(self, tensors, *, precision: str, scope: "str | None", action_rows: int, action_dim: int,
-                 num_steps: int, tokens: dict, **kwargs):
+    def __init__(self, tensors, *, precision: str, action_rows: int, action_dim: int, tokens: dict, **kwargs):
         self._policy_weights = _Weights(tensors)
         self._host_stats = action_rows, action_dim
         self._layouts = collections.OrderedDict()
         self._scales = self._how = None
-        with tempfile.TemporaryDirectory(prefix="flashrt-policy-") as root, _nvfp4_scope(scope):
+        with tempfile.TemporaryDirectory(prefix="flashrt-policy-") as root:
             root = pathlib.Path(root)
             (root / "model.safetensors.index.json").write_text('{"weight_map": {}}')
             (root / "config.json").write_text(json.dumps(tokens))
-            super().__init__(root, precision=precision, num_steps=num_steps, **kwargs)
+            super().__init__(root, precision=precision, num_views=CAMERAS, **kwargs)
             self.set_prompt("a host's prompt")
         self._digest = self._policy_weights.digest(self.device) if precision != "bf16" else None
         # gigabytes of the policy's, read once
@@ -257,6 +230,17 @@ class HostMolmoAct2Mixin:
     def _prompt_ids(self, task: str, state):
         """The native pipeline is made for one prompt: the longest, whose buffers have room for every other."""
         return np.zeros(PROMPT_MAX, np.int64), 0, [0] * CAMERAS
+
+    def set_prompt(self, task: str, **kwargs) -> None:
+        """The native one, with :class:`HostPipeline` over the weights of the pipeline it makes."""
+        super().set_prompt(task, **kwargs)
+        made, self.pipeline = self.pipeline, None
+        weights, sizes = made.weights, {"prompt_len": made.S, "num_steps": made.num_steps, "use_fp8": made.use_fp8,
+                                        "act_dim": made.act_dim, "action_horizon": made.horizon,
+                                        "vis_fused": bool(self._vis_fused_layers), "num_views": made.num_views}
+        del made                                # its buffers go before the others are made
+        self.pipeline = HostPipeline(native_module.fvk.GemmRunner(), native_module.fvk, native_module.fa2, weights,
+                                     **sizes)
 
     # ── the calibration: the activation scales of the FP8 stages, the flow's for each denoising step ──
 
@@ -408,10 +392,6 @@ class HostMolmoAct2Mixin:
 @functools.lru_cache(maxsize=None)
 def host_frontend_class(native: type) -> type:
     """The native MolmoAct2 frontend class ``native`` as LeRobot drives it."""
-    if getattr(native, "__name__", None) != "MolmoAct2TorchFrontendRtx":
+    if not (isinstance(native, type) and issubclass(native, native_module.MolmoAct2TorchFrontendRtx)):
         raise TypeError(f"{native!r} is not a MolmoAct2 frontend")
-    frontend, pipeline = _of_two_cameras(native.__module__), _of_two_cameras(P.__name__)
-    frontend.MolmoAct2Pipeline = type("HostMolmoAct2Pipeline", (HostPipelineMixin, pipeline.MolmoAct2Pipeline),
-                                      {"__module__": __name__})
-    return type(f"Host{native.__name__}", (HostMolmoAct2Mixin, getattr(frontend, native.__name__)),
-                {"__module__": __name__, "native": native})
+    return type(f"Host{native.__name__}", (HostMolmoAct2Mixin, native), {"__module__": __name__, "native": native})

@@ -29,6 +29,6 @@ def test_the_text_encoder_without_the_nvfp4_buffers():
     layer = mock.MagicMock()
     layer.get = lambda name, default=None: None         # no NVFP4 weights
     pipe.use_fp4, pipe.fvk, pipe.B = False, mock.MagicMock(), _Buffers()
-    pipe.W = _Buffers(enc=[layer] * 12)
+    pipe.W, pipe.dims = _Buffers(enc=[layer] * 12), native.XVLADims()
     pipe.encode_forward()
     assert pipe._gemm_bias.called

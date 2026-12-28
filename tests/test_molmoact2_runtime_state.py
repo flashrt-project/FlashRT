@@ -97,7 +97,7 @@ def test_prompt_replacement_invalidates_and_recalibrates(modules, monkeypatch, t
     fe._host_noise = torch.zeros(30,32,dtype=torch.int16)
     fe._host_actions = torch.zeros(30,14)
     fe._images_buf = SimpleNamespace(ptr=SimpleNamespace(value=0))
-    fe._embedding_ptr, fe.num_steps, fe._vis_fused_layers = 0, 10, []
+    fe._embedding_ptr, fe.num_steps, fe.num_views, fe._vis_fused_layers = 0, 10, 3, []
     for name in ("_bf16","_fp8","_bias","_nvfp4","_skinny","_smallm", "_swiglu_fold","_fp8_nk","_act_fused","_vis_w2_pad"):
         setattr(fe,name,{})
     (tmp_path/"config.json").write_text(json.dumps({"state_token_start_id":1,"image_patch_id":2}))
