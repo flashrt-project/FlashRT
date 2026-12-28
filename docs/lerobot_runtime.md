@@ -41,11 +41,12 @@ These run on the kernels all RTX pipelines share:
 | policy | hardware | tiers | what it computes |
 |---|---|---|---|
 | π0 | SM120, SM89 | fp8 (default), fp16 | 1 to 3 cameras, 10 denoising steps, any chunk size. In fp8 the action expert stays in FP16; `"use_fp8_decoder": true` computes it in FP8 too, faster and further from LeRobot's actions |
+| π0-FAST | SM120 | bf16 | the policy's greedy tokens, for 1 to 3 cameras and up to 255 prompt tokens. The native pipeline's own FP8 is not offered: with it a third of the tokens are not the policy's |
 
 The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
 `verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
 LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
-π0.5 on SM90 and SM80, X-VLA, VLA-JEPA, π0, LaWAM, MolmoAct2 and DM05 on SM120. Hardware without a row is refused by name before anything is downloaded or built.
+π0.5 on SM90 and SM80, X-VLA, VLA-JEPA, π0, LaWAM, MolmoAct2, DM05 and π0-FAST on SM120. Hardware without a row is refused by name before anything is downloaded or built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded

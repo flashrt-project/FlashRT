@@ -42,6 +42,7 @@ ADAPTERS = {
     "_lawam_frontend.py": ((FRONTENDS + "lawam_rtx.py", "flash_rt/models/lawam/pipeline_rtx.py"), ()),
     "_molmoact2_frontend.py": ((FRONTENDS + "molmoact2_rtx.py", "flash_rt/models/molmoact2/*.py"), ()),
     "_xvla_frontend.py": ((FRONTENDS + "xvla_rtx.py", "flash_rt/models/xvla/pipeline_rtx.py"), ()),
+    "_pi0_fast_frontend.py": ((FRONTENDS + "pi0fast.py", "flash_rt/models/pi0fast/pipeline.py"), ()),
     "_dm05_frontend.py": ((FRONTENDS + "dm05_rtx.py", "flash_rt/models/dm05/*.py"), ()),
 }
 
