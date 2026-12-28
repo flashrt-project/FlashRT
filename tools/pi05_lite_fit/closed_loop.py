@@ -136,7 +136,7 @@ def _validate(item, row, mode, arm, signature):
         or (steps + 4) // 5 != len(paths)
     ):
         raise ValueError(f"invalid stopping time for {row}")
-    allowed = {FULL} if arm == "fused" else {FULL, "035789", "069" if mode == "state" else "0479"}
+    allowed = {FULL} if arm in ("fused", "openpi") else {FULL, "035789", "069" if mode == "state" else "0479"}
     if not set(paths) <= allowed:
         raise ValueError(f"unexpected denoising route for {row}")
     for name in ("frame_sha", "input_sha"):
@@ -191,6 +191,8 @@ def _arm(args, folder, rows, mode, arm):
         raise ValueError(f"incomplete {mode} {arm} results")
     if ("manifest" in protocol["policy"]) != (arm == "lite"):
         raise ValueError(f"incorrect policy for {folder}")
+    if ("openpi_batch" in protocol["policy"]) != (arm == "openpi"):
+        raise ValueError(f"incorrect OpenPI policy for {folder}")
     return protocol, completed
 
 

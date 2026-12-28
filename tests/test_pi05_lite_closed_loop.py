@@ -249,3 +249,32 @@ def test_closed_loop_resume_report_and_tamper(closed, roll, tmp_path, monkeypatc
     file.write_bytes(roll.encoded(dict(data, checksum=roll.digest(roll.encoded(data)))))
     with pytest.raises(ValueError, match="different initial observations"):
         closed.main(expand + ["--report-only"])
+
+
+def test_openpi_batched_replies_match_each_input(roll):
+    """Independent simulator requests must receive their own digest and action chunk."""
+    from hashlib import sha256
+
+    class Sink:
+        def __init__(self):
+            self.data = None
+
+        def send_bytes(self, payload):
+            self.data = payload
+
+    batch = []
+    for i in range(3):
+        images = np.full((2, 224, 224, 3), i, np.uint8)
+        msg = roll._request(images, np.full((10, 32), i, np.float32), None, f"task {i}")
+        batch.append((Sink(), msg))
+
+    def predict(requests):
+        return [(noise[:, :7].copy(), roll.FULL) for _, noise, _, _ in requests]
+
+    roll._reply(predict, batch, True)
+    for i, (sink, msg) in enumerate(batch):
+        assert sink.data[:32] == sha256(msg).digest()
+        assert sink.data[-10:] == roll.FULL.encode()
+        assert np.all(np.frombuffer(sink.data[32:-10], dtype="<f4") == i)
+    with pytest.raises(ValueError):
+        roll._reply(lambda requests: predict(requests)[:-1], batch, True)

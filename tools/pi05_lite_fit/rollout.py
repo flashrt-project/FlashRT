@@ -1,4 +1,4 @@
-"""LIBERO CPU rollouts with a single batch-one Pi0.5 policy in a separate process.
+"""LIBERO CPU rollouts with a single Pi0.5 policy in a separate process.
 
 Run collect.py or closed_loop.py from the checkout root. A policy launcher
 receives the complete Python command as argv and must use the same checkout
@@ -344,6 +344,14 @@ def _load_policy(args):
     return predict, info
 
 
+def _reply(predict, pending, batched):
+    """Preserve each request's input digest even when packing independent OpenPI calls."""
+    items = [_decode(msg) for _, msg in pending]
+    results = predict(items) if batched else [predict(*items[0])]
+    for (conn, msg), (y, path) in zip(pending, results, strict=True):
+        conn.send_bytes(hashlib.sha256(msg).digest() + y.astype("<f4", copy=False).tobytes() + path.encode())
+
+
 def _serve(endpoint, predict, info):
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(endpoint))
@@ -352,8 +360,11 @@ def _serve(endpoint, predict, info):
         tmp.write_bytes(encoded(info))
         tmp.replace(endpoint.with_suffix(".json"))
         clients = set()
+        batch = info.get("openpi_batch", 1)
+        batched = "openpi_batch" in info
         try:
             while not endpoint.with_suffix(".stop").exists():
+                pending = []
                 for conn in wait([listener, *clients], timeout=1):
                     if conn is listener:
                         client, _ = listener.accept()
@@ -365,10 +376,12 @@ def _serve(endpoint, predict, info):
                         conn.close()
                         clients.remove(conn)
                         continue
-                    y, path = predict(*_decode(msg))
-                    conn.send_bytes(
-                        hashlib.sha256(msg).digest() + y.astype("<f4", copy=False).tobytes() + path.encode()
-                    )
+                    pending.append((conn, msg))
+                    if len(pending) == batch:
+                        _reply(predict, pending, batched)
+                        pending.clear()
+                if pending:
+                    _reply(predict, pending, batched)
         finally:
             for conn in clients:
                 conn.close()
@@ -391,6 +404,8 @@ def _policy(args, lite_dir):
         cmd += ["-u", str(SCRIPT), "--serve", "--socket", endpoint, "--checkpoint", str(args.checkpoint)]
         if lite_dir is not None:
             cmd += ["--lite-dir", str(lite_dir)]
+        if getattr(args, "openpi_batch", None):
+            cmd += ["--openpi-batch", str(args.openpi_batch)]
         process = subprocess.Popen(cmd)
         try:
             ready = Path(endpoint + ".json")
@@ -469,8 +484,16 @@ if __name__ == "__main__":
     parser.add_argument("--serve", action="store_true", required=True)
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--lite-dir", type=Path)
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--lite-dir", type=Path)
+    backend.add_argument("--openpi-batch", type=int, choices=range(1, 33), metavar="N")
     args = parser.parse_args()
     if args.socket.parent.stat().st_mode & 0o077 or args.socket.parent.stat().st_uid != os.getuid():
         parser.error("policy socket requires an owner-only directory")
-    _serve(args.socket, *_load_policy(args))
+    if args.openpi_batch:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from pi05_lite_fit.openpi_policy import control
+
+        _serve(args.socket, *control(Path(args.checkpoint), args.openpi_batch))
+    else:
+        _serve(args.socket, *_load_policy(args))

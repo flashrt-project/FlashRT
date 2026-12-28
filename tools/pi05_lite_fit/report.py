@@ -259,10 +259,70 @@ def report(root):
     return "\n".join([*lines, "", *notes, ""])
 
 
+def full_closed(root):
+    """Rebuild all four suites from signed episode files, including the replay starts."""
+    lines = [
+        "# Pi0.5 LIBERO closed loop",
+        "",
+        "Each mode uses 50 official starts for each of 40 tasks, including 600 replay starts.",
+        "Lite differences are in percentage points with paired 95% intervals stratified by suite and task.",
+        "",
+        "| State in prompt | Suite | Starts | OpenPI FP32 | Fused | Lite | Lite − OpenPI | Lite − Fused |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    cached = SimpleNamespace(report_only=True, resume=True)
+    policies = ("openpi", "fused", "lite")
+    for mode in MODES:
+        records = {arm: {} for arm in policies}
+        signatures = None
+        for label, suites in (("all", closed_loop.SUITES), ("libero_10", ("libero_10",))):
+            paired = root / ("closed-ten" if label == "libero_10" else "closed-all") / mode
+            control = root / ("openpi-" + label) / mode
+            summary = read(control / "summary.json")
+            starts = closed_loop.starts(suites, range(10), 50)
+            match(summary, mode=mode, suite=label, n=len(starts))
+            if signatures is None:
+                signatures = summary["policies"]
+            check(summary["policies"] == signatures, "different policies across suites")
+            for arm in policies:
+                path = (control if arm == "openpi" else paired) / arm
+                protocol, episodes = closed_loop._arm(cached, path, starts, mode, arm)
+                match(protocol, signature=signatures[arm], capture=False)
+                if arm == "openpi":
+                    match(protocol["policy"], reference=reference.OPENPI)
+                    common = protocol
+                else:
+                    check(protocol["simulator"] == common["simulator"], "simulator mismatch")
+                    for key in ("checkpoint", "normalization", "tokenizer"):
+                        match(protocol["policy"], **{key: common["policy"][key]})
+                match(summary["successes"], **{arm: sum(x["success"] for x in episodes.values())})
+                records[arm].update(episodes)
+
+        # Sort before resampling so the result is independent of completion and resume order.
+        keys = sorted(records["lite"])
+        for arm in ("openpi", "fused"):
+            closed_loop._pairs(keys, records[arm], records["lite"])
+        for suite in (*rollout.LIMITS, "Overall"):
+            selected = [k for k in keys if suite == "Overall" or k[0] == suite]
+            n = len(selected)
+            check(n == (2000 if suite == "Overall" else 500), "unexpected suite size")
+            cells = ["Yes" if mode == "state" else "No", suite.replace("libero_10", "LIBERO-10"), f"{n:,}"]
+            for arm in policies:
+                count = sum(records[arm][k]["success"] for k in selected)
+                cells.append(f"{count:,} ({count / n:.2%})")
+            for arm in ("openpi", "fused"):
+                result = closed_loop.comparison(closed_loop._pairs(selected, records[arm], records["lite"]))
+                cells.append(f"{result['delta_pp']:+.2f} [{result['ci_lo_pp']:+.2f}, {result['ci_hi_pp']:+.2f}]")
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--full-closed", action="store_true", help="Check 2,000 starts per mode for all three policies")
     args = parser.parse_args()
-    text = report(args.out)
-    closed_loop._write(args.out / "RESULTS.md", text.encode())
+    text = full_closed(args.out) if args.full_closed else report(args.out)
+    name = "FULL_CLOSED.md" if args.full_closed else "RESULTS.md"
+    closed_loop._write(args.out / name, text.encode())
     print(text, end="")

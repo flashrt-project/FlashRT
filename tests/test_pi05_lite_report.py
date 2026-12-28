@@ -337,3 +337,39 @@ def test_expanded_transfer_report(run):
     r, root = run
     text = r.report(root)
     assert "1,500 / 1,500" in text and "ten replay starts per task" in text
+
+
+def test_four_suite_report_checks_policies_and_pools_episodes(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    from pi05_lite_fit import report as r
+
+    monkeypatch.setattr(r.closed_loop, "REPS", 20)
+    policies = {name: name for name in ("fused", "lite", "openpi")}
+    for mode in r.MODES:
+        for label, n in (("all", 1500), ("libero_10", 500)):
+            folder = tmp_path / ("openpi-" + label) / mode
+            folder.mkdir(parents=True)
+            write(folder / "summary.json", mode=mode, suite=label, n=n, policies=policies,
+                  successes=dict(openpi=n, fused=n, lite=n - n // 50))
+
+    def arm(args, path, starts, mode, name):
+        assert args.report_only and path.name == name
+        policy = dict(reference=r.reference.OPENPI, checkpoint="ck", normalization="norm", tokenizer="tok")
+        info = dict(signature=name, simulator={}, policy=policy, capture=False)
+        episodes = {
+            k: dict(initial_sha=str(k), frame_sha=["frame"], input_sha=["input"], prompt="test",
+                    success=name != "lite" or k[2] != 0, steps=1, paths=["0479"])
+            for k in starts
+        }
+        return info, episodes
+
+    monkeypatch.setattr(r.closed_loop, "_arm", arm)
+    report = r.full_closed(tmp_path)
+    assert report.count("2,000 (100.00%)") == 4
+    assert report.count("1,960 (98.00%)") == 2
+    path = tmp_path / "openpi-libero_10/plain/summary.json"
+    data = r.read(path)
+    data["policies"]["lite"] = "changed"
+    write(path, **data)
+    with pytest.raises(ValueError, match="different policies"):
+        r.full_closed(tmp_path)
