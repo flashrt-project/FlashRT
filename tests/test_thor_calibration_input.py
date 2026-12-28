@@ -103,6 +103,7 @@ def host(monkeypatch):
             module = importlib.import_module(name)
         except (ImportError, OSError) as error:
             pytest.skip(f"{name} does not import here: {error}")
+        monkeypatch.setattr("flash_rt.core.cuda_buffer.CudaBuffer", HostBuffer)
         monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
         for function in ("empty", "zeros", "ones"):
@@ -178,6 +179,27 @@ def test_recalibration_puts_the_encoder_input_back(monkeypatch, host, frontend):
     if "nvfp4" in frontend:
         assert fe._awq_calibrated
         assert torch.equal(kernels.pass_inputs[0], seen), "the AWQ pass did not start from the encoder input"
+
+
+def test_a_longer_prompt_gets_longer_awq_snapshots(monkeypatch, host):
+    module = host("flash_rt.frontends.jax.pi05_thor_fp4")
+    monkeypatch.setattr(module, "_gpu_copy", lambda *args: None, raising=False)
+    fe = object.__new__(module.Pi05JaxFrontendThorFP4)
+    buffer = HostBuffer(LAYERS * 40, np.float32)
+    address = buffer.ptr.value
+    buffers = dict.fromkeys(("x_fp8", "qkv", "logits", "attn_out", "o_fp8", "gate", "hid_fp8", "fg"), address)
+    weights = dict(dict.fromkeys(("rope", "Kc", "Vc", "act_scales"), address), alpha_host=[1.0] * LAYERS * 4,
+                   **{name: [address] * LAYERS for name in ("qkv_w", "o_w", "gate_w", "down_w")})
+    silent = type("Silent", (), {"__getattr__": lambda self, name: lambda *args: None})()
+    monkeypatch.setattr(module, "fvk_fp4", silent)
+    vars(fe).update(De=DE, He=8, Le=LAYERS, NHe=1, HDe=8, total_keys=5, _fp4_layers={0, 1}, _fvk=silent, _attn=None,
+                    _ctx=None, _stream=ctypes.c_void_p(), _cudart=types.SimpleNamespace(cudaStreamSynchronize=lambda s: None),
+                    enc_x=buffer, Kc=buffer, Vc=buffer, _build_enc_dicts=lambda stream: (buffers, weights, {}))
+
+    for rows in (SE, SE + 2):
+        fe.Se = rows
+        gate_up, down = fe._collect_awq_activation_amax_jax()
+        assert {amax.shape for amax in gate_up.values()} == {(DE,)} and set(down) == {0, 1}
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])

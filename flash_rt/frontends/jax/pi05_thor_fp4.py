@@ -468,17 +468,13 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
         Q_dim = NHe * HDe; K_dim = HDe
         attn_scale = 1.0 / math.sqrt(float(HDe))
 
-        # Snapshot buffers (CudaBuffer) reused across samples; allocate once.
+        # Snapshot buffers (CudaBuffer), sized for the current prompt.
         # Use MANAGED memory so download() goes through memmove — device memcpy
         # has a ~16 MB single-shot limit on Thor and Se*He*fp16 can exceed it.
-        if not hasattr(self, "_awq_x_snap"):
-            self._awq_x_snap = {l: CudaBuffer.empty(Se * De, np.float16)
-                                for l in self._fp4_layers}
-            self._awq_h_snap = {l: CudaBuffer.empty(Se * He, np.float16)
-                                for l in self._fp4_layers}
-
-        x_snap = self._awq_x_snap
-        h_snap = self._awq_h_snap
+        x_snap = {l: CudaBuffer.empty(Se * De, np.float16)
+                  for l in self._fp4_layers}
+        h_snap = {l: CudaBuffer.empty(Se * He, np.float16)
+                  for l in self._fp4_layers}
 
         # All pointers as ints (shared_primitives-style).
         enc_bufs, enc_weights, enc_dims = self._build_enc_dicts(0)
