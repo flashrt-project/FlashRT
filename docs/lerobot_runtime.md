@@ -31,8 +31,8 @@ More policies, each with kernels of its own that are built on the machine the fi
 | policy | hardware | tiers | what it computes |
 |---|---|---|---|
 | X-VLA | SM120 | nvfp4 (default), fp8, bf16 | the released shape: 50 prompt tokens, two cameras and an empty one, 30 actions of width 20; any domain and any number of denoising steps |
-| VLA-JEPA | SM120, with a PyTorch built with CUDA 13 | nvfp4 (default), fp8, bf16 | cameras resized to 224 × 224, a robot state; any chunk size and number of denoising steps; prompts of up to 512 tokens, the pictures' and the action queries' among them |
-| LaWAM | SM120 | w8a16 (default), bf16 | the released model (Qwen3-VL-2B cut to 16 layers): two cameras of 256 × 256, no robot state, up to 24 actions; any prompt, action rate and number of denoising steps |
+| VLA-JEPA | SM120, with a PyTorch built with CUDA 13 | fp8 (default), nvfp4, bf16 | cameras resized to 224 × 224, a robot state; any chunk size and number of denoising steps; prompts of up to 512 tokens, the pictures' and the action queries' among them |
+| LaWAM | SM120, with a PyTorch built with CUDA 13 | w8a16 (default), bf16 | the released model (Qwen3-VL-2B cut to 16 layers): two cameras of 256 × 256, no robot state, up to 24 actions; any prompt, action rate and number of denoising steps |
 | MolmoAct2 | SM120, with a PyTorch built with CUDA 13 | nvfp4_fp8 (default), nvfp4, bf16 | the continuous actions of the released model: two cameras, prompts of up to 704 tokens, up to 32 actions, up to 23 denoising steps; no discrete actions, no real-time chunking, LoRA layers merged first |
 | DM05 | SM120 | fp8 (default), nvfp4 | 1 or 2 cameras, up to 1024 prompt tokens with the pictures', any chunk length and number of denoising steps; a chunk of more than 16 actions has its action expert in bfloat16, a shorter one in INT8 |
 
@@ -46,11 +46,44 @@ These run on the kernels all RTX pipelines share:
 The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
 `verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
 LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
-π0.5 on SM90 and SM80, X-VLA, VLA-JEPA, π0, LaWAM, MolmoAct2, DM05 and π0-FAST on SM120. Hardware without a row is refused by name before anything is downloaded or built.
+π0.5 on SM90 and SM80, the others on SM120. Hardware without a row is refused by name before anything is downloaded or
+built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
 calibration decide the count, 1 to 3; once the pipeline is calibrated, another count is refused.
+
+LeRobot embeds the prompt with `embed_tokens` and trains that table alone, so a π0.5 or π0 fine-tuned there keeps the
+table it started from in `lm_head`. That is where these pipelines' own loaders read it, since openpi's checkpoints have
+one table under both names. The bindings give the loaders the trained one; the loaders know nothing of LeRobot, so run
+such a checkpoint through this runtime.
+
+## Against LeRobot's own actions
+
+`predict_action_chunk` on one observation, LeRobot's own (eager, the dtype of the checkpoint's config) and the default
+tier's; the cosine of the two action chunks is the worst of 8 LIBERO frames.
+
+| policy | card | LeRobot | `flashrt` | cosine |
+|---|---|---|---|---|
+| π0.5 | RTX 5090 | 99.9 ms | 15.5 ms, fp8 | 0.999 |
+| GR00T N1.7 | RTX 5090 | 59.8 ms | 14.0 ms, fp8 | 0.999 |
+| π0 | RTX 5060 Ti | 132 ms | 56.9 ms, fp8 | 0.9997 |
+| π0-FAST | RTX 5060 Ti | 552 ms | 310 ms, bf16 | 0.985, see below |
+| X-VLA | RTX 5060 Ti | 284 ms | 22.6 ms, nvfp4 | 0.9996 |
+| VLA-JEPA | RTX 5060 Ti | 69 ms | 18.5 ms, fp8 | 0.998 |
+| LaWAM | RTX 5060 Ti | 145 ms | 20.0 ms, w8a16 | 0.9999 |
+| MolmoAct2 | RTX 5060 Ti | 257 ms | 50.1 ms, nvfp4_fp8 | 0.9995 |
+| DM05 | RTX 5060 Ti | 361 ms | 85.6 ms, fp8 | 0.999 |
+
+π0-FAST writes its actions as tokens, and one token chosen otherwise changes the ones behind it. The pipeline's tokens
+differ from the policy's as often as the policy's own do between bfloat16 and float32, where the cosine falls to 0.977.
+
+The other tiers: DM05's and MolmoAct2's `nvfp4` take about an eighth less time and are further away (0.975 and 0.993);
+VLA-JEPA's `nvfp4` takes 9.0 ms, at 0.991.
+
+A tier with a calibration takes it from the first observation unless it is given one (`sample_batch`, `calibration`).
+What one frame shows is not the largest a policy will see, so the pipelines whose error grows with it hold their scales
+at twice the measured value.
 
 ## Where the native extensions come from
 
@@ -62,9 +95,10 @@ In order, for the device the policy is on:
 
 If none works, the error gives the reason for each. The runtime never falls back to the policy's own forward pass.
 
-The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]` (cmake, ninja, pybind11). It
-downloads the sources of the installed FlashRT version and CUTLASS, takes 6 minutes on a desktop with an RTX 5090 and
-longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it ahead of time:
+The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]`
+(cmake, ninja, pybind11). It downloads the sources of the installed FlashRT version and CUTLASS, takes 6 to 14 minutes a
+model on a desktop and longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it
+beforehand:
 
 ```bash
 python -c "from flash_rt.hosts._native import ensure_native_extensions as e; e('pi05')"
