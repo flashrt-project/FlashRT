@@ -64,10 +64,10 @@ IMAGE_SIZE = (224, 224)
 # been checked against LeRobot on that hardware (it runs with a warning where not).
 HARDWARE = {
     "rtx_sm120": {"tiers": ("fp8", "bf16", "nvfp4"), "default": "fp8", "verified": True},
-    "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": False},
-    "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": False},
+    "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": True},
+    "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": True},
     "rtx_sm80": {"tiers": ("bf16",), "default": "bf16", "verified": True},
-    "thor": {"tiers": ("fp8",), "default": "fp8", "verified": True},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
 }
 
 # Each tier as frontend options and as the precision the frontend must report.
@@ -98,12 +98,13 @@ _REFUSALS = (
     ("use_proprioceptive_memory", False, "proprioceptive memory"),
     ("rtc_config", None, "real-time chunking"),
     ("n_obs_steps", 1, "more than one observation step"),
-    ("empty_cameras", 0, "empty camera slots"),
     ("use_relative_actions", False, "relative actions"),
 )
 
 _SIGLIP = "paligemma.model.vision_tower."
 _SIGLIP_NESTED = _SIGLIP + "vision_model."
+_EMBEDDINGS = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+_LM_HEAD = "paligemma_with_expert.paligemma.lm_head.weight"
 
 
 class _PipelineNames:
@@ -111,7 +112,10 @@ class _PipelineNames:
 
     transformers 5 keeps the SigLIP tower's parameters directly under
     ``vision_tower.``; the loader reads the ``vision_tower.vision_model.``
-    names of the earlier layout. Only names change; no tensor is copied.
+    names of the earlier layout. The loader also takes the token embeddings
+    from ``lm_head``, which openpi's checkpoints tie to them; LeRobot embeds
+    with ``embed_tokens`` and trains that one alone, so where a source has it,
+    ``lm_head`` reads as it. Only names change; no tensor is copied.
     """
 
     def __init__(self, source):
@@ -125,6 +129,9 @@ class _PipelineNames:
             names = list(source.keys())
             self._get = source.__getitem__
         self._to_source = {self._pipeline_name(n): n for n in names}
+        for name in names:
+            if name.endswith(_EMBEDDINGS):
+                self._to_source[name.removesuffix(_EMBEDDINGS) + _LM_HEAD] = name
 
     @staticmethod
     def _pipeline_name(name: str) -> str:
@@ -143,6 +150,12 @@ class _PipelineNames:
         return name in self._to_source
 
 
+def camera_views(config) -> int:
+    """How many cameras the policy names, without the slots ``empty_cameras`` adds."""
+    empty = {f"observation.images.empty_camera_{i}" for i in range(getattr(config, "empty_cameras", 0))}
+    return sum(key not in empty for key in config.image_features)
+
+
 def check_supported(policy) -> None:
     """Raise :class:`Unsupported` naming the first option the pipeline does not compute."""
     if hasattr(policy, "get_base_model"):
@@ -157,8 +170,8 @@ def check_supported(policy) -> None:
         raise Unsupported(f"image_resolution {tuple(config.image_resolution)}; the pipeline takes {IMAGE_SIZE}")
     if config.max_action_dim != ACTION_WIDTH:
         raise Unsupported(f"max_action_dim {config.max_action_dim}; the pipeline's action width is {ACTION_WIDTH}")
-    if not 1 <= len(config.image_features) <= 3:
-        raise Unsupported(f"{len(config.image_features)} camera views; the pipeline takes 1 to 3")
+    if not 1 <= camera_views(config) <= 3:
+        raise Unsupported(f"{camera_views(config)} camera views; the pipeline takes 1 to 3")
 
 
 def resolve_tier(precision: str | None, hardware: str) -> str:
@@ -210,10 +223,13 @@ def _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs):
         raise Unsupported(f"frontend options on thor ({sorted(frontend_kwargs) or 'prompt_mode'})")
     if config.num_inference_steps != 10:
         raise Unsupported(f"num_inference_steps={config.num_inference_steps} on thor; its pipeline takes 10")
-    from flash_rt.hosts.lerobot._pi05_thor import HostPi05Thor
+    from flash_rt.hosts.lerobot._pi05_thor import HostPi05Thor, HostPi05ThorFP4
 
-    frontend = HostPi05Thor(_weights(policy, checkpoint_dir), num_views=len(config.image_features),
-                            chunk_size=config.chunk_size)
+    cls = {"fp8": HostPi05Thor, "nvfp4": HostPi05ThorFP4}[tier]
+    frontend = cls(_weights(policy, checkpoint_dir), num_views=camera_views(config), chunk_size=config.chunk_size)
+    if frontend.effective_precision()["decoder"] != tier:
+        logger.info("FlashRT: %s on thor with a chunk_size of %d runs the action decoder in %s; its NVFP4 decoder takes "
+                    "10 rows", tier, config.chunk_size, frontend.effective_precision()["decoder"])
     frontend.lerobot_tier, frontend.lerobot_batching = tier, "rows"
     return frontend
 
@@ -240,10 +256,8 @@ def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_di
     check_supported(policy)
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
-    if not HARDWARE[hardware]["verified"] and not allow_unverified:
-        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
-                       "against LeRobot there yet; compare its actions before running a robot on it "
-                       "(allow_unverified=True silences this)", tier, hardware)
+    if not allow_unverified:
+        _attach.warn_unverified(HARDWARE, tier, hardware)
     if hardware == "thor":
         return _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs)
     options = _tier_options(tier)
@@ -254,7 +268,7 @@ def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_di
     weights = _weights(policy, checkpoint_dir)
     frontend = _frontend_class(hardware)(
         None,
-        num_views=len(config.image_features),
+        num_views=camera_views(config),
         chunk_size=config.chunk_size,
         num_steps=config.num_inference_steps,
         weights=weights,
@@ -298,19 +312,35 @@ def model_inputs(policy, batch):
     """``(views, token_ids)`` for a batch, as the policy's model gets them.
 
     ``views`` is ``(B, V, H, W, 3)`` in [-1, 1] from the policy's own image
-    preparation, on the compute device; ``token_ids`` holds, per row, the ids
-    under that row's attention mask.
+    preparation, on the compute device. A camera the policy names and the
+    batch does not have is left out: LeRobot fills its slot with a blank image
+    and masks it, so it takes no position and nothing attends to it.
+    ``token_ids`` holds, per row, the ids under that row's attention mask.
     """
     images, image_masks = _prepare_images(policy, batch)
-    for mask in image_masks:
-        if not bool(mask.all()):
-            raise Unsupported("a masked camera view")
+    given = torch.stack(list(image_masks)).cpu()
+    if bool((given.any(dim=1) != given.all(dim=1)).any()):
+        raise Unsupported("a camera view masked in some rows of the batch")
+    images = [image for image, here in zip(images, given[:, 0].tolist()) if here]
     views = torch.stack([image.permute(0, 2, 3, 1) for image in images], dim=1)
     # The ids pick each row's pipeline on the host: one transfer for the whole batch.
     tokens = batch[OBS_LANGUAGE_TOKENS]
     ids, masks = torch.stack((tokens.long(), batch[OBS_LANGUAGE_ATTENTION_MASK].to(tokens.device).long())).cpu()
     token_ids = [row[keep.bool()].tolist() for row, keep in zip(ids, masks)]
     return views, token_ids
+
+
+def settle_views(frontend, views: int) -> None:
+    """Have ``frontend`` run on the batch's camera count. A pipeline is built for one count, and the policy may name
+    more cameras than the robot has, so the first observations decide it (a warm-up's do); once the frontend is
+    calibrated the count stays."""
+    if views == frontend.num_views:
+        return
+    if frontend.holds_calibration and not getattr(frontend, "calibration_provisional", False):
+        raise Unsupported(f"{views} camera views in the batch; the pipeline is calibrated on {frontend.num_views}")
+    logger.info("FlashRT: %d camera views in the batch, the pipeline was built for %d; building it for %d",
+                views, frontend.num_views, views)
+    frontend.set_num_views(views)
 
 
 def calibration_samples(policy, batches):
@@ -329,6 +359,7 @@ def calibration_samples(policy, batches):
 def calibrate(frontend, policy, batches, *, percentile=99.9, save_to=None) -> dict:
     """Measure the calibration on the rows of ``batches``; returns it (and writes it to ``save_to``)."""
     samples = calibration_samples(policy, batches)
+    settle_views(frontend, samples[0]["image_tensors"].shape[0])
     if samples[0]["image_tensors"].is_cuda:
         # Calibration runs on a stream of the frontend's; let it see the views.
         torch.cuda.current_stream().synchronize()
@@ -366,6 +397,7 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
         raise Unsupported(f"noise shaped {tuple(noise.shape)}, expected {shape}")
     noise = noise.to(views.device)
 
+    settle_views(frontend, views.shape[1])
     if not frontend.holds_calibration or getattr(frontend, "calibration_provisional", False):
         # the FP8 scales are measured on this batch (the BF16 tier only builds its graph here)
         flat = views.reshape(rows, views.shape[1], -1)

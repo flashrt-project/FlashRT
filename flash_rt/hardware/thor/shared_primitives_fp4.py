@@ -22,6 +22,22 @@ Uses:
 
 import math
 
+from flash_rt.hardware.thor.shared_primitives import _gpu_copy
+
+
+def snapshot_ffn_input(fvk_fp4, x, fg, scratch, out, Se, D, stream=0):
+    """Write the FP16 Gate+Up input ``RMSNorm(x + fg)`` to ``out`` for AWQ
+    calibration and leave the residual ``x`` as it is.
+
+    ``residual_add_rms_norm_noweight_fp16`` stores the sum in its first
+    argument, so it runs on a copy of ``x`` in ``scratch`` ([Se, D] fp16). The
+    FP8 kernel that follows then makes the layer's only residual update, from
+    the same ``x`` and ``fg``.
+    """
+    _gpu_copy(scratch, x, Se * D * 2, stream)
+    fvk_fp4.residual_add_rms_norm_noweight_fp16(
+        scratch, fg, out, Se, D, stream)
+
 
 def _check(rc, kernel, layer, **shape):
     """Raise on a non-zero NVFP4 GEMM status.

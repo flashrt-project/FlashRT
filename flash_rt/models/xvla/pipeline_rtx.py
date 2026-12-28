@@ -601,7 +601,8 @@ class XVLARTXPipeline:
         enc_fp4 = USE_FP4_ENCODER and self.use_fp4 and bool(W["enc"][0].get("fp4"))
         enc_ln_fused = enc_fp4 and hasattr(self.fvk, "xvla_add_ln_quant_norm_bf16")
 
-        a4, asf = B["a4_1024"], B["asf4_1024"]
+        # (allocated on the nvfp4 tier only, and read there only)
+        a4, asf = B.get("a4_1024"), B.get("asf4_1024")
 
         def enc_gemm(a, key, bias, out, splitk=0, prequant=False):
             L = W["enc"][li]

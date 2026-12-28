@@ -47,7 +47,7 @@ def provider(monkeypatch, tmp_path):
             None, *repo.removeprefix("flashrt/flashrt-").rsplit("-", 1))
         if sm not in calls.published:
             raise FileNotFoundError(f"404: {repo}")
-        role = {"groot-n17": "groot_n17"}.get(name, name)
+        role = name.replace("-", "_")
         part = ModuleType(role)
         part.__file__ = role + ".so"
         setattr(part, role, object())
@@ -83,8 +83,8 @@ def test_partial_build_is_not_mixed(monkeypatch, local, provider):
 def test_only_requested_model_and_stable_imports(first, second, provider):
     _native.ensure_native_extensions(first)
     _native.ensure_native_extensions(first)
-    assert provider == ["flashrt/flashrt-core-sm120", "flashrt/flashrt-fa2-sm120",
-                        "flashrt/flashrt-" + first.replace("_", "-") + "-sm120"]
+    assert provider == ["flashrt/flashrt-" + first.replace("_", "-") + "-sm120", "flashrt/flashrt-core-sm120",
+                        "flashrt/flashrt-fa2-sm120"]
     core = _native.kernels_for(first)
     # the frontends' own import: the composed module, the core's entries and the model's
     assert sys.modules["flash_rt.flash_rt_kernels"] is core and flash_rt.flash_rt_kernels is core
@@ -125,8 +125,26 @@ def test_components_published_for_other_hardware_are_found_by_name(monkeypatch, 
     provider.published += ("sm80",)
     monkeypatch.setattr(_native._build, "build", lambda *a: pytest.fail("built"))
     _native.ensure_native_extensions("pi05")
-    assert provider == ["flashrt/flashrt-core-sm80", "flashrt/flashrt-fa2-sm80", "flashrt/flashrt-pi05-sm80"]
+    assert provider == ["flashrt/flashrt-pi05-sm80", "flashrt/flashrt-core-sm80", "flashrt/flashrt-fa2-sm80"]
     assert hasattr(_native.kernels_for("pi05"), "pi05")
+
+
+def test_a_component_published_for_another_model_is_found_by_name(provider):
+    _native.ensure_native_extensions("pi0_new")
+    assert provider[0] == "flashrt/flashrt-pi0-new-sm120" and hasattr(_native.kernels_for("pi0_new"), "pi0_new")
+
+
+def test_a_model_with_a_module_no_component_fills_is_built(provider):
+    with pytest.raises(ImportError, match="no component fills flash_rt_qwen3_vl_kernels"):
+        _native.ensure_native_extensions("vla_jepa")
+    assert not provider
+
+
+def test_a_second_model_without_a_component_does_not_mix_with_the_hubs(monkeypatch, provider):
+    _native.ensure_native_extensions("pi05")
+    provider.published = ()
+    with pytest.raises(ImportError, match="run groot_n17 in a process of its own"):
+        _native.ensure_native_extensions("groot_n17")
 
 
 def _fake_build(tmp_path, target):
@@ -153,7 +171,7 @@ def test_without_a_component_the_extensions_are_built_and_imported(monkeypatch, 
         monkeypatch.delitem(sys.modules, "flash_rt." + name)
         monkeypatch.delitem(vars(flash_rt), name)
     _native.ensure_native_extensions("pi05")
-    assert built == ["sm80"] and provider == ["flashrt/flashrt-core-sm80"]
+    assert built == ["sm80"] and provider == ["flashrt/flashrt-pi05-sm80"]       # one question, no downloads
     from flash_rt import flash_rt_fa2, flash_rt_kernels
     assert flash_rt_kernels.built and flash_rt_fa2.built
     assert _native.kernels_for("pi05") is flash_rt_kernels
@@ -246,7 +264,7 @@ def source(monkeypatch, tmp_path):
     cmake.chmod(0o755)
     monkeypatch.setenv("FLASHRT_SOURCE_DIR", str(tree))
     monkeypatch.delenv("CUTLASS_DIR", raising=False)
-    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
+    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm, oldest: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
     return tree
 
 
@@ -262,7 +280,10 @@ def test_a_build_is_kept_and_leaves_the_sources_alone(source):
     assert sorted(json.loads((directory / "build.json").read_text())["files"]) == [n + ".cpython.so" for n in sorted(PAIR)]
     assert sorted(source.rglob("*")) == before and not (directory / "objects").exists()
     assert _native._build.cached(TARGET, "sm89") is None            # another device's is another build
-    (source / "csrc" / "kernel.cu").write_text("edited")            # so are edited sources
+    (source / "csrc" / "__pycache__").mkdir()                       # Python's, for a module imported from csrc
+    (source / "csrc" / "__pycache__" / "a.pyc").write_text("")
+    assert _native._build.cached(TARGET, "sm80") == directory
+    (source / "csrc" / "kernel.cu").write_text("edited")            # edited sources are another build too
     assert _native._build.cached(TARGET, "sm80") is None
 
 

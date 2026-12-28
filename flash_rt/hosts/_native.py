@@ -4,7 +4,7 @@ The frontends import ``flash_rt.flash_rt_kernels`` and the like, and stay as the
 
 1. a build in the package itself (the native way), or one made here before (3);
 2. the Kernel Hub: the prebuilt components for this device, ``flashrt/flashrt-<component>-<smXY>``. No list of
-   architectures is kept: a component published later for another one is found by its name. It is taken when it was
+   architectures or models is kept: a component published later for another one is found by its name. It is taken when it was
    built from the kernel sources this release goes with (:data:`_SOURCE`, :data:`_VERSION`);
 3. a build on this machine, once, into a cache (:mod:`flash_rt.hosts._build`).
 
@@ -29,10 +29,10 @@ logger = logging.getLogger(__name__)
 
 _SOURCE = "c09c7dd5a8a39d22fa7b9fa8626343aa5c5f8a35"
 _VERSION = 4
-_MODELS = {"pi05": "pi05", "groot_n17": "groot-n17"}      # a model and its component's name
 _lock = Lock()
 _parts = {}
 _models = set()
+_built = None           # the Target of the build made here before that this process uses
 _composed = None        # module name -> the module composed from Hub components
 
 
@@ -41,8 +41,8 @@ class Unavailable(ImportError):
 
 
 def repo(role, sm):
-    """The Kernel Hub name of a component for the devices ``sm`` ("sm120")."""
-    return f"flashrt-{_MODELS.get(role, role)}-{sm}"
+    """The Kernel Hub name of a component ("fa2", or a model: "groot_n17") for the devices ``sm`` ("sm120")."""
+    return f"flashrt-{role.replace('_', '-')}-{sm}"
 
 
 def _load(role, sm, root):
@@ -88,9 +88,12 @@ def ensure_native_extensions(model):
     """Make ``model``'s native extensions importable: the ones here, else the Hub's, else a build (module docstring)."""
     with _lock:
         if _composed is None:
-            arch, sm, target = _targets.current()
+            arch, sm, target = _targets.current(model)
             present = [name for name in target.modules if _extensions.present(name)]
             if len(present) == len(target.modules):
+                if _built is not None and not _built.options.items() >= target.options.items():
+                    raise ImportError(f"The FlashRT extensions this process loaded were built without {model}'s "
+                                      "kernels; run it in a process of its own.")
                 return
             if present:
                 raise ImportError(f"Incomplete FlashRT build: found only {', '.join(present)}. "
@@ -125,14 +128,20 @@ def ensure_native_extensions(model):
             for name, mod in _composed.items():
                 if sys.modules.get(mod.__name__) is not mod or vars(flash_rt).get(name) is not mod:
                     raise ImportError("FlashRT provider was replaced after installation")
-            _, sm, target = _targets.current()
-            _compose(model, sm, target)
+            _, sm, target = _targets.current(model)
+            try:
+                _compose(model, sm, target)
+            except Unavailable as exc:
+                raise ImportError(f"{exc}. The FlashRT extensions this process loaded are the Kernel Hub's, and a "
+                                  f"build does not mix with them; run {model} in a process of its own.") from exc
 
 
 def _install_build(directory, target):
     """A build's modules as submodules of the package; its shared libraries where the frontends look for them."""
+    global _built
     import flash_rt
 
+    _built = target
     if str(directory) not in flash_rt.__path__:
         flash_rt.__path__.append(str(directory))
     for name in target.libraries:
@@ -148,8 +157,9 @@ def _compose(model, sm, target):
 
     import flash_rt
 
-    if model not in _MODELS:
-        raise Unavailable(f"no component for {model}")
+    uncovered = set(target.modules) - set(target.components.values())
+    if uncovered:
+        raise Unavailable(f"no component fills {', '.join(sorted(uncovered))}")
     root = os.environ.get("FLASHRT_KERNELS_DIR")
     if _composed and root != next(iter(_composed.values()))._root:
         raise ImportError("Cannot change FlashRT component source in a running process")
@@ -160,7 +170,7 @@ def _compose(model, sm, target):
 
     # Prepare every component before making any import visible.
     parts = dict(_parts)
-    for role in (*target.components, model):
+    for role in (model, *target.components):        # (the one that may not be published yet first)
         if role not in parts:
             parts[role] = _load(role, sm, root)
     modules = _composed or {name: _module(name) for name in target.components.values()}

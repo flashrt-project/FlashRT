@@ -115,6 +115,8 @@
 #include "kernels/nvfp4_prefill_sm120.cuh"
 #include "kernels/fp8_prefill_fp16.cuh"
 #include "kernels/fused_qkv_attention.cuh"
+#elif defined(FLASHRT_FP8_PREFILL)
+#include "kernels/fp8_prefill_fp16.cuh"
 #endif
 #if defined(FLASHRT_HAVE_GROOT_N17_FUSED) || defined(FLASHRT_HAVE_PI05_FUSED_NVFP4)
 #define FLASHRT_HAVE_FUSED_PIPELINE
@@ -11239,9 +11241,6 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
                                                          typed_ptr<int64_t>(idx), n, dim, to_stream(stream));
     }, py::arg("h"), py::arg("src"), py::arg("idx"), py::arg("n"), py::arg("dim"), py::arg("stream") = 0);
 
-    // FP8 prefill on an FP16 residual stream: fused residual / norm / bias /
-    // activation / RoPE producers and consumers around per-tensor FP8 GEMMs.
-    // See kernels/fp8_prefill_fp16.cuh.
     // Non-causal prefill attention straight from projection rows (bias /
     // RoPE on load). See kernels/fused_qkv_attention.cuh.
     m.def("fused_qkv_attention", [](int dtype, uintptr_t q, uintptr_t k, uintptr_t v, int ld, uintptr_t q_bias,
@@ -11256,6 +11255,12 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
     }, py::arg("dtype"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("ld"), py::arg("q_bias"),
        py::arg("k_bias"), py::arg("v_bias"), py::arg("cos"), py::arg("sin"), py::arg("out"), py::arg("out_ld"),
        py::arg("batches"), py::arg("S"), py::arg("heads"), py::arg("hd"), py::arg("scale"), py::arg("stream") = 0);
+#endif  // FLASHRT_NVFP4_SKINNY_SM120
+
+#if defined(FLASHRT_NVFP4_SKINNY_SM120) || defined(FLASHRT_FP8_PREFILL)
+    // FP8 prefill on an FP16 residual stream: fused residual / norm / bias /
+    // activation / RoPE producers and consumers around per-tensor FP8 GEMMs.
+    // See kernels/fp8_prefill_fp16.cuh.
     m.def("fp8_residual_norm_quant", [](uintptr_t x, uintptr_t delta, uintptr_t delta_bias, uintptr_t delta2,
                                        uintptr_t x_copy, uintptr_t weight, uintptr_t bias, int mode, float eps,
                                        uintptr_t out_fp8, uintptr_t scale, uintptr_t out_f16, int rows, int dim,
@@ -11290,7 +11295,7 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("v_bias"), py::arg("k_mul"), py::arg("v_mul"), py::arg("q_norm"), py::arg("k_norm"), py::arg("eps"),
        py::arg("cos"), py::arg("sin"), py::arg("q_out"), py::arg("k_out"), py::arg("v_out"), py::arg("out_bf16"),
        py::arg("S"), py::arg("n_q"), py::arg("n_k"), py::arg("hd"), py::arg("stream") = 0);
-#endif  // FLASHRT_NVFP4_SKINNY_SM120
+#endif  // FLASHRT_NVFP4_SKINNY_SM120 || FLASHRT_FP8_PREFILL
 
 #ifdef FLASHRT_PI05_MEGA_SM120
     // The whole Pi0.5 NVFP4 decoder as one persistent kernel (sm_120a): see

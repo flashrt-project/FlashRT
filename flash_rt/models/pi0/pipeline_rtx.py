@@ -26,8 +26,7 @@ import logging
 
 import numpy as np
 
-from flash_rt.runtime.cuda_libraries import load_cudart
-from flash_rt.core.cuda_buffer import CudaBuffer
+from flash_rt.core.cuda_buffer import CudaBuffer, _cudart
 from flash_rt.core.cuda_graph import CUDAGraph
 
 logger = logging.getLogger(__name__)
@@ -176,7 +175,9 @@ class Pi0Pipeline:
         # CUDA graph state (set by record_infer_graph)
         self._graph = None
         self._graph_stream = None
-        self._cudart = load_cudart()
+        # the handle with declared signatures: a stream passed as an int is a
+        # pointer, which ctypes would cut to 32 bits otherwise
+        self._cudart = _cudart
 
         # Pre-expand vision position embedding across num_views.
         self._build_pos_embed_expanded()
@@ -1078,8 +1079,14 @@ class Pi0Pipeline:
             f"prompt_len {prompt_len} > max_prompt_len {self.max_prompt_len}")
         assert lang_embeds_np.shape[1] == ENC_D
 
+        # A captured graph copies from this buffer's address, so a prompt of
+        # the same length goes into the buffer there is.
         arr = np.ascontiguousarray(lang_embeds_np)
-        self._lang_embeds_buf = CudaBuffer.from_numpy(arr)
+        if (hasattr(self, "_lang_embeds_buf")
+                and self._lang_embeds_buf.nbytes == arr.nbytes):
+            self._lang_embeds_buf.upload(arr)
+        else:
+            self._lang_embeds_buf = CudaBuffer.from_numpy(arr)
         self._current_prompt_len = prompt_len
 
         self._set_decoder_rope_for_prompt(prompt_len)
