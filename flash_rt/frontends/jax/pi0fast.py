@@ -1161,10 +1161,13 @@ class Pi0FastJaxFrontend:
         # Recalibrate with actual image data, then recapture prefill graph
         # (alpha_host values are baked into the captured graph).
         if not self._real_data_calibrated:
+            # The graph warmup runs the prefill on _enc_x in place.
+            enc_input = self._enc_x[:self.Se].clone()
             self._calibrate(self.Se, force=True)  # force: use real image data, not cache
             self._capture_prefill_graph()
             if self.decode_cuda_graph:
                 self._capture_decode_action_graph()
+            self._enc_x[:self.Se].copy_(enc_input)
             self._real_data_calibrated = True
             logger.info("Recalibrated with real image data, recaptured graphs")
 

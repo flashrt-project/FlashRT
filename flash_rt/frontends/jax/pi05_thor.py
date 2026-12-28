@@ -28,6 +28,7 @@ from flash_rt.hardware.thor.shared_primitives import (
     postln_project,
     encoder_forward,
     encoder_forward_calibrate,
+    _gpu_copy,
 )
 from flash_rt.models.pi05.pipeline_thor import (
     Pi05ThorPipeline,
@@ -2579,6 +2580,8 @@ class Pi05JaxFrontendThor:
 
         Called once on first infer() — after SigLIP has processed a real image,
         so enc_x contains realistic activation distributions instead of zeros.
+        Calibration and the graph warmup run the encoder on enc_x in place, so
+        its content is put back for the caller; g_noise is not.
         """
         CB = self._CudaBuffer
         Se = self.Se; Le = self.Le; La = self.La
@@ -2589,6 +2592,9 @@ class Pi05JaxFrontendThor:
 
         # Encoder recalibration with real enc_x
         De = self.De; He = self.He
+        enc_input = CB.device_empty(Se * De, np.float16)
+        _gpu_copy(enc_input.ptr.value, self.enc_x.ptr.value,
+                  Se * De * 2, stream_int)
         _norm_scratch = CB.device_empty(Se * De, np.float16)
         _x_scratch = CB.device_empty(Se * De, np.float16)
         _enc_calib_buf = CB.zeros(Le * 4, np.float32)
@@ -2662,6 +2668,9 @@ class Pi05JaxFrontendThor:
 
         # Recapture graph with updated scales
         self._capture_enc_ae_graph()
+        _gpu_copy(self.enc_x.ptr.value, enc_input.ptr.value,
+                  Se * De * 2, stream_int)
+        _cudart.cudaStreamSynchronize(stream)
         logger.info("Recalibrated with real data + graph recaptured")
 
     def _autotune_enc_ae(self, n_trials=5, n_bench=10):
@@ -2746,6 +2755,7 @@ class Pi05JaxFrontendThor:
         if not self._real_data_calibrated:
             self._cudart.cudaStreamSynchronize(self._stream)
             self._recalibrate_with_real_data()
+            self.g_noise.upload(noise_np)
             self._real_data_calibrated = True
 
         self.enc_ae_graph.replay(self._stream)

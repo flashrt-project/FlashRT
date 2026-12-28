@@ -1248,7 +1248,13 @@ class Pi0TorchFrontendThor:
         return None
 
     def _recalibrate_with_real_data(self):
+        """Recalibrate using real SigLIP output, then recapture enc+ae graph.
+
+        Calibration and the graph warmup run the encoder on ``_enc_x`` in
+        place, so its content is put back for the caller.
+        """
         Se = self.Se; Le = self.Le; La = self.La
+        enc_input = self._enc_x[:Se].clone()
         total_keys = self.total_keys
         De = self.De; He = self.He; NHe = self.NHe; HDe = self.HDe
 
@@ -1383,6 +1389,7 @@ class Pi0TorchFrontendThor:
 
         # Recapture graph with updated scales
         self._capture_enc_ae_graph()
+        self._enc_x[:Se].copy_(enc_input)
         logger.info("Recalibrated with real data + graph recaptured")
 
     # -----------------------------------------------------------------------
