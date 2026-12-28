@@ -38,7 +38,7 @@ import types
 
 import torch
 
-from flash_rt.hosts.lerobot import _attach
+from flash_rt.hosts.lerobot import _attach, _rtc
 from flash_rt.hosts.lerobot._same_bits import same_bits_runner
 from flash_rt.hosts.lerobot._pi05_frontend import host_frontend_class
 from flash_rt.hosts.lerobot._attach import (
@@ -96,9 +96,7 @@ _REFUSALS = (
     ("max_period", 4.0, "another time embedding range"),
     ("use_visual_memory", False, "visual memory"),
     ("use_proprioceptive_memory", False, "proprioceptive memory"),
-    ("rtc_config", None, "real-time chunking"),
     ("n_obs_steps", 1, "more than one observation step"),
-    ("use_relative_actions", False, "relative actions"),
 )
 
 _SIGLIP = "paligemma.model.vision_tower."
@@ -158,8 +156,7 @@ def camera_views(config) -> int:
 
 def check_supported(policy) -> None:
     """Raise :class:`Unsupported` naming the first option the pipeline does not compute."""
-    if hasattr(policy, "get_base_model"):
-        raise Unsupported("a PEFT-wrapped policy; merge the adapter (merge_and_unload) first")
+    _attach.refuse_adapter(policy)
     config = policy.config
     if getattr(config, "type", "pi05") != "pi05":
         raise Unsupported(f"policy type {config.type!r}; this binding computes pi05")
@@ -170,8 +167,8 @@ def check_supported(policy) -> None:
         raise Unsupported(f"image_resolution {tuple(config.image_resolution)}; the pipeline takes {IMAGE_SIZE}")
     if config.max_action_dim != ACTION_WIDTH:
         raise Unsupported(f"max_action_dim {config.max_action_dim}; the pipeline's action width is {ACTION_WIDTH}")
-    if not 1 <= camera_views(config) <= 3:
-        raise Unsupported(f"{camera_views(config)} camera views; the pipeline takes 1 to 3")
+    if not camera_views(config):
+        raise Unsupported("no camera")
 
 
 def resolve_tier(precision: str | None, hardware: str) -> str:
@@ -217,16 +214,15 @@ def _weights(policy, checkpoint_dir):
 
 
 def _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs):
-    """Thor's own pipeline: ten denoising steps, one graph for every prompt length, the rows one after another."""
+    """Thor's own pipeline: one graph for every prompt length, the rows one after another."""
     config = policy.config
     if frontend_kwargs or prompt_mode != "fixed":
         raise Unsupported(f"frontend options on thor ({sorted(frontend_kwargs) or 'prompt_mode'})")
-    if config.num_inference_steps != 10:
-        raise Unsupported(f"num_inference_steps={config.num_inference_steps} on thor; its pipeline takes 10")
     from flash_rt.hosts.lerobot._pi05_thor import HostPi05Thor, HostPi05ThorFP4
 
     cls = {"fp8": HostPi05Thor, "nvfp4": HostPi05ThorFP4}[tier]
-    frontend = cls(_weights(policy, checkpoint_dir), num_views=camera_views(config), chunk_size=config.chunk_size)
+    frontend = cls(_weights(policy, checkpoint_dir), num_views=camera_views(config), chunk_size=config.chunk_size,
+                   num_steps=config.num_inference_steps)
     if frontend.effective_precision()["decoder"] != tier:
         logger.info("FlashRT: %s on thor with a chunk_size of %d runs the action decoder in %s; its NVFP4 decoder takes "
                     "10 rows", tier, config.chunk_size, frontend.effective_precision()["decoder"])
@@ -382,11 +378,13 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
     its last bits can move with the number of rows and the longest prompt);
     otherwise one after another on the single-observation pipeline, each
     exactly as it would alone. A frontend without a calibration takes one
-    from this batch's rows first. Other arguments of the policy's method
-    (real-time chunking) are refused.
+    from this batch's rows first.
+
+    With real-time chunking (``policy.config.rtc_config``) the arguments
+    ``inference_delay``, ``prev_chunk_left_over`` and ``execution_horizon``
+    are the policy's own; rows that continue a chunk run one after another.
     """
-    if kwargs:
-        raise Unsupported(f"predict_action_chunk arguments {sorted(kwargs)}")
+    given = _rtc.split(kwargs)
     config = policy.config
     views, token_ids = model_inputs(policy, batch)
     rows = views.shape[0]
@@ -409,13 +407,32 @@ def predict_chunk(frontend, policy, batch, noise=None, **kwargs):
                                             for b, ids in enumerate(token_ids)], blank=blank)
 
     action_dim = config.output_features[ACTION].shape[0]
-    if _batched(frontend, rows):
+    guidance, noise = _guidance(policy, given, noise)
+    if guidance is None and _batched(frontend, rows):
         return frontend.infer_normalized_batch(views, token_ids, noise=noise)[:, :, :action_dim].float()
     out = torch.empty((rows, config.chunk_size, action_dim), dtype=torch.float32, device=views.device)
-    for b in range(rows):
+    for b, guide in enumerate(guidance or [None] * rows):
         frontend.set_prompt_tokens(token_ids[b])
-        out[b] = frontend.infer_normalized({"image_tensors": views[b]}, noise=noise[b])[:, :action_dim]
+        out[b] = frontend.infer_normalized({"image_tensors": views[b]}, noise=noise[b], guidance=guide)[:, :action_dim]
+        if guide is not None:
+            guide.settle(out[b])
+    if guidance is None and _rtc.enabled(policy):
+        frontend.prepare_guidance()     # now, not in the call that continues this chunk
     return out
+
+
+def _guidance(policy, given: dict, noise):
+    """``(the guidance of each row or None, the noise they start from)``."""
+    rows, horizon, width = noise.shape
+    steps = policy.config.num_inference_steps
+    if not (_rtc.enabled(policy) and _rtc.mode(policy) == "trained"):
+        return _rtc.guided(policy, given, rows=rows, horizon=horizon, width=width, steps=steps), noise
+    guidance = _rtc.trained(policy, given, noise, steps=steps)
+    if guidance is not None:            # the rows taken over are where they end from the first step on
+        noise = noise.clone()
+        for row, guide in zip(noise, guidance):
+            guide.settle(row)
+    return guidance, noise
 
 
 def _batched(frontend, rows: int) -> bool:

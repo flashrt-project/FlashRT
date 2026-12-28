@@ -41,7 +41,8 @@ def _policy(horizon=8, **changes):
     ({"type": "pi05"}, "policy type 'pi05'"),
     ({"flow_use_state": True}, "flow_use_state"),
     ({"flow_num_layers": 12}, "flow_num_layers"),
-    ({"wrist_image_features": ["b", "c"]}, "cameras"),
+    ({"wrist_image_features": []}, None),
+    ({"wrist_image_features": ["b", "c"]}, None),
     ({"flow_num_target_vision_tokens": 32}, "future tokens"),
 ])
 def test_the_model_the_pipeline_computes(changes, message):
@@ -83,6 +84,8 @@ def test_a_prompt_is_its_tokens_without_the_padding_and_the_places_of_the_querie
 
 
 class _Frontend:
+    num_views = 2
+
     def __init__(self):
         self.calls = []
 

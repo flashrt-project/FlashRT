@@ -94,6 +94,7 @@ def ensure_native_extensions(model):
                 if _built is not None and not _built.options.items() >= target.options.items():
                     raise ImportError(f"The FlashRT extensions this process loaded were built without {model}'s "
                                       "kernels; run it in a process of its own.")
+                _find_libraries(target)
                 return
             if present:
                 raise ImportError(f"Incomplete FlashRT build: found only {', '.join(present)}. "
@@ -134,6 +135,23 @@ def ensure_native_extensions(model):
             except Unavailable as exc:
                 raise ImportError(f"{exc}. The FlashRT extensions this process loaded are the Kernel Hub's, and a "
                                   f"build does not mix with them; run {model} in a process of its own.") from exc
+
+
+def _find_libraries(target):
+    """The shared libraries of a build in the package, where the frontends look for them. A frontend goes on without
+    one, and its attention then computes nothing."""
+    import flash_rt
+
+    for name in target.libraries:
+        variable = _targets.LIBRARY_VARIABLES[name]
+        given = os.environ.get(variable)
+        places = [Path(directory) for directory in flash_rt.__path__]
+        places = ([Path(given)] if given else []) + [p / name for p in (*places, places[0].parent / "build")]
+        found = next((path for path in places if path.is_file()), None)
+        if found is None:
+            raise ImportError(f"Incomplete FlashRT build: {', '.join(target.modules)} are here, {name} is not. "
+                              f"Build {name.removeprefix('lib').removesuffix('.so')} too, or name the file in {variable}.")
+        os.environ[variable] = str(found)
 
 
 def _install_build(directory, target):

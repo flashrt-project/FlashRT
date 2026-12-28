@@ -45,17 +45,6 @@ def test_the_tensors_the_frontend_reads():
     assert "model.transformer.pos_emb" in out
 
 
-@pytest.mark.parametrize("names, empty, views, trained", [
-    (("image", "image2", "empty_camera_0"), 1, 4, 3),   # as LeRobot loads the released checkpoint: counted twice
-    (("image", "image2"), 1, 3, 3),                     # a config that does not list it
-    (("image", "image2", "image3"), 0, 3, 3),
-])
-def test_the_camera_slots_the_model_was_trained_with(names, empty, views, trained):
-    config = types.SimpleNamespace(num_image_views=views, empty_cameras=empty,
-                                   image_features={f"observation.images.{n}": None for n in names})
-    assert binding.trained_views(config) == trained
-
-
 def _space(gone=(9, 19), scale=1.0):
     def preprocess(state, action):
         state, action = state.clone() * scale, action.clone()
@@ -80,32 +69,38 @@ class _Frontend:
     def set_domain(self, domain):
         self.domain = domain
 
-    def chunk(self, ids, images, state, noise):
-        self.calls.append((self.domain, tuple(ids.shape), tuple(images.shape), float(state[0])))
+    def chunk(self, ids, images, state, noise, slots):
+        self.calls.append((self.domain, tuple(ids.shape), tuple(images.shape), slots, float(state[0])))
         return noise
 
 
-def _policy(rows=2, tokens=50, views=(True, True, False), side=224):
+def _policy(rows=2, tokens=50, views=(True, True, False), side=224, chunk=30):
     given = {"input_ids": torch.zeros(rows, tokens, dtype=torch.long),
              "image_input": torch.zeros(rows, len(views), 3, side, side),
              "image_mask": torch.tensor([list(views)] * rows), "domain_id": torch.arange(3, 3 + rows),
              "proprio": torch.arange(rows * 20.0).view(rows, 20)}
     return types.SimpleNamespace(_build_model_inputs=lambda batch: given, model=types.SimpleNamespace(action_space=_space()),
-                                 config=types.SimpleNamespace(dtype=torch.float32))
+                                 config=types.SimpleNamespace(dtype=torch.float32, chunk_size=chunk))
 
 
 def test_each_row_runs_with_its_own_domain_and_the_policys_postprocessing():
     frontend, noise = _Frontend(), torch.randn(2, 30, 20)
     out = binding.predict_chunk(frontend, _policy(), {}, noise=noise)
     assert torch.equal(out, noise + 100)
-    assert frontend.calls == [(3, (50,), (2, 3, 224, 224), 0.0), (4, (50,), (2, 3, 224, 224), 20.0)]
+    assert frontend.calls == [(3, (50,), (2, 3, 224, 224), 3, 0.0), (4, (50,), (2, 3, 224, 224), 3, 20.0)]
     assert binding.predict_chunk(frontend, _policy(), {}).shape == (2, 30, 20)
 
 
+def test_the_cameras_the_empty_slots_the_text_and_the_actions_are_the_policys():
+    frontend = _Frontend()
+    policy = _policy(rows=1, tokens=64, views=(True, True, True, False, False), chunk=40)
+    assert binding.predict_chunk(frontend, policy, {}).shape == (1, 40, 20)
+    assert frontend.calls == [(3, (64,), (3, 3, 224, 224), 5, 0.0)]
+
+
 @pytest.mark.parametrize("policy, kwargs, message", [
-    (dict(tokens=49), {}, "49 prompt tokens"),
-    (dict(views=(True, False, False)), {}, "cameras"),
-    (dict(views=(True, True, True)), {}, "cameras"),
+    (dict(views=(False, False, False)), {}, "cameras"),
+    (dict(views=(True, False, True)), {}, "cameras"),
     (dict(side=256), {}, "256"),
     ({}, {"noise": torch.zeros(1, 30, 20)}, "noise shaped"),
     ({}, {"prev_chunk_left_over": 1}, "prev_chunk_left_over"),

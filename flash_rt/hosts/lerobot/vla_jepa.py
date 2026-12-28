@@ -27,10 +27,12 @@ HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "fp8", "
 FRONTEND = ("flash_rt.frontends.torch.vla_jepa_rtx", "VlaJepaTorchFrontendRtx")
 TIERS = {"nvfp4": {"llm_precision": "nvfp4", "dit_precision": "nvfp4", "llm_attention": "fp8_fp4out"},
          "fp8": {"llm_precision": "fp8", "dit_precision": "bf16", "llm_attention": "fp8"},
-         "bf16": {"llm_precision": "bf16", "dit_precision": "bf16", "llm_attention": "fa2"}}
+         "bf16": {"llm_precision": "bf16", "dit_precision": "bf16", "llm_attention": "fa2", "bf16_vision": True}}
 
-LENGTH_STEP, LONGEST = 128, 512     # of a prompt, in tokens: the pictures' (128), the action queries' and the instruction's
 SIDE, TOKENS_PER_VIEW = 224, 64     # a 224 x 224 picture becomes 16 x 16 patches, 64 tokens
+# of a prompt, in tokens; TEXT_ROOM is what the pipeline is built with beside the pictures', for the action queries
+# and the instruction
+LENGTH_STEP, LONGEST, TEXT_ROOM = 128, 512, 128
 
 # The model the pipeline computes, as read from the policy; one that differs is refused with the first difference.
 _MODEL = {
@@ -103,10 +105,16 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
              "action_dim": config.action_dim, "state_dim": config.state_dim,
              "num_inference_timesteps": config.num_inference_timesteps,
              "timestep_buckets": config.action_num_timestep_buckets}
+    # with one or two cameras the native length, 256
+    shape["seq_len"] = max(256, min(LONGEST, _rounded(shape["num_image_tokens"] + TEXT_ROOM)))
     with _checkpoint(policy) as path:
-        frontend = host_frontend_class(native)(path, **shape, **TIERS[tier], **frontend_kwargs)
+        frontend = host_frontend_class(native)(path, **{**shape, **TIERS[tier], **frontend_kwargs})
     frontend.lerobot_tier = tier
     return frontend
+
+
+def _rounded(tokens: int) -> int:
+    return -(-tokens // LENGTH_STEP) * LENGTH_STEP
 
 
 def _checkpoint(policy):
@@ -121,12 +129,13 @@ def _add_prompt(frontend, policy, instruction: str) -> None:
                                     embodied_prompt=model.embodied_replace_prompt)
     ids = given["input_ids"][0]
     if len(ids) > frontend.seq_len:
-        longer = -(-len(ids) // LENGTH_STEP) * LENGTH_STEP
+        longer = _rounded(len(ids))
         if longer > LONGEST:
             raise Unsupported(f"{len(ids)} prompt tokens (of the pictures, the instruction and the action queries); the "
                               f"pipeline takes up to {LONGEST}")
         logger.warning("FlashRT %s: %d prompt tokens; building the pipeline again for up to %d (once, some seconds; "
-                       "runtime_kwargs seq_len=%d builds it so at the start)", frontend.lerobot_tier, len(ids), longer, longer)
+                       "runtime_kwargs seq_len=%d builds it so at the start)",
+                       frontend.lerobot_tier, len(ids), longer, longer)
         with _checkpoint(policy) as path:
             frontend.lengthen(path, longer)
     frontend.add_prompt(instruction, ids.cpu(), given["image_grid_thw"].cpu(), model.embodied_action_token_id)

@@ -24,7 +24,8 @@ def _policy(model=None, **config):
     names = ("observation.images.front", "observation.images.wrist")
     config = {"type": "dm05", "n_obs_steps": 1, "image_resolution": [448, 448], "image_keys": None,
               "image_features": dict.fromkeys(names), "diffusion_steps": 10, "chunk_size": 10, "max_action_dim": 32,
-              "output_features": {"action": types.SimpleNamespace(shape=(7,))}, "device": "cuda", **config}
+              "output_features": {"action": types.SimpleNamespace(shape=(7,))}, "device": "cuda",
+              "tokenizer_max_length": None, **config}
     text = dict(num_hidden_layers=34, hidden_size=2560, intermediate_size=10240, num_attention_heads=8,
                 num_key_value_heads=4, head_dim=256)
     vision = dict(num_hidden_layers=27, hidden_size=1152, intermediate_size=4304, num_attention_heads=16,
@@ -43,8 +44,7 @@ def _policy(model=None, **config):
     (dict(type="pi05"), "policy type 'pi05'"),
     (dict(image_resolution=(224, 224)), "image_resolution"),
     (dict(model=dict(hidden_size=2048)), "action expert"),
-    (dict(image_features=dict.fromkeys("abc")), "3 camera views"),
-    (dict(image_keys=["a", "b", "c"]), "3 camera views"),
+    (dict(image_features={}), "no camera"),
 ])
 def test_a_policy_the_pipeline_does_not_compute_is_refused_by_name(policy, message):
     binding.check_supported(_policy())
@@ -105,9 +105,10 @@ def test_what_the_pipeline_does_not_take_is_refused_by_name(batch, kwargs, messa
 
 def test_attaching_leaves_the_policys_device_as_it_was(monkeypatch):
     """The policy writes there where its weights went; what is made from the config would follow them to the host."""
-    policy = _policy()
-    monkeypatch.setattr(binding._attach, "attach", lambda *_, **__: setattr(policy.config, "device", "cpu"))
-    assert binding.attach(policy).config.device == "cuda"
+    wrapper, merged = _policy(), _policy()
+    merged.config.device = "cpu"
+    monkeypatch.setattr(binding._attach, "attach", lambda *_, **__: merged)
+    assert binding.attach(wrapper) is merged and merged.config.device == "cuda"
 
 
 def test_the_fp8_tier_has_no_4_bit_product_and_long_chunks_no_int8(monkeypatch):

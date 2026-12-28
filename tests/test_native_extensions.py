@@ -2,6 +2,7 @@
 local build, without network access, a compiler or CUDA binaries."""
 
 import json
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -69,6 +70,27 @@ def test_local_build_skips_hub(monkeypatch, provider):
     monkeypatch.setattr(_native._extensions, "present", lambda name: True)
     _native.ensure_native_extensions("pi05")
     assert not provider
+
+
+def test_a_local_build_needs_its_shared_library_too(monkeypatch, provider, tmp_path):
+    """On Thor the vision attention is in a library the frontends load by path, and go on without."""
+    name, variable = "libfmha_fp16_strided.so", "FLASHRT_FMHA_LIBRARY"
+    device(monkeypatch, "thor", (11, 0))
+    monkeypatch.setattr(_native._extensions, "present", lambda name: True)
+    monkeypatch.setenv(variable, "")
+    package, build = tmp_path / "package" / "flash_rt", tmp_path / "a_build"
+    for directory in (package, build):
+        directory.mkdir(parents=True)
+    monkeypatch.setattr(flash_rt, "__path__", [str(package), str(build)])
+    with pytest.raises(ImportError, match=f"{name} is not.*fmha_fp16_strided.*{variable}"):
+        _native.ensure_native_extensions("pi05")
+    (build / name).touch()
+    _native.ensure_native_extensions("pi05")
+    assert os.environ[variable] == str(build / name)
+    (tmp_path / "own.so").touch()
+    monkeypatch.setenv(variable, str(tmp_path / "own.so"))      # the one the user names comes first
+    _native.ensure_native_extensions("pi05")
+    assert os.environ[variable] == str(tmp_path / "own.so") and provider == []
 
 
 @pytest.mark.parametrize("local", PAIR)

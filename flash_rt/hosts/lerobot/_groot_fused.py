@@ -10,11 +10,15 @@ pipeline keeps nothing from a frame, so there is nothing to hold.
 from __future__ import annotations
 
 import functools
+import inspect
+import sys
 
 import torch
 
+from flash_rt.hosts.lerobot import _rtc
 from flash_rt.hosts.lerobot._checkpoint import digest
 from flash_rt.models.groot_n17 import pipeline_rtx_fused as P
+from flash_rt.runtime.kernel_graph import KernelGraph
 
 OPERANDS = ("text", "image")
 
@@ -27,6 +31,26 @@ def refusal(row: dict) -> "str | None":
     except ValueError as exc:
         return str(exc)
     return None
+
+
+class StepEnds:
+    """Mixed in front of a graph the native ``policy`` is recorded into: ``behind(graph, node, step)`` adds what
+    follows the kernel that ends a denoising step and returns the node the rest of the call waits for."""
+
+    def __init__(self, last_kernel, behind):
+        super().__init__()
+        self._last_kernel, self._behind, self.steps = last_kernel, behind, 0
+
+    def add(self, kernel, **arguments):
+        node = super().add(kernel, **arguments)
+        if kernel is self._last_kernel:
+            node = self._behind(self, node, self.steps)
+            self.steps += 1
+        return node
+
+
+class GuidedGraph(StepEnds, KernelGraph):
+    pass
 
 
 class HostFusedMixin:
@@ -57,11 +81,85 @@ class HostFusedMixin:
         self._weights = dict(self._weights)         # the addresses of this layout's scales are written into it
 
     def set_prompt(self, *, aux: dict, prompt: "str | None" = None) -> None:
+        self._blend = None
         super().set_prompt(aux=aux, prompt=prompt, num_inference_timesteps=self._shared["steps"])
         if self._keeps_scales and self._shared["scales"] is not None:
             for name, scale in zip(OPERANDS, self._operand_scales):
                 scale.fill_(self._shared["scales"][name])
             self._image_alpha.copy_(self._operand_scales[1] * self._image_kv[3])
+
+    # ── a chunk that continues the one before (flash_rt.hosts.lerobot._rtc) ──
+
+    _blend, _guiding = None, False
+
+    def infer(self, state_normalized, *, guidance=None, **kwargs):
+        """The native call; with ``guidance`` its graph has a blend behind every denoising step."""
+        if guidance is None:
+            return super().infer(state_normalized, **kwargs)
+        blend = self._own_blend()
+        torch.cuda.current_stream(self.device).wait_stream(self._stream)        # the call before may still read it
+        blend.load(guidance, kwargs["initial_noise"].reshape(blend.state.shape).to(self.device))
+        self._guiding = True
+        try:
+            return super().infer(state_normalized, **kwargs)
+        finally:
+            self._guiding = False
+
+    def prepare_guidance(self) -> None:
+        """Make that graph, if it is not there yet."""
+        self._own_blend()
+        self._guiding = True
+        try:
+            self._graph("device")
+        finally:
+            self._guiding = False
+
+    def _own_blend(self):
+        if self._blend is None:
+            self._blend = _rtc.Blend(self._buffers["actions"].view(P.HORIZON, P.ACTION_VALUES), self._shared["steps"])
+        return self._blend
+
+    def _graph(self, source: str):
+        if not self._guiding:
+            return super()._graph(source)
+        name = f"{source}, guided"
+        if name not in self._graphs:
+            self._graphs[name] = self._guided_graph(source)
+        return self._graphs[name]
+
+    def _guided_graph(self, source: str):
+        """The native ``policy`` as the native ``_graph`` records it, into a graph that puts the blend behind every
+        denoising step."""
+        if source == "host":
+            raise RuntimeError("a call with guidance has its inputs on the device")
+        kernels, stream, blend = self._kernels, self._stream, self._blend
+
+        def behind(graph, node, step):
+            def launch(_stream):
+                with torch.cuda.stream(stream):
+                    blend.step(step)
+
+            node = graph.add_captured(launch, stream=stream.cuda_stream, after=[node])
+            if "clear_tile_words" in kernels:
+                # the next step starts early behind a kernel, which a captured node is not: one that does nothing
+                node = graph.add(kernels["clear_tile_words"], after=[node], count=0,
+                                 words=self._buffers.pointers["v_tile_words"])
+            return node
+
+        policy = sys.modules[type(self).native.__module__].P.policy
+        arguments = {"frame": source == "device"}
+        if "captured" in inspect.signature(policy).parameters:
+            arguments.update(captured=self._captured(), stream=stream.cuda_stream)
+        with torch.cuda.device(self.device):
+            graph = GuidedGraph(kernels["action_decode_out"], behind)
+            policy(graph, kernels, self._buffers.pointers, self._weights, self._dims, **arguments)
+            if graph.steps != blend.steps:
+                raise RuntimeError(f"the native call ends {graph.steps} denoising steps, expected {blend.steps}")
+            graph.build()
+            if "clear_tile_words" in kernels:
+                self._prime()
+            torch.cuda.synchronize()
+        return graph
 
     # ── the two scales as a calibration ──
 

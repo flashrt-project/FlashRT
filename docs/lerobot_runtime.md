@@ -14,10 +14,10 @@ lerobot-eval --policy.path=<checkpoint> --policy.runtime=flashrt ...
 | | π0.5 | GR00T N1.7 | prebuilt |
 |---|---|---|---|
 | SM120: RTX 5090, 5080 | fp8 (default), bf16, nvfp4 | fp8 (default), nvfp4, fused | yes, fused: build |
-| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 (default), fused | build |
+| SM89: RTX 4090, L40S | fp8 (default), bf16 | fp8 (default), fused on the RTX 4090 | build |
 | SM90: H100 | bf16 | – | build |
 | SM80: A100, A800 | bf16 | – | build |
-| SM110: Jetson AGX Thor | fp8 (default), nvfp4; 10 denoising steps, one observation at a time | fp8 (default), nvfp4 | build |
+| SM110: Jetson AGX Thor | fp8 (default), nvfp4; one observation at a time | fp8 (default), nvfp4 | build |
 
 On Thor, π0.5's nvfp4 computes the action decoder in NVFP4 for a `chunk_size` of 10 and in FP8 for any other.
 
@@ -30,28 +30,42 @@ More policies, each with kernels of its own that are built on the machine the fi
 
 | policy | hardware | tiers | what it computes |
 |---|---|---|---|
-| X-VLA | SM120 | nvfp4 (default), fp8, bf16 | the released shape: 50 prompt tokens, two cameras and an empty one, 30 actions of width 20; any domain and any number of denoising steps |
-| VLA-JEPA | SM120, with a PyTorch built with CUDA 13 | fp8 (default), nvfp4, bf16 | cameras resized to 224 × 224, a robot state; any chunk size and number of denoising steps; prompts of up to 512 tokens, the pictures' and the action queries' among them |
-| LaWAM | SM120, with a PyTorch built with CUDA 13 | w8a16 (default), bf16 | the released model (Qwen3-VL-2B cut to 16 layers): two cameras of 256 × 256, no robot state, up to 24 actions; any prompt, action rate and number of denoising steps |
-| MolmoAct2 | SM120, with a PyTorch built with CUDA 13 | nvfp4_fp8 (default), nvfp4, bf16 | the continuous actions of the released model: two cameras, prompts of up to 704 tokens, up to 32 actions, up to 23 denoising steps; no discrete actions, no real-time chunking, LoRA layers merged first |
-| DM05 | SM120 | fp8 (default), nvfp4 | 1 or 2 cameras, up to 1024 prompt tokens with the pictures', any chunk length and number of denoising steps; a chunk of more than 16 actions has its action expert in bfloat16, a shorter one in INT8 |
+| X-VLA | SM120 | nvfp4 (default), fp8, bf16 | cameras of 224 × 224, actions of width 20; any domain, prompt length and chunk size |
+| VLA-JEPA | SM120, with a PyTorch built with CUDA 13 | fp8 (default), nvfp4, bf16 | cameras resized to 224 × 224, a robot state; prompts of up to 512 tokens, the pictures' and the action queries' among them. The fp8 and nvfp4 tiers compute the vision tower in NVFP4, bf16 all of it in BF16 |
+| LaWAM | SM120, with a PyTorch built with CUDA 13 | w8a16 (default), bf16 | the released model (Qwen3-VL-2B cut to 16 layers): cameras of 256 × 256, no robot state, up to 24 actions |
+| MolmoAct2 | SM120, with a PyTorch built with CUDA 13 | nvfp4_fp8 (default), nvfp4, bf16 | the continuous actions, up to 32 of them in up to 23 denoising steps; no discrete actions |
+| DM05 | SM120 | fp8 (default), nvfp4 | any prompt length and chunk size; a chunk of more than 16 actions has its action expert in bfloat16, a shorter one in INT8 |
 
 These run on the kernels all RTX pipelines share:
 
 | policy | hardware | tiers | what it computes |
 |---|---|---|---|
-| π0 | SM120, SM89 | fp8 (default), fp16 | 1 to 3 cameras, 10 denoising steps, any chunk size. In fp8 the action expert stays in FP16; `"use_fp8_decoder": true` computes it in FP8 too, faster and further from LeRobot's actions |
-| π0-FAST | SM120 | bf16 | the policy's greedy tokens, for 1 to 3 cameras and up to 255 prompt tokens. The native pipeline's own FP8 is not offered: with it a third of the tokens are not the policy's |
+| π0 | SM120, SM89 | fp8 (default), fp16 | any chunk size. In fp8 the action expert stays in FP16; `"use_fp8_decoder": true` computes it in FP8 too, faster and further from LeRobot's actions |
+| π0-FAST | SM120 | bf16 | the policy's tokens, greedy or sampled, for up to 255 prompt tokens. The native pipeline's own FP8 is not offered: with it a third of the tokens are not the policy's |
+
+## What a fine-tuned policy may have
+
+- **Cameras.** Any number, for every policy, except that GR00T's `fused` takes two. A quantized tier was compared on
+  pictures of the robot the checkpoint was trained on. For a policy with more cameras, compare it with the policy's
+  BF16 tier (FP16 for π0) once; where it is too far away, that tier is the one to use.
+- **Adapters.** A LoRA (or LoHa, LoKr) checkpoint that is not merged is merged when the runtime takes the policy, in host
+  memory. The checkpoint's files stay as they are. An adapter that is not a change of the weights, such as prompt tuning,
+  is refused.
+- **Denoising steps.** The number in the policy's config, on every hardware.
+- **Real-time chunking.** `lerobot-rollout --inference.type=rtc`, with LeRobot's own `RTCConfig`: the guided form for
+  π0.5, π0 and MolmoAct2, the trained form for π0.5, and GR00T's overlap (relative-action checkpoints are left out, as
+  LeRobot does). The other policies have none in LeRobot either.
+- **Relative actions** (π0.5, π0): the policy's processors compute them, as without the runtime.
 
 The binding's `HARDWARE` table (in `flash_rt/hosts/lerobot/`, a file per policy) says what is offered. A row whose
 `verified` is false, or does not name the tier, runs the native pipeline of that hardware but has not been compared with
 LeRobot's own actions there: it logs a warning. Compared so far: π0.5 and GR00T on SM120, SM89 (GR00T in fp8) and Thor,
-π0.5 on SM90 and SM80, the others on SM120. Hardware without a row is refused by name before anything is downloaded or
-built.
+π0 on SM120 and SM89, π0.5 on SM90 and SM80, the others on SM120. Hardware without a row is refused by name before
+anything is downloaded or built.
 
 The π0.5 pipeline runs on the cameras the robot has. A checkpoint may name more (`empty_cameras`, or a base model's
 three): LeRobot masks those slots, so they are left out here. The first observations, a warm-up's included, or a loaded
-calibration decide the count, 1 to 3; once the pipeline is calibrated, another count is refused.
+calibration decide the count; once the pipeline is calibrated, another count is refused.
 
 LeRobot embeds the prompt with `embed_tokens` and trains that table alone, so a π0.5 or π0 fine-tuned there keeps the
 table it started from in `lm_head`. That is where these pipelines' own loaders read it, since openpi's checkpoints have

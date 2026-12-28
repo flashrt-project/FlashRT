@@ -28,12 +28,9 @@ def _config(**changes):
 
 @pytest.mark.parametrize("changes, message", [
     (dict(type="pi05"), "pi05"),
-    (dict(num_inference_steps=5), "num_inference_steps 5"),
     (dict(image_resolution=(256, 256)), "image_resolution"),
     (dict(paligemma_variant="gemma_300m"), "paligemma_variant"),
-    (dict(use_relative_actions=True), "use_relative_actions"),
-    (dict(rtc_config=object()), "real-time chunking"),
-    (dict(image_features=dict.fromkeys("abcd")), "4 camera views"),
+    (dict(image_features={}), "no camera"),
 ])
 def test_what_the_pipeline_does_not_compute_is_refused_by_name(changes, message):
     with pytest.raises(binding.Unsupported, match=message):
@@ -41,7 +38,9 @@ def test_what_the_pipeline_does_not_compute_is_refused_by_name(changes, message)
 
 
 def test_a_policy_it_computes():
-    binding.check_supported(types.SimpleNamespace(config=_config()))
+    for changes in ({}, dict(num_inference_steps=5), dict(use_relative_actions=True), dict(rtc_config=object()),
+                    dict(image_features=dict.fromkeys("abcd"))):
+        binding.check_supported(types.SimpleNamespace(config=_config(**changes)))
     assert binding.resolve_tier(None, "rtx_sm120") == "fp8"
     with pytest.raises(binding.Unsupported, match="nvfp4"):
         binding.resolve_tier("nvfp4", "rtx_sm120")
@@ -72,7 +71,7 @@ class _Frontend:
         self.calibrated.append([len(s["prompt_tokens"]) for s in samples])
         self.holds_calibration, self.calibration_provisional = True, False
 
-    def chunk(self, ids, views, state, noise):
+    def chunk(self, ids, views, state, noise, guidance=None):
         self.calls.append((list(ids), tuple(views.shape), float(state[0])))
         return noise
 
@@ -118,6 +117,7 @@ def test_the_tiers_say_what_is_computed_in_fp8(monkeypatch, tmp_path):
     for options, fp8 in (({}, (True, False)), ({"use_fp8_decoder": True}, (True, True)), ({"precision": "fp16"}, (False, False))):
         binding.build_frontend(policy, **options)
         assert (built[-1]["use_fp8"], built[-1]["use_fp8_decoder"]) == fp8
+        assert built[-1]["num_steps"] == policy.config.num_inference_steps
     with pytest.raises(binding.Unsupported, match="use_fp8_decoder in the fp16 tier"):
         binding.build_frontend(policy, precision="fp16", use_fp8_decoder=True)
 
@@ -132,7 +132,7 @@ def test_a_blank_warm_up_does_not_settle_the_calibration():
 
 @pytest.mark.parametrize("kwargs, message", [
     ({"noise": torch.zeros(2, 50, 7)}, "noise shaped"),
-    ({"prev_chunk_left_over": 1}, "prev_chunk_left_over"),
+    ({"num_steps": 1}, "num_steps"),
 ])
 def test_what_it_does_not_take_is_refused_by_name(kwargs, message):
     frontend = _Frontend()

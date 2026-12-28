@@ -1,15 +1,18 @@
 """The X-VLA frontend as LeRobot drives it.
 
-The native frontend is written for one robot: LIBERO's domain, its end-effector action space, raw 256x256 frames and
-a noise that is zero. :class:`HostXVLAMixin` takes from the caller what differs between robots: the domain, the
-pictures as the policy prepares them, the state at its width, the channels the action space zeroes, the number of
-denoising steps and the noise. It reads the native frontend's and pipeline's internals (``W``, ``B``, the kernels the
-pipeline launches), so a change there is followed here.
+The native frontend is written for one robot: LIBERO's domain, its end-effector action space, two raw 256x256 frames,
+30 actions and a noise that is zero. :class:`HostXVLAMixin` takes from the caller what differs between robots: the
+domain, the pictures as the policy prepares them, the state at its width, the channels the action space zeroes, the
+number of denoising steps and the noise. Each size a call comes in (:class:`Shape`) has a native pipeline of its own; the
+weights are one set. The class reads the native frontend's and pipeline's internals
+(``W``, ``B``, the kernels the pipeline launches), so a change there is followed here.
 """
 
 from __future__ import annotations
 
+import collections
 import functools
+from typing import NamedTuple
 
 import torch
 
@@ -17,7 +20,24 @@ from flash_rt.frontends.torch import xvla_rtx as native_module
 from flash_rt.models.xvla import pipeline_rtx as P
 
 NATIVE_DOMAIN = 3           # the row the native loader takes of every per-domain table
+SHAPES_MAX = 2              # shapes whose pipeline is kept
 _AT = "model.transformer."
+_LM = "model.vlm.language_model.model.encoder."
+
+
+class Shape(NamedTuple):
+    """The sizes of a call: the pictures there are, the camera slots of the model (behind the pictures they are
+    empty), the tokens of the prompt and the actions of the chunk."""
+
+    cameras: int
+    slots: int
+    text: int
+    chunk: int
+
+    @property
+    def positions(self) -> int:
+        """The rows of the flow's transformer that have a position."""
+        return self.chunk + self.text + self.slots * P.VISION_TOKENS
 
 
 class _Kernels:
@@ -44,20 +64,6 @@ class _Kernels:
         self._module.xvla_finalize_bf16(*args, -1, -1, stream)      # the action space's own step follows
 
 
-class _Pipeline(P.XVLARTXPipeline):
-    """The native pipeline with the number of denoising steps the policy asks for."""
-
-    def set_steps(self, steps: int) -> None:
-        self.times = P.denoise_schedule(steps)
-        self.B["time_tab"] = P.timestep_table(self.times, P.DIM_TIME)
-
-    def denoise_forward(self) -> None:
-        for step in range(len(self.times)):
-            self.denoise_step(step)
-        self.fvk.xvla_finalize_bf16(self._p(self.B["action"]), self._p(self.B["out"]), P.CHUNK, P.ACTION_DIM,
-                                    P.ACTION_DIM, *P.GRIPPER, self._st())
-
-
 class HostXVLAMixin:
     """See the module's text; mixed in front of the native class."""
 
@@ -65,9 +71,13 @@ class HostXVLAMixin:
 
     def __init__(self, checkpoint_dir: str, *, precision: str, state_width: int, zeroed: tuple, steps: int, **kwargs):
         super().__init__(checkpoint_dir, precision=precision, **kwargs)
-        self.pipeline.__class__ = _Pipeline
-        self.pipeline.fvk = _Kernels(self.pipeline.fvk, (*zeroed, -1, -1)[:2])
-        self.pipeline.set_steps(steps)
+        native, self.pipeline, self.B = self.pipeline, None, None
+        self._kernels = _Kernels(native.fvk, (*zeroed, -1, -1)[:2])
+        self._options = {"num_sms": native.num_sms, "use_fp8": native.use_fp8, "use_fp4": native.use_fp4,
+                         "steps": steps}
+        del native
+        torch.cuda.empty_cache()
+        self._pipelines = collections.OrderedDict()         # shape -> (pipeline, its graph)
         self.W["n_state"] = state_width
         self.domain = NATIVE_DOMAIN
         # the prompt is embedded on the device: a batch's token ids are there
@@ -80,6 +90,9 @@ class HostXVLAMixin:
                                               "action_decoder.fc", "action_decoder.bias")]
         with safe_open(str(path), framework="pt") as f:
             soft, enc_w, enc_b, dec_w, dec_b = (f.get_tensor(n).to("cuda", torch.bfloat16) for n in names)
+            # the native loader takes the rows of its own sizes
+            positions = {"pos_emb": f.get_tensor(f"{_AT}pos_emb")[0],
+                         "enc_pos": f.get_tensor(f"{_LM}embed_positions.weight")[2:]}
         domains = soft.shape[0]
         enc_w, dec_w = enc_w.view(domains, -1, P.HIDDEN), dec_w.view(domains, P.HIDDEN, P.ACTION_DIM)
         # what the native loader takes of a domain, for all of them
@@ -87,7 +100,9 @@ class HostXVLAMixin:
                          "action_encoder_w": enc_w.transpose(1, 2), "action_encoder_b": enc_b,
                          "action_decoder_w": dec_w.transpose(1, 2), "action_decoder_b": dec_b,
                          "action_decoder_wt": dec_w}
-        return super()._load_weights(path, precision)
+        weights = super()._load_weights(path, precision)
+        weights.update({name: table.to("cuda", torch.bfloat16).contiguous() for name, table in positions.items()})
+        return weights
 
     def set_domain(self, domain: int) -> None:
         """The robot (LeRobot's ``domain_id``) the next chunks are for. Its weights are written where the graph
@@ -97,18 +112,40 @@ class HostXVLAMixin:
                 self.W[name].copy_(table[domain])
             self.domain = domain
 
+    def _take_shape(self, shape: Shape) -> None:
+        """Have the pipeline of ``shape`` as the current one."""
+        if shape not in self._pipelines:
+            if shape.positions > len(self.W["pos_emb"]):
+                raise ValueError(f"{shape} is {shape.positions} rows; the policy has {len(self.W['pos_emb'])} "
+                                 "positions")
+            if len(self._pipelines) >= SHAPES_MAX:
+                torch.cuda.synchronize()
+                self._pipelines.popitem(last=False)
+                self.pipeline = self.B = self._graph = None
+            weights = {**self.W, "text_emb": self.W["text_emb"].new_zeros(shape.text, P.HIDDEN)}
+            pipeline = P.XVLARTXPipeline(self.gemm, self._kernels, native_module.fa2, weights, cameras=shape.cameras,
+                                         views=shape.slots, text=shape.text, chunk=shape.chunk, **self._options)
+            self._pipelines[shape] = pipeline, None
+        self._pipelines.move_to_end(shape)
+        self.pipeline, self._graph = self._pipelines[shape]
+        self.B = self.pipeline.B
+
     @torch.no_grad()
-    def chunk(self, ids, images, state, noise) -> torch.Tensor:
-        """Token ids [50], pictures [2, 3, 224, 224] and state as the policy prepares them, noise [30, 20] -> the
-        chunk [30, 20] before the action space's postprocessing, on the device in the caller's stream order."""
+    def chunk(self, ids, images, state, noise, slots: int) -> torch.Tensor:
+        """Token ids, the pictures there are [cameras, 3, 224, 224] and state as the policy prepares them, noise
+        [chunk, 20] -> the chunk [chunk, 20] before the action space's postprocessing, on the device in the caller's
+        stream order. ``slots``: the views the model has a place for."""
         self._require_current_device()
-        self.W["text_emb"].copy_(self._embed_tokens[ids])
+        shape = Shape(len(images), slots, len(ids), len(noise))
+        self._take_shape(shape)
+        self.pipeline.W["text_emb"].copy_(self._embed_tokens[ids])
         self._prompt_set = True
         self.B["vimg"].copy_(images.permute(0, 2, 3, 1))
         self.B["state_in"][:state.numel()].copy_(state)
         self.B["x1"].copy_(noise)
         if self._graph is None:
             self.capture()
+            self._pipelines[shape] = self.pipeline, self._graph
         self._graph.replay()
         return self.B["out"].clone()
 

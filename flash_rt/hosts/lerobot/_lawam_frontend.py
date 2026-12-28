@@ -15,7 +15,6 @@ launches), so a change there is followed here.
 from __future__ import annotations
 
 import collections
-import contextlib
 import functools
 import math
 import types
@@ -28,7 +27,6 @@ from flash_rt.models.lawam import pipeline_rtx as P
 FLOW_ROWS = 24              # the action rows the flow's kernel computes
 QUERY = -1                  # stands for a query's place in the token ids a prompt is given as
 LAYOUTS_MAX = 16            # prompt layouts kept, about 100 MB each
-PROMPT_BUCKET = 4           # the prompt lengths (in 64 rows, rounded up) the native GEMM plans were measured for
 
 
 class _Kernels:
@@ -45,21 +43,6 @@ class _Kernels:
         return 0
 
 
-@contextlib.contextmanager
-def _plans(rows: int):
-    """The native GEMM plans, also for a prompt of ``rows`` tokens. The native table has the lengths it was measured
-    for and times the kernels of any other on first use, so two processes could compute with different ones."""
-    bucket, plans = (rows + 63) // 64, P.F16ACC_PLANS
-    added = {(bucket, *key[1:]): plan for key, plan in plans.items()
-             if key[0] == PROMPT_BUCKET and (bucket, *key[1:]) not in plans}
-    plans.update(added)
-    try:
-        yield
-    finally:
-        for key in added:
-            del plans[key]
-
-
 def action_times(rows: int, width: int, hz: float) -> torch.Tensor:
     """The positional embedding of ``rows`` actions at ``hz`` a second."""
     t, half = torch.arange(rows, dtype=torch.float64) / hz, width // 2
@@ -72,10 +55,11 @@ class HostLawamMixin:
 
     holds_calibration = True        # the tiers offered have no static activation scales
 
-    def __init__(self, checkpoint_dir: str, *, horizon: int, **kwargs):
+    def __init__(self, checkpoint_dir: str, *, views: int, horizon: int, **kwargs):
         self.policy_horizon = horizon
         self._layouts = collections.OrderedDict()
         super().__init__(checkpoint_dir, **kwargs)
+        self.num_views = views      # read when a prompt's buffers are made (the native constructor takes two)
         self.lk = _Kernels(self.lk)
         self._ph_id = QUERY
         self._times, = (t for t in self._keep if t.data_ptr() == self.tables["pos"])
@@ -114,7 +98,7 @@ class HostLawamMixin:
     def _capture(self) -> None:
         stream = torch.cuda.Stream(self.device)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(stream), _plans(self.Se):
+        with torch.cuda.stream(stream):
             self._forward(stream.cuda_stream, host_io=False)
             stream.synchronize()
             graph.capture_begin()
@@ -146,9 +130,9 @@ class HostLawamMixin:
 
     @torch.no_grad()
     def predict(self, ids, patches, picture, noise, hz: float) -> torch.Tensor:
-        """Token ids (:data:`QUERY` where a query goes), the pictures' patch rows [512, 1536] and the picture of the
-        latent action model [3, 256, 256] as the policy takes them, noise [rows, 32], actions a second -> the flow's
-        sample [horizon, 32], on the device in the caller's stream order."""
+        """Token ids (:data:`QUERY` where a query goes), the pictures' patch rows [256 a camera, 1536] and the picture
+        of the latent action model [3, 256, 256] as the policy takes them, noise [rows, 32], actions a second -> the
+        flow's sample [horizon, 32], on the device in the caller's stream order."""
         layout = self._layout(tuple(ids))
         if hz != self._hz:
             self._times.copy_(action_times(self.horizon, P.D_DIT, hz))

@@ -9,13 +9,10 @@ value. :class:`ThorHost` is mixed in front of the native classes and reads their
 from __future__ import annotations
 
 import base64
-import contextlib
 import ctypes
 import gc
 import hashlib
-import tempfile
-import threading
-from pathlib import Path
+import re
 
 import numpy as np
 import torch
@@ -23,48 +20,13 @@ import torch
 from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
 from flash_rt.frontends.torch.pi05_thor_fp4 import Pi05TorchFrontendThorFP4Optimized
-from flash_rt.hosts.lerobot._pi05_frontend import CAMERA_VIEWS, check_identity, check_token_ids
+from flash_rt.hosts.lerobot import _rtc
+from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
+from flash_rt.hosts.lerobot._pi05_frontend import check_identity, check_token_ids, check_views
+from flash_rt.hosts.lerobot._thor_steps import capture_with_steps
 
 IMAGE_SHAPE = (224, 224, 3)
 ACTION_WIDTH = 32
-_loading = threading.Lock()
-
-
-class _Handle:
-    """A mapping of tensors read as ``safetensors.safe_open`` reads a file."""
-
-    def __init__(self, weights):
-        self._weights = weights
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return None
-
-    def keys(self):
-        return list(self._weights.keys())
-
-    def get_tensor(self, name):
-        return self._weights[name].to("cuda")
-
-
-@contextlib.contextmanager
-def _file_reads_as(path: Path, weights):
-    """While the native loader runs, ``path`` opens as ``weights``; every other file opens as it is."""
-    import safetensors
-
-    with _loading:
-        opened = safetensors.safe_open
-
-        def safe_open(name, *args, **kwargs):
-            return _Handle(weights) if str(name) == str(path) else opened(name, *args, **kwargs)
-
-        safetensors.safe_open = safe_open
-        try:
-            yield
-        finally:
-            safetensors.safe_open = opened
 
 
 class ThorHost:
@@ -73,17 +35,15 @@ class ThorHost:
     CALIBRATION_FORMAT = 1
     calibration_provisional = False
 
-    def __init__(self, weights, *, num_views: int, chunk_size: int):
+    def __init__(self, weights, *, num_views: int, chunk_size: int, num_steps: int = 10):
         self._chunk_size = int(chunk_size)
         self._held = None
         self._applied = None
+        self._guided = None
         self._weights, self._digest = weights, _digest(weights)
-        with tempfile.TemporaryDirectory(prefix="flashrt-") as directory:
-            self._weights_path = Path(directory) / "model.safetensors"
-            self._weights_path.touch()                      # the native constructor looks for the file
-            with _file_reads_as(self._weights_path, weights):
-                super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0,
-                                 state_prompt_mode="fixed", **self._native_options())
+        with checkpoint_dir({name: weights[name] for name in weights.keys()}) as directory:
+            super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0, num_steps=num_steps,
+                             state_prompt_mode="fixed", **self._native_options())
 
     def _native_options(self) -> dict:
         """The native constructor's options beyond those every tier here takes."""
@@ -92,17 +52,16 @@ class ThorHost:
     def set_num_views(self, views: int) -> None:
         """Take ``views`` cameras from here on. The native constructor sizes everything by the count, so the frontend
         is built again from the same weights; a calibration measured on the other count goes."""
-        if views not in CAMERA_VIEWS:
-            raise ValueError(f"{views} camera views; the pipeline takes 1 to 3")
+        check_views(views)
         if views == self.num_views:
             return
-        weights, chunk_size = self._weights, self._chunk_size
+        weights, sizes = self._weights, {"chunk_size": self._chunk_size, "num_steps": self.steps}
         host = {k: v for k, v in vars(self).items() if k.startswith("lerobot_")}
         torch.cuda.synchronize()
         self.__dict__.clear()
         gc.collect()                                        # the native object refers to itself (runtime owner)
         torch.cuda.empty_cache()
-        self.__init__(weights, num_views=views, chunk_size=chunk_size)
+        self.__init__(weights, num_views=views, **sizes)
         self.__dict__.update(host)
 
     def _load_norm_stats(self, checkpoint_dir) -> None:
@@ -237,6 +196,7 @@ class ThorHost:
         self._enc_alpha_host = [float(np.float32(a) * np.float32(w))
                                 for a, w in zip(self._enc_calib_scales.tolist(), self._enc_w_dev.tolist())]
         torch.cuda.synchronize()
+        self._guided = None
         with _generators_kept():
             self._capture_enc_ae_graph()
         self._real_data_calibrated = True
@@ -264,16 +224,60 @@ class ThorHost:
         if code:
             raise RuntimeError(f"cudaMemcpy failed ({code})")
 
-    def infer_normalized(self, observation: dict, *, noise) -> torch.Tensor:
-        """The model's actions for one observation, normalised, on the device: ``(chunk_size, 32)``."""
+    def infer_normalized(self, observation: dict, *, noise, guidance=None) -> torch.Tensor:
+        """The model's actions for one observation, normalised, on the device: ``(chunk_size, 32)``. ``guidance``
+        (:class:`flash_rt.hosts.lerobot._rtc.Guidance`): the chunk these actions continue."""
         if self._held is None:
             raise RuntimeError("infer_normalized needs a calibration")
+        graph, finished = self._enc_ae_graph, None
+        if guidance is not None:
+            self.prepare_guidance()
+            graph, blend, finished = self._guided["graph"], self._guided["blend"], self._guided["finished"]
+            blend.load(guidance, noise.to("cuda"))
+            finished.take(guidance.fixed if guidance.clean else 0)
         self._see(observation["image_tensors"])
         self._g_noise.copy_(noise)
         torch.cuda.synchronize()
-        self._enc_ae_graph.replay()
+        graph.replay()
         torch.cuda.synchronize()
+        if finished is not None:
+            finished.take(0)
         return self._g_noise.clone()
+
+    def prepare_guidance(self) -> None:
+        """Capture what a call with ``guidance`` replays, if it is not there yet."""
+        if self._guided is not None and self._guided["native"] is self._enc_ae_graph:
+            return
+        self._guided = None
+        blend, native = _rtc.Blend(self._g_noise, self.steps), dict(self.__dict__)
+        finished = _rtc.FinishedRows(self._styles())
+        try:
+            with _generators_kept():
+                capture_with_steps(self._capture_enc_ae_graph, blend.step, blend.steps)
+            graph, reads = self._enc_ae_graph, dict(self.__dict__)      # buffers the native method made for this graph
+        finally:
+            self.__dict__.clear()
+            self.__dict__.update(native)
+        self._guided = {"native": self._enc_ae_graph, "graph": graph, "blend": blend, "finished": finished,
+                        "reads": reads}
+
+    def _styles(self) -> list:
+        """The norms' style tables by row, each with its style at the flow's end (time 0: sin 0 = 0, cos 0 = 1), made as
+        the native tables are for the steps' times."""
+        def silu(x):
+            x = x.float()
+            return (x * torch.sigmoid(x)).to(torch.float16)
+
+        half = self.Da // 2
+        embedding = torch.cat([torch.zeros(1, half), torch.ones(1, half)], dim=1).to("cuda", torch.float16)
+        hidden = silu(embedding @ self._time_mlp_in_w.t() + self._time_mlp_in_b)
+        hidden = silu(hidden @ self._time_mlp_out_w.t() + self._time_mlp_out_b)
+        by_layer = [torch.stack([hidden @ w.t() + b for w, b in zip(weights, biases)])
+                    for weights, biases in ((self._attn_mod_w, self._attn_mod_b), (self._ffn_mod_w, self._ffn_mod_b))]
+        shape = (self.steps, self.La, self.Sa, 3 * self.Da)
+        return [(self._sa_all.view(shape), by_layer[0]), (self._sf_all.view(shape), by_layer[1]),
+                (self._fs_all.view(self.steps, self.Sa, 3 * self.Da),
+                 hidden @ self._final_mod_w.t() + self._final_mod_b)]
 
 
 class HostPi05Thor(ThorHost, Pi05TorchFrontendThor):
@@ -291,9 +295,10 @@ class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
 
     MAXIMA = ("gate_up", "down", "vision_up")
     FP4_DECODER_ROWS = 10
+    ENCODER_FFN = re.compile(r"paligemma\.model\.language_model\.layers\.\d+\.(mlp|post_attention_layernorm)\.")
 
-    def __init__(self, weights, *, num_views: int, chunk_size: int):
-        super().__init__(weights, num_views=num_views, chunk_size=chunk_size)
+    def __init__(self, weights, **sizes):
+        super().__init__(weights, **sizes)
         # the native first frame would measure these on itself
         self._awq_calibrated = self._sig_awq_calibrated = True
 
@@ -338,10 +343,20 @@ class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
             # in place: the captured graphs read the same addresses
             gate_up, down, vision_up = ({layer: torch.from_numpy(v).cuda() for layer, v in self._held["maxima"][n].items()}
                                         for n in self.MAXIMA)
-            with _file_reads_as(self._weights_path, self._weights):
-                self._requant_fp4_weights_with_awq(gate_up, down)
+            self._requantize_from_file(gate_up, down)
             self._requant_sig_fp4_weights_with_awq(vision_up)
         super()._apply()
+
+    def _requantize_from_file(self, gate_up: dict, down: dict) -> None:
+        """The native method, which reads the encoder's feed-forward weights from the checkpoint's file again."""
+        read = {name: self._weights[name] for name in self._weights.keys() if self.ENCODER_FFN.search(name)}
+        path = self._checkpoint_path
+        with checkpoint_dir(read) as directory:
+            self._checkpoint_path = f"{directory}/model.safetensors"
+            try:
+                self._requant_fp4_weights_with_awq(gate_up, down)
+            finally:
+                self._checkpoint_path = path
 
     def _more_to_save(self) -> dict:
         return {"maxima": {name: {str(layer): base64.b64encode(v.astype("<f4").tobytes()).decode()

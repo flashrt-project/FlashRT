@@ -17,8 +17,9 @@ import torch
 import torch.nn.functional as F
 
 from flash_rt.frontends.torch import pi0_rtx as native_module
+from flash_rt.hosts.lerobot import _rtc
 from flash_rt.hosts.lerobot._checkpoint import digest
-from flash_rt.hosts.lerobot._pi05_frontend import CAMERA_VIEWS, check_identity, check_token_ids
+from flash_rt.hosts.lerobot._pi05_frontend import check_identity, check_token_ids, check_views
 from flash_rt.hosts.lerobot._same_bits import same_bits_runner
 
 
@@ -45,8 +46,7 @@ class HostPi0Mixin:
 
     def set_num_views(self, views: int) -> None:
         """Take ``views`` cameras from the next prompt on; the pipelines there are go, and what was measured on them."""
-        if views not in CAMERA_VIEWS:
-            raise ValueError(f"{views} camera views; the pipeline takes 1 to 3")
+        check_views(views)
         if views == self.num_views:
             return
         torch.cuda.synchronize()
@@ -97,21 +97,64 @@ class HostPi0Mixin:
             self._copy_tensor_to_pipeline_buf_stream(source, target, handle)
 
     @torch.no_grad()
-    def chunk(self, ids, views, state, noise) -> torch.Tensor:
+    def chunk(self, ids, views, state, noise, guidance=None) -> torch.Tensor:
         """Token ids, views [V, 224, 224, 3] in [-1, 1], state [32] and noise [chunk, 32] -> the actions [chunk, 32],
-        normalised, on the device in the caller's stream order."""
+        normalised, on the device in the caller's stream order. ``guidance``
+        (:class:`flash_rt.hosts.lerobot._rtc.Guidance`): the chunk these actions continue."""
         self.set_prompt_tokens(ids)
         if self.pipeline._graph is None:
             self._capture()
+        guided = self._guided() if guidance is not None else None
         caller, stream = torch.cuda.current_stream(), self._graph_torch_stream
         stream.wait_stream(caller)
         with torch.cuda.stream(stream):
             self._stage(views, state, noise, stream)
-            self.pipeline.forward()
+            if guided is None:
+                self.pipeline.forward()
+            else:
+                blend, graph = guided
+                blend.load(guidance, self._noise_buf)
+                graph.replay(self.pipeline._graph_stream)
             self._copy_from_pipeline(stream)
             out = self._noise_out.float()
         caller.wait_stream(stream)
         return out
+
+    def prepare_guidance(self) -> None:
+        """Capture what a call with ``guidance`` replays for the current prompt length, if it is not there yet. The
+        inputs of the last call are gone after it."""
+        self._guided()
+
+    def _guided(self) -> tuple:
+        """The current pipeline's pass with a blend behind every denoising step: ``(the blend, its graph)``."""
+        from flash_rt.subgraphs.capture import capture_graph
+
+        pipe, stream = self.pipeline, self._graph_torch_stream
+        held = getattr(pipe, "_host_guided", None)
+        if held is not None and held[0] is pipe._graph:
+            return held[1:]
+        noise = self._noise_buf
+        blend = _rtc.Blend(_rtc.view(pipe.input_noise_buf.ptr.value, tuple(noise.shape), noise.dtype),
+                           pipe.num_steps)
+
+        def assemble(step, stream=0):           # a step begins: behind the one before it
+            if step:
+                blend.step(step - 1)
+            type(pipe)._assemble_decoder_x(pipe, step, stream)
+
+        def body():
+            pipe._assemble_decoder_x = assemble
+            try:
+                pipe.run_pipeline(stream=stream.cuda_stream)
+            finally:
+                del pipe._assemble_decoder_x
+            blend.step(blend.steps - 1)         # the pass ends with the last step
+
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stream):
+            graph = capture_graph(pipe, pipe._graph_stream, body)
+        pipe._host_guided = (pipe._graph, blend, graph)
+        return blend, graph
 
     def _copy_from_pipeline(self, stream) -> None:
         import ctypes
