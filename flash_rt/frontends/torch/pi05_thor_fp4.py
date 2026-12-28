@@ -26,7 +26,10 @@ import flash_rt.flash_rt_kernels as fvk
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
 from flash_rt.hardware.thor.shared_primitives import encoder_forward
 from flash_rt.models.pi05.pipeline_thor import decoder_forward, decoder_forward_fp4
-from flash_rt.hardware.thor.shared_primitives_fp4 import encoder_forward_with_fp4_subset
+from flash_rt.hardware.thor.shared_primitives_fp4 import (
+    encoder_forward_with_fp4_subset,
+    snapshot_ffn_input,
+)
 from flash_rt.executors.fp4_utils import (
     FP4ActScratch, pick_variant, quant_weight_nvfp4, quant_weight_nvfp4_inplace,
 )
@@ -982,6 +985,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
         act_dn = {l: torch.zeros(He, dtype=torch.float32, device='cuda') for l in self._fp4_layers}
         # Snapshot scratch buffers (one-per-FP4-layer to avoid re-alloc)
         x_snap = {l: torch.empty(Se, De, dtype=fp16, device='cuda') for l in self._fp4_layers}
+        x_scratch = torch.empty(Se, De, dtype=fp16, device='cuda')
         qkv_snap = {}
         h_snap = {l: torch.empty(Se, He, dtype=fp16, device='cuda') for l in self._fp4_layers}
 
@@ -1045,17 +1049,12 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
 
             if l in self._fp4_layers:
                 # snapshot fp16 Gate+Up input
-                fvk_fp4.residual_add_rms_norm_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(),
-                    x_snap[l].data_ptr(), Se, De, 0)
-                # also update the production residual via fp8 path (for subsequent layers)
-                fvk.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(),
-                    Se, De, as_gu, 0)
-            else:
-                fvk.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(),
-                    Se, De, as_gu, 0)
+                snapshot_ffn_input(
+                    fvk_fp4, x.data_ptr(), fg.data_ptr(),
+                    x_scratch.data_ptr(), x_snap[l].data_ptr(), Se, De)
+            fvk.residual_add_rms_norm_fp8_noweight_fp16(
+                x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(),
+                Se, De, as_gu, 0)
 
             fvk.cutlass_fp8_t1(
                 x_fp8.data_ptr(), self._enc_gu_w[l].data_ptr(), gate.data_ptr(),
@@ -1094,7 +1093,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                     xn.pow(2).mean(dim=1, keepdim=True) + 1e-6)
                 act_qkv[l] = xn.abs().amax(dim=0)
         # Free snapshots
-        del x_snap, h_snap, qkv_snap
+        del x_snap, x_scratch, h_snap, qkv_snap
         torch.cuda.empty_cache()
         if collect_qkv:
             return act_gu, act_dn, act_qkv
@@ -2898,6 +2897,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         x_snap = {
             l: torch.empty(Se, De, dtype=fp16, device="cuda") for l in self._fp4_layers
         }
+        x_scratch = torch.empty(Se, De, dtype=fp16, device="cuda")
         qkv_snap = {}
         h_snap = {
             l: torch.empty(Se, He, dtype=fp16, device="cuda") for l in self._fp4_layers
@@ -2995,16 +2995,18 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                 0,
             )
             if l in self._fp4_layers:
-                fp4_optimized.residual_add_rms_norm_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_snap[l].data_ptr(), Se, De, 0
+                snapshot_ffn_input(
+                    fp4_optimized,
+                    x.data_ptr(),
+                    fg.data_ptr(),
+                    x_scratch.data_ptr(),
+                    x_snap[l].data_ptr(),
+                    Se,
+                    De,
                 )
-                fvk_optimized.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(), Se, De, as_gu, 0
-                )
-            else:
-                fvk_optimized.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(), Se, De, as_gu, 0
-                )
+            fvk_optimized.residual_add_rms_norm_fp8_noweight_fp16(
+                x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(), Se, De, as_gu, 0
+            )
             fvk_optimized.cutlass_fp8_t1(
                 x_fp8.data_ptr(),
                 self._enc_gu_w[l].data_ptr(),
@@ -3052,7 +3054,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                 xn = xs.float()
                 xn = xn * torch.rsqrt(xn.pow(2).mean(dim=1, keepdim=True) + 1e-06)
                 act_qkv[l] = xn.abs().amax(dim=0)
-        del x_snap, h_snap, qkv_snap
+        del x_snap, x_scratch, h_snap, qkv_snap
         torch.cuda.empty_cache()
         if collect_qkv:
             return (act_gu, act_dn, act_qkv)

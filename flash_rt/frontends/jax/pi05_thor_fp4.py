@@ -460,6 +460,7 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
         """
         import math
         from flash_rt.core.cuda_buffer import CudaBuffer
+        from flash_rt.hardware.thor.shared_primitives_fp4 import snapshot_ffn_input
 
         Se = int(self.Se); De = int(self.De); He = int(self.He)
         NHe = int(self.NHe); HDe = int(self.HDe); Le = int(self.Le)
@@ -502,6 +503,7 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
 
         fvk = self._fvk
         self.Kc.zero_(self._stream); self.Vc.zero_(self._stream)
+        x_scratch = CudaBuffer.device_empty(Se * De, np.float16)
 
         for l in range(Le):
             last = (l == Le - 1)
@@ -536,8 +538,9 @@ class Pi05JaxFrontendThorFP4(Pi05JaxFrontendThor):
 
             if l in self._fp4_layers:
                 # Snapshot fp16 Gate+Up input (post-rms of x+fg, weight-less).
-                fvk_fp4.residual_add_rms_norm_noweight_fp16(
-                    x, fg, int(x_snap[l].ptr.value), Se, De, 0)
+                snapshot_ffn_input(
+                    fvk_fp4, x, fg, int(x_scratch.ptr.value),
+                    int(x_snap[l].ptr.value), Se, De)
 
             # Production residual update — always FP8 path during calibrate.
             fvk.residual_add_rms_norm_fp8_noweight_fp16(
