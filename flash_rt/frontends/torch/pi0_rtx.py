@@ -36,6 +36,7 @@ import torch.nn.functional as F
 
 from flash_rt.core.cuda_buffer import _cudart
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
+from flash_rt.frontends._fp8_layout import select_fp8_layout, to_nk
 from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
 from flash_rt.models.pi0.pipeline_rtx import (
     Pi0Pipeline,
@@ -346,6 +347,9 @@ class Pi0TorchFrontendRtx:
     (``set_prompt`` / ``infer`` / ``calibrate_with_real_data`` /
     ``get_latency_stats``) so eval scripts can swap between Pi0 and Pi0.5.
     ``observation`` must include a ``"state"`` numpy array.
+
+    ``fp8_layout`` is how the FP8 weights are stored, ``"kn"`` or ``"nk"``;
+    by default the one the GPU has FP8 kernels for (``"nk"`` on SM89).
     """
 
     def __init__(self,
@@ -354,7 +358,8 @@ class Pi0TorchFrontendRtx:
                  chunk_size: int = CHUNK_SIZE_DEFAULT,
                  max_prompt_len: int = MAX_PROMPT_LEN_DEFAULT,
                  use_fp8: bool = True,
-                 use_fp8_decoder: bool = True):
+                 use_fp8_decoder: bool = True,
+                 fp8_layout: Optional[str] = None):
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.num_views = int(num_views)
         self.chunk_size = int(chunk_size)            # Sa
@@ -394,6 +399,8 @@ class Pi0TorchFrontendRtx:
             self._ckpt_fp16, self.chunk_size, num_steps=NUM_STEPS_DEFAULT)
 
         # FP8 quantize large GEMMs.
+        from flash_rt import flash_rt_kernels as fvk
+        self.fp8_layout = select_fp8_layout(None, fp8_layout, kernels=fvk)
         self._fp8_weights: dict = {}
         self._fp8_store: list = []
         self._quantize_all_fp8()
@@ -409,7 +416,6 @@ class Pi0TorchFrontendRtx:
             num_encoder_layers=ENC_L,
             dtype=fp16)
 
-        from flash_rt import flash_rt_kernels as fvk
         self.fvk = fvk
         self.gemm = fvk.GemmRunner()
 
@@ -453,6 +459,8 @@ class Pi0TorchFrontendRtx:
 
         def quant(name: str, w: torch.Tensor) -> None:
             w_fp8, scale = _quantize_fp8_e4m3(w.contiguous())
+            if self.fp8_layout == "nk":
+                w_fp8 = to_nk(w_fp8)
             store.append(w_fp8)
             store.append(scale)
             fp8[name] = (w_fp8.data_ptr(), scale.data_ptr())
@@ -482,7 +490,8 @@ class Pi0TorchFrontendRtx:
             quant(f"decoder_ffn_gate_up_w_{i}", gate_up)
             quant(f"decoder_ffn_down_w_{i}", W["decoder_ffn_down_w"][i])
 
-        logger.info("FP8 quantized %d Pi0 GEMM weights", len(fp8))
+        logger.info("FP8 quantized %d Pi0 GEMM weights (layout=%s)",
+                    len(fp8), self.fp8_layout)
 
     def _build_pipeline_weights(self) -> dict:
         W = self._ckpt_fp16
@@ -545,6 +554,7 @@ class Pi0TorchFrontendRtx:
             "decoder_action_out_proj_b": p("decoder_action_out_proj_b"),
             # FP8 quantized weights
             "fp8": self._fp8_weights,
+            "fp8_layout": self.fp8_layout,
         }
         return weights
 

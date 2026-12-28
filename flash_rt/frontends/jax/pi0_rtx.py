@@ -38,12 +38,13 @@ from __future__ import annotations
 
 import logging
 import pathlib
-from typing import Union
+from typing import Optional, Union
 
 import ml_dtypes
 import numpy as np
 import torch
 
+from flash_rt.frontends._fp8_layout import select_fp8_layout
 from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.models.pi0.pipeline_rtx import (
     ACTION_DIM,
@@ -362,6 +363,7 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
         max_prompt_len: int = MAX_PROMPT_LEN_DEFAULT,
         use_fp8: bool = True,
         use_fp8_decoder: bool = True,
+        fp8_layout: Optional[str] = None,
     ):
         # Don't chain to Pi0TorchFrontendRtx.__init__ — it expects a
         # safetensors file. We replicate the body and swap the loader.
@@ -416,6 +418,7 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
             self._ckpt_fp16, self.chunk_size, num_steps=NUM_STEPS_DEFAULT)
 
         # ── FP8 quantize large GEMMs (shared method) ──
+        self.fp8_layout = select_fp8_layout(None, fp8_layout, kernels=fvk)
         self._fp8_weights: dict = {}
         self._fp8_store: list = []
         self._quantize_all_fp8()
