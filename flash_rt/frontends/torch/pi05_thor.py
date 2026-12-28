@@ -131,13 +131,17 @@ class Pi05TorchFrontendThor:
                  use_cuda_graph: bool = True, autotune: int = 3,
                  use_fp8: bool = True, state_prompt_mode: str = "exact",
                  state_prompt_fixed_max_len: Optional[int] = None,
-                 use_fa4: bool = False):
+                 use_fa4: bool = False, num_steps: int = 10):
         """
         Args:
             autotune: CUDA Graph autotune trials per set_prompt().
                 0 = off, 3 = default (fast), 5+ = thorough.
                 Torch usually finds fast graph on trial 0-1.
+            num_steps: Flow-matching steps of the action decoder.
         """
+        if int(num_steps) < 1:
+            raise ValueError(f"num_steps must be at least 1, got {num_steps}")
+        self.steps = int(num_steps)
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         _spm = os.environ.get("FLASHRT_PI05_STATE_PROMPT_MODE", state_prompt_mode)
         if _spm not in ("fixed", "exact"):
@@ -475,11 +479,10 @@ class Pi05TorchFrontendThor:
                                if not self.use_fp8 else None)
 
         # ===============================================================
-        # Decoder / AE  (18 layers, 10 steps)
+        # Decoder / AE  (18 layers, self.steps steps)
         # ===============================================================
         dp = 'paligemma_with_expert.gemma_expert'
-        steps = 10
-        self.steps = steps
+        steps = self.steps
         D3a = 3 * Da
 
         # Decoder/AE per-layer weights loaded declaratively above as flat cats:
@@ -1171,7 +1174,7 @@ class Pi05TorchFrontendThor:
 
         # ---- Time conditioning (precompute per-step AdaRMSNorm styles) ----
         Sa, Da, La = self.Sa, self.Da, self.La
-        steps = 10; D3a = 3 * Da
+        steps = self.steps; D3a = 3 * Da
         sa_all = torch.zeros(steps * La * Sa, D3a, dtype=fp16, device='cuda')
         sf_all = torch.zeros(steps * La * Sa, D3a, dtype=fp16, device='cuda')
         fs_all = torch.zeros(steps * Sa, D3a, dtype=fp16, device='cuda')
@@ -1381,7 +1384,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': self.La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': self.La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }
@@ -1609,7 +1612,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }
@@ -1731,7 +1734,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }
@@ -1906,7 +1909,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }
@@ -2086,7 +2089,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims_b2 = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
         }
 
@@ -2235,7 +2238,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims_b2 = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
         }
 
@@ -2815,7 +2818,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': self.La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': self.La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }
@@ -2934,7 +2937,7 @@ class Pi05TorchFrontendThor:
         }
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }

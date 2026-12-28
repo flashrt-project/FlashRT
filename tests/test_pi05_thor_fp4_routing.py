@@ -17,6 +17,7 @@ The frontends are stubbed out, so these run without a GPU or checkpoint.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import inspect
 from pathlib import Path
@@ -74,6 +75,7 @@ def test_benchmark_latency_groups_require_ten_samples():
 _FP8_PARAMS = (
     "num_views", "use_cuda_graph", "autotune", "use_fp8",
     "state_prompt_mode", "state_prompt_fixed_max_len", "use_fa4",
+    "num_steps",
 )
 _FP4_EXTRA_PARAMS = (
     "use_fp4_encoder_ffn", "use_fp4_decoder", "fp4_layers", "use_awq",
@@ -262,6 +264,33 @@ def test_fp4_subflags_are_rejected_off_thor(monkeypatch, flag):
     with pytest.raises(ValueError, match=flag):
         _load(monkeypatch, hardware="rtx_sm120", use_fp4=True,
               **{flag: True})
+
+
+# ── denoising steps ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("options", [{}, {"use_fp4": True}])
+def test_num_steps_reaches_the_frontend(monkeypatch, options):
+    _, kwargs = _built(monkeypatch, num_steps=5, **options)
+    assert kwargs["num_steps"] == 5
+    _, kwargs = _built(monkeypatch, **options)
+    assert "num_steps" not in kwargs
+
+
+@pytest.mark.parametrize("name", ["pi05_thor", "pi05_thor_fp4"])
+def test_no_frontend_decodes_a_fixed_number_of_steps(name):
+    """Every table and every decoder call takes the frontend's own count."""
+    path = Path(flash_rt.__file__).parent / f"frontends/torch/{name}.py"
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Dict):
+            given = [value for key, value in zip(node.keys, node.values)
+                     if isinstance(key, ast.Constant) and key.value == "steps"]
+        elif isinstance(node, ast.Assign):
+            given = [node.value for target in node.targets
+                     if isinstance(target, ast.Name) and target.id == "steps"]
+        else:
+            continue
+        assert all(ast.unparse(value) == "self.steps" for value in given), node.lineno
 
 
 # ── stub fidelity ───────────────────────────────────────────────────────
