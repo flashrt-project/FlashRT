@@ -40,6 +40,7 @@ import torch
 import torch.nn.functional as F
 
 import flash_rt.flash_rt_kernels as fvk
+from flash_rt.hardware.thor.vision_attention import load_strided_fmha
 from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
 from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
@@ -220,16 +221,7 @@ class Pi05TorchFrontendThor:
             str(pathlib.Path(__file__).parent.parent.parent / "libfmha_fp16_strided.so"),
             str(pathlib.Path(__file__).parent.parent.parent.parent / "build" / "libfmha_fp16_strided.so"),
         ]
-        fmha_loaded = False
-        for p in fmha_paths:
-            if p and pathlib.Path(p).exists():
-                ret = fvk.load_fmha_strided_library(p)
-                if ret == 0:
-                    fmha_loaded = True
-                    logger.info("CUTLASS FMHA loaded from %s", p)
-                    break
-        if not fmha_loaded:
-            logger.warning("CUTLASS strided FMHA not found — SigLIP will use cuBLAS attention fallback")
+        logger.info("CUTLASS FMHA loaded from %s", load_strided_fmha(fvk, fmha_paths))
 
         # ---- Norm stats ----
         self._load_norm_stats(checkpoint_dir)
