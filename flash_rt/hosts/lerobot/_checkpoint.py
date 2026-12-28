@@ -70,7 +70,7 @@ def _write(tensors: dict, file, in_memory: bool) -> None:
     place = np.frombuffer(mmap.mmap(file.fileno(), size), np.uint8)
     place[:len(head)] = np.frombuffer(head, np.uint8)
     for device in {tensor.device for tensor in tensors.values() if tensor.is_cuda}:
-        torch.cuda.synchronize(device)          # the threads copy on streams of their own
+        torch.cuda.synchronize(device)          # the threads are not on the stream the caller computes on
     own = threading.local()
 
     def write(part, at: int) -> None:
@@ -83,7 +83,12 @@ def _write(tensors: dict, file, in_memory: bool) -> None:
     with ThreadPoolExecutor(WRITERS) as pool:
         for name in order:
             at, writes = len(head) + header[name]["data_offsets"][0], []
-            for part in tensors[name].detach().contiguous().view(-1).view(torch.uint8).split(PART):
+            weight = tensors[name].detach()
+            if not weight.is_contiguous():
+                weight = weight.contiguous()
+                if weight.is_cuda:              # a copy made just now, on the caller's stream: the same wait again
+                    torch.cuda.current_stream(weight.device).synchronize()
+            for part in weight.view(-1).view(torch.uint8).split(PART):
                 writes.append(pool.submit(write, part, at))
                 at += len(part)
             for done in writes:

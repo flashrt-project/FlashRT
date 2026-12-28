@@ -82,6 +82,28 @@ def test_weights_the_device_is_still_computing_are_waited_for():
     assert torch.equal(read["w"], weights.cpu()) and torch.equal(read["turned"], weights.t().cpu())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_weights_laid_out_anew_on_the_caller_s_stream_are_waited_for(monkeypatch):
+    """A transposed weight is copied into order on the stream the caller is in, which may be behind."""
+    from safetensors.torch import load_file
+
+    weights, load = torch.randn(4096, 4096, device="cuda"), torch.ones(4096, 4096, device="cuda")
+    expected, contiguous = weights.t().cpu().contiguous(), torch.Tensor.contiguous
+
+    def behind(tensor):
+        if tensor.is_cuda and not tensor.is_contiguous():
+            for _ in range(100):
+                torch.mm(load, load)
+        return contiguous(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", behind)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for _ in range(3):      # the first time, the allocation of the threads' buffers waits for the device by itself
+            with _checkpoint.checkpoint_dir({"turned": weights.t()}) as path:
+                read = load_file(os.path.join(path, "model.safetensors"))
+            assert torch.equal(read["turned"], expected)
+
+
 def test_shared_memory_is_used_only_where_there_is_plenty(monkeypatch):
     monkeypatch.setattr(_checkpoint.shutil, "disk_usage", lambda path: type("usage", (), {"free": 16 << 30}))
     monkeypatch.setattr(_checkpoint, "_available", lambda: 32 << 30)
