@@ -18,10 +18,11 @@ Each prompt length has a graph of its own. It takes some 20 ms to make, on
 first use; :meth:`~Pi05TorchFrontendRtxFusedNvfp4.warm_state_prompt_buckets`
 makes them beforehand.
 
-One sample of two 224 x 224 uint8 pictures, a prompt of up to 200 tokens, 10
-actions. Fused uses a uniform grid. Lite chooses its denoising path on the GPU.
-Batches, guidance, the stochastic
-sampler, traces and frames that reuse a prefix are ``Pi05TorchFrontendRtx``'s.
+One sample of two 224 x 224 uint8 pictures, a prompt of up to 200 tokens, 1 to
+64 actions (``chunk_size``; ten have kernels of their own, and Lite has only
+those). Fused uses a uniform grid. Lite chooses its denoising path on the GPU.
+Batches, guidance, the stochastic sampler, traces and frames that reuse a
+prefix are ``Pi05TorchFrontendRtx``'s.
 Linux only.
 """
 
@@ -74,12 +75,16 @@ class _FusedFrontend:
                  adaptive_readout=None, adaptive_window: int | None = None, lite_store=None):
         state_prompt_mode = os.environ.get("FLASHRT_PI05_STATE_PROMPT_MODE", state_prompt_mode)
         for name, value, only in (
-                ("num_views", num_views, P.VIEWS), ("chunk_size", chunk_size, P.HORIZON),
+                ("num_views", num_views, P.VIEWS),
                 ("vision_pool_factor", vision_pool_factor, 1),
                 ("vision_num_layers", P.V_LAYERS if vision_num_layers is None else vision_num_layers, P.V_LAYERS),
                 ("cache_frames", cache_frames, 1), ("state_prompt_mode", state_prompt_mode, "exact")):
             if value != only:
                 raise ValueError(f"the fused NVFP4 Pi0.5 pipeline is made for {name}={only!r}, got {value!r}")
+        if chunk_size != P.HORIZON and (denoise_schedule == "adaptive" or lite_store is not None):
+            raise ValueError(f"the adaptive schedule and Pi0.5 Lite are made for chunk_size={P.HORIZON}, got {chunk_size}")
+        if not 1 <= chunk_size <= P.MAX_HORIZON:
+            raise ValueError(f"the fused NVFP4 Pi0.5 pipeline is made for a chunk_size of 1 to {P.MAX_HORIZON}, got {chunk_size}")
         if adaptive_readout is not None and (weights is not None or denoise_schedule != "adaptive"):
             raise ValueError("adaptive_readout requires an on-disk checkpoint and the adaptive schedule")
         if adaptive_window is not None and denoise_schedule != "adaptive":
@@ -96,10 +101,11 @@ class _FusedFrontend:
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
             raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
         self._lifecycle_lock, self._reload_failed = threading.RLock(), False      # of `serialized`
-        self.num_views, self.chunk_size, self._num_steps = P.VIEWS, P.HORIZON, len(grid)
+        self.num_views, self.chunk_size, self._num_steps = P.VIEWS, int(chunk_size), len(grid)
         self.latency_records: list = []
         self.calibrated, self.current_prompt_len = False, 0
-        self._kernels = self._pipeline.load_kernels()
+        other = () if self.chunk_size == P.HORIZON else (self.chunk_size,)
+        self._kernels = self._pipeline.load_kernels(*other)
         self.device = torch.device("cuda", torch.cuda.current_device())
 
         from flash_rt.core.utils.norm_stats import load_norm_stats, pi05_candidates
@@ -107,8 +113,8 @@ class _FusedFrontend:
         self.norm_stats = load_norm_stats(pi05_candidates(checkpoint_dir), checkpoint_dir=checkpoint_dir)
         self._adaptive = None
         self._state_prompt = False
-        self._outputs = P.HORIZON * P.ACTION_VALUES
-        sizes = dict(self._pipeline.BUFFERS)
+        self._outputs = self.chunk_size * P.ACTION_VALUES
+        sizes = dict(self._pipeline.BUFFERS) if self.chunk_size == P.HORIZON else P.buffers(self.chunk_size)
         if denoise_schedule == "adaptive":
             from flash_rt.models.pi05.adaptive import BUFFER_BYTES, TAG_VALUES, Adaptive
             self._adaptive = Adaptive(self.norm_stats, 5 if adaptive_window is None else adaptive_window)
@@ -140,7 +146,7 @@ class _FusedFrontend:
             self._buffers = {name: torch.zeros(size, dtype=torch.uint8, device=self.device)
                              for name, size in sizes.items()}
         self._stream = torch.cuda.Stream(self.device)
-        self._host = fvk.GraphHostCall([(size, False) for size in P.INPUTS], self._outputs, bf16_outputs=False)
+        self._host = fvk.GraphHostCall([(size, False) for size in P.inputs(self.chunk_size)], self._outputs, bf16_outputs=False)
         # Its thread must not outlive the interpreter, whoever keeps this object: the process would end in a crash.
         self._sleep = weakref.finalize(self, self._host.sleep)
         self._arguments = None
@@ -244,7 +250,7 @@ class _FusedFrontend:
         key = tokens if self._adaptive is None else (tokens, state)
         if key not in self._prompt_pipeline_cache:
             from flash_rt.runtime.kernel_graph import KernelGraph
-            layout = self._pipeline.Layout(tokens)
+            layout = self._pipeline.Layout(tokens, *(() if self.chunk_size == P.HORIZON else (self.chunk_size,)))
             host, graph = self._host, KernelGraph()
             with torch.inference_mode(False), torch.no_grad(), torch.cuda.device(self.device):
                 tables = self._tables(layout, self.device)
@@ -277,14 +283,14 @@ class _FusedFrontend:
         Args:
             observation: ``image`` and ``wrist_image``, or a list ``images`` of
                 the two: uint8 RGB [224, 224, 3] in host memory.
-            noise: [10, 32] values the denoising starts from; None: standard
+            noise: [chunk_size, 32] values the denoising starts from; None: standard
                 normal, from ``generator`` or PyTorch's default CPU generator.
                 What is on the device, or drawn there by a CUDA generator, is
                 first read back.
             return_noise: the noise under ``"noise"``.
 
         Returns:
-            Physical actions of shape [10, 7] in FP32. The adaptive
+            Physical actions of shape [chunk_size, 7] in FP32. The adaptive
             schedule also returns the chosen path and number of evaluations.
         """
         if not self.calibrated:
@@ -295,7 +301,7 @@ class _FusedFrontend:
         output = np.empty(self._outputs, np.float32)
         self._host.call(self._graph(self.current_prompt_len).executable, self._stream.cuda_stream,
                         (*_pictures(observation), self._tokens, noise.view(np.uint8)), output)
-        raw = output[:P.HORIZON * P.ACTION_VALUES].reshape(P.HORIZON, P.ACTION_VALUES)
+        raw = output[:self.chunk_size * P.ACTION_VALUES].reshape(self.chunk_size, P.ACTION_VALUES)
         self.latency_records.append((time.perf_counter() - start) * 1000)
         if debug:
             logger.info("Raw actions[0,:5]: %s; latency %.2f ms", raw[0, :5], self.latency_records[-1])
@@ -311,19 +317,19 @@ class _FusedFrontend:
             result["noise"] = noise.copy()
         return result
 
-    @staticmethod
-    def _noise(noise, generator) -> np.ndarray:
+    def _noise(self, noise, generator) -> np.ndarray:
+        shape = (self.chunk_size, P.ACTION_VALUES)
         if noise is None:
             device = generator.device if generator is not None else "cpu"
-            noise = torch.empty(P.HORIZON, P.ACTION_VALUES, dtype=torch.float32, device=device).normal_(
+            noise = torch.empty(shape, dtype=torch.float32, device=device).normal_(
                 generator=generator)
         elif generator is not None:
             raise ValueError("pass either noise or generator, not both")
         if torch.is_tensor(noise):
             noise = noise.detach().float().cpu().numpy()
         noise = np.ascontiguousarray(noise, np.float32)
-        if noise.shape != (P.HORIZON, P.ACTION_VALUES):
-            raise ValueError(f"noise must have shape {(P.HORIZON, P.ACTION_VALUES)}, got {noise.shape}")
+        if noise.shape != shape:
+            raise ValueError(f"noise must have shape {shape}, got {noise.shape}")
         return noise
 
     def stay_awake(self) -> None:
@@ -366,6 +372,8 @@ class Pi05TorchFrontendRtxFusedNvfp4(_FusedFrontend):
     Args:
         checkpoint_dir: a directory with ``model.safetensors`` (openpi or
             LeRobot names) and the norm statistics.
+        chunk_size: actions of a call, 1 to 64 as the checkpoint is trained
+            (default 10). Only 10 for Lite.
         num_steps: uniform denoising steps for Fused (default 10). Omit for Lite.
         weights: a mapping of checkpoint tensors in place of the file for Fused.
         pi05_lite: directory with lite.pt and the matching heads/ directory.

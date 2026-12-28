@@ -52,6 +52,8 @@ CHECKPOINT, FRAMES = os.environ.get("PI05_LIBERO_PYTORCH_CHECKPOINT", ""), ROOT 
 SOURCES = ROOT / "csrc/kernels/pi05/sm120"
 STEPS = 2                                                  # denoising steps
 EVERY_KERNEL = (1, 33, 64, 65, 97, 129, 161, 200)          # prompt lengths that between them take every kernel there is
+HORIZONS = (P.HORIZON, 50)                                 # actions of a call: ten have kernels of their own
+EVERY_ONE = {**A.KERNELS, **P.EXPERT_ROWS}                 # the kernels of all launch tables
 
 
 def _sources():
@@ -82,9 +84,9 @@ def _registered():
 
 def test_the_launch_table_has_every_kernel():
     registered = _registered()
-    assert P.KERNELS.keys().isdisjoint(A.EXTRA_KERNELS)
-    assert registered.keys() == P.KERNELS.keys() | A.EXTRA_KERNELS.keys() == A.KERNELS.keys()
-    for name, (_grid, block, _shared) in A.KERNELS.items():
+    assert A.KERNELS.keys() == P.KERNELS.keys() | A.EXTRA_KERNELS.keys() and registered.keys() == EVERY_ONE.keys()
+    assert len(registered) == len(P.KERNELS) + len(A.EXTRA_KERNELS) + len(P.EXPERT_ROWS)
+    for name, (_grid, block, _shared) in EVERY_ONE.items():
         threads = registered[name][1]
         assert "::" in threads or eval(threads) == block, name
 
@@ -97,7 +99,7 @@ def test_the_library_has_the_kernels_of_the_sources():
     assert got.keys() == want.keys()
     for name, (parameters, threads) in got.items():
         assert parse_parameters(parameters) == parse_parameters(want[name][0]), name
-        assert threads == A.KERNELS[name][1], name
+        assert threads == EVERY_ONE[name][1], name
     with pytest.raises(KeyError):
         fvk.pi05_fused_nvfp4_kernel_handle("no such kernel")
 
@@ -112,6 +114,9 @@ def test_a_library_without_the_kernels_is_refused(monkeypatch):
     library.pi05_fused_nvfp4_kernels = lambda: {name: None for name in P.KERNELS if name != "copy"}
     with pytest.raises(RuntimeError, match="this one has no copy$"):
         P.load_kernels()
+    library.pi05_fused_nvfp4_kernels = lambda: dict.fromkeys(P.KERNELS)            # made before there were those for other horizons
+    with pytest.raises(RuntimeError, match="this one has no expert_rows_attention_output, "):
+        P.load_kernels(50)
 
 
 def _cover(blocks, size, whole):
@@ -162,31 +167,56 @@ def test_the_blocks_cover_a_prompt_of_every_length():
             P.Layout(tokens)
 
 
+def test_the_blocks_cover_every_number_of_actions():
+    for horizon in range(1, P.MAX_HORIZON + 1):
+        if horizon == P.HORIZON:
+            continue
+        for tokens in range(1, P.MAX_TOKENS + 1):
+            layout = P.Layout(tokens, horizon)
+            same, table = P.Layout(tokens), _table(horizon)
+            assert layout.expert == "expert_rows" and layout.values in table and int(layout.values.split("_")[-1]) == layout.steps
+            assert (layout.up, layout.down, layout.output, layout.up_plan()) == (same.up, same.down, same.output, same.up_plan())
+            assert _cover(layout.grids["expert_rows_attention_weights"][0], 2, layout.steps + 2)     # two for the actions' keys
+            assert _cover(layout.grids["expert_rows_decode"][2], 16, horizon)
+            assert all(name in layout.grids for name, (grid, _, _) in table.items() if grid is None and "expert" in name)
+    assert P.buffers() == P.BUFFERS and P.buffers(1) == P.buffers(50) and P.buffers(50).keys() == P.BUFFERS.keys()
+    for horizon in (0, -1, P.MAX_HORIZON + 1):
+        with pytest.raises(ValueError, match="1 to 64 actions"):
+            P.Layout(20, horizon)
+
+
+def _table(horizon):
+    """The launch table of a call with ``horizon`` actions, as ``load_kernels`` takes it."""
+    with patch.object(P, "_load_kernels", lambda table: table):
+        return P.load_kernels(horizon)
+
+
 class _Recorder:
     """Stands in for the graph: keeps every node, and checks its arguments against the kernel's parameters."""
 
-    def __init__(self):
-        self.nodes, self.kernels = [], {}
+    def __init__(self, horizon):
+        self.nodes, self.kernels, self.table, self.ten = [], {}, _table(horizon), horizon == P.HORIZON
         for name, (parameters, _threads) in _registered().items():
-            if name not in P.KERNELS:
+            if name not in self.table:
                 continue
-            grid, block, shared = P.KERNELS[name]
+            grid, block, shared = self.table[name]
             self.kernels[name] = Kernel(name, None, parse_parameters(parameters), grid or (1, 1, 1), block, shared)
 
     def add(self, kernel, *, after=(), grid=None, **arguments):
         assert arguments.keys() == kernel.parameters.keys(), kernel.name
         for name, kind in kernel.parameters.items():
             assert isinstance(arguments[name], int) >= (kind != "float"), (kernel.name, name)
-        assert (grid is None) == (P.KERNELS[kernel.name][0] is not None), kernel.name
+        of_size = kernel.name == "copy" and not self.ten           # it copies as much as there is
+        assert (grid is None) == (self.table[kernel.name][0] is not None and not of_size), kernel.name
         assert all(isinstance(node, _Early) and node < len(self.nodes) for node in after), kernel.name
         self.nodes.append((kernel.name, [int(node) for node in after], arguments))
         return len(self.nodes) - 1
 
 
-def _addresses(steps, schedule="uniform"):
+def _addresses(steps, schedule="uniform", horizon=P.HORIZON):
     """Made-up addresses: of the buffers with their sizes between them, of the weights far behind."""
     b, at = {}, 1 << 20
-    for name, size in P.BUFFERS.items():
+    for name, size in P.buffers(horizon).items():
         b[name] = at
         at += size + 4096
     count = iter(range(1 << 40, 1 << 50, 1 << 20))
@@ -214,11 +244,11 @@ def _addresses(steps, schedule="uniform"):
     return b, w
 
 
-def _record(tokens=20, steps=3, schedule="uniform"):
-    g, (b, w) = _Recorder(), _addresses(steps, schedule)
+def _record(tokens=20, steps=3, schedule="uniform", horizon=P.HORIZON):
+    g, (b, w) = _Recorder(horizon), _addresses(steps, schedule, horizon)
     prompt = {name: (1 << 39) + i for i, name in enumerate(("plan", "turns", "rope"))}
     host = {name: (1 << 38) + i * 4096 for i, name in enumerate(("inputs", "actions", "done"))}
-    assert P.policy(g, g.kernels, b, w, prompt, P.Layout(tokens), host=host) is None
+    assert P.policy(g, g.kernels, b, w, prompt, P.Layout(tokens, horizon), host=host) is None
     return g.nodes, b, w, host
 
 
@@ -242,19 +272,22 @@ def test_six_step_tail_uses_the_ten_step_embeddings_and_covers_the_whole_interva
     assert len(_record(steps=10)[0]) - len(nodes) == 4 * (2 + 6 * P.LAYERS)
 
 
+@pytest.mark.parametrize("horizon", HORIZONS)
 @pytest.mark.parametrize("steps", [1, 2, 10])
 @pytest.mark.parametrize("tokens", EVERY_KERNEL)
-def test_a_call_launches_every_part_once(tokens, steps):
-    nodes, _, w, _ = _record(tokens, steps)
-    got, layout = collections.Counter(name for name, _, _ in nodes), P.Layout(tokens)
-    want = {name: 1 for name in ("copy", "actions_to_host", "vision_pictures", "vision_patches", "vision_end", "prefix_words",
-                                 "expert_start", "prefix_qkv_4x2")}
+def test_a_call_launches_every_part_once(tokens, steps, horizon):
+    nodes, _, w, _ = _record(tokens, steps, horizon=horizon)
+    got, layout = collections.Counter(name for name, _, _ in nodes), P.Layout(tokens, horizon)
+    want = {name: 1 for name in ("copy", "vision_pictures", "vision_patches", "vision_end", "prefix_words", "prefix_qkv_4x2")}
+    ends = ("expert_start", "actions_to_host") if horizon == P.HORIZON else ("copy", "expert_rows_to_host")
+    for name in ends:
+        want[name] = want.get(name, 0) + 1
     want.update({f"vision_{part}": 2 * 27 for part in ("qkv", "attention", "attention_output", "ffn_up", "ffn_down")})
     want.update({name: 17 for name in ("prefix_qkv_6x4", "prefix_attention", layout.output, layout.up, layout.down)})
-    want.update({name: 18 * steps for name in ("expert_qkv", "expert_attention_weights", layout.values,
-                                               "expert_attention_output", "expert_ffn_up")})
-    want.update(prefix_keys_values=18, expert_encode=steps, expert_decode=steps, expert_ffn_down=17 * steps,
-                expert_ffn_down_last=steps)
+    of_expert = {"qkv": 18, "attention_weights": 18, "attention_output": 18, "ffn_up": 18, "ffn_down": 17, "ffn_down_last": 1,
+                 "encode": 1, "decode": 1}
+    want.update({f"{layout.expert}_{part}": times * steps for part, times in of_expert.items()})
+    want.update({"prefix_keys_values": 18, layout.values: 18 * steps})
     if layout.lone_units:
         want["prefix_ffn_up_units"] = 17
     assert got == want
@@ -302,11 +335,12 @@ def test_every_kernel_waits_for_the_launch_in_front():
     assert waiting >= kernels, kernels - waiting
 
 
+@pytest.mark.parametrize("horizon", HORIZONS)
 @pytest.mark.parametrize("tokens", EVERY_KERNEL)
-def test_nothing_is_read_before_it_is_written_or_written_while_it_is_read(tokens):
+def test_nothing_is_read_before_it_is_written_or_written_while_it_is_read(tokens, horizon):
     """Two nodes that are not one behind the other share no address one of them writes, but where they have rows of their own."""
-    nodes, b, _, host = _record(tokens)
-    accesses, behind = _accesses(), []
+    nodes, b, _, host = _record(tokens, horizon=horizon)
+    sizes, accesses, behind = P.buffers(horizon), _accesses(), []
     for name, after, _ in nodes:                           # all that has ended before a node reads
         behind.append(set(after).union(*(behind[node] for node in after)))
     assert behind[-1] == set(range(len(nodes) - 1))        # the actions leave behind everything
@@ -315,7 +349,7 @@ def test_nothing_is_read_before_it_is_written_or_written_while_it_is_read(tokens
 
     def buffer(address):
         name = ends[max((base for base in memory if base <= address), default=memory[0])]
-        return name if b[name] <= address < b[name] + P.BUFFERS[name] else None
+        return name if b[name] <= address < b[name] + sizes[name] else None
 
     def apart(one, other):
         names = {nodes[one][0], nodes[other][0]}
@@ -345,13 +379,14 @@ def test_nothing_is_read_before_it_is_written_or_written_while_it_is_read(tokens
     assert written_first == {"inputs"} and seen[True] > 1000 and seen[False] > 100
 
 
+@pytest.mark.parametrize("horizon", HORIZONS)
 @pytest.mark.parametrize("tokens, following", [(20, 20), (200, 1), (1, 200)])
-def test_sums_are_cleared_before_they_are_written_and_not_before_they_are_read(tokens, following):
+def test_sums_are_cleared_before_they_are_written_and_not_before_they_are_read(tokens, following, horizon):
     writers, readers = {"squares", "output_stats"}, {"input_squares", "input_stats"}
     clears = {"clear_sums_of", "clear_prefix_sums", "clear_stats", "clear_counts"}
     clean, written, cleared_in, first = set(), set(), collections.Counter(), True
     for prompt in (tokens, following, following):
-        nodes, b, _, _ = _record(prompt)
+        nodes, b, _, _ = _record(prompt, horizon=horizon)
         sums = [b[name] for name in P.BUFFERS if name.endswith(("squares", "stats"))]
         counters = {b["v_counts"], b["v_counts"] + P.V_COUNTS, b["l_counts"]}
         if first:                                          # the very first call finds zeros
@@ -371,36 +406,42 @@ def test_sums_are_cleared_before_they_are_written_and_not_before_they_are_read(t
             clean = (clean | mine["clear"]) - mine["write"]
             written = (written - mine["clear"]) | mine["write"]
             cleared_in.update([name] * bool(mine["clear"]))
+    expert = P.Layout(tokens, horizon).expert
     assert set(cleared_in) >= {"vision_pictures", "vision_qkv", "vision_attention", "vision_ffn_up", "prefix_qkv_6x4",
-                               "prefix_attention", "expert_attention_output", "expert_ffn_down", "expert_encode"}
+                               "prefix_attention", *(f"{expert}_{part}" for part in ("attention_output", "ffn_down", "encode"))}
 
 
-def test_the_expert_is_handed_the_layer_and_step_it_is_in():
-    steps = 3
-    nodes, b, w, _ = _record(20, steps)
-    launches = iter([(name, arguments) for name, _, arguments in nodes if name.startswith("expert_")])
+@pytest.mark.parametrize("horizon", HORIZONS)
+def test_the_expert_is_handed_the_layer_and_step_it_is_in(horizon):
+    steps, own = 3, horizon == P.HORIZON
+    nodes, b, w, _ = _record(20, steps, horizon=horizon)
+    noise = b["inputs"] + P.NOISE_AT
+    first, = (i for i, (_, _, arguments) in enumerate(nodes) if noise in arguments.values())
+    assert nodes[first][0] == ("expert_start" if own else "copy") and nodes[first][2]["x" if own else "output"] == b["a_x"]
+    launches = iter([(name, arguments) for name, _, arguments in nodes[first + 1:] if name.startswith("expert_")])
+    rows = {} if own else {"rows": horizon}
 
     def expect(name, *sites, **arguments):
         got_name, got = next(launches)
-        assert got_name == name
+        assert got_name == (name if own else name.replace("expert_", "expert_rows_"))
         for site in sites:
             arguments.update(site)
         assert {n: got[n] for n in arguments} == arguments, name
-    expect("expert_start", noise=b["inputs"] + P.NOISE_AT, x=b["a_x"])
     for step in w["expert"]["steps"]:
         expect("expert_encode", w["expert"]["encode"], x=b["a_x"], output_scale=step["layers"][0]["scale"])
         for i, (layer, style) in enumerate(zip(w["expert"]["layers"], step["layers"])):
             keys, last = b["a_keys"] + i * 23 * 32 * 256, i == P.LAYERS - 1
             expect("expert_qkv", layer["qkv"], style["qkv"])
-            expect("expert_attention_weights", key=keys, key_scale=b["a_key_scale"] + i * 23 * 32 * 4, prefix=532,
+            expect("expert_attention_weights", rows, key=keys, key_scale=b["a_key_scale"] + i * 23 * 32 * 4, prefix=532,
                    scale=pytest.approx(math.log2(math.e) / 16))
             expect("expert_attention_values_17", value=b["a_values"] + i * 23 * 32 * 256)
             expect("expert_attention_output", layer["output"], style["output"])
             expect("expert_ffn_up", layer["up"], style["up"])
             expect("expert_ffn_down_last" if last else "expert_ffn_down", layer["down"], style["down"],
                    output_scale=step["scale"] if last else step["layers"][i + 1]["scale"])
-        expect("expert_decode", weight=w["expert"]["decode"], bias=step["bias"], x=b["a_x"], dt=pytest.approx(-1 / steps))
-    assert next(launches, None) is None
+        expect("expert_decode", rows, weight=w["expert"]["decode"], bias=step["bias"], x=b["a_x"], dt=pytest.approx(-1 / steps))
+    assert [name for name, _ in launches] == ([] if own else ["expert_rows_to_host"])
+    assert nodes[-1][2]["input"] == b["a_x"] and nodes[-1][2]["count"] * 4 == horizon * P.ACTION_VALUES
 
 
 def test_the_quantizer_finds_what_can_be_said_exactly():
@@ -438,7 +479,7 @@ def _frontend(**attributes):
     return fe
 
 
-@pytest.mark.parametrize("options", [{"num_views": 3}, {"chunk_size": 50}, {"vision_pool_factor": 2}, {"cache_frames": 2},
+@pytest.mark.parametrize("options", [{"num_views": 3}, {"chunk_size": 65}, {"chunk_size": 0}, {"vision_pool_factor": 2}, {"cache_frames": 2},
                                      {"vision_num_layers": 20}, {"vision_num_layers": 0}, {"state_prompt_mode": "fixed"},
                                      {"num_steps": 0}])
 def test_other_shapes_are_refused_before_anything_is_made(options):
@@ -608,6 +649,8 @@ def test_the_benchmark_has_the_pipeline():
     given = ["--checkpoint", "ckpt", "--observations", "frames.npz", "--output", "result.json"]
     args = bench.parse_args(given + ["--kernel-mode", "fused", "--every", "33", "--stay-awake"])
     assert bench.frontend_options(args) == {"num_views": 2} and args.every == 33
+    args = bench.parse_args(given + ["--kernel-mode", "fused", "--chunk-size", "50"])
+    assert bench.frontend_options(args) == {"num_views": 2, "chunk_size": 50}
     flags = given + ["--kernel-mode", "lite", "--lite-dir", "bundle"]
     lite = bench.parse_args(flags + ["--stay-awake"])
     assert lite.stay_awake and bench.frontend_options(lite) == {"num_views": 2, "pi05_lite": pathlib.Path("bundle")}
@@ -787,7 +830,7 @@ class _Reference:
                 layer = f"{_EXPERT}layers.{i}."
                 scale, shift, gate = self.linear(t, layer + "input_layernorm.dense").chunk(3)
                 n = _rms(h) * (1 + scale) + shift
-                q, k, v = (self.linear(n, f"{layer}self_attn.{a}_proj", False).view(10, -1, 256).transpose(0, 1) for a in "qkv")
+                q, k, v = (self.linear(n, f"{layer}self_attn.{a}_proj", False).view(len(x), -1, 256).transpose(0, 1) for a in "qkv")
                 q, k = _rope(q, rows + position), _rope(k, rows + position)
                 k, v = (torch.cat([a, b[0]] if own else [a]).expand(8, -1, -1) for a, b in ((keys[i], k), (values[i], v)))
                 h = h + gate * self.linear(self.attend(q, k, v), layer + "self_attn.o_proj", False)
@@ -799,11 +842,38 @@ class _Reference:
         return x
 
 
-def _frame(seed=0, tokens=20):
+class _Rounded(_Reference):
+    """The same with the expert's weights and the operands of its products rounded to NVFP4: how far that alone takes the
+    actions, on weights where nothing is redundant. The more actions see each other, the further."""
+
+    def __init__(self, get):
+        super().__init__(get)
+        self.rounded = {}
+
+    @staticmethod
+    def operand(x):
+        levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device="cuda")
+        blocks = x.reshape(-1, 16)
+        scale = blocks.abs().amax(1, keepdim=True).clamp_min(1e-20) / 6
+        nearest = (blocks.abs()[..., None] / scale[..., None] - levels).abs().argmin(-1)
+        return (levels[nearest] * scale * blocks.sign()).view(x.shape)
+
+    def linear(self, x, name, bias=True):
+        if not name.startswith(_EXPERT + "layers") or "layernorm" in name:
+            return super().linear(x, name, bias)
+        if name not in self.rounded:
+            from flash_rt.frontends.torch._pi05_fused_nvfp4_weights import _scale_values, quantize_nvfp4
+            codes, scales, unit = quantize_nvfp4(self.w(f"{name}.weight"))
+            values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device="cuda")[(codes & 7).long()]
+            self.rounded[name] = values * (1 - 2 * (codes >> 3).float()) * _scale_values(scales).repeat_interleave(16, 1) * unit
+        return F.linear(self.operand(x), self.rounded[name])
+
+
+def _frame(seed=0, tokens=20, horizon=P.HORIZON):
     g = np.random.default_rng(seed)
     pictures = [np.kron(g.integers(0, 256, (16, 16, 3), np.uint8), np.ones((14, 14, 1), np.uint8)) for _ in range(2)]
     return {"image": pictures[0], "wrist_image": pictures[1]}, g.integers(0, _VOCABULARY, tokens), \
-        g.standard_normal((10, 32)).astype(np.float32)
+        g.standard_normal((horizon, 32)).astype(np.float32)
 
 
 def _statistics():
@@ -814,10 +884,10 @@ def _statistics():
     return folder
 
 
-def _make(steps=STEPS, seed=0, schedule="uniform"):
+def _make(steps=STEPS, seed=0, schedule="uniform", horizon=P.HORIZON):
     from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import _FusedFrontend
     with _statistics() as folder:
-        fe = _FusedFrontend(folder, num_steps=steps, weights=_Checkpoint(seed), denoise_schedule=schedule)
+        fe = _FusedFrontend(folder, chunk_size=horizon, num_steps=steps, weights=_Checkpoint(seed), denoise_schedule=schedule)
     observation, ids, _ = _frame()
     fe._set_tokens(ids)
     fe.calibrate([observation])
@@ -830,12 +900,28 @@ def policy():
     return _make()
 
 
+@pytest.fixture(scope="module")
+def of_fifty():
+    _needs_sm120()
+    return _make(horizon=50)
+
+
+@pytest.fixture(params=["policy", "of_fifty"])
+def either(request):
+    return request.getfixturevalue(request.param)
+
+
+def _actions(fe):
+    """What the last call has left in the device's memory, before anything is un-normalised."""
+    return fe._buffers["a_x"].view(torch.float32)[:32 * fe.chunk_size].view(-1, 32).clone()
+
+
 def _call(fe, frame):
     """The raw actions."""
     observation, ids, noise = frame
     fe._set_tokens(ids)
     fe.infer(observation, noise=noise)
-    return fe._buffers["a_x"].view(torch.float32).view(10, 32).clone()
+    return _actions(fe)
 
 
 def _keys_values(fe, rows):
@@ -922,13 +1008,14 @@ def _call_at_the_edge():
         made = zeros(*size, **options)
         return at_the_end(made) if options.get("dtype") is torch.uint8 else made
     with patch.object(frontend.torch, "zeros", edged):
-        fe = _make()
+        made = [_make(), _make(horizon=P.MAX_HORIZON)]
     for i, tokens in enumerate(EVERY_KERNEL):
-        frame = _frame(i, tokens)
-        got = _call(fe, frame)
-        _one_at_a_time(fe)
-        assert torch.equal(fe._buffers["a_x"].view(torch.float32).view(10, 32), got), tokens
-    assert launched >= P.KERNELS.keys(), P.KERNELS.keys() - launched
+        for fe in made:
+            got = _call(fe, _frame(i, tokens, fe.chunk_size))
+            _one_at_a_time(fe)
+            assert torch.equal(_actions(fe), got), (tokens, fe.chunk_size)
+    every = P.KERNELS.keys() | P.EXPERT_ROWS.keys()
+    assert launched >= every, every - launched
     fe.stay_awake()
     kept.append(fe)                                        # and the process ends with its thread running
     print(f"{count} tensors, nothing went past one")
@@ -937,7 +1024,7 @@ def _call_at_the_edge():
 def _one_at_a_time(fe, launches=None):
     """The launches of the last call again, without a graph; or handed to ``launches``."""
     from flash_rt.runtime.kernel_graph import StreamLaunches
-    layout, stream, host = P.Layout(fe.current_prompt_len), fe._stream.cuda_stream, fe._host
+    layout, stream, host = P.Layout(fe.current_prompt_len, fe.chunk_size), fe._stream.cuda_stream, fe._host
     tables = {name: t.data_ptr() for name, t in fe._prompt_pipeline_cache[layout.rows - 512][1].items()}
     P.policy(launches or StreamLaunches(stream), fe._kernels, {name: t.data_ptr() for name, t in fe._buffers.items()},
              fe._arguments, tables, layout,
@@ -966,30 +1053,75 @@ def test_keys_and_values_follow_the_reference(policy):
 
 
 @torch.no_grad()
-def test_actions_follow_the_reference(policy):
-    reference = _Reference(_Checkpoint())
+def test_actions_follow_the_reference(either):
+    reference, rounded = _Reference(_Checkpoint()), _Rounded(_Checkpoint())
     for seed, tokens in ((0, 20), (1, 149), (2, 200)):
-        frame = _, _, noise = _frame(seed, tokens)
-        got, prefix = _call(policy, frame), _keys_values(policy, 512 + tokens)
+        frame = _, _, noise = _frame(seed, tokens, either.chunk_size)
+        got, prefix = _call(either, frame), _keys_values(either, 512 + tokens)
         want, start = reference.actions(*prefix, noise), torch.from_numpy(noise).cuda()
-        assert float(_error(got - start, want - start)) < 0.32      # a scale, shift or gate of the other norm: over 0.43
+        nearest = rounded.actions(*prefix, noise)
+        error, of_rounding = (float(_error(x - start, want - start)) for x in (got, nearest))
+        assert error < 1.25 * of_rounding, (tokens, error, of_rounding)
+        assert either.chunk_size > 10 or error < 0.32      # a scale, shift or gate of the other norm: over 0.43
         for change in ({"steps": (0, 0)}, {"steps": (1, 1)}, {"position": 1}, {"own": False}):
-            share = float(_share(got, want, reference.actions(*prefix, noise, **change)))
-            assert abs(share) < 0.35, (change, share)          # of 320 values
+            wrong = reference.actions(*prefix, noise, **change)
+            share, of_rounding = (float(_share(x, want, wrong)) for x in (got, nearest))
+            assert abs(share - of_rounding) < 0.25, (change, share, of_rounding)          # of 320 values, or 1600
 
 
 @torch.no_grad()
-def test_every_row_of_the_prompt_is_seen_and_none_behind_it(policy):
+def test_every_action_sees_every_action_and_no_row_behind_them(of_fifty):
+    fe = of_fifty
+    rows, noise = fe._buffers["a_x"].view(torch.float32).view(P.MAX_HORIZON, 32), _frame(0, 20, 50)
+    want = _call(fe, noise)
+    assert not rows[50:].any()
+    rows[50:] = torch.randn(P.MAX_HORIZON - 50, 32, device="cuda") * 100         # nobody clears them, and nobody reads them
+    torch.cuda.synchronize()
+    try:
+        assert torch.equal(_call(fe, noise), want)
+    finally:
+        rows[50:] = 0
+        torch.cuda.synchronize()
+    for row in range(50):
+        moved = noise[2].copy()
+        moved[row] *= -1
+        changed = (_call(fe, (*noise[:2], moved)) != want).any(1)
+        assert changed.all(), (row, (~changed).nonzero().flatten().tolist())
+
+
+@torch.no_grad()
+def test_ten_actions_come_out_the_same_from_the_kernels_for_any_number(policy):
+    with patch.object(P, "HORIZON", 0):                    # then ten is another number
+        other = _make(horizon=10)
+        assert "expert_rows_qkv" in other._kernels and "expert_qkv" not in other._kernels
+        got = {tokens: _call(other, _frame(tokens, tokens, 10)) for tokens in EVERY_KERNEL}
+    for tokens in EVERY_KERNEL:
+        assert torch.equal(_call(policy, _frame(tokens, tokens)), got[tokens]), tokens
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("horizon", [1, 16, 17, 64])
+def test_any_number_of_actions(horizon):
+    _needs_sm120()
+    fe, frame = _make(horizon=horizon), _frame(1, 30, horizon)
+    got, noise = _call(fe, frame), torch.from_numpy(frame[2]).cuda()
+    assert got.shape == (horizon, 32) and torch.equal(_call(fe, frame), got)
+    want, rounded = (kind(_Checkpoint()).actions(*_keys_values(fe, 542), frame[2]) for kind in (_Reference, _Rounded))
+    assert float(_error(got - noise, want - noise)) < 1.25 * float(_error(rounded - noise, want - noise))
+
+
+@torch.no_grad()
+def test_every_row_of_the_prompt_is_seen_and_none_behind_it(either):
     """One of 700 keys is too little for an error to tell. Made a hundred times as large, it takes some of the 80 rows of
     probabilities for itself, or the kernel has not seen it."""
-    b, stream = policy._buffers, policy._stream.cuda_stream
+    b, stream = either._buffers, either._stream.cuda_stream
     scales = {name: b[f"a_{name}_scale"].view(torch.float32).view(18, -1)[17] for name in ("key", "value")}
     for tokens in EVERY_KERNEL:
-        observation, ids, noise = _frame(0, tokens)
+        observation, ids, noise = _frame(0, tokens, either.chunk_size)
         rows, last = 512 + tokens, []
-        _call(policy, (observation, ids, noise))
-        _one_at_a_time(policy, types.SimpleNamespace(add=lambda kernel, after=(), grid=None, **arguments: last.append(
-            (kernel, grid, arguments)) if kernel.name.startswith(("expert_attention_weights", "expert_attention_values")) else None))
+        _call(either, (observation, ids, noise))
+        _one_at_a_time(either, types.SimpleNamespace(add=lambda kernel, after=(), grid=None, **arguments: last.append(
+            (kernel, grid, arguments)) if re.match("expert_(rows_)?attention_(weights|values)", kernel.name) else None))
 
         def output(row=None, **larger):
             before = {name: scales[name][row].item() for name in larger}
@@ -998,7 +1130,7 @@ def test_every_row_of_the_prompt_is_seen_and_none_behind_it(policy):
             torch.cuda.synchronize()
             for kernel, grid, arguments in last[-2:]:              # of the last layer and step: what they read is still there
                 kernel.launch(stream, grid=grid, **arguments)
-            policy._stream.synchronize()
+            either._stream.synchronize()
             for name, scale in before.items():
                 scales[name][row] = scale
             return b["a_output_operand"].clone()
@@ -1009,49 +1141,49 @@ def test_every_row_of_the_prompt_is_seen_and_none_behind_it(policy):
         for row in range(rows, -(-rows // 32) * 32):
             assert torch.equal(output(row, key=100, value=2), as_it_was), (tokens, row)
 
-        keys = _keys_values(policy, rows)[0]                       # and in the language model every row sees the last one
+        keys = _keys_values(either, rows)[0]                       # and in the language model every row sees the last one
         ids[-1] = (ids[-1] + 1) % _VOCABULARY
-        _call(policy, (observation, ids, noise))
-        assert not torch.equal(_keys_values(policy, rows)[0][:, :-1], keys[:, :-1]), tokens
+        _call(either, (observation, ids, noise))
+        assert not torch.equal(_keys_values(either, rows)[0][:, :-1], keys[:, :-1]), tokens
 
 
-def test_what_infer_gives_is_what_the_graph_has_written(policy):
-    observation, ids, noise = _frame(3, 40)
-    raw = _call(policy, (observation, ids, noise)).cpu().numpy()
+def test_what_infer_gives_is_what_the_graph_has_written(either):
+    observation, ids, noise = _frame(3, 40, either.chunk_size)
+    raw = _call(either, (observation, ids, noise)).cpu().numpy()
     from flash_rt.core.utils.actions import unnormalize_actions
-    out = policy.infer(observation, noise=noise, return_noise=True)
-    assert out["actions"].shape == (10, 7) and out["actions"].dtype == np.float32
-    assert (out["actions"] == unnormalize_actions(raw, policy.norm_stats)[:, :7]).all() and (out["noise"] == noise).all()
+    out = either.infer(observation, noise=noise, return_noise=True)
+    assert out["actions"].shape == (either.chunk_size, 7) and out["actions"].dtype == np.float32
+    assert (out["actions"] == unnormalize_actions(raw, either.norm_stats)[:, :7]).all() and (out["noise"] == noise).all()
 
 
-def test_replays_and_launches_one_at_a_time_give_the_same_bits(policy):
-    frames = [_frame(0), _frame(1)]
-    want = [_call(policy, f) for f in frames]
+def test_replays_and_launches_one_at_a_time_give_the_same_bits(either):
+    frames = [_frame(i, 20, either.chunk_size) for i in range(2)]
+    want = [_call(either, f) for f in frames]
     assert not torch.equal(*want)
     for i in range(150):
-        assert torch.equal(_call(policy, frames[i % 2]), want[i % 2]), i
-    _call(policy, frames[0])
-    _one_at_a_time(policy)
-    assert torch.equal(policy._buffers["a_x"].view(torch.float32).view(10, 32), want[0])
+        assert torch.equal(_call(either, frames[i % 2]), want[i % 2]), i
+    _call(either, frames[0])
+    _one_at_a_time(either)
+    assert torch.equal(_actions(either), want[0])
 
 
-def test_prompts_of_other_lengths_in_between_change_nothing(policy):
+def test_prompts_of_other_lengths_in_between_change_nothing(either):
     """All lengths share the buffers, so a call may find what a longer or shorter one has left there."""
     lengths = [1, 200, 16, 17, 33, 64, 65, 97, 129, 149, 161, 176, 192, 193]
-    frames = {tokens: _frame(tokens, tokens) for tokens in lengths}
-    want = {tokens: _call(policy, frame) for tokens, frame in frames.items()}
+    frames = {tokens: _frame(tokens, tokens, either.chunk_size) for tokens in lengths}
+    want = {tokens: _call(either, frame) for tokens, frame in frames.items()}
     assert all(x.isfinite().all() for x in want.values())
     order = np.random.default_rng(0).permutation(np.repeat(lengths, 12))
     for tokens in order:
-        assert torch.equal(_call(policy, frames[tokens]), want[tokens]), tokens
+        assert torch.equal(_call(either, frames[tokens]), want[tokens]), tokens
     # Nor does anything else, but in what is cleared behind its use and in what has parts no kernel ever writes
-    zeros = re.compile("squares|stats|counts|records|v_queries|a_own_value")
-    for name, buffer in policy._buffers.items():
+    zeros = re.compile("squares|stats|counts|records|v_queries|a_own_value|a_x")
+    for name, buffer in either._buffers.items():
         if not zeros.search(name):
             buffer.random_(0, 256)
     torch.cuda.synchronize()                               # a call does not wait for what others do to its buffers
     for tokens in lengths:
-        assert torch.equal(_call(policy, frames[tokens]), want[tokens]), tokens
+        assert torch.equal(_call(either, frames[tokens]), want[tokens]), tokens
 
 
 def test_calls_from_other_threads_and_with_the_core_kept_awake(policy):
@@ -1238,7 +1370,7 @@ def test_six_step_tail_cuda_graph_matches_individual_launches_and_the_reference(
         frame = _frame(seed, tokens)
         got = _call(fe, frame)
         _one_at_a_time(fe)
-        assert torch.equal(fe._buffers["a_x"].view(torch.float32).view(10, 32), got)
+        assert torch.equal(_actions(fe), got)
         assert torch.equal(_call(fe, frame), got)
         prefix, noise = _keys_values(fe, 512 + tokens), torch.from_numpy(frame[2]).cuda()
         with patch.dict(globals(), STEPS=10):
@@ -1265,9 +1397,9 @@ def test_any_number_of_denoising_steps(steps):
 # ── with a checkpoint ──
 
 @pytest.mark.skipif(not os.path.isdir(CHECKPOINT), reason="needs PI05_LIBERO_PYTORCH_CHECKPOINT")
-@pytest.mark.parametrize("schedule", ["uniform", "035789"])
+@pytest.mark.parametrize("schedule, horizon", [("uniform", 10), ("035789", 10), ("uniform", 50)])
 @torch.no_grad()
-def test_close_to_the_model_in_fp32_on_real_frames(schedule):
+def test_close_to_the_model_in_fp32_on_real_frames(schedule, horizon):
     """Calibrated on the first frame, without the state in the prompt and with it."""
     _needs_sm120()
     from safetensors import safe_open
@@ -1277,11 +1409,11 @@ def test_close_to_the_model_in_fp32_on_real_frames(schedule):
                   for i in range(int(data["n"]))]
     with safe_open(os.path.join(CHECKPOINT, "model.safetensors"), "pt", device="cuda") as file:
         reference = _Reference({name: file.get_tensor(name) for name in file.keys()})
-    fe = _FusedFrontend(CHECKPOINT, denoise_schedule=schedule)
+    fe = _FusedFrontend(CHECKPOINT, chunk_size=horizon, denoise_schedule=schedule)
     prompt = "pick up the black bowl and place it on the plate"
     fe.set_prompt(prompt)
     fe.calibrate(frames[0][0])
-    noise = torch.randn(10, 32, generator=torch.Generator().manual_seed(2026)).numpy()
+    noise = torch.randn(horizon, 32, generator=torch.Generator().manual_seed(2026)).numpy()
     low, high = (np.asarray(fe.norm_stats["state"][name], np.float32)[:8] for name in ("q01", "q99"))
     first = fe.infer(frames[0][0], noise=noise)["actions"]
     for with_state in (False, True):

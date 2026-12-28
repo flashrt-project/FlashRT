@@ -471,8 +471,9 @@ def _timesteps(ends, grid, device) -> list:
 def prompt_tables(layout: "P.Layout", device) -> dict:
     """The tensors that depend on the number of rows alone."""
     turns = torch.stack(rope(layout.rows, 0, device), -1).flatten(-2)
-    own = torch.zeros(P.HORIZON + 1, P.HEAD // 2, 2, dtype=torch.float32, device=device)      # the last row turns nothing
+    rows = P.HORIZON if layout.horizon == P.HORIZON else P.MAX_HORIZON         # the kernels take
+    own = torch.zeros(rows + 1, P.HEAD // 2, 2, dtype=torch.float32, device=device)      # the last row turns nothing
     own[..., 0] = 1
-    own[:P.HORIZON] = torch.stack(rope(P.HORIZON, layout.rows, device), -1)
+    own[:rows] = torch.stack(rope(rows, layout.rows, device), -1)
     plan = torch.tensor(layout.up_plan(), dtype=torch.int64).to(torch.uint32)
     return {"turns": _by_rows(turns).half().contiguous(), "rope": own, "plan": plan.to(device)}

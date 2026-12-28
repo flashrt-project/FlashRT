@@ -5,11 +5,12 @@ to actions in host memory as one CUDA graph. Its kernels hold each matrix produc
 of a layer together with the norm, rotary embedding, activation, residual and
 quantization around it, so a layer of the vision tower or the language model is
 five launches and one of the action expert six. With OpenPI's `pi05_libero`, two
-cameras and ten denoising steps a call takes **3.87 ms** on an RTX 5090.
+cameras and ten denoising steps a call takes **3.87 ms** on an RTX 5090. That is
+for chunks of 10 actions; 50, as in `pi05_base`, take **5.25 ms**.
 
 It stands beside the other Pi0.5 modes on RTX and changes none of them. The
 [`skinny` and `mega` modes](pi05_prefix_nvfp4.md) of `Pi05TorchFrontendRtx` keep
-the wider interface: batches, guidance, other horizons, reused prefixes. The
+the wider interface: batches, guidance, more cameras, reused prefixes. The
 RTX 4090 has [a pipeline of its own](fused_sm89.md).
 
 [Pi0.5 Lite](pi05_lite.md) is an opt-in approximation for two cameras on
@@ -38,6 +39,9 @@ actions = policy.infer({"image": image, "wrist_image": wrist})["actions"]      #
 builds the same frontend when `FLASHRT_PI05_KERNEL_MODE=fused` is set. The
 checkpoint is `model.safetensors` in OpenPI's or LeRobot's names.
 
+**Chunk size.** `chunk_size` is the number of actions the checkpoint was trained
+to predict, 1 to 64; without it, 10.
+
 **Prompts.** `set_prompt(text)` for policies without the state in the prompt,
 `set_prompt(text, state=normalized_state)` before every call for those with it.
 Every prompt length from 1 to 200 tokens has a graph of its own, of some 1,480
@@ -52,7 +56,7 @@ percentile to choose: `percentile` may be 100.0, or the 99.9 that
 `VLAModel.calibrate()` passes by default and that means the same here; other
 values raise a `ValueError`.
 
-**Noise.** `infer(..., noise=...)` takes the [10, 32] starting values; without it
+**Noise.** `infer(..., noise=...)` takes the [chunk_size, 32] starting values; without it
 they come from `generator` or PyTorch's default CPU generator. The same inputs
 give the same bits, on every call and at every prompt length.
 
@@ -95,7 +99,12 @@ a container has a CPU quota. It is off unless asked for.
   the language model rather than behind it.
 - **Shapes by prompt length.** The language model has 513 to 712 rows. Which tiles
   its products use, and how many blocks share a matrix, is chosen from the length.
-- **Where the code is.** The 41 kernels are CUDA C++ in `csrc/kernels/pi05/sm120`,
+- **Any number of actions.** Ten actions are one tile of 16 rows, and the expert's
+  kernels are made for that one. For any other number it has a second set, whose
+  blocks hold two or four tiles: a step reads the expert's 175 MB of weights once
+  for all of them, so 50 actions cost far less than five times what ten do. Rows
+  behind the last action weigh nothing in the attention.
+- **Where the code is.** The 57 kernels are CUDA C++ in `csrc/kernels/pi05/sm120`,
   on templates in `csrc/kernels/fused_sm120` that the
   [fused GR00T N1.7 pipeline](groot_n17_rtx_nvfp4.md#the-fused-pipeline-camera-pictures-to-actions-in-one-graph)
   shares. `flash_rt/models/pi05/pipeline_rtx_fused_nvfp4.py` puts them together and
@@ -135,11 +144,18 @@ more tile. The graph alone, from its launch to its end:
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | ms | 3.81 | 3.86 | 4.07 | 4.20 | 4.23 | 4.29 | 4.48 | 4.55 |
 
+With `chunk_size=50`, median / p95 of 200 calls, the median of two processes:
+
+| actions | prompt (13 tokens) | prompt with the state (147 to 150 tokens) |
+|---|---:|---:|
+| 50 | **5.25 / 5.27 ms** | **5.81 / 5.83 ms** |
+
 ```bash
 python tools/bench_pi05_e2e.py --checkpoint <checkpoint> \
     --observations examples/thor/assets/pi05_libero.npz --output fused.json \
     --kernel-mode fused --no-state-prompt      # without the last flag: the state in the prompt
-                                               # --every 33 and --stay-awake for the second table
+                                               # --every 33 and --stay-awake for the second table,
+                                               # --chunk-size 50 for the last
 ```
 
 ## Accuracy
@@ -190,8 +206,8 @@ MuJoCo 3.1.6 and robosuite 1.4.1.
 ## Shapes
 
 One sample; two views of 224 x 224 pixels, uint8 RGB; prompts of 1 to 200 tokens;
-10 actions of 32 values, of which `infer` returns the first seven in the robot's
-units; any number of denoising steps (`num_steps`). Anything else is refused with
+1 to 64 actions (`chunk_size`) of 32 values, of which `infer` returns the first
+seven in the robot's units; any number of denoising steps (`num_steps`). Anything else is refused with
 a `ValueError`. Linux and sm_120a only.
 
 ## Tests
