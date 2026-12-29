@@ -27,12 +27,16 @@ import os
 import sys
 from pathlib import Path
 
-# csrc/attention/flash_attn_4_src holds the vendored `flashrt_fa4` package.
+# The directory that holds the vendored `flashrt_fa4` package:
+# csrc/attention/flash_attn_4_src in a checkout, beside this file in an
+# installed package (setup.py copies it there).
 # parents: [0]=thor [1]=hardware [2]=flash_rt [3]=<repo root>
-_VENDOR_DIR = (
+_CHECKOUT_DIR = (
     Path(__file__).resolve().parents[3]
     / "csrc" / "attention" / "flash_attn_4_src"
 )
+_INSTALLED_DIR = Path(__file__).resolve().parent / "flash_attn_4_src"
+_VENDOR_DIR = _CHECKOUT_DIR if _CHECKOUT_DIR.is_dir() else _INSTALLED_DIR
 
 _FUNC = None          # flashrt_fa4.cute.flash_attn_func (autograd wrapper)
 _FWD = None           # flashrt_fa4.cute.interface_fwd_sm100._flash_attn_fwd
