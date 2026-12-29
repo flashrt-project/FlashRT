@@ -412,7 +412,9 @@ def test_each_hardware_has_its_default_tier(hardware, default):
 
 
 def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypatch, caplog):
-    built = {}
+    from flash_rt.hardware.thor import fa4_backend
+    built, installed = {}, True
+    monkeypatch.setattr(fa4_backend, "is_available", lambda: installed)
 
     class Thor:
         def __init__(self, weights, **options):
@@ -423,7 +425,7 @@ def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypa
 
     class ThorFP4(Thor):
         def effective_precision(self):
-            return {"decoder": "nvfp4" if built["chunk_size"] == 10 else "fp8"}
+            return {"decoder": "nvfp4" if built["chunk_size"] in (10, 50) else "fp8"}
 
     monkeypatch.setitem(__import__("sys").modules, "flash_rt.hosts.lerobot._pi05_thor",
                         types.SimpleNamespace(HostPi05Thor=Thor, HostPi05ThorFP4=ThorFP4))
@@ -431,14 +433,36 @@ def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypa
     assert built == {"num_views": 2, "chunk_size": 50, "num_steps": 10}
     assert type(frontend) is Thor and frontend.lerobot_tier == "fp8" and frontend.lerobot_batching == "rows"
     with caplog.at_level("INFO"):
-        binding.build_frontend(_Policy(_config(chunk_size=10)), hardware="thor", precision="nvfp4")
-        assert not caplog.records
         assert type(binding.build_frontend(_Policy(), hardware="thor", precision="nvfp4")) is ThorFP4
-    assert "chunk_size of 50 runs the action decoder in fp8" in caplog.text
+        assert not caplog.records
+        binding.build_frontend(_Policy(_config(chunk_size=16)), hardware="thor", precision="nvfp4")
+        assert "chunk_size of 16 and 10 steps runs the action decoder in fp8" in caplog.text
+        installed = False
+        binding.build_frontend(_Policy(), hardware="thor", precision="nvfp4")
+        assert 'pip install "flash-rt[thor-fa4]"' in caplog.text
     binding.build_frontend(_Policy(_config(num_inference_steps=5)), hardware="thor")
     assert built["num_steps"] == 5
     with pytest.raises(binding.Unsupported, match="options on thor"):
         binding.build_frontend(_Policy(), hardware="thor", prompt_mode="exact")
+
+
+@pytest.mark.parametrize("rows, steps, views, fa4, decoder, scheduled", [
+    (50, 10, 2, True, True, True), (50, 10, 2, False, True, False), (50, 10, 3, True, True, False),
+    (50, 5, 2, True, False, False), (10, 10, 2, True, True, False), (16, 10, 2, True, False, False)])
+def test_thor_nvfp4_takes_the_native_decoder_and_schedule_where_they_fit(monkeypatch, rows, steps, views, fa4, decoder,
+                                                                         scheduled):
+    try:
+        from flash_rt.hosts.lerobot import _pi05_thor as thor
+    except ImportError as why:
+        pytest.skip(f"the native Thor frontend does not import here: {why}")
+    monkeypatch.setattr(thor.fa4_backend, "is_available", lambda: fa4)
+    host = object.__new__(thor.HostPi05ThorFP4)
+    host._chunk_size, host._asked_steps, host._asked_views = rows, steps, views
+    options = host._native_options()
+    assert options["action_horizon"] == (rows if rows in (10, 50) else 10) and options["use_fa4"] is fa4
+    assert options["use_fp4_decoder"] is decoder
+    assert (options["encoder_p1_combiner"], options["encoder_down_variant"]) == (
+        ("epilogue_hw_nod_2sm", 47) if scheduled else ("epilogue_hw_nod", 8))
 
 
 def test_attach_refuses_the_hardware_before_it_downloads_or_builds(monkeypatch):
@@ -965,7 +989,8 @@ def test_the_converted_model_embeds_with_the_table_lerobot_trains():
     from safetensors.torch import load_file
     from flash_rt.frontends.torch.pi05_rtx import convert_pi05_safetensors
     _release()
-    weights = load_file(os.path.join(CKPT_PI05, "model.safetensors"))
+    weights = {name: weight for name, weight in load_file(os.path.join(CKPT_PI05, "model.safetensors")).items()
+               if not name.endswith(binding._EMBEDDINGS)}
     head, = (name for name in weights if name.endswith(binding._LM_HEAD))
     trained = weights[head] * 1.5
     converted = {}

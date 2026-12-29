@@ -341,6 +341,8 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
                           horizon=policy._bound_prediction_horizon(ACTION_HORIZON),
                           steps=model.action_head.num_inference_timesteps)
     frontends.lerobot_batching = batching
+    if on_thor and tier == "nvfp4":
+        _attach.look_for_fa4()
     return frontends
 
 

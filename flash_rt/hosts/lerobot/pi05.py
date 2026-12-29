@@ -246,9 +246,12 @@ def _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs):
     cls = {"fp8": HostPi05Thor, "nvfp4": HostPi05ThorFP4}[tier]
     frontend = cls(_weights(policy, checkpoint_dir), num_views=camera_views(config), chunk_size=config.chunk_size,
                    num_steps=config.num_inference_steps)
-    if frontend.effective_precision()["decoder"] != tier:
-        logger.info("FlashRT: %s on thor with a chunk_size of %d runs the action decoder in %s; its NVFP4 decoder takes "
-                    "10 rows", tier, config.chunk_size, frontend.effective_precision()["decoder"])
+    effective = frontend.effective_precision()
+    if effective["decoder"] != tier:
+        logger.info("FlashRT: %s on thor with a chunk_size of %d and %d steps runs the action decoder in %s; its NVFP4 "
+                    "decoder takes 10 or 50 rows in 10 steps", tier, config.chunk_size, config.num_inference_steps,
+                    effective["decoder"])
+    _attach.look_for_fa4()
     frontend.lerobot_tier, frontend.lerobot_batching = tier, "rows"
     return frontend
 
