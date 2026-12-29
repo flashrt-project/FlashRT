@@ -3,6 +3,7 @@ local build, without network access, a compiler or CUDA binaries."""
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -317,6 +318,33 @@ def test_a_failed_build_says_what_failed_and_is_not_kept(source):
     assert _native._build.cached(TARGET, "sm80") is None
     (source / "csrc" / "broken").unlink()
     assert _native._build.build(TARGET, "sm80")
+
+
+def test_a_library_the_toolkit_lacks_is_named():
+    said = ["-- Configuring done (2.3s)", "CMake Error at CMakeLists.txt:3326 (target_link_libraries):",
+            '  Target "flash_rt_kernels" links to:', "    CUDA::cublas", "  but the target was not found.  Possible reasons:",
+            "    * There is a typo in the target name.", "CMake Generate step failed."]
+    assert _native._build._errors(said) == said[1:5]
+
+
+BUILDS = {(model, arch): target for model, targets in {"base": _native._targets.TARGETS, **_native._targets.MODELS}.items()
+          for arch, target in targets.items()}
+
+
+def test_every_group_a_native_build_has_on_by_default_is_decided_here():
+    """A group added to CMakeLists.txt with a default of ON is compiled into every host's build until _targets.py says."""
+    cmake = (Path(__file__).resolve().parents[1] / "CMakeLists.txt").read_text()
+    default_on = set(re.findall(r'^\s*option\(\s*(FLASHRT_\w+)\s+"[^"]*"\s+ON\s*\)', cmake, re.M))
+    default_on -= {"FLASHRT_BUILD_FA2_PYTHON_ADAPTER"}              # a target of its own, which no host builds
+    assert default_on == set(_native._targets._GROUPS)
+    for build, target in BUILDS.items():
+        assert default_on <= target.options.keys(), build
+
+
+@pytest.mark.parametrize("group", ["FLASHRT_ENABLE_QWEN3_FP8_PREFILL", "FLASHRT_ENABLE_MOTUS"])
+def test_a_build_with_kernels_cuda_12_refuses_asks_for_cuda_13(group):
+    on = {build for build, target in BUILDS.items() if target.options[group] == "ON"}
+    assert all(BUILDS[build].toolkit >= (13, 0) for build in on), on
 
 
 def test_the_toolkit_has_torchs_cuda_major_version(monkeypatch):
