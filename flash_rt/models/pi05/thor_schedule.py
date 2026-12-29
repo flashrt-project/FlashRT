@@ -27,11 +27,20 @@ def prefetch_units(weights, rows, step):
 class ThorSchedule:
     """Own streams and progress storage for the lifetime of the captured graph."""
 
+    def __init__(self, rows, action_horizon=10):
+        if action_horizon not in (10, 50):
+            raise ValueError("Expected 10 or 50 action rows")
+        self.replay_io = _ReplayIO(action_horizon)
+        self.decoder = _TenRowDecoderSchedule(rows) if action_horizon == 10 else None
+
+
+class _TenRowDecoderSchedule:
+    """The prefetch layout and the cuBLASLt plan both assume 80 queries."""
+
     def __init__(self, rows):
         import torch
         from .thor_kernels import _optimized
 
-        self.replay_io = _ReplayIO()
         self.rows = rows
         self.ops = _optimized
         self.attention_plan = _optimized.pi05_attention_plan()
@@ -67,10 +76,10 @@ class ThorSchedule:
 class _ReplayIO:
     """Pinned staging for one in-flight request on the fixed Thor schedule."""
 
-    def __init__(self):
+    def __init__(self, action_horizon=10):
         import torch
 
-        self._host_noise = torch.empty((10, 32), dtype=torch.float16, pin_memory=True)
+        self._host_noise = torch.empty((action_horizon, 32), dtype=torch.float16, pin_memory=True)
         self._noise_array = self._host_noise.numpy()
         self._host_actions = torch.empty_like(self._host_noise, pin_memory=True)
         self._action_array = self._host_actions.numpy()

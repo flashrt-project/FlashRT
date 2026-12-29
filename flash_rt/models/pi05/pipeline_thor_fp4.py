@@ -22,8 +22,9 @@ def _final_kv_only(dims, weights, scratch, attention):
     if not dims.get("final_kv_only") or not scratch:
         return False
     return (
-        dims["Se"] in (526, 782)
-        and dims["total_keys"] == dims["Se"] + 10
+        (dims["Se"] in (526, 782) or
+         (dims["total_keys"] - dims["Se"] == 50 and 514 <= dims["Se"] <= 768 and dims["Se"] % 2 == 0))
+        and dims["total_keys"] - dims["Se"] in (10, 50)
         and (dims["L"], dims["D"], dims["NH"], dims["HD"]) == (18, 2048, 8, 256)
         and not (scratch.get("qkv_lt") or scratch.get("qkv_swap"))
         and not weights.get("Kc8") and not weights.get("Vc8")

@@ -353,7 +353,7 @@ m.def("pi05_cutlass_fp8_sq", [](uintptr_t A, uintptr_t B, uintptr_t D,
 m.def("pi05_qkv_split_rope_kvcache_fp16_vec", [](uintptr_t qkv, uintptr_t rope,
                                               uintptr_t Q, uintptr_t Kc, uintptr_t Vc,
                                               int S, int Q_dim, int K_dim, int HD, int qkv_stride,
-                                              long kc_offset, int kc_stride, uintptr_t stream) {
+                                              long kc_offset, int kc_stride, uintptr_t stream, uintptr_t devpos) {
         return pi05_qkv_split_rope_kvcache_fp16_vec(
                                      reinterpret_cast<const __half*>(qkv),
                                      reinterpret_cast<const __half*>(rope),
@@ -361,10 +361,11 @@ m.def("pi05_qkv_split_rope_kvcache_fp16_vec", [](uintptr_t qkv, uintptr_t rope,
                                      reinterpret_cast<__half*>(Kc),
                                      reinterpret_cast<__half*>(Vc),
                                      S, Q_dim, K_dim, HD, qkv_stride,
-                                     kc_offset, kc_stride, to_stream(stream));
+                                     kc_offset, kc_stride, to_stream(stream),
+                                     reinterpret_cast<const int*>(devpos));
     }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("Kc"), py::arg("Vc"),
        py::arg("S"), py::arg("Q_dim"), py::arg("K_dim"), py::arg("HD"), py::arg("qkv_stride"),
-       py::arg("kc_offset"), py::arg("kc_stride"), py::arg("stream") = 0);
+       py::arg("kc_offset"), py::arg("kc_stride"), py::arg("stream") = 0, py::arg("devpos") = 0);
 
 m.def("pi05_adarms_fp4_sfa_native_fp16",
         [](uintptr_t x, uintptr_t style, uintptr_t packed, uintptr_t sfa,
@@ -374,9 +375,9 @@ m.def("pi05_adarms_fp4_sfa_native_fp16",
           require_fp4_ptrs("pi05_adarms_fp4_sfa_native_fp16",
                            {{"x", x}, {"style", style}, {"packed", packed},
                             {"sfa", sfa}, {"gate", gate}}, shape);
-          require_fp4(seq_len == 10 && dim == 1024,
+          require_fp4((seq_len == 10 || seq_len == 50) && dim == 1024,
                       "pi05_adarms_fp4_sfa_native_fp16",
-                      "the Pi0.5 decoder business shape is seq_len=10, dim=1024",
+                      "expected 10 or 50 action rows of width 1024",
                       shape);
           flash_rt::fused_fp4::pi05_adarms_fp4_sfa_native_fp16(
               reinterpret_cast<const __half*>(x),
@@ -402,9 +403,9 @@ m.def("pi05_gate_res_adarms_fp4_sfa_native_fp16",
                             {"residual", residual}, {"style", style},
                             {"packed", packed}, {"sfa", sfa}, {"gate", gate}},
                            shape);
-          require_fp4(seq_len == 10 && dim == 1024,
+          require_fp4((seq_len == 10 || seq_len == 50) && dim == 1024,
                       "pi05_gate_res_adarms_fp4_sfa_native_fp16",
-                      "the Pi0.5 decoder business shape is seq_len=10, dim=1024",
+                      "expected 10 or 50 action rows of width 1024",
                       shape);
           flash_rt::fused_fp4::pi05_gate_res_adarms_fp4_sfa_native_fp16(
               reinterpret_cast<const __half*>(x),
@@ -474,17 +475,20 @@ m.def("pi05_next_norm",
   }, "Project 10 x 1024 to 10 x 2560 with nine pairs of CTAs.");
   m.def("pi05_mixed_gu", [=](int rows, uintptr_t x, uintptr_t sx, uintptr_t w, uintptr_t sw,
                              uintptr_t dummy, uintptr_t y, uintptr_t sy, uintptr_t stream) {
-    if (rows != 526 && rows != 782) throw std::invalid_argument("Expected 526 or 782 rows");
+    if (rows != 782 && (rows < 514 || rows > 768 || rows % 2))
+      throw std::invalid_argument("Expected even two-camera prefix length (514..768) or 782 rows");
     pointers({x, sx, w, sw, dummy, y, sy});
     checked(flash_rt::pi05::mixed_gu(rows, typed_ptr<char>(x), typed_ptr<char>(sx), typed_ptr<char>(w),
         typed_ptr<char>(sw), to_ptr(dummy), typed_ptr<char>(y), typed_ptr<char>(sy), to_stream(stream)));
-  }, "Encoder GeGLU for 526 or 782 rows, 2048 inputs and 32768 interleaved columns.");
+  }, "Encoder GeGLU for even two-camera prefixes or 782 rows, 2048 inputs and 32768 interleaved columns.");
   m.def("pi05_resident_gu", [=](uintptr_t x, uintptr_t sx, uintptr_t w, uintptr_t sw,
-                                uintptr_t y, uintptr_t sy, uintptr_t stream) {
+                                uintptr_t y, uintptr_t sy, uintptr_t stream, int rows) {
     pointers({x, sx, w, sw, y, sy});
     checked(flash_rt::fused_fp4::pi05_dec_ares_geglu(to_ptr(x), to_ptr(sx), to_ptr(w),
-        to_ptr(sw), to_ptr(y), to_ptr(sy), 10, 8192, 1024, to_stream(stream)));
-  }, "Decoder GeGLU for 10 rows and 1024 inputs. Output is packed NVFP4 plus scales.");
+        to_ptr(sw), to_ptr(y), to_ptr(sy), rows, 8192, 1024, to_stream(stream)));
+  }, py::arg("x"), py::arg("sx"), py::arg("w"), py::arg("sw"), py::arg("y"),
+     py::arg("sy"), py::arg("stream"), py::arg("rows") = 10,
+     "Decoder GeGLU for 10 or 50 rows of width 1024. Output is packed NVFP4 plus scales.");
   m.def("pi05_quantize_fp8_v2", [=](uintptr_t x, uintptr_t y, uintptr_t scale, int n, uintptr_t stream) {
     pointers({x, y});
     if (!scale || scale % 4) throw std::invalid_argument("Invalid FP8 scale");

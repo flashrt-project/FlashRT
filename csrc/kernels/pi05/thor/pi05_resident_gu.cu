@@ -130,9 +130,10 @@ __device__ __forceinline__ float gelu_tanh_dev(float g) {
 #endif
 }
 
+template<int M>
 __global__ void __launch_bounds__(NT, ARES_CTAS)
 pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __restrict__ packed, uint8_t* __restrict__ sf) {
-  constexpr int M = 10, N = 8192, K = 1024;
+  constexpr int N = 8192, K = 1024;
   extern __shared__ __align__(1024) unsigned char smem_raw[];
   const uint32_t base_u32 = smem_u32(smem_raw);
   Smem& sm = *reinterpret_cast<Smem*>(smem_raw + ((1024u - (base_u32 & 1023u)) & 1023u));
@@ -368,9 +369,10 @@ pi05_dec_ares_geglu_kernel(const __grid_constant__ Params params, uint8_t* __res
 
 int pi05_dec_ares_geglu(const void* A_packed, const void* SFA, const void* B_packed, const void* SFB,
                         void* compact_packed, void* compact_sfa, int M, int N_il, int K, cudaStream_t stream) {
-  if (M != 10 || K != KRES || N_il != 8192) return -1;
+  if ((M != 10 && M != 50) || K != KRES || N_il != 8192) return -1;
+  auto kernel = M == 50 ? pi05_dec_ares_geglu_kernel<50> : pi05_dec_ares_geglu_kernel<10>;
   constexpr size_t smem_bytes = sizeof(Smem) + 1024;
-  auto status = cudaFuncSetAttribute(pi05_dec_ares_geglu_kernel,
+  auto status = cudaFuncSetAttribute(kernel,
       cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes));
   if (status != cudaSuccess) return int(status);
   using Cfg = cutlass::detail::Sm1xxBlockScaledConfig<16>;
@@ -389,7 +391,7 @@ int pi05_dec_ares_geglu(const void* A_packed, const void* SFA, const void* B_pac
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at; cfg.numAttrs = 1;
-  cudaError_t e = cudaLaunchKernelEx(&cfg, pi05_dec_ares_geglu_kernel, params,
+  cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, params,
                                      static_cast<uint8_t*>(compact_packed), static_cast<uint8_t*>(compact_sfa));
   return e == cudaSuccess ? 0 : int(e);
 }

@@ -37,17 +37,21 @@ __device__ __forceinline__ int4 rope_rotate4(int4 x_raw, int4 cs_raw) {
     return out_raw;
 }
 
+template<bool DynamicPosition>
 __global__ void qkv_split_rope_kvcache_fp16_vec_kernel(
     const int4* __restrict__ qkv, const int4* __restrict__ rope,
     int4* __restrict__ Q, int4* __restrict__ Kc, int4* __restrict__ Vc,
     int S, int Q_dim8, int K_dim8, int HD8, int qkv_stride8,
-    long kc_offset8, int kc_stride8) {
+    long kc_offset8, int kc_stride8, const int* __restrict__ devpos) {
     flashrt_pdl_wait_and_trigger();
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = S * qkv_stride8;
     if (idx >= total) return;
     const int s = idx / qkv_stride8;
     const int c8 = idx - s * qkv_stride8;
+    // The prefix length changes on each graph replay. Q and the RoPE
+    // table already start at row zero, only the KV destination moves.
+    if constexpr (DynamicPosition) kc_offset8 += *devpos * kc_stride8;
 
     if (c8 < Q_dim8) {
         const int hc8 = c8 & (HD8 - 1);       // HD8 is a power of two
@@ -72,7 +76,7 @@ int pi05_qkv_split_rope_kvcache_fp16_vec(
     __half* Q, __half* Kc, __half* Vc,
     int S, int Q_dim, int K_dim, int HD, int qkv_stride,
     long kc_offset, int kc_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream, const int* devpos) {
     // 16-byte alignment of every region and power-of-two head dim.
     if ((Q_dim | K_dim | HD | qkv_stride | kc_stride) & 7) return -1;
     if (kc_offset & 7) return -1;
@@ -82,14 +86,16 @@ int pi05_qkv_split_rope_kvcache_fp16_vec(
     const int total = S * (qkv_stride >> 3);
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    flash_rt::fp4::launch_maybe_pdl(qkv_split_rope_kvcache_fp16_vec_kernel, dim3(blocks), dim3(threads), 0, stream,
+    auto kernel = devpos ? qkv_split_rope_kvcache_fp16_vec_kernel<true>
+                         : qkv_split_rope_kvcache_fp16_vec_kernel<false>;
+    flash_rt::fp4::launch_maybe_pdl(kernel, dim3(blocks), dim3(threads), 0, stream,
         reinterpret_cast<const int4*>(qkv),
         reinterpret_cast<const int4*>(rope),
         reinterpret_cast<int4*>(Q),
         reinterpret_cast<int4*>(Kc),
         reinterpret_cast<int4*>(Vc),
         S, Q_dim >> 3, K_dim >> 3, HD >> 3, qkv_stride >> 3,
-        kc_offset >> 3, kc_stride >> 3);
+        kc_offset >> 3, kc_stride >> 3, devpos);
     const cudaError_t e = cudaGetLastError();
     return (e == cudaSuccess) ? 0 : -static_cast<int>(e);
 }

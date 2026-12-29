@@ -32,6 +32,10 @@ from flashrt_fa4.cute.flash_fwd_sm100 import DescaleTensors, _TUNING_CONFIG
 from flashrt_fa4.cute.utils import ex2_emulation_2
 
 
+# Older versions require cu_seqlens_q whenever cu_seqlens_k is present.
+SUPPORTS_DENSE_Q_PACKED_KV = True
+
+
 class BlackwellFusedMultiHeadAttentionForward:
     def __init__(
         self,
@@ -820,29 +824,23 @@ class BlackwellFusedMultiHeadAttentionForward:
                 )
                 cuseqlen_q = Int32(0)
                 cuseqlen_k = Int32(0)
-                block_offset = (
-                    Int32(0),
-                    Int32(0),
-                    Int32(0),
-                    ((Int32(0), Int32(0)), Int32(0)),
-                )
+                # Dense Q can attend to packed KV. The load warp must use
+                # the same trip count as the MMA, softmax and correction warps
+                # even when only the key length changes on graph replay.
+                if cutlass.const_expr(cum_seqlen_k is not None):
+                    cuseqlen_k = cum_seqlen_k[batch_coord]
+                    seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
                 if cutlass.const_expr(cum_seqlen_q is not None):
                     cuseqlen_q = cum_seqlen_q[batch_coord]
                     seqlen_q = cum_seqlen_q[batch_coord + 1] - cuseqlen_q
-                    if cutlass.const_expr(cum_seqlen_k is not None):
-                        cuseqlen_k = cum_seqlen_k[batch_coord]
-                        seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
-                    block_offset = (
-                        cuseqlen_q,
-                        cuseqlen_k,
-                        Int32(0),
-                        ((Int32(0), Int32(0)), Int32(0)),
-                    )
                     continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
                         self.qk_mma_tiler[0],
                         mma_block_coord[0],
                         seqlen_q,
                     )
+                block_offset = (
+                    cuseqlen_q, cuseqlen_k, Int32(0), ((Int32(0), Int32(0)), Int32(0))
+                )
                 if not continue_cond:
                     mQ_qdl_ = cute.domain_offset(cute.select(block_offset, mode=[0, 2, 3]), mQ_qdl)
                     # Local tile partition global tensors

@@ -270,10 +270,11 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
     enc_seq = int(dims['enc_seq'])
     total_keys = int(dims['total_keys'])
     shape = (S, D, H, NH, HD, steps, layers)
-    expected = (10, 1024, 4096, 8, 256, 10, 18)
-    if shape != expected:
+    if S not in (10, 50) or shape[1:] != (1024, 4096, 8, 256, 10, 18):
         raise ValueError(
-            f"Pi0.5 Thor decoder FP4 requires shape {expected}, got {shape}")
+            f"Pi0.5 Thor decoder FP4 requires shape (10 or 50, 1024, 4096, 8, 256, 10, 18), got {shape}")
+    if total_keys != enc_seq + S or (S != 10 and dims.get("schedule") is not None):
+        raise ValueError("Pi0.5 decoder KV pitch or fixed schedule does not match the action horizon")
     fixed_shape = bool(dims.get('fixed_shape', False))
     if fixed_shape and attn is None:
         raise ValueError("Pi0.5 Thor fixed_shape decoder requires attn backend")
@@ -506,7 +507,13 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                     raise RuntimeError(
                         f"Pi0.5 decoder FP4 tc05 attention layer {l} failed rc={rc}")
             else:
-                if fixed_shape:
+                if fixed_shape and dims.get("vector_devpos"):
+                    rc = fvk.qkv_split_rope_kvcache_fp16_vec(
+                        qkv, rope, attn_out, Kc, Vc, S, Q_dim, K_dim, HD, 2560,
+                        l * total_keys * HD, HD, stream, weights["dec_devpos"])
+                    if rc != 0:
+                        raise RuntimeError(f"Pi0.5 decoder FP4 dynamic QKV split layer {l} failed rc={rc}")
+                elif fixed_shape:
                     kv_offset = l * total_keys * HD
                     fvk.qkv_split_rope_kvcache_fp16_devpos(
                         qkv, rope, attn_out, Kc, Vc, weights['dec_devpos'],
@@ -577,7 +584,13 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                             f"Pi0.5 decoder FP4 MQA attention layer {l} "
                             f"failed rc={rc}")
                 else:
-                    if schedule is not None:
+                    context = attn_out
+                    if dims.get("direct_context"):
+                        # Quantize from FA4's output buffer, leaving the next
+                        # layer's Q destination unchanged.
+                        context = attn.run("decoder", l, q_seq=S, kv_seq=total_keys,
+                                           stream=stream, direct=True)
+                    elif schedule is not None:
                         offset = l * total_keys * HD * 2
                         fvk_fp4.pi05_decoder_attention(
                             schedule.attention_plan, attn_out, Kc + offset, Vc + offset, logits, total_keys, stream)
@@ -593,17 +606,17 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
 
                     if act_e0m3:
                         rc = fvk_fp4.quantize_e0m3_dynamic_sfa_fp16_vec(
-                            attn_out, ctx_fp4, ctx_sfa, S, NH * HD, False, rht,
+                            context, ctx_fp4, ctx_sfa, S, NH * HD, False, rht,
                             stream)
                     elif dec_rowops_quant and (dec_rowops_v5 & 4):
                         rc = fvk_fp4.rowops_quantize_fp4_sfa_v5(
-                            attn_out, ctx_fp4, ctx_sfa, S, NH * HD, stream)
+                            context, ctx_fp4, ctx_sfa, S, NH * HD, stream)
                     elif dec_rowops_quant:
                         rc = fvk_fp4.rowops_quantize_fp4_sfa_v2(
-                            attn_out, ctx_fp4, ctx_sfa, S, NH * HD, stream)
+                            context, ctx_fp4, ctx_sfa, S, NH * HD, stream)
                     else:
                         rc = fvk_fp4.quantize_fp4_dynamic_sfa_fp16_vec(
-                            attn_out, ctx_fp4, ctx_sfa, S, NH * HD, False, stream)
+                            context, ctx_fp4, ctx_sfa, S, NH * HD, False, stream)
                     if rc != 0:
                         raise RuntimeError(
                             f"Pi0.5 decoder FP4 O activation layer {l} failed "
@@ -722,10 +735,10 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                     # ... with a smaller mainloop ring so several CTAs share an SM.
                     def geglu_v10(*a, _st=fused_geglu_swap_stages):
                         return fvk_fp4.cutlass_fp4_gemm_geglu_il_hw_nod_swap_stages(*a[:-1], _st, a[-1])
-                if schedule is not None:
+                if schedule is not None or dims.get("resident_gu"):
                     fvk_fp4.pi05_resident_gu(
                         xn_fp4, xn_sfa, weights['gwil_fp4'][l], weights['gwil_sfb'][l],
-                        hid_fp4, hid_sfa, stream)
+                        hid_fp4, hid_sfa, stream, S)
                     rc = 0
                 elif dec_ares & 1:
                     rc = fvk_fp4.pi05_dec_ares_geglu(

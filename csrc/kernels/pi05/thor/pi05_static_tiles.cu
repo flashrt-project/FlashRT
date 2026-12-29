@@ -100,7 +100,7 @@ using GemmKernelHwAccGNoD2Sm = cutlass::gemm::kernel::GemmUniversal<
     Shape<int, int, int, int>,
     CollectiveMainloopHwAccG2Sm, CollectiveEpilogueHwAccGNoD2Sm, StaticTiles<Job::Full>>;
 using GemmHwAccGNoD2Sm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernelHwAccGNoD2Sm>;
-// Keep the original dynamic 2-SM scheduler for the 526-row launch.
+// The dynamic 2-SM scheduler accepts all aligned two-view prefixes.
 using Dual = cutlass::gemm::device::GemmUniversalAdapter<
     cutlass::gemm::kernel::GemmUniversal<Shape<int,int,int,int>,
         CollectiveMainloopHwAccG2Sm, CollectiveEpilogueHwAccGNoD2Sm, void>>;
@@ -272,7 +272,7 @@ void pi05_mixed_gu(const __grid_constant__ Wide::Params full, const __grid_const
 
 int mixed_gu(int rows, const char* x, const char* sx, const char* w, const char* sw, void* dummy,
              char* y, char* sy, cudaStream_t stream) {
-  if (rows == 526) {
+  if (rows >= 514 && rows <= 768 && rows % 2 == 0) {
     wide::Dual::GemmKernel::Params params{};
     return wide::full_args<wide::Dual>(params, x, sx, w, sw, dummy, y, sy,
                                         rows, 32768, 2048, stream);

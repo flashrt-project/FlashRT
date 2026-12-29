@@ -1553,6 +1553,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         use_fp4_siglip_ffn: bool = False,
         fp4_siglip_layers: Iterable[int] = None,
         num_steps: int = 10,
+        action_horizon: int = 10,
     ):
         global fvk_optimized, fp4_optimized
         from flash_rt.models.pi05.thor_kernels import (
@@ -1560,6 +1561,11 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             fp4 as fp4_optimized,
         )
 
+        if use_fp4_decoder and action_horizon == 50 and (
+            num_steps != 10 or decoder_weight_format != "nvfp4" or decoder_act_format != "nvfp4"
+            or decoder_rht or not decoder_fused_geglu
+        ):
+            raise ValueError("50-row Thor NVFP4 requires 10 steps, NVFP4 weights and activations, and fused GeGLU")
         if use_fp4_decoder and (not use_fp8):
             raise ValueError("use_fp4_decoder=True requires the FP8 Thor encoder path")
         if use_fp4_encoder_attn and (not use_fp4_encoder_ffn):
@@ -1580,6 +1586,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             state_prompt_fixed_max_len=state_prompt_fixed_max_len,
             use_fa4=use_fa4,
             num_steps=num_steps,
+            action_horizon=action_horizon,
         )
         self.use_fp4_encoder_ffn = bool(use_fp4_encoder_ffn)
         self.use_fp4_decoder = bool(use_fp4_decoder)
@@ -3395,11 +3402,12 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             from flash_rt.models.pi05.thor_schedule import ThorSchedule
 
             if not (
-                (self.num_views, Se) in ((2, 526), (3, 782))
+                ((self.num_views, Se) in ((2, 526), (3, 782))
+                 or (Sa == 50 and self.num_views == 2 and 514 <= Se <= 768 and Se % 2 == 0))
                 and (De, He, Le, NHe, HDe) == (2048, 16384, 18, 8, 256)
-                and total_keys == Se + 10 and self._fp4_layers == frozenset(range(17))
+                and Sa in (10, 50) and total_keys == Se + Sa and self._fp4_layers == frozenset(range(17))
                 and self.use_p1_split_gu and self.use_fp4_encoder_attn
-                and not self.use_fp4_encoder_attn_qkv and not self._fixed_shape_active
+                and not self.use_fp4_encoder_attn_qkv and (Sa == 50 or not self._fixed_shape_active)
                 and self.decoder_weight_format == self.decoder_act_format == "nvfp4"
                 and self.decoder_fused_geglu and not self.decoder_rht
                 and self._decoder_fp4_variants == (28, 28, 10, 28)
@@ -3407,13 +3415,12 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                 and self.pdl and torch.cuda.get_device_capability() == (11, 0)
                 and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 20
             ):
-                raise ValueError("The static Thor schedule needs full NVFP4 and 526 or 782 prefix rows")
-            self._thor_schedule = ThorSchedule(Se)
+                raise ValueError("The Thor schedule needs full NVFP4 and a supported two- or three-camera prefix")
+            self._thor_schedule = ThorSchedule(Se, Sa)
         enc_dims = {
             "static_tiles": scheduled,
             "final_kv_only": (
                 scheduled
-                and (self.num_views, Se) in ((2, 526), (3, 782))
                 and tail_weight.dtype == torch.float8_e4m3fn
                 and tuple(tail_weight.shape) == (2560, 2048)
                 and tail_weight.is_contiguous()
@@ -3566,7 +3573,9 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             ae_dims["fused_geglu_swap"] = True
             ae_dims["fused_geglu_swap_persist"] = False
             ae_dims["fused_geglu_swap_stages"] = 0
-            ae_dims["dec_ares"] = 0
+            ae_dims["resident_gu"] = Sa == 50 and self.decoder_fused_geglu
+            ae_dims["vector_devpos"] = Sa == 50 and self._fixed_shape_active
+            ae_dims["direct_context"] = Sa == 50 and self.use_fa4
             ae_dims["attn_splitkv"] = False
             ae_dims["attn_mqa"] = False
             ae_dims["attn_mqa_fp8"] = False and (not 0)
@@ -3597,8 +3606,10 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         if scheduled:
             if not enc_dims["final_kv_only"]:
                 raise ValueError("The static schedule requires contiguous FP8 QKV weights")
-            ae_dims["schedule"] = self._thor_schedule
-            ae_dims["dec_l2_touch"] = 0
+            # The fixed prefetch plan and 80-query attention are for ten actions.
+            if self._thor_schedule.decoder is not None:
+                ae_dims["schedule"] = self._thor_schedule.decoder
+                ae_dims["dec_l2_touch"] = 0
         fp4_layers = self._fp4_layers
         fp4_weights = self._fp4_weights if fp4_layers else None
         fp4_scratch = self._fp4_scratch_dict if fp4_layers else None

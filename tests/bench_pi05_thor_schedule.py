@@ -34,7 +34,7 @@ def evaluate(args, pause=time.sleep):
     model = flash_rt.load_model(
         args.checkpoint, config="pi05", hardware="thor", framework="torch",
         num_views=args.views, use_fa4=True, use_fp4=True, use_fp4_decoder=True,
-        autotune=args.autotune, awq_alpha=args.alpha, **options)
+        autotune=args.autotune, awq_alpha=args.alpha, action_horizon=args.horizon, **options)
     if args.views == 2:
         prompt = "pick up the black bowl and place it on the plate"
         policy = model
@@ -62,7 +62,7 @@ def evaluate(args, pause=time.sleep):
     if args.schedule and getattr(model.pipeline, "_thor_schedule", None) is None:
         raise RuntimeError("The requested schedule did not run")
     actions = np.stack([run(i, item)[0] for i, item in enumerate(obs)])
-    if actions.shape != (8, 10, 7) or not np.isfinite(actions).all():
+    if actions.shape != (8, args.horizon, 7) or not np.isfinite(actions).all():
         raise ValueError("Invalid actions")
     extra = {}
     if args.views == 3:
@@ -81,7 +81,7 @@ def evaluate(args, pause=time.sleep):
     ms = (windows[:, 1] - windows[:, 0]) / 1e6
     args.output.parent.mkdir(exist_ok=True, parents=True)
     np.savez(args.output, actions=actions, windows=windows, samples_ms=ms, **extra)
-    report = dict(views=args.views, autotune=args.autotune, schedule=args.schedule, alpha=args.alpha,
+    report = dict(views=args.views, horizon=args.horizon, autotune=args.autotune, schedule=args.schedule, alpha=args.alpha,
                   gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
                   iters=len(ms), p50=float(np.median(ms)), p95=float(np.percentile(ms, 95)))
     if args.reference:
@@ -111,6 +111,7 @@ def main():
     parser.add_argument("--autotune", type=int, choices=(0, 3), default=3)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--schedule", action="store_true")
+    parser.add_argument("--horizon", type=int, choices=(10, 50), default=10)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iters", type=int, default=8)
     parser.add_argument("--interval", type=float, default=0.24)

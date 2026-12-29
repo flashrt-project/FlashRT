@@ -12,8 +12,9 @@ pipeline = runpy.run_path(str(
 
 
 @pytest.mark.parametrize("rows", [526, 782])
-def test_final_kv_guard(rows):
-    dims = dict(Se=rows, total_keys=rows + 10, D=2048, NH=8, HD=256, L=18)
+@pytest.mark.parametrize("horizon", [10, 50])
+def test_final_kv_guard(rows, horizon):
+    dims = dict(Se=rows, total_keys=rows + horizon, D=2048, NH=8, HD=256, L=18)
     scratch = {"rowops_v5": 7}
     enabled = pipeline["_final_kv_only"]
     assert not enabled(dims, {}, scratch, {})

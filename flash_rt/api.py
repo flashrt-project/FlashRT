@@ -461,9 +461,10 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             slots. For a working demo pick one of ``"gr1"``,
             ``"robocasa_panda_omron"``, or ``"behavior_r1_pro"``. Any other
             tag prints a warning and emits noise-like actions.
-        action_horizon: GROOT only. Number of action steps to generate per
-            inference (default = ``ACTION_HORIZON_MAX`` = 50). Set to a
-            smaller value (e.g. 16 for LIBERO) to reduce DiT compute.
+        action_horizon: Action rows per inference. For the full Torch Pi0.5
+            NVFP4 preset on Thor, use 10 (default) or 50 with 10 denoising
+            steps. GR00T defaults to 50 (``ACTION_HORIZON_MAX``), and accepts
+            smaller values (e.g. 16 for LIBERO) to reduce DiT compute.
         use_fp4: Pi0.5 torch and JAX on Thor. If True, enable NVFP4
             quantization on the selected encoder FFN layers (Gate+Up + Down
             GEMMs). Requires SM100+ GPU (Thor SM110) and the flash_rt_fp4
@@ -492,14 +493,10 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             all 27 vision layers. ``None`` resolves to the preset (True with
             ``use_fp4_decoder=True``, False otherwise); an explicit bool
             overrides it. Requires ``use_fp4=True``.
-        use_fa4: Pi0.5 torch on Thor only. Explicitly require FA4 for SigLIP
-            and encoder attention. Default False. It is independent of the
-            NVFP4 flags and is supported on both the FP8 and the NVFP4
-            Pi0.5 Thor path — the published NVFP4 speedups are measured
-            against an FP8 baseline that also runs FA4. Missing runtime
-            dependencies and unsupported fixed-shape state-prompt mode raise
-            immediately; this option never selects an alternate attention
-            implementation.
+        use_fa4: Pi0.5 torch on Thor only. Require FA4 for SigLIP, encoder
+            attention and the 50-row decoder. Ten-row decoding keeps its
+            original attention kernel. Both exact and fixed state prompts
+            support FA4. Missing runtime dependencies raise immediately.
         fp4_layers: Tuple of encoder layer indices to FP4-quantize (only
             applies when use_fp4=True). ``None`` resolves to the production
             preset, all 17 live encoder FFN layers with AWQ + P1 split-GU.
@@ -1469,6 +1466,11 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 f"{pipe_cls.__name__} (config={config}, arch={arch}) has no "
                 f"selectable INT8 tier; pass precision='auto'")
         kwargs["use_int8"] = precision == "int8"
+    if config == "pi05" and arch == "thor" and framework == "torch" and action_horizon is not None:
+        if "action_horizon" in sig.parameters:
+            kwargs["action_horizon"] = action_horizon
+        elif action_horizon != 10:
+            raise ValueError("This Thor Pi0.5 preset only supports 10 action rows")
     if use_fa4 and "use_fa4" in sig.parameters:
         kwargs["use_fa4"] = True
     if config == "pi0fast":

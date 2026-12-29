@@ -117,7 +117,7 @@ def _install_stub_frontends(monkeypatch):
         setattr(module, cls_name, _make_stub(cls_name, params))
         if cls_name == "Pi05TorchFrontendThorFP4":
             setattr(module, "Pi05TorchFrontendThorFP4Optimized",
-                    _make_stub("Pi05TorchFrontendThorFP4Optimized", params))
+                    _make_stub("Pi05TorchFrontendThorFP4Optimized", params + ("action_horizon",)))
         monkeypatch.setitem(sys.modules, mod_name, module)
 
 
@@ -161,6 +161,19 @@ def _built(monkeypatch, **kwargs):
 
 
 # ── use_fa4 contract ────────────────────────────────────────────────────
+
+
+def test_fifty_action_rows_reach_full_thor_preset(monkeypatch):
+    name, kwargs = _built(monkeypatch, action_horizon=50, use_fp4=True, use_fp4_decoder=True,
+                          use_fa4=True, num_steps=10)
+    assert name == "Pi05TorchFrontendThorFP4Optimized"
+    assert kwargs["action_horizon"] == 50 and kwargs["num_steps"] == 10
+    assert kwargs["use_fp4_decoder"] and kwargs["use_fa4"]
+
+
+def test_fifty_action_rows_do_not_select_lite(monkeypatch):
+    with pytest.raises(ValueError, match="10x7"):
+        _built(monkeypatch, action_horizon=50, pi05_lite="my-bundle")
 
 
 def test_fa4_reaches_the_fp8_frontend_without_fp4(monkeypatch):
