@@ -63,17 +63,19 @@ IMAGE_SIZE = (224, 224)
 # Per hardware: the tiers offered, the default, and whether this binding has
 # been checked against LeRobot on that hardware (it runs with a warning where not).
 HARDWARE = {
-    "rtx_sm120": {"tiers": ("fp8", "bf16", "nvfp4"), "default": "fp8", "verified": True},
-    "rtx_sm89": {"tiers": ("fp8", "bf16"), "default": "fp8", "verified": True},
-    "rtx_sm90": {"tiers": ("bf16",), "default": "bf16", "verified": True},
-    "rtx_sm80": {"tiers": ("bf16",), "default": "bf16", "verified": True},
-    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
+    "rtx_sm120": {"tiers": ("fp8", "bf16", "nvfp4", "fused"), "default": "fp8"},
+    "rtx_sm89": {"tiers": ("fp8", "bf16", "fused"), "default": "fp8"},
+    "rtx_sm90": {"tiers": ("bf16",), "default": "bf16"},
+    "rtx_sm80": {"tiers": ("bf16",), "default": "bf16"},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8"},
 }
 
 # Each tier as frontend options and as the precision the frontend must report.
 # The FP8 tier takes the skinny decoder kernels where the build and device
 # have them and the library GEMMs elsewhere; NVFP4 needs them. Both run a
 # chunk of 17 to 64 rows on the wide skinny kernels (decoder_wide_rows).
+# "fused" is another pipeline (_pi05_fused.py, on SM89 _pi05_fused_sm89.py): the whole policy in kernels made for one
+# shape.
 TIERS = {
     "bf16": {"options": {"use_fp8": False},
              "expect": {"fp8": False, "int8": False}},
@@ -84,6 +86,7 @@ TIERS = {
                           "kernel_mode": "skinny", "decoder_wide_rows": True},
               "expect": {"fp8": True, "int8": False, "prefix": "nvfp4", "decoder": "nvfp4",
                          "decoder_kernel": "skinny"}},
+    "fused": {"options": {}, "expect": {"fp8": True, "prefix": "nvfp4", "decoder": "nvfp4", "decoder_kernel": "fused"}},
 }
 
 # Policy options the pipeline does not compute; each is refused with its name.
@@ -184,6 +187,26 @@ def resolve_tier(precision: str | None, hardware: str) -> str:
     return tier
 
 
+def check_tier(policy, tier: str, hardware: str) -> None:
+    """Refuse the policy or the device ``tier`` does not run; asked before its kernels are downloaded or built."""
+    if tier != "fused":
+        return
+    config = policy.config
+    shape = {"views": camera_views(config), "chunk_size": config.chunk_size}
+    if hardware == "rtx_sm89":
+        from flash_rt.hosts.lerobot import _pi05_fused_sm89
+
+        _attach.refuse_other_sm89_devices("Pi0.5")
+        why = _pi05_fused_sm89.refusal(**shape, rtc=_rtc.enabled(policy))
+    else:
+        from flash_rt.hosts.lerobot import _pi05_fused
+
+        trained = _rtc.enabled(policy) and getattr(config.rtc_config, "mode", "guided") == "trained"
+        why = _pi05_fused.refusal(**shape, trained_rtc=trained)
+    if why is not None:
+        raise Unsupported(f"{why} (the other precisions take it)")
+
+
 def _tier_options(tier: str) -> dict:
     options = dict(TIERS[tier]["options"])
     if tier == "fp8":
@@ -230,8 +253,26 @@ def _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs):
     return frontend
 
 
+def _fused_frontend(policy, tier, hardware, checkpoint_dir, frontend_kwargs):
+    """The fused pipeline: a graph for every prompt length, the rows one after another."""
+    if frontend_kwargs:
+        raise Unsupported(f"frontend options in the fused tier ({sorted(frontend_kwargs)})")
+    if hardware == "rtx_sm89":
+        from flash_rt.frontends.torch.pi05_rtx_fused_sm89 import Pi05TorchFrontendRtxFusedSm89 as native
+        from flash_rt.hosts.lerobot import _pi05_fused_sm89 as host
+    else:
+        from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4 as native
+        from flash_rt.hosts.lerobot import _pi05_fused as host
+
+    cls = host.host_frontend_class(native)
+    frontend = cls(_weights(policy, checkpoint_dir), chunk_size=policy.config.chunk_size,
+                   num_steps=policy.config.num_inference_steps)
+    frontend.lerobot_tier, frontend.lerobot_batching = tier, "rows"
+    return frontend
+
+
 def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_dir=None,
-                   hardware=None, allow_unverified=False, batching="auto", **frontend_kwargs):
+                   hardware=None, batching="auto", **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks, in a named precision tier.
 
     The weights are the policy's own (``policy.state_dict()``, what it holds
@@ -239,7 +280,8 @@ def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_di
     names a directory with a ``model.safetensors`` to read instead.
     ``prompt_mode`` is the frontend's ``state_prompt_mode``: "fixed" (one
     pipeline for every prompt length) or "exact" (one per length; faster
-    per call, a build the first time a length appears). The tier's options
+    per call, a build the first time a length appears); the fused tier always
+    has one per length, made in some 20 ms. The tier's options
     cannot be overridden through ``frontend_kwargs``. ``batching`` is how a
     batch of several observations runs: "auto" (one batched pass where the
     frontend offers it, the rows one after another elsewhere) or "rows"
@@ -252,10 +294,11 @@ def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_di
     check_supported(policy)
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
-    if not allow_unverified:
-        _attach.warn_unverified(HARDWARE, tier, hardware)
     if hardware == "thor":
         return _thor_frontend(policy, tier, prompt_mode, checkpoint_dir, frontend_kwargs)
+    check_tier(policy, tier, hardware)
+    if tier == "fused":
+        return _fused_frontend(policy, tier, hardware, checkpoint_dir, frontend_kwargs)
     options = _tier_options(tier)
     clash = sorted(set(options) & set(frontend_kwargs))
     if clash:
@@ -333,7 +376,7 @@ def settle_views(frontend, views: int) -> None:
     if views == frontend.num_views:
         return
     if frontend.holds_calibration and not getattr(frontend, "calibration_provisional", False):
-        raise Unsupported(f"{views} camera views in the batch; the pipeline is calibrated on {frontend.num_views}")
+        raise Unsupported(f"{views} camera views in the batch; the pipeline is set up for {frontend.num_views}")
     logger.info("FlashRT: %d camera views in the batch, the pipeline was built for %d; building it for %d",
                 views, frontend.num_views, views)
     frontend.set_num_views(views)
@@ -446,6 +489,7 @@ def _batched(frontend, rows: int) -> bool:
 # ── attach / detach ───────────────────────────────────────────────────
 
 KERNEL_COMPONENT = "pi05"
+TIER_COMPONENTS = {"fused": "pi05-fused"}
 
 
 def attach(policy, frontend=None, **options):

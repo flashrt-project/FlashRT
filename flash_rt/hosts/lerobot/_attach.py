@@ -99,21 +99,20 @@ def resolve_tier(table: dict, precision: "str | None", hardware: str) -> str:
     return tier
 
 
-def warn_unverified(table: dict, tier: str, hardware: str) -> None:
-    """``verified`` in a binding's table: True, or the tiers compared with LeRobot's own actions on that hardware."""
-    verified = table[hardware]["verified"]
-    if verified is not True and tier not in (verified or ()):
-        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
-                       "against LeRobot there yet; compare its actions before running a robot on it "
-                       "(allow_unverified=True silences this)", tier, hardware)
+def refuse_other_sm89_devices(pipeline: str) -> None:
+    """The fused pipelines for SM89 are made for the RTX 4090's number of multiprocessors."""
+    from flash_rt.frontends.torch._fused_sm89_device import check_device
+
+    try:
+        check_device(pipeline, torch.cuda.current_device())
+    except RuntimeError as exc:
+        raise Unsupported(str(exc)) from None
 
 
-def native_frontend(table: dict, frontend: tuple, precision, hardware, allow_unverified: bool) -> tuple:
+def native_frontend(table: dict, frontend: tuple, precision, hardware) -> tuple:
     """(the tier to run, the native frontend class ``frontend`` names as (module, class)) on this hardware."""
     hardware = hardware or detect_arch()
     tier = resolve_tier(table, precision, hardware)
-    if not allow_unverified:
-        warn_unverified(table, tier, hardware)
     return tier, getattr(importlib.import_module(frontend[0]), frontend[1])
 
 

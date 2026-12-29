@@ -22,7 +22,7 @@ from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
 
 __all__ = ["Unsupported", "attach", "build_frontend", "check_supported", "detach", "predict_chunk"]
 
-HARDWARE = {"rtx_sm120": {"tiers": ("w8a16", "bf16"), "default": "w8a16", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("w8a16", "bf16"), "default": "w8a16"}}
 FRONTEND = ("flash_rt.frontends.torch.lawam_rtx", "LawamTorchFrontendRtx")
 
 # The native frontend's precision per stage. "w8a16" is its default: the towers in FP16, the flow's weights in INT8 and
@@ -99,12 +99,12 @@ def native_config(policy, tier: str) -> dict:
     }
 
 
-def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, **frontend_kwargs):
+def build_frontend(policy, *, precision=None, hardware=None, **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks with the weights it holds now."""
     from flash_rt.hosts.lerobot._lawam_frontend import host_frontend_class
 
     check_supported(policy)
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     tensors = {name: tensor for name, tensor in policy.state_dict().items()
                if not name.removeprefix(PREFIX).startswith(_UNREAD)}
     # the range the native frontend un-normalises into: LeRobot's postprocessor does that

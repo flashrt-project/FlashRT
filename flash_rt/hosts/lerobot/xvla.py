@@ -23,7 +23,7 @@ from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
 
 __all__ = ["Unsupported", "attach", "build_frontend", "check_supported", "detach", "predict_chunk"]
 
-HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "nvfp4", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "nvfp4"}}
 FRONTEND = ("flash_rt.frontends.torch.xvla_rtx", "XVLATorchFrontendRtx")
 
 WIDTH, SIDE = 20, 224
@@ -118,12 +118,12 @@ def resolve_tier(precision, hardware: str) -> str:
     return _attach.resolve_tier(HARDWARE, precision, hardware)
 
 
-def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, **frontend_kwargs):
+def build_frontend(policy, *, precision=None, hardware=None, **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks with the weights it holds now."""
     from flash_rt.hosts.lerobot._xvla_frontend import host_frontend_class
 
     check_supported(policy)
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     config = policy.config
     with checkpoint_dir(native_tensors(policy.state_dict()), {"tokenizer_name": config.tokenizer_name}) as path:
         frontend = host_frontend_class(native)(

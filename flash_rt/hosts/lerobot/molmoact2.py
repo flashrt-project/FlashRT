@@ -22,7 +22,7 @@ from flash_rt.hosts.lerobot._attach import Unsupported, detach
 
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach", "predict_chunk"]
 
-HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4_fp8", "nvfp4", "bf16"), "default": "nvfp4_fp8", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4_fp8", "nvfp4", "bf16"), "default": "nvfp4_fp8"}}
 FRONTEND = ("flash_rt.frontends.torch.molmoact2_rtx", "MolmoAct2TorchFrontendRtx")
 
 # The native frontend's precision and, for nvfp4, its ``nvfp4_scope``. "nvfp4" is the native default. It has
@@ -107,7 +107,7 @@ def resolve_tier(precision, hardware: str) -> str:
     return _attach.resolve_tier(HARDWARE, precision, hardware)
 
 
-def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, **frontend_kwargs):
+def build_frontend(policy, *, precision=None, hardware=None, **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks with the weights it holds now."""
     from flash_rt.hosts.lerobot._molmoact2_frontend import host_frontend_class
 
@@ -115,7 +115,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     if hasattr(policy.model, "get_base_model"):
         raise Unsupported("LoRA layers in the model; attach() merges them, building a frontend from them does not "
                           "(policy.model = policy.model.merge_and_unload())")
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     model = policy._hf_model()
     frontend = host_frontend_class(native)(
         model.state_dict(), **TIERS[tier], action_rows=policy.config.chunk_size,

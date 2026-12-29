@@ -468,15 +468,6 @@ def test_the_fused_tier_says_what_it_does_not_compute():
     assert fe.base.forks == []
 
 
-def test_a_tier_nobody_compared_on_that_hardware_warns(caplog):
-    from flash_rt.hosts.lerobot import _attach
-
-    for tier, hardware, warned in (("fused", "rtx_sm120", False), ("fp8", "rtx_sm89", False), ("fused", "rtx_sm89", True)):
-        caplog.clear()
-        _attach.warn_unverified(binding.HARDWARE, tier, hardware)
-        assert ("not been checked" in caplog.text) is warned, (tier, hardware)
-
-
 def test_the_fused_tier_has_kernels_of_its_own(monkeypatch):
     from flash_rt.hosts import _build, _targets
     from flash_rt.hosts.lerobot import _attach
