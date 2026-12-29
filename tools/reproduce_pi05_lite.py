@@ -1,7 +1,8 @@
 """Rebuild Pi0.5 Lite from a checkpoint and LIBERO, then measure it against Fused.
 
 Run from the FlashRT root. See docs/pi05_lite.md for the Python environments.
-The default run generates fresh data. Use --stage to run an individual stage.
+Calibration samples the LIBERO training split. Only evaluation uses simulator
+rollouts. Use --stage to run an individual stage.
 """
 
 from __future__ import annotations
@@ -19,13 +20,17 @@ STAGES = ("check", "cal", "fit", "replay", "reference", "evaluate", "closed", "r
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--checkpoint", required=True, help="Converted FP32 pi05_libero checkpoint")
+    p.add_argument("--checkpoint", help="Converted FP32 pi05_libero checkpoint")
     p.add_argument("--out", required=True, type=Path, help="New experiment directory, shared across stages")
     p.add_argument("--libero-root", type=Path, help="LIBERO checkout containing libero/libero/{assets,init_files}")
     p.add_argument("--sim-python", default=sys.executable, help="Interpreter with LIBERO and MuJoCo")
     p.add_argument("--jobs", type=int, default=1, help="Parallel CPU simulators. GPU batch size stays one.")
     p.add_argument("--stage", choices=("all", *STAGES), default="all")
-    p.add_argument("--resume", action="store_true", help="Resume one interrupted cal, replay or closed stage")
+    p.add_argument(
+        "--dataset", type=Path, metavar="DIR",
+        help="Local physical-intelligence/libero training dataset. By default, fetch the selected files from Hugging Face.",
+    )
+    p.add_argument("--resume", action="store_true", help="Resume an interrupted replay or closed stage")
     p.add_argument("--render-all", action="store_true", help="Render even the unused intermediate camera frames")
     p.add_argument(
         "--policy-launcher",
@@ -48,13 +53,17 @@ def parse_args(argv=None):
     )
     p.add_argument("--dry-run", action="store_true", help="Show commands without running them or creating files")
     a = p.parse_args(argv)
+    if a.dataset is not None and a.stage not in ("all", "cal"):
+        p.error("use --dataset with --stage cal or the full run")
+    if a.stage not in ("cal", "report") and not a.checkpoint:
+        p.error("pass --checkpoint for this stage")
     if a.jobs < 1:
         p.error("--jobs must be positive")
-    if a.resume and a.stage not in ("cal", "replay", "closed"):
-        p.error("use --resume with --stage cal, replay or closed")
+    if a.resume and a.stage not in ("replay", "closed"):
+        p.error("use --resume with --stage replay or closed")
     if a.reference == "teacher" and (a.stage == "reference" or a.openpi_python or a.openpi_launcher):
         p.error("the in-tree teacher needs no separate reference stage or OpenPI environment")
-    if a.stage != "report" and not a.tokenizer:
+    if a.stage not in ("cal", "report") and not a.tokenizer:
         p.error("set FLASH_RT_PALIGEMMA_TOKENIZER or pass --tokenizer")
     return a
 
@@ -80,7 +89,10 @@ def commands(a):
             yield stage, [*gpu, script, "policy", *ck, "--tokenizer", a.tokenizer]
             if a.reference == "openpi":
                 yield stage, [*op, script, "openpi", *ck, "--tokenizer", a.tokenizer]
-        elif stage in ("cal", "replay"):
+        elif stage == "cal":
+            source = ["--dataset", a.dataset] if a.dataset is not None else ["--download"]
+            yield stage, [sys.executable, "-u", "tools/prepare_pi05_lite_demos.py", *source, "--out", data]
+        elif stage == "replay":
             yield (
                 stage,
                 [a.sim_python, "-u", "tools/pi05_lite_fit/collect.py", *runtime, "--split", stage, "--out", data],
@@ -247,7 +259,7 @@ def main(argv=None):
         a.out.mkdir(mode=0o700, parents=True, exist_ok=True)
         if stage == "fit":
             (a.out / "lite").mkdir(mode=0o700, exist_ok=True)
-        env = environment(a, stage in ("simulator", "cal", "replay", "closed"))
+        env = environment(a, stage in ("simulator", "replay", "closed"))
         subprocess.run(cmd, env=env, check=True)
 
 

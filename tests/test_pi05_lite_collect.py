@@ -18,16 +18,30 @@ def collector(monkeypatch):
     return collect
 
 
-def test_collection_splits_are_disjoint_and_ordered(collector):
-    cal = collector.plan("cal")
-    assert list(cal) == [("libero_10", t, e) for e in (4, 6, 8, 10, 12, 16, 18, 20) for t in range(10)]
+def test_replay_plan_preserves_episode_order(collector):
     replay = collector.plan("replay")
-    assert not set(cal) & set(replay)
+    # Existing replay manifests bind all 600 starts, their order and cohort IDs.
+    plan_hash = hashlib.sha256(json.dumps(list(replay.items())).encode()).hexdigest()
+    assert plan_hash == "556073a78571575165523fa07230c7161a29d5489113130de18253f05064be7d"
     assert list(replay)[:11] == [("libero_10", t, 11) for t in range(10)] + [("libero_10", 0, 13)]
     assert Counter(replay.values()) == {i: 100 for i in range(6)}
     assert Counter(collector.plan("replay", 1).values()) == {i: 10 for i in range(6)}
     for suite in ("spatial", "object", "goal"):
         assert {e for s, _, e in replay if s == suite} == set(range(2, 50, 5))
+
+
+def test_cli_collects_only_replay(collector, monkeypatch):
+    calls = []
+    monkeypatch.setattr(collector, "collect", lambda args, split, run: calls.append(split))
+    argv = ["--checkpoint", "checkpoint", "--out", "recordings"]
+    collector.main(argv)
+    collector.main([*argv, "--split", "replay"])
+    for split in ("cal", "all"):
+        with pytest.raises(SystemExit):
+            collector.main([*argv, "--split", split])
+        with pytest.raises(ValueError, match="replay"):
+            collector.plan(split)
+    assert calls == ["replay", "replay"]
 
 
 @pytest.mark.parametrize(
@@ -75,20 +89,29 @@ def _record(key):
 
 
 def test_sample_rejects_wrong_frames(collector):
-    result = _record(("libero_10", 0, 4))
+    result = _record(("libero_10", 0, 11))
     result["images"][1, 0, 0, 0, 0] = 120
     with pytest.raises(ValueError, match="digest"):
-        collector.sample(result, -1)
+        collector.sample(result, 0)
 
 
-@pytest.mark.parametrize("split", ["cal", "replay"])
-def test_out_of_order_collection_and_resume(collector, tmp_path, monkeypatch, split):
-    monkeypatch.chdir(Path(__file__).resolve().parents[1])
-    monkeypatch.delenv("PI05_LITE_POLICY_PYTHON", raising=False)
-    keys = list(collector.plan(split))[: 80 if split == "cal" else 3]
-    cohort = -1 if split == "cal" else 0
-    monkeypatch.setattr(collector, "plan", lambda *_: dict.fromkeys(keys, cohort))
-    args = SimpleNamespace(out=tmp_path, per_task=10, resume=False, policy_launcher=None)
+@pytest.mark.parametrize(
+    "suite,episode,cohort,seed,extra",
+    [("libero_10", 11, 0, [251225, 3, 11, 2], 3), ("goal", 2, 5, [20261226, 3, 3, 2, 2, 1], 1)],
+)
+def test_replay_noise_keeps_original_draw_and_seed(collector, suite, episode, cohort, seed, extra):
+    record = _record((suite, 3, episode))
+    data = collector.sample(record, cohort)
+    noise = collector.noise_draws(data, 2)
+    np.testing.assert_array_equal(noise[0], record["noise"][2])
+    rng = np.random.default_rng(seed)
+    np.testing.assert_array_equal(noise[1:], rng.standard_normal((extra, 10, 32), dtype=np.float32))
+
+
+def test_out_of_order_collection_and_resume(collector, tmp_path, monkeypatch):
+    keys = list(collector.plan("replay"))[:3]
+    monkeypatch.setattr(collector, "plan", lambda *_: dict.fromkeys(keys, 0))
+    args = SimpleNamespace(out=tmp_path, per_task=10, resume=False)
     identity = "fixed"
     calls = []
 
@@ -101,60 +124,36 @@ def test_out_of_order_collection_and_resume(collector, tmp_path, monkeypatch, sp
             if len(calls) == 1:
                 raise InterruptedError("simulated interruption")
 
-    path = tmp_path / ("observations.npz" if split == "cal" else "replay.npz")
+    path = tmp_path / "replay.npz"
     with pytest.raises(InterruptedError):
-        collector.collect(args, split, run)
+        collector.collect(args, "replay", run)
     assert not path.exists()
     with pytest.raises(FileExistsError):
-        collector.collect(args, split, run)
+        collector.collect(args, "replay", run)
     args.resume = True
     identity = "changed"
     with pytest.raises(ValueError, match="protocol"):
-        collector.collect(args, split, run)
+        collector.collect(args, "replay", run)
     identity = "fixed"
-    collector.collect(args, split, run)
+    collector.collect(args, "replay", run)
     assert calls == keys[::-1]
     with np.load(path, allow_pickle=False) as data:
-        assert tuple(data) == (collector.FIELDS if split == "cal" else collector.REPLAY_FIELDS)
+        assert tuple(data) == collector.REPLAY_FIELDS
         np.testing.assert_array_equal(data["task"], np.repeat([t for _, t, _ in keys], 3))
         np.testing.assert_array_equal(data["query"], np.tile(np.arange(3), len(keys)))
         np.testing.assert_array_equal(data["images"][:, 0, 0, 0, 0], data["task"])
-        if split == "replay":
-            np.testing.assert_array_equal(data["rollout_noise"][:, 0, 0], data["task"])
+        np.testing.assert_array_equal(data["rollout_noise"][:, 0, 0], data["task"])
         summary = json.loads(path.with_suffix(".json").read_text())
         assert summary["frames"] == 3 * len(keys)
         assert summary["fields_sha256"] == {k: hashlib.sha256(data[k]).hexdigest() for k in data}
     assert summary["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
-    if split == "cal":
-        raw = tmp_path / "cal.npz"
-        assert summary["raw_sha256"] == hashlib.sha256(raw.read_bytes()).hexdigest()
-        with np.load(raw, allow_pickle=False) as logs:
-            assert logs.files == [
-                "images",
-                "states",
-                "prompts",
-                "noise",
-                "first",
-                "episode",
-                "task",
-                "query",
-                "steps",
-                "uniform",
-                "frame_sha",
-            ]
-            for k in collector.FIELDS:
-                assert hashlib.sha256(logs[k]).hexdigest() == summary["fields_sha256"][k]
-            assert logs["noise"].shape == (240, 4, 10, 32)
-            np.testing.assert_array_equal(logs["noise"][:, 0, 0, 0], logs["task"])
-            rng = np.random.default_rng([251225, 0, 4, 0])
-            np.testing.assert_array_equal(logs["noise"][0, 1:], rng.standard_normal((3, 10, 32), dtype=np.float32))
-            assert logs["uniform"].dtype == np.int64 and logs["uniform"].all()
-            assert (logs["steps"] == 3).all() and (logs["first"] == 1).all()
-    collector.collect(args, split, run)
+    assert summary["uniform"] == summary["frames"]
+    assert {p.name for p in tmp_path.iterdir()} == {"replay.npz", "replay.json", "replay_episodes"}
+    collector.collect(args, "replay", run)
     assert calls == keys[::-1]
     path.write_bytes(b"damaged")
     with pytest.raises(ValueError, match="corrupted"):
-        collector.collect(args, split, run)
+        collector.collect(args, "replay", run)
 
 
 def test_resume_binds_sampler_start_and_all_observation_fields(collector, tmp_path, monkeypatch):

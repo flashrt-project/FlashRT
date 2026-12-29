@@ -69,11 +69,14 @@ def test_ridge_recovers_visual_order_and_holds_out_samples(tools):
 
 def test_calibration_frames_use_their_actual_prompt_and_saliency(tools):
     z = {"order": np.array([2, 0, 1]), "ids": [[1], [2], [3]], "state_ids": [[7, 4], [8, 9], [6, 5]],
-             "images": np.zeros((3, 2, 224, 224, 3), np.uint8)}
+         "images": np.zeros((3, 2, 224, 224, 3), np.uint8), "episode": np.array([19, 4, 35]),
+         "demo_validation": np.array([True, False, False]), "demo_manifest_sha256": "demo"}
     mass = torch.ones(3, 2, 256)
     mass[1, 1, 0] = 1000
     frames = tools[1].frame_set(z, 3, mass)
     assert [f["index"] for f in frames] == [2, 0, 1]
+    assert [f["demo_episode"] for f in frames] == [35, 19, 4]
+    assert [f["demo_validation"] for f in frames] == [False, True, False]
     assert [f["ids"].tolist() for f in frames] == [[3], [7, 4], [2]]
     assert frames[1]["importance"][256] == 3.
     assert frames[0]["importance"].min() == 1.

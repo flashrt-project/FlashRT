@@ -2,7 +2,7 @@
 
 Run pi05_lite_teacher.py first. All images, model parameters and per-example
 gradients stay local. Fitting and hyperparameter selection use disjoint
-initial states of the calibration set. Neither touches the evaluation set.
+demonstration episodes. Neither touches the evaluation set.
 """
 
 from __future__ import annotations
@@ -133,7 +133,7 @@ def train_view(features, mass, train, quota, *, penalties=(0.0003, 0.001, 0.003,
 
 
 def frame_set(z, count, mass):
-    # Alternate modes on a fixed permutation. A frame is never duplicated in a fit.
+    # Use the same alternating prompt modes and demonstration order as the teacher.
     frames = []
     for j, i in enumerate(z["order"][:count]):
         ids = z["state_ids" if j % 2 else "ids"][i]
@@ -146,6 +146,9 @@ def frame_set(z, count, mass):
                 "pictures": torch.from_numpy(z["images"][i].copy()),
                 "ids": torch.as_tensor(ids, dtype=torch.long),
                 "index": int(i),
+                "demo_episode": int(z["episode"][i]),
+                "demo_validation": bool(z["demo_validation"][i]),
+                "demo_manifest_sha256": z["demo_manifest_sha256"],
             }
         )
     return frames
@@ -153,6 +156,7 @@ def frame_set(z, count, mass):
 
 def main():
     from pi05_lite_fit.data import check_stop, corpus, deterministic, digest, save
+    from pi05_lite_teacher import provenance
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
@@ -164,28 +168,33 @@ def main():
         default=Path(__file__).resolve().parents[1] / "examples/thor/assets/pi05_libero.npz",
     )
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--frames", type=int, default=192)
+    p.add_argument("--frames", type=int, default=256)
     args = p.parse_args()
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
-    deterministic()
-    torch.cuda.set_per_process_memory_fraction(0.82)
-    z = corpus(args.checkpoint, args.observations)
-    args.out.mkdir(parents=True, exist_ok=True)
     check_stop(args.out)
+    z = corpus(args.checkpoint, args.observations)
     if not 1 <= args.frames <= len(z["images"]):
         p.error("invalid frame count")
+    expected = provenance(args.checkpoint, args.observations, z)
     with np.load(args.sensitivity, allow_pickle=False) as a:
         idx = a["indices"]
-        np.testing.assert_array_equal(idx, z["order"][: len(idx)])
-        if str(a["observations_sha256"]) != digest(args.observations):
-            raise ValueError("sensitivity input mismatch")
-        if str(a["checkpoint_sha256"]) != digest(args.checkpoint / "model.safetensors"):
-            raise ValueError("sensitivity checkpoint mismatch")
-        mass = torch.as_tensor(a["scores"], device="cuda").view(len(idx), 2, 256)
-    if args.frames > len(idx):
-        p.error("requested more FFN frames than scored examples")
+        if idx.ndim != 1 or idx.dtype.kind not in "iu" or not np.array_equal(idx, z["order"][:len(idx)]):
+            raise ValueError("sensitivity indices do not match the demonstration order")
+        if args.frames > len(idx):
+            p.error("requested more FFN frames than scored examples")
+        expected["modes"] = np.arange(len(idx)) % 2
+        for name, value in expected.items():
+            if name not in a or not np.array_equal(a[name], value):
+                raise ValueError(f"sensitivity {name} mismatch")
+        scores = a["scores"]
+        if scores.shape != (len(idx), 512) or scores.dtype != np.float32 or not np.isfinite(scores).all():
+            raise ValueError("invalid teacher sensitivity scores")
+    deterministic()
+    torch.cuda.set_per_process_memory_fraction(0.82)
+    args.out.mkdir(parents=True, exist_ok=True)
+    mass = torch.as_tensor(scores, device="cuda").view(len(idx), 2, 256)
     x = features(args.checkpoint, args.fixture, z["images"], idx)
-    train = torch.as_tensor(z["episode"][idx] != 20, device=x.device)
+    train = torch.as_tensor(~z["demo_validation"][idx], device=x.device)
     metrics = {
         "fit": int(train.sum()),
         "validation": int((~train).sum()),
@@ -193,6 +202,7 @@ def main():
         "fixture_sha256": digest(args.fixture),
         "sensitivity_sha256": digest(args.sensitivity),
         "cameras": [],
+        "demo_manifest_sha256": z["demo_manifest_sha256"],
     }
     direction = []
     for v, quota in enumerate(QUOTAS):
@@ -202,6 +212,8 @@ def main():
     print("SELECTOR", metrics, flush=True)
     save(args.out / "rows.pt", {"direction": torch.stack(direction), "bias": 0.0})
     save(args.out / "frames.pt", frame_set(z, args.frames, mass))
+    metrics["selector_sha256"] = digest(args.out / "rows.pt")
+    metrics["frames_sha256"] = digest(args.out / "frames.pt")
     save(args.out / "metrics.json", metrics)
 
 

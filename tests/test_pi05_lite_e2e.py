@@ -218,12 +218,22 @@ def test_device_switch_against_fixed_paths(frames):
     router = fe._adaptive
     low, high = (np.asarray(fe.norm_stats["state"][k], np.float32)[:8] for k in ("q01", "q99"))
     for state in (False, True):
+        candidate = None
         for i, (obs, raw) in enumerate(frames):
             fe.set_prompt(PROMPT, state=(raw - low) / (high - low + 1e-6) * 2 - 1 if state else None)
             noise = np.random.default_rng(i).standard_normal((10, 32), dtype=np.float32)
             _, g = _check_branch(fe, obs, noise, state, 5)
+            # To force six steps, zero a later value outside the entire early
+            # range. An interior value can make the first five change sign.
+            gap = np.maximum(g[:5].min() - g[5:], g[5:] - g[:5].max())
+            j = gap.argmax()
+            if candidate is None or gap[j] > candidate[0]:
+                ids = fe._tokens[:fe.current_prompt_len].copy()
+                candidate = (float(gap[j]), float(g[5 + j]), obs, noise, ids)
+        assert candidate is not None and candidate[0] > 1e-5, "need a distinct late gripper excursion"
+        distance, pivot, obs, noise, ids = candidate
+        fe._set_tokens(ids, state=state)
         # Same IDs, same length, both prompt modes must get distinct graphs.
-        ids = fe._tokens[:fe.current_prompt_len].copy()
         live = fe._graph(len(ids))
         fe._set_tokens(ids, state=not state)
         assert live is not fe._graph(len(ids))
@@ -232,11 +242,9 @@ def test_device_switch_against_fixed_paths(frames):
         # A test-only change to the predicate's affine transform forces every
         # continuation, without changing the model or the actual output scale.
         choices = [(1., 1.001, "069" if state else "0479"), (-0.001, 0.001, "0123456789")]
-        gap = np.abs(g[5:, None].astype(float) - g[:5]).min(axis=1)
-        if gap.max() > 1e-5:
-            slope = 2 / gap.max()
-            lo = -(float(g[5 + gap.argmax()]) + 1) * slope
-            choices.append((lo, lo + 2 * slope - 1e-6, "035789"))
+        slope = 2 / distance
+        lo = -(pivot + 1) * slope
+        choices.append((lo, lo + 2 * slope - 1e-6, "035789"))
         for window in (5, 10):
             paths = {s: adaptive.schedules(s, window) for s in (False, True)}
             for lo, hi, code in choices:

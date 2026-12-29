@@ -1,8 +1,8 @@
-"""Record Lite calibration and replay observations from the stock Fused policy.
+"""Record held-out LIBERO replay observations from the stock Fused policy.
 
 Run from the repository root. The simulator controls the robot with the first
 five actions of each text-only prediction. Frame selection happens after
-each episode, before any Lite model is fitted or evaluated.
+each episode.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -20,11 +19,9 @@ import numpy as np
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from pi05_lite_fit.inputs import FIELDS, STARTS, validate
-    from pi05_lite_fit.rollout import policy_python
+    from pi05_lite_fit.inputs import FIELDS
 else:
-    from .inputs import FIELDS, STARTS, validate
-    from .rollout import policy_python
+    from .inputs import FIELDS
 
 
 COHORTS = ("test", "replay", "reserve", "new_spatial", "new_object", "new_goal")
@@ -42,11 +39,9 @@ SAMPLER = "pi05-lite-collection-v1"
 
 
 def plan(split, per_task=10):
-    """Keep the episode-major order used to fit the selector and sample noise."""
-    if split == "cal":
-        return {(TEN, t, e): -1 for t, e in sorted(STARTS, key=lambda x: (x[1], x[0]))}
+    """Keep the recorded cohort, episode and task order for replay."""
     if split != "replay" or not 1 <= per_task <= 10:
-        raise ValueError("expected cal or replay with 1 to 10 starts per task per replay cohort")
+        raise ValueError("expected replay with 1 to 10 starts per task per cohort")
     starts = {}
     for cohort, episodes in enumerate((*TEN_STARTS, *(TRANSFER_STARTS for _ in TRANSFER))):
         suite = TEN if cohort < 3 else TRANSFER[cohort - 3]
@@ -75,6 +70,8 @@ def select_queries(actions, suite, task, episode):
 def noise_draws(z, i):
     """Retain the behavior policy's draw, then add draws keyed by the original query."""
     cohort, task, episode, query = (int(z[name][i]) for name in ("cohort", "task", "episode", "query"))
+    if not 0 <= cohort < len(COHORTS):
+        raise ValueError("invalid replay cohort")
     if cohort < 3:
         rng = np.random.default_rng([251225, task, episode, query])
         extra = rng.standard_normal((3, 10, 32), dtype=np.float32)
@@ -84,11 +81,9 @@ def noise_draws(z, i):
     return np.concatenate([z["rollout_noise"][i, None], extra])
 
 
-def _fields(cohort):
-    return (*REPLAY_FIELDS, "first", "steps") if cohort == -1 else REPLAY_FIELDS
-
-
 def sample(result, cohort):
+    if not 0 <= cohort < len(COHORTS):
+        raise ValueError("invalid replay cohort")
     suite, task, episode = (result[k] for k in ("suite", "task", "episode"))
     query, uniform = select_queries(np.asarray(result["actions"]), suite, task, episode)
     n = len(result["actions"])
@@ -105,7 +100,7 @@ def sample(result, cohort):
     hashes = np.asarray([hashlib.sha256(im).hexdigest() for im in rows["images"]])
     if not np.array_equal(hashes, np.asarray(result["frame_sha"])[query]):
         raise ValueError("rollout image digest mismatch")
-    selected = {
+    return {
         "images": rows["images"],
         "states": rows["states"],
         "prompts": np.repeat(str(result["prompt"]), len(query)),
@@ -117,10 +112,6 @@ def sample(result, cohort):
         "frame_sha": hashes,
         "rollout_noise": rows["noise"],
     }
-    if cohort == -1:
-        selected["first"] = np.asarray(result["actions"])[query]
-        selected["steps"] = np.full(len(query), n, dtype=np.int64)
-    return selected
 
 
 def _digest(path):
@@ -148,7 +139,7 @@ def _save(path, data):
 def _episode_digest(key, cohort, rows):
     """Bind the expected start and cohort to the protocol and every recorded array."""
     h = hashlib.sha256(json.dumps([SAMPLER, key, cohort]).encode())
-    for name in (*_fields(cohort), "signature"):
+    for name in (*REPLAY_FIELDS, "signature"):
         value = np.asarray(rows[name])
         h.update(json.dumps([name, value.dtype.str, value.shape]).encode())
         h.update(value.tobytes(order="C"))
@@ -157,7 +148,7 @@ def _episode_digest(key, cohort, rows):
 
 def _read_episode(path, key, cohort, signature):
     with np.load(path, allow_pickle=False) as data:
-        if set(data.files) != {*_fields(cohort), "signature", "checksum"} or str(data["signature"]) != signature:
+        if set(data.files) != {*REPLAY_FIELDS, "signature", "checksum"} or str(data["signature"]) != signature:
             raise ValueError(f"cached episode {key} is from another collection protocol")
         rows = dict(data)
     if str(rows.pop("checksum")) != _episode_digest(key, cohort, rows):
@@ -165,39 +156,9 @@ def _read_episode(path, key, cohort, signature):
     return rows
 
 
-def _pack_calibration(args, path, rows):
-    # Keep the original rollout archive for independent checks. Only the six
-    # observation fields extracted by prepare_pi05_lite.py enter the fit.
-    raw = path.with_name("cal.npz")
-    data = {
-        "images": rows["images"],
-        "states": rows["states"],
-        "prompts": rows["prompts"],
-        "noise": np.stack([noise_draws(rows, i) for i in range(len(rows["query"]))]),
-        "first": rows["first"],
-        "episode": rows["episode"],
-        "task": rows["task"],
-        "query": rows["query"],
-        "steps": rows["steps"],
-        "uniform": rows["uniform"].astype(np.int64),
-        "frame_sha": rows["frame_sha"],
-    }
-    # Pack with the fitting interpreter. Python versions differ in their
-    # ZIP64 headers, and the teacher embeds the complete observations hash.
-    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-        staging = path.parent / Path(tmp).name
-        source, output = staging / raw.name, staging / path.name
-        _save(source, data)
-        subprocess.run([*policy_python(args), "tools/prepare_pi05_lite.py", source, output], check=True)
-        os.link(source, raw)
-        os.link(output, path)
-    return _digest(raw)
-
-
-def _merge(path, split, starts, files, signature, args):
+def _merge(path, starts, files, signature):
     """Assemble in plan order. Keep at most one full array of camera pairs in RAM."""
-    fields = _fields(-1) if split == "cal" else REPLAY_FIELDS
-    other = {k: [] for k in fields if k != "images"}
+    other = {k: [] for k in REPLAY_FIELDS if k != "images"}
     images = np.empty((10 * len(starts), 2, 224, 224, 3), dtype=np.uint8)
     count = 0
     for key, cohort in starts.items():
@@ -208,18 +169,10 @@ def _merge(path, split, starts, files, signature, args):
         for name, parts in other.items():
             parts.append(data[name])
     out = {"images": images[:count], **{name: np.concatenate(parts) for name, parts in other.items()}}
-    metadata = {}
-    if split == "cal":
-        obs = {k: out[k] for k in FIELDS}
-        validate(obs)
-        metadata["raw_sha256"] = _pack_calibration(args, path, out)
-        out = obs
-    else:
-        _save(path, out)
+    _save(path, out)
     return {
-        **metadata,
         "frames": count,
-        "uniform": int(out["uniform"].sum()) if split == "replay" else None,
+        "uniform": int(out["uniform"].sum()),
         "sha256": _digest(path),
         "fields_sha256": {name: hashlib.sha256(array).hexdigest() for name, array in out.items()},
     }
@@ -227,8 +180,7 @@ def _merge(path, split, starts, files, signature, args):
 
 def collect(args, split, run_episodes):
     starts = plan(split, args.per_task)
-    path = args.out / ("observations.npz" if split == "cal" else "replay.npz")
-    raw = args.out / "cal.npz"
+    path = args.out / "replay.npz"
     meta = path.with_suffix(".json")
     cache = args.out / (split + "_episodes")
     cache.mkdir(parents=True, exist_ok=True)
@@ -236,7 +188,7 @@ def collect(args, split, run_episodes):
     pending = {k for k, f in files.items() if not f.exists()}
     if not args.resume and (len(pending) != len(files) or path.exists() or meta.exists()):
         raise FileExistsError(f"{split} collection already exists, use --resume or choose a fresh output directory")
-    if path.exists() != meta.exists() or (split == "cal" and raw.exists() != path.exists()):
+    if path.exists() != meta.exists():
         raise ValueError(f"incomplete output at {path}, move it aside before resuming")
     info = {}
     protocol = {
@@ -249,7 +201,6 @@ def collect(args, split, run_episodes):
     if saved is not None and (
         any(saved.get(k) != v for k, v in protocol.items())
         or saved.get("sha256") != _digest(path)
-        or (split == "cal" and saved.get("raw_sha256") != _digest(raw))
     ):
         raise ValueError(f"wrong or corrupted recording at {path}")
 
@@ -280,7 +231,7 @@ def collect(args, split, run_episodes):
             **protocol,
             "signature": info["signature"],
             "runtime": info,
-            **_merge(path, split, starts, files, info["signature"], args),
+            **_merge(path, starts, files, info["signature"]),
         }
         _save(meta, saved)
     print("RECORDED", path, saved["frames"], saved["sha256"], flush=True)
@@ -295,18 +246,17 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     add_runtime_args(p)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--split", choices=("cal", "replay", "all"), default="all")
+    p.add_argument("--split", choices=("replay",), default="replay")
     p.add_argument(
         "--per-task",
         type=int,
         default=10,
         choices=range(1, 11),
-        help="Replay only: initial states per task per cohort (10 for the full evaluation)",
+        help="Initial states per task per cohort (10 for the full evaluation)",
     )
     p.add_argument("--resume", action="store_true", help="Reuse completed episodes from the same runtime")
     args = p.parse_args(argv)
-    for split in ("cal", "replay") if args.split == "all" else (args.split,):
-        collect(args, split, run_episodes)
+    collect(args, args.split, run_episodes)
 
 
 if __name__ == "__main__":

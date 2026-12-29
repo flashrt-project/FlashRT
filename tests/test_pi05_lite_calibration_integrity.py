@@ -28,17 +28,21 @@ def inputs(tmp_path, monkeypatch):
     stats.write_bytes(b"normalization")
     (tmp_path / "model.safetensors").write_bytes(b"checkpoint")
     obs = tmp_path / "observations.npz"
-    obs.write_bytes(b"recording")
+    obs.write_bytes(b"demonstrations")
+    obs.with_suffix(".json").write_text('{"split": "train"}')
     z = {
         "ids": [[1, 2], [3]],
         "state_ids": [[1], [2, 3]],
         "images": np.zeros(2),
         "noise": np.zeros((2, 2, 10, 32), np.float32),
         "order": np.arange(2),
+        "tokenizer_sha256": hashlib.sha256(b"corpus tokenizer").hexdigest(),
+        "demo_manifest_sha256": digest(obs.with_suffix(".json")),
     }
     # pi05_lite_fit.data imports the production tokenizer and CUDA runtime at import time.
     data = SimpleNamespace(
         corpus=lambda *args: z,
+        check_stop=lambda _: None,
         deterministic=lambda: pytest.fail("started CUDA before validating both caches"),
         digest=digest,
         save=lambda path, values: np.savez(path, **values),
@@ -78,12 +82,17 @@ def test_teacher_records_each_mode_and_frame_boundary(inputs, tmp_path, monkeypa
 @pytest.mark.parametrize("entry", ["teacher", "heads"])
 @pytest.mark.parametrize(
     "error, field",
-    [("legacy", "prompt_mode"), ("copied", "prompt_mode"), ("tokens", "tokens_sha256"), ("noise", "noise_sha256")],
+    [("incomplete", "prompt_mode"), ("copied", "prompt_mode"), ("tokens", "tokens_sha256"),
+     ("noise", "noise_sha256"), ("unbound", "demo_manifest_sha256"), ("tokenizer", "demo_tokenizer_sha256")],
 )
 def test_bad_second_target_rejected_before_gpu(inputs, tmp_path, monkeypatch, entry, error, field):
     state = dict(inputs.meta["state"])
-    if error == "legacy":
+    if error == "incomplete":
         state = inputs.common
+    elif error == "unbound":
+        del state["demo_manifest_sha256"]
+    elif error == "tokenizer":
+        state["demo_tokenizer_sha256"] = "other"
     elif error == "copied":
         state = inputs.meta["plain"]
     elif error == "tokens":
@@ -104,6 +113,20 @@ def test_bad_second_target_rejected_before_gpu(inputs, tmp_path, monkeypatch, en
     assert not (tmp_path / "heads").exists()
 
 
+@pytest.mark.parametrize("old_fit", [{}, {"demo_manifest_sha256": "different"}])
+def test_reject_store_from_another_calibration(inputs, tmp_path, monkeypatch, old_fit):
+    for mode, meta in inputs.meta.items():
+        np.savez(tmp_path / (mode + ".npz"), actions=inputs.actions, **meta)
+    store = tmp_path / "lite.pt"
+    torch.save({"fit": old_fit}, store)
+    monkeypatch.setattr(sys, "argv", inputs.argv + [
+        "--teacher", str(tmp_path), "--store", str(store), "--out", str(tmp_path / "heads"),
+    ])
+    with pytest.raises(ValueError, match="different demonstration manifests"):
+        inputs.heads.main()
+    assert not (tmp_path / "heads").exists()
+
+
 def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch):
     from flash_rt.models.pi05.adaptive import readout
 
@@ -116,10 +139,9 @@ def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch):
     for mode, meta in inputs.meta.items():
         np.savez(tmp_path / (mode + ".npz"), actions=inputs.actions, **meta)
     store, fixture, out = tmp_path / "lite.pt", tmp_path / "fixture.npz", tmp_path / "heads"
-    store.write_bytes(b"store")
+    torch.save({"fit": {"demo_manifest_sha256": inputs.z["demo_manifest_sha256"]}}, store)
     np.savez(fixture, n=0)
-    tokenizer = hashlib.sha256(b"corpus tokenizer").hexdigest()
-    inputs.z["tokenizer_sha256"] = tokenizer
+    tokenizer = inputs.z["tokenizer_sha256"]
     model = SimpleNamespace(set_prompt=lambda _: None, calibrate=lambda _: None, _arguments={"expert": {"steps": []}})
     monkeypatch.setitem(sys.modules, "flash_rt.frontends.torch.pi05_rtx_fused_nvfp4",
                         SimpleNamespace(_FusedFrontend=lambda *a, **kw: model))
@@ -131,7 +153,9 @@ def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch):
         "--teacher", str(tmp_path), "--store", str(store), "--out", str(out), "--fixture", str(fixture),
     ])
     inputs.heads.main()
-    assert json.loads((out / "manifest.json").read_text())["tokenizer_sha256"] == tokenizer
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["tokenizer_sha256"] == manifest["demo_tokenizer_sha256"] == tokenizer
+    assert manifest["demo_manifest_sha256"] == inputs.z["demo_manifest_sha256"]
     assert set(readout(out, tmp_path, lite_store=store, tokenizer_sha256=tokenizer)) == {"0479", "069"}
 
 
@@ -148,3 +172,23 @@ def test_invalid_teacher_actions(inputs, tmp_path, bad):
     np.savez(path, **inputs.meta["state"], **({} if bad == "missing" else {"actions": actions}))
     with pytest.raises(ValueError, match="actions.*regenerate"):
         inputs.teacher.load_targets(path, inputs.meta["state"], 2)
+
+
+@pytest.mark.parametrize("field", ["demo_manifest_sha256", "demo_tokenizer_sha256", "indices", "modes", "scores"])
+def test_selector_checks_teacher_before_gpu(inputs, tmp_path, monkeypatch, field):
+    import fit_pi05_selector as selector
+
+    path = tmp_path / "sensitivity.npz"
+    sensitivity = dict(**inputs.common, indices=np.arange(2), modes=np.arange(2), scores=np.ones((2, 512), np.float32))
+    if field in ("indices", "modes"):
+        sensitivity[field] = sensitivity[field][::-1]
+    elif field == "scores":
+        sensitivity[field][0, 0] = np.nan
+    else:
+        del sensitivity[field]
+    np.savez(path, **sensitivity)
+    out = tmp_path / "selector"
+    monkeypatch.setattr(sys, "argv", inputs.argv + ["--frames", "2", "--sensitivity", str(path), "--out", str(out)])
+    with pytest.raises(ValueError, match=field):
+        selector.main()
+    assert not out.exists()

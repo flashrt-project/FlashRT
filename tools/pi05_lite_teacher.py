@@ -1,4 +1,4 @@
-"""Compute dense FP32 actions and visual-gate sensitivities on calibration inputs.
+"""Compute dense FP32 actions and visual-gate sensitivities on training demonstrations.
 
 Offline only. Both prompt modes share each picture pair and both noise draws.
 The sensitivity is an estimate of the diagonal of the output Jacobian Gram
@@ -25,22 +25,17 @@ PROMPTS = {"plain": "ids", "state": "state_ids"}
 
 def provenance(checkpoint, observations, z):
     from pi05_lite_fit.data import digest
-    from pi05_lite_fit.inputs import check_recording
 
-    common = {
+    if digest(observations.with_suffix(".json")) != z["demo_manifest_sha256"]:
+        raise ValueError("demonstration manifest changed during fitting")
+    return {
         "observations_sha256": digest(observations),
         "checkpoint_sha256": digest(checkpoint / "model.safetensors"),
         "normalization_sha256": digest(checkpoint / "assets/physical-intelligence/libero/norm_stats.json"),
         "noise_sha256": hashlib.sha256(z["noise"].tobytes()).hexdigest(),
+        "demo_manifest_sha256": z["demo_manifest_sha256"],
+        "demo_tokenizer_sha256": z["tokenizer_sha256"],
     }
-    check_recording(
-        observations,
-        "cal",
-        archive_hash=common["observations_sha256"],
-        checkpoint_hash=common["checkpoint_sha256"],
-        norm_hash=common["normalization_sha256"],
-    )
-    return common
 
 
 def target_metadata(common, z):
@@ -136,8 +131,8 @@ def main():
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--observations", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--count", type=int, default=512)
-    p.add_argument("--probes", type=int, default=2)
+    p.add_argument("--count", type=int, default=640)
+    p.add_argument("--probes", type=int, default=3)
     args = p.parse_args()
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     z = corpus(args.checkpoint, args.observations)

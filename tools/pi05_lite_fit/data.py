@@ -1,6 +1,5 @@
-"""Strictly input-only corpus, deterministic local noise and staged calibration."""
+"""Load the verified demonstration corpus and reconstruct its teacher inputs."""
 
-import hashlib
 import json
 import os
 import tempfile
@@ -11,15 +10,7 @@ import torch
 
 from flash_rt.frontends.torch._pi05_fused_lite_weights import lite_tokenizer
 
-from .inputs import FIELDS, validate
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for buf in iter(lambda: f.read(8 << 20), b""):
-            h.update(buf)
-    return h.hexdigest()
+from .inputs import digest as digest, load_train
 
 
 def deterministic():
@@ -73,12 +64,9 @@ def batches(ids, indices, size=4, *, state_rows=frozenset()):
 
 
 def corpus(ck, path):
-    with np.load(path, allow_pickle=False) as a:
-        if set(a.files) != set(FIELDS):
-            raise ValueError("only raw image, state, prompt and index fields are permitted")
-        z = dict(a)
-    keys = validate(z)
-    n = len(keys)
+    z, info, keys, manifest_hash = load_train(path)
+    z["demo_validation"] = np.isin(z["episode"], info["validation_episodes"])
+    z["demo_manifest_sha256"] = manifest_hash
     stats = json.loads((ck / "assets/physical-intelligence/libero/norm_stats.json").read_text())["norm_stats"][
         "state"
     ]
@@ -95,5 +83,6 @@ def corpus(ck, path):
             for t, e, j in keys
         ]
     )
-    z["order"] = np.random.default_rng(71811).permutation(n)
+    # The demonstration archive already balances the 640/256/192-row prefixes.
+    z["order"] = np.arange(len(keys))
     return z
