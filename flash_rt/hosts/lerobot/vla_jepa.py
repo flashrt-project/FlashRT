@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "check_supported", "detach", "predict_chunk"]
 
-HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "fp8", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("nvfp4", "fp8", "bf16"), "default": "fp8"}}
 FRONTEND = ("flash_rt.frontends.torch.vla_jepa_rtx", "VlaJepaTorchFrontendRtx")
 TIERS = {"nvfp4": {"llm_precision": "nvfp4", "dit_precision": "nvfp4", "llm_attention": "fp8_fp4out"},
          "fp8": {"llm_precision": "fp8", "dit_precision": "bf16", "llm_attention": "fp8"},
@@ -99,7 +99,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     from flash_rt.hosts.lerobot._vla_jepa_frontend import host_frontend_class
 
     check_supported(policy)
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     config, views = policy.config, len(policy.config.image_features)
     shape = {"num_views": views, "num_image_tokens": views * TOKENS_PER_VIEW, "chunk_size": config.chunk_size,
              "action_dim": config.action_dim, "state_dim": config.state_dim,

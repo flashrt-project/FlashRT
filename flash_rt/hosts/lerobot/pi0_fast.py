@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "check_supported", "detach", "predict_chunk"]
 
-HARDWARE = {"rtx_sm120": {"tiers": ("bf16",), "default": "bf16", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("bf16",), "default": "bf16"}}
 FRONTEND = ("flash_rt.frontends.torch.pi0fast", "Pi0FastTorchFrontend")
 
 SIDE = 224
@@ -83,7 +83,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     from flash_rt.hosts.lerobot._pi0_fast_frontend import host_frontend_class
 
     check_supported(policy)
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     frontend = _made(policy, int(num_views or camera_views(policy.config)), host_frontend_class(native))
     frontend.lerobot_tier = tier
     return frontend

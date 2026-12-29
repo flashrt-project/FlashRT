@@ -69,9 +69,9 @@ ACTION_WIDTH = 132
 # Per hardware: the tiers offered, the default, and whether this binding has
 # been checked against LeRobot on that hardware.
 HARDWARE = {
-    "rtx_sm120": {"tiers": ("fp8", "nvfp4", "fused"), "default": "fp8", "verified": True},
-    "rtx_sm89": {"tiers": ("fp8", "fused"), "default": "fp8", "verified": ("fp8",)},
-    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
+    "rtx_sm120": {"tiers": ("fp8", "nvfp4", "fused"), "default": "fp8"},
+    "rtx_sm89": {"tiers": ("fp8", "fused"), "default": "fp8"},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8"},
 }
 
 # Each tier as the frontend class computing it. Both have the FP8 backbone (the
@@ -189,12 +189,7 @@ def check_tier(policy, tier: str, hardware: str) -> None:
     if cameras != P.VIEWS:
         raise Unsupported(f"{cameras} cameras; the fused pipeline takes {P.VIEWS}")
     if hardware == "rtx_sm89":
-        from flash_rt.frontends.torch._fused_sm89_device import check_device
-
-        try:
-            check_device("GR00T N1.7", torch.cuda.current_device())
-        except RuntimeError as exc:
-            raise Unsupported(str(exc)) from None
+        _attach.refuse_other_sm89_devices("GR00T N1.7")
 
 
 class Frontends:
@@ -324,8 +319,6 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
     check_tier(policy, tier, hardware)
-    if not allow_unverified:
-        _attach.warn_unverified(HARDWARE, tier, hardware)
     on_thor, fused = hardware == "thor", tier == "fused"
     module, name = FUSED[hardware] if fused else (THOR_TIERS if on_thor else TIERS)[tier]
     native = getattr(importlib.import_module(module), name)
@@ -545,7 +538,7 @@ def attach(policy, frontend=None, **options):
 
     ``frontend`` (a :class:`Frontends`) is reused when given, else built by
     :func:`build_frontend` with the build options (``precision``,
-    ``hardware``, ``allow_unverified``). The calibration options
+    ``hardware``). The calibration options
     (``calibration``, ``sample_batch``, ``calibration_percentile``) and
     ``offload_policy`` are :func:`flash_rt.hosts.lerobot._attach.attach`'s.
     A given frontend takes ``batching`` and no other build option.

@@ -31,8 +31,8 @@ from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach", "predict_chunk",
            "read_calibration"]
 
-HARDWARE = {"rtx_sm120": {"tiers": ("fp8", "fp16"), "default": "fp8", "verified": True},
-            "rtx_sm89": {"tiers": ("fp8", "fp16"), "default": "fp8", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("fp8", "fp16"), "default": "fp8"},
+            "rtx_sm89": {"tiers": ("fp8", "fp16"), "default": "fp8"}}
 FRONTEND = ("flash_rt.frontends.torch.pi0_rtx", "Pi0TorchFrontendRtx")
 TIERS = {"fp8": {"use_fp8": True, "use_fp8_decoder": False}, "fp16": {"use_fp8": False, "use_fp8_decoder": False}}
 
@@ -70,7 +70,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     from flash_rt.hosts.lerobot._pi0_frontend import host_frontend_class
 
     check_supported(policy)
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     options = {**TIERS[tier], **frontend_kwargs}
     if options["use_fp8_decoder"] and not options["use_fp8"]:
         raise Unsupported("use_fp8_decoder in the fp16 tier; the pipeline computes the action expert in FP8 with the "

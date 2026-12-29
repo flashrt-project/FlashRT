@@ -60,6 +60,8 @@ def _and(name: str, **more) -> Target:
 # Models (or a model's tier) whose kernels are options of their own, so that nobody else compiles them. ``toolkit``
 # 13.0: a kernel of theirs takes more shared memory than CUDA 12's ptxas allows on SM120.
 MODELS = {
+    "pi05-fused": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_PI05_FUSED_NVFP4": "ON"}),
+                   "rtx_sm89": _and("rtx_sm89", options={"FLASHRT_ENABLE_FUSED_SM89": "ON"})},
     "groot_n17-fused": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_GROOT_N17_FUSED": "ON"}, toolkit=(13, 0)),
                         "rtx_sm89": _and("rtx_sm89", options={"FLASHRT_ENABLE_FUSED_SM89": "ON"})},
     "vla_jepa": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_qwen3_vl_kernels"), toolkit=(13, 0),

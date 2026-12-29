@@ -23,7 +23,7 @@ __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_suppor
 
 # "nvfp4" is the native frontend's only tier. The 4-bit feed-forward of its prefix takes the actions 2 to 6 times as far
 # from the policy's as "fp8" does (on LIBERO up to 0.36 against 0.07), for an eighth less time.
-HARDWARE = {"rtx_sm120": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True}}
+HARDWARE = {"rtx_sm120": {"tiers": ("fp8", "nvfp4"), "default": "fp8"}}
 FRONTEND = ("flash_rt.frontends.torch.dm05_rtx", "Dm05TorchFrontendRtx")
 
 SIDE, VIEW_TOKENS = 448, 256
@@ -70,7 +70,7 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     from flash_rt.hosts.lerobot._dm05_frontend import host_frontend_class
 
     check_supported(policy)
-    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware, allow_unverified)
+    tier, native = _attach.native_frontend(HARDWARE, FRONTEND, precision, hardware)
     config = policy.config
     frontend = host_frontend_class(native)(
         policy.model, tier=tier, num_views=cameras(policy), num_steps=config.diffusion_steps, chunk=config.chunk_size,
