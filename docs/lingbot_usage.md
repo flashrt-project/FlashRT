@@ -62,12 +62,8 @@ sm_110 Blackwell alias; `fa4_backend` sets `CUTE_DSL_ARCH=sm_101a` for you).
   `csrc/attention/flash_attn_4_src/` (package `flashrt_fa4`, a forward /
   SM100-only subset of `flash_attn/cute`; see its `VENDOR.md`). No `flash-attn`
   wheel is needed, and it never shadows a pip-installed `flash_attn`.
-  > **Install note:** the vendor lives under `csrc/` and is loaded from the
-  > source tree, so it is **not** bundled into a built wheel. Use an editable /
-  > source-tree install (`pip install -e .`); a plain `pip install .` wheel
-  > would not ship it (FA4 would silently fall back to fmha). If wheel
-  > packaging is needed later, move the vendor under `flash_rt/` or add it to
-  > `package-data`.
+  An installed package has the same sources beside `fa4_backend.py`, so both
+  `pip install "flash-rt[thor-fa4]"` and a source-tree install have FA4.
 - The import is isolated in `flash_rt/hardware/thor/fa4_backend.py` — the only
   place that touches FA4. It returns `None` (→ fmha fallback) if unavailable.
 - Its runtime deps (`nvidia-cutlass-dsl`, `quack-kernels`) come from the
@@ -84,8 +80,8 @@ FLASHRT_THOR_FA4=0 python benchmarks/lingbot_thor_latency.py ...   # force fmha
 
 The benchmark prints `FA4 status: active` or the failure reason. To debug an
 unexpected fallback, set `LINGBOT_FA4_DEBUG=1` to print the import traceback,
-and check (1) `pip install .[thor-fa4]`, (2) the vendored
-`csrc/attention/flash_attn_4_src` exists, (3) `FLASHRT_THOR_FA4` is not `0`.
+and check (1) `pip install "flash-rt[thor-fa4]"`, (2) `LINGBOT_FA4_SRC`, if
+set, names a directory with `flashrt_fa4`, (3) `FLASHRT_THOR_FA4` is not `0`.
 
 ## 4. Run
 

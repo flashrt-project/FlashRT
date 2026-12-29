@@ -32,7 +32,43 @@ need it — environments without a prebuilt flash-attn wheel (Modal,
 older CUDA images) can still install and run.
 """
 
+import pathlib
+
 from setuptools import setup
+from setuptools.command.build_py import build_py
+
+# FlashAttention-4 for Thor is Python, compiled on the device: flash_rt/hardware/thor/fa4_backend.py imports it from
+# the checkout, or from beside itself in an installed package.
+FA4_SOURCES = pathlib.Path("csrc/attention/flash_attn_4_src")
+FA4_INSTALLED = pathlib.Path("flash_rt/hardware/thor/flash_attn_4_src")
+
+
+class BuildPy(build_py):
+    """The package, with the vendored FlashAttention-4 sources in it."""
+
+    def _fa4_files(self):
+        found = sorted(p for p in FA4_SOURCES.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+        return {str(p): str(pathlib.Path(self.build_lib) / FA4_INSTALLED / p.relative_to(FA4_SOURCES)) for p in found}
+
+    def run(self):
+        super().run()
+        if self.editable_mode:          # the checkout is what gets imported
+            return
+        for source, target in self._fa4_files().items():
+            self.mkpath(str(pathlib.Path(target).parent))
+            self.copy_file(source, target, preserve_mode=False)
+
+    def get_source_files(self):
+        return [*super().get_source_files(), *self._fa4_files()]
+
+    def get_outputs(self, include_bytecode=1):
+        outputs = super().get_outputs(include_bytecode)
+        return outputs if self.editable_mode else [*outputs, *self._fa4_files().values()]
+
+    def get_output_mapping(self):
+        mapping = super().get_output_mapping()
+        return mapping if self.editable_mode else {**mapping, **{t: s for s, t in self._fa4_files().items()}}
+
 
 if __name__ == "__main__":
-    setup()
+    setup(cmdclass={"build_py": BuildPy})
