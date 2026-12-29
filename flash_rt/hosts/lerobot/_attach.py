@@ -34,6 +34,15 @@ class Unsupported(RuntimeError):
     """The policy, the batch or the device asks for something this binding does not compute."""
 
 
+def look_for_fa4() -> None:
+    """Say how to get FlashAttention-4 where it is not installed: the Thor pipelines that use it are slower without."""
+    from flash_rt.hardware.thor import fa4_backend
+
+    if not fa4_backend.is_available():
+        logger.warning('FlashRT: FlashAttention-4 makes this policy faster on thor: pip install "flash-rt[thor-fa4]" (%s)',
+                       fa4_backend.status())
+
+
 def refuse_adapter(policy) -> None:
     """A frontend is built from a policy's own tensors; :func:`attach` merges an adapter into them first."""
     if hasattr(policy, "get_base_model"):

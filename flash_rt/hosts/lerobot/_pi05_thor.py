@@ -2,7 +2,7 @@
 
 Thor's native frontends are a pipeline of their own (``pi05_thor`` and ``pi05_thor_fp4``), not the RTX one, so what a
 host adds is here: the weights from memory, prompts as token ids, views the policy's processor prepared, a horizon
-other than the native 10 rows, the caller's noise, the actions normalised on the device, and the calibration as a
+other than the native 10 and 50 rows, the caller's noise, the actions normalised on the device, and the calibration as a
 value. :class:`ThorHost` is mixed in front of the native classes and reads their internals; they do not know about it.
 """
 
@@ -20,6 +20,7 @@ import torch
 from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
 from flash_rt.frontends.torch.pi05_thor_fp4 import Pi05TorchFrontendThorFP4Optimized
+from flash_rt.hardware.thor import fa4_backend
 from flash_rt.hosts.lerobot import _rtc
 from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
 from flash_rt.hosts.lerobot._pi05_frontend import check_identity, check_token_ids, check_views
@@ -33,10 +34,11 @@ class ThorHost:
     """What a host adds to a Thor frontend; mixed in front of the native class. One observation at a time."""
 
     CALIBRATION_FORMAT = 1
+    NATIVE_ROWS = (10, 50)
     calibration_provisional = False
 
     def __init__(self, weights, *, num_views: int, chunk_size: int, num_steps: int = 10):
-        self._chunk_size = int(chunk_size)
+        self._chunk_size, self._asked_steps, self._asked_views = int(chunk_size), int(num_steps), int(num_views)
         self._held = None
         self._applied = None
         self._guided = None
@@ -46,8 +48,10 @@ class ThorHost:
                              state_prompt_mode="fixed", **self._native_options())
 
     def _native_options(self) -> dict:
-        """The native constructor's options beyond those every tier here takes."""
-        return {}
+        """The native constructor's options beyond those every tier here takes. FlashAttention-4 computes the attention
+        where its runtime is installed (the ``thor-fa4`` extra)."""
+        return {"action_horizon": self._chunk_size if self._chunk_size in self.NATIVE_ROWS else self.NATIVE_ROWS[0],
+                "use_fa4": fa4_backend.is_available()}
 
     def set_num_views(self, views: int) -> None:
         """Take ``views`` cameras from here on. The native constructor sizes everything by the count, so the frontend
@@ -93,7 +97,8 @@ class ThorHost:
         self._g_noise = zeros(rows, ACTION_WIDTH)
 
     def effective_precision(self) -> dict:
-        return {"fp8": True, "int8": False, "prefix": "fp8", "decoder": "fp8", "decoder_kernel": "thor"}
+        return {"fp8": True, "int8": False, "prefix": "fp8", "decoder": "fp8", "decoder_kernel": "thor",
+                "attention": "fa4" if self.use_fa4 else "fmha"}
 
     # ── prompt ──
 
@@ -286,15 +291,14 @@ class HostPi05Thor(ThorHost, Pi05TorchFrontendThor):
 
 class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
     """NVFP4 in the encoder's feed-forward and output projections, the vision tower's feed-forward and the decoder; FP8
-    elsewhere. The options are those the native tier is published with (docs/thor/pi05.md), without FA4: that attention
-    does not take the fixed-shape prompt a state in the prompt needs. The native NVFP4 decoder computes 10 action rows;
-    a policy with another chunk_size gets the FP8 decoder.
+    elsewhere. The options are those the native tier is published with (docs/thor/pi05.md). The native NVFP4 decoder
+    computes 10 or 50 action rows in 10 steps; a policy with another chunk_size or number of steps gets the FP8 decoder.
+    50 rows from two cameras with FlashAttention-4 run on the native fixed schedule.
 
     Its weights are scaled per input channel by the activations' maxima (AWQ), so the calibration holds those too and
     the weights are quantized again when it is applied."""
 
     MAXIMA = ("gate_up", "down", "vision_up")
-    FP4_DECODER_ROWS = 10
     ENCODER_FFN = re.compile(r"paligemma\.model\.language_model\.layers\.\d+\.(mlp|post_attention_layernorm)\.")
 
     def __init__(self, weights, **sizes):
@@ -303,14 +307,17 @@ class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
         self._awq_calibrated = self._sig_awq_calibrated = True
 
     def _native_options(self) -> dict:
-        return {"use_fp4_encoder_ffn": True, "fp4_layers": tuple(range(17)), "use_awq": True, "awq_alpha": 0.5,
-                "use_p1_split_gu": True, "encoder_p1_combiner": "epilogue_hw_nod", "encoder_down_variant": 8,
-                "use_fp4_encoder_attn": True, "use_fp4_siglip_ffn": True,
-                "use_fp4_decoder": self._chunk_size == self.FP4_DECODER_ROWS}
+        common = super()._native_options()
+        fp4_decoder = self._chunk_size in self.NATIVE_ROWS and self._asked_steps == 10
+        scheduled = fp4_decoder and common["use_fa4"] and self._chunk_size == 50 and self._asked_views == 2
+        combiner, down = ("epilogue_hw_nod_2sm", 47) if scheduled else ("epilogue_hw_nod", 8)
+        return {**common, "use_fp4_encoder_ffn": True, "fp4_layers": tuple(range(17)), "use_awq": True,
+                "awq_alpha": 0.5, "use_p1_split_gu": True, "encoder_p1_combiner": combiner,
+                "encoder_down_variant": down, "use_fp4_encoder_attn": True, "use_fp4_siglip_ffn": True,
+                "use_fp4_decoder": fp4_decoder}
 
     def effective_precision(self) -> dict:
-        return {**super().effective_precision(), "prefix": "nvfp4",
-                "decoder": "nvfp4" if self._chunk_size == self.FP4_DECODER_ROWS else "fp8"}
+        return {**super().effective_precision(), "prefix": "nvfp4", "decoder": "nvfp4" if self.use_fp4_decoder else "fp8"}
 
     def _identity(self) -> dict:
         return {**super()._identity(), "precision": "nvfp4"}
