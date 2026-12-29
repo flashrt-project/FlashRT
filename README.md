@@ -169,6 +169,8 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 The Thor rows use OpenPI `pi05_libero`, two cameras and 10 denoising steps.
 These are steady-state medians from the public Thor image after 200 warmups and
 1,000 measured calls. Action cosine against OpenPI is 0.999905 (FP8) / 0.999707 (NVFP4).
+For the optional adaptive NVFP4 policy, see [Pi0.5 Lite on Thor](docs/pi05_lite_thor.md)
+for build instructions, latency and LIBERO closed-loop results.
 
 Using OpenPI's `pi05_libero` model, FlashRT achieved **94.29% success on LIBERO-10**. On RTX 5090 the NVFP4 tier scores **93.32%** on LIBERO-10
 over 10 seeds (5000 episodes; [protocol](docs/pi05_prefix_nvfp4.md#libero-10-closed-loop)).

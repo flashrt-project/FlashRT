@@ -168,6 +168,7 @@ def main():
         default=Path(__file__).resolve().parents[1] / "examples/thor/assets/pi05_libero.npz",
     )
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--use-fa4", action="store_true", help="Run the Thor vision tower with FA4")
     p.add_argument("--frames", type=int, default=256)
     args = p.parse_args()
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
@@ -193,7 +194,14 @@ def main():
     torch.cuda.set_per_process_memory_fraction(0.82)
     args.out.mkdir(parents=True, exist_ok=True)
     mass = torch.as_tensor(scores, device="cuda").view(len(idx), 2, 256)
-    x = features(args.checkpoint, args.fixture, z["images"], idx)
+    from pi05_lite_fit.runtime import is_thor
+
+    thor = is_thor(args.use_fa4)
+    if thor:
+        from pi05_lite_fit.thor import features as thor_features
+        x = thor_features(args.checkpoint, args.fixture, z["images"], idx, PROMPT, args.use_fa4)
+    else:
+        x = features(args.checkpoint, args.fixture, z["images"], idx)
     train = torch.as_tensor(~z["demo_validation"][idx], device=x.device)
     metrics = {
         "fit": int(train.sum()),
@@ -204,6 +212,8 @@ def main():
         "cameras": [],
         "demo_manifest_sha256": z["demo_manifest_sha256"],
     }
+    if thor:
+        metrics.update(backend="thor", use_fa4=args.use_fa4)
     direction = []
     for v, quota in enumerate(QUOTAS):
         d, report = train_view(x[:, v], mass[:, v], train, quota)

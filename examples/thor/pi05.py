@@ -10,13 +10,16 @@ from _validation import metrics, save_report
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--mode", choices=("reference", "fp8", "fp4"), default="fp4")
+    parser.add_argument("--mode", choices=("reference", "fp8", "fp4", "lite"), default="fp4")
+    parser.add_argument("--lite-dir", type=Path, help="Fitted lite.pt and heads/ directory for --mode lite")
     parser.add_argument("--input", type=Path, default=Path(__file__).parent / "assets/pi05_libero.npz")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--output", type=Path, default=Path("results/pi05.npz"))
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=100)
     args = parser.parse_args()
+    if (args.mode == "lite") != (args.lite_dir is not None):
+        parser.error("--mode lite and --lite-dir must be supplied together")
     if args.warmup < 0 or args.iters < 1:
         parser.error("warmup must be nonnegative and iters must be positive")
     if args.mode == "reference":
@@ -44,12 +47,18 @@ def main():
         import flash_rt
         options = dict(use_fp4=True, use_fp4_decoder=True, awq_alpha=0.5,
                        encoder_p1_combiner="epilogue_hw_nod", encoder_down_variant=8) if args.mode == "fp4" else {}
+        if args.mode == "lite":
+            options = dict(pi05_lite=args.lite_dir)
         policy = flash_rt.load_model(args.checkpoint, config="pi05", hardware="thor",
                                      framework="torch", num_views=2, use_fa4=True, **options)
         policy.set_prompt(prompt)
         policy.calibrate(observations, percentile=99.9, verbose=False)
 
         def run(index):
+            if args.mode == "lite":
+                # Match the NumPy draws and FP16 rounding used by the Thor preset.
+                noise = np.random.randn(10, 32).astype(np.float16).astype(np.float32)
+                return policy.infer(observations[index], noise=noise)["actions"]
             return policy.infer(observations[index])["actions"]
 
     for index in range(args.warmup):

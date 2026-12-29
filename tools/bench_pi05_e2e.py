@@ -36,6 +36,7 @@ def parse_args(argv=None):
     parser.set_defaults(no_state_prompt=False)
     parser.add_argument("--every", type=float, default=0, metavar="MS",
                         help="Start a call every so many milliseconds and sleep in between; 0: one after the other")
+    parser.add_argument("--use-fa4", action="store_true", help="Use Thor FA4 for fused or lite prefix attention")
     parser.add_argument("--stay-awake", action="store_true",
                         help="Keep the CPU core awake with --kernel-mode fused or lite")
     args = parser.parse_args(argv)
@@ -45,6 +46,8 @@ def parse_args(argv=None):
         parser.error("--kernel-mode requires the default or nvfp4-full profile")
     if (args.kernel_mode == "lite") != (args.lite_dir is not None):
         parser.error("--kernel-mode lite and --lite-dir must be supplied together")
+    if args.use_fa4 and args.kernel_mode not in ("fused", "lite"):
+        parser.error("--use-fa4 requires --kernel-mode fused or lite")
     if args.stay_awake and args.kernel_mode not in ("fused", "lite"):
         parser.error("--stay-awake requires --kernel-mode fused or lite")
     return args
@@ -55,6 +58,8 @@ def frontend_options(args):
     if args.chunk_size != 10:
         options["chunk_size"] = args.chunk_size
     if args.kernel_mode in ("fused", "lite"):
+        if args.use_fa4:
+            options["use_fa4"] = True
         if args.kernel_mode == "lite":
             options["pi05_lite"] = args.lite_dir
         return options
@@ -91,7 +96,8 @@ def main():
     import torch
     from flash_rt import flash_rt_kernels
     if args.kernel_mode in ("fused", "lite"):
-        from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4 as Frontend
+        from pi05_lite_fit.runtime import backend_info, frontend
+        Frontend = frontend(args.use_fa4)
     else:
         from flash_rt.frontends.torch.pi05_rtx import Pi05TorchFrontendRtx as Frontend
 
@@ -178,6 +184,8 @@ def main():
         "finite": True,
         "boundary": "CPU observation -> per-frame state normalization/tokenization/embedding (unless explicitly disabled) -> image normalization/H2D -> vision -> prefix -> all denoise steps -> action unnormalization/D2H; one-time capture/calibration excluded",
     }
+    if kernel_mode in ("fused", "lite"):
+        report.update(backend_info(model))
     if kernel_mode == "lite":
         report.update(_lite_report(args.lite_dir, paths, samples))
     if kernel_mode == "mega":

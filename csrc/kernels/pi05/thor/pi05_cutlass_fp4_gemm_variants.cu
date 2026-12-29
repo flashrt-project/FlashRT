@@ -294,6 +294,8 @@ int pi05_cutlass_fp4_gemm_variant(int idx,
     case 14: return V14::run(A, SFA, B, SFB, D, M, N, K, alpha, beta, stream);
     case 28:
       return cutlass_fp4_gemm_variant_earlyb(13, A, SFA, B, SFB, D, M, N, K, alpha, beta, stream);
+    case 47:
+      return cutlass_fp4_gemm_variant_swapenc(0, A, SFA, B, SFB, D, M, N, K, alpha, beta, stream);
     case 49:
       return cutlass_fp4_gemm_variant_swapenc(2, A, SFA, B, SFB, D, M, N, K, alpha, beta, stream);
     default: return -99;

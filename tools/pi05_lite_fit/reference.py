@@ -1,7 +1,8 @@
 """Replay held-out Pi0.5 inputs in a separate OpenPI PyTorch environment.
 
 Use OpenPI with its patched Transformers 4.53.2. This command needs the
-converted FP32 checkpoint, local PaliGemma tokenizer and collector NPZ.
+converted FP32 checkpoint, local PaliGemma tokenizer and either the
+collector NPZ or the eight-frame Thor example.
 It does not load FlashRT, the Lite bundle or any historical predictions.
 """
 
@@ -26,6 +27,7 @@ else:
 
 OPENPI = "openpi.models_pytorch.pi0_pytorch.PI0Pytorch.sample_actions"
 NORM_FILE = "assets/physical-intelligence/libero/norm_stats.json"
+THOR_PROMPT = "pick up the black bowl and place it on the plate"
 
 
 def digest(path):
@@ -104,29 +106,52 @@ class Request:
     noise: np.ndarray
 
 
+def _identity(checkpoint, observations, rows):
+    """Bind each reference to the ordered observations, prompt IDs and noise."""
+    h = hashlib.sha256()
+    for row in rows:
+        if not 1 <= len(row.tokens) <= 200:
+            raise ValueError(f"invalid token count at frame {row.frame}")
+        fields = [row.frame, int(row.state), len(row.tokens), *row.tokens, len(row.noise)]
+        h.update(np.asarray(fields, dtype="<i8").tobytes())
+        h.update(row.noise.tobytes())
+    return {
+        "observations_sha256": digest(observations),
+        "checkpoint_sha256": digest(checkpoint / "model.safetensors"),
+        "norm_sha256": digest(checkpoint / NORM_FILE),
+        "requests_sha256": h.hexdigest(),
+    }
+
+
+def prepare_thor_fixture(checkpoint, path, encode):
+    """Match examples/thor/pi05.py, including noise rounding before denoising."""
+    with np.load(path, allow_pickle=False) as f:
+        if int(f["n"]) != 8:
+            raise ValueError("expected the eight-frame Thor example")
+        images = np.stack([[f[f"img_{i}"], f[f"wrist_{i}"]] for i in range(8)])
+    if images.shape != (8, 2, 224, 224, 3) or images.dtype != np.uint8:
+        raise ValueError("expected two uint8 RGB views per frame")
+    stats = json.loads((checkpoint / NORM_FILE).read_text())["norm_stats"]
+    tokens = encode(THOR_PROMPT, None)
+    rows = []
+    for i in range(8):
+        noise = np.random.RandomState(20261007 + i).randn(1, 10, 32).astype(np.float16).astype(np.float32)
+        rows.append(Request(i, False, tokens, noise))
+    return {"images": images}, rows, stats, _identity(checkpoint, path, rows)
+
+
 def prepare(checkpoint, observations, encode, limit):
-    """Bind any reference to the exact ordered observations, prompt IDs and noise."""
     z = load_recording(observations)
     norm = checkpoint / NORM_FILE
     stats = json.loads(norm.read_text())["norm_stats"]
-    rows, h = [], hashlib.sha256()
+    rows = []
     for state, indices in enumerate(selection(z)):
         for index in indices[:limit]:
             i = int(index)
             s = normalize(stats, z["states"][i]) if state else None
             tokens = encode(str(z["prompts"][i]), s)
-            if not 1 <= len(tokens) <= 200:
-                raise ValueError(f"invalid token count at frame {i}")
-            noise = noise_draws(z, i)
-            h.update(np.asarray([i, state, len(tokens), *tokens, len(noise)], dtype="<i8").tobytes())
-            h.update(noise.tobytes())
-            rows.append(Request(i, bool(state), tokens, noise))
-    identity = {
-        "observations_sha256": digest(observations),
-        "checkpoint_sha256": digest(checkpoint / "model.safetensors"),
-        "norm_sha256": digest(norm),
-        "requests_sha256": h.hexdigest(),
-    }
+            rows.append(Request(i, bool(state), tokens, noise_draws(z, i)))
+    identity = _identity(checkpoint, observations, rows)
     check_recording(
         observations,
         "replay",
@@ -160,7 +185,10 @@ def openpi_reference(args):
         bins = np.digitize(np.pad(state, (0, 32 - len(state))), np.linspace(-1, 1, 257)[:-1]) - 1
         return sp.encode(f"Task: {clean}, State: {' '.join(map(str, bins))};\nAction: ", add_bos=True)
 
-    z, rows, stats, identity = prepare(args.checkpoint, args.observations, encode, args.limit)
+    if args.thor_fixture is not None:
+        z, rows, stats, identity = prepare_thor_fixture(args.checkpoint, args.thor_fixture, encode)
+    else:
+        z, rows, stats, identity = prepare(args.checkpoint, args.observations, encode, args.limit)
     meta = dict(
         **identity,
         reference=OPENPI,
@@ -240,7 +268,9 @@ def openpi_reference(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--observations", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--observations", type=Path, help="Replay NPZ from collect.py")
+    source.add_argument("--thor-fixture", type=Path, help="Eight-frame NPZ for examples/thor/pi05.py")
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, help="First N observations per prompt mode for a smoke test")
@@ -249,4 +279,6 @@ if __name__ == "__main__":
         parser.error("choose an unused .npz output")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.thor_fixture is not None and args.limit is not None:
+        parser.error("--limit applies only to replay observations")
     openpi_reference(args)

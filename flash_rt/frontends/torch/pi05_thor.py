@@ -132,16 +132,21 @@ class Pi05TorchFrontendThor:
                  use_cuda_graph: bool = True, autotune: int = 3,
                  use_fp8: bool = True, state_prompt_mode: str = "exact",
                  state_prompt_fixed_max_len: Optional[int] = None,
-                 use_fa4: bool = False, num_steps: int = 10):
+                 use_fa4: bool = False, num_steps: int = 10,
+                 action_horizon: int = 10):
         """
         Args:
             autotune: CUDA Graph autotune trials per set_prompt().
                 0 = off, 3 = default (fast), 5+ = thorough.
                 Torch usually finds fast graph on trial 0-1.
             num_steps: Flow-matching steps of the action decoder.
+            action_horizon: Number of action rows in one joint denoising pass.
         """
         if int(num_steps) < 1:
             raise ValueError(f"num_steps must be at least 1, got {num_steps}")
+        if action_horizon not in (10, 50):
+            raise ValueError(f"Thor Pi0.5 action_horizon must be 10 or 50, got {action_horizon}")
+        self._action_horizon = int(action_horizon)
         self.steps = int(num_steps)
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         _spm = os.environ.get("FLASHRT_PI05_STATE_PROMPT_MODE", state_prompt_mode)
@@ -157,9 +162,9 @@ class Pi05TorchFrontendThor:
             if _fixed_cap is None:
                 _fixed_cap = PI05_STATE_PROMPT_MAX_LEN
             _fixed_cap = int(_fixed_cap)
-            if _fixed_cap <= 0:
+            if not 1 <= _fixed_cap <= 256:
                 raise ValueError(
-                    "state_prompt_fixed_max_len must be a positive integer, "
+                    "state_prompt_fixed_max_len must be between 1 and 256, "
                     f"got {_fixed_cap}")
         self._state_prompt_fixed_max_len = _fixed_cap
         self.num_views = num_views
@@ -447,7 +452,7 @@ class Pi05TorchFrontendThor:
         self._enc_rope = torch.empty(Se_max, 256, dtype=fp16, device='cuda')
 
         # KV cache
-        Sa, Da, Ha, La = 10, 1024, 4096, 18
+        Sa, Da, Ha, La = self._action_horizon, 1024, 4096, 18
         self.Sa = Sa; self.Da = Da; self.Ha = Ha; self.La = La
         total_keys_max = Se_max + Sa
         self._Kc = torch.zeros(Le, total_keys_max, HDe, dtype=fp16, device='cuda')
@@ -1057,7 +1062,9 @@ class Pi05TorchFrontendThor:
                 Se += 1
             actual_lang = Se - S_sig
             valid_lang = prompt_len
-            if (S_sig + valid_lang) % 2 != 0:
+            # The GEMM pitch is even, but padded tokens must not consume
+            # positions in the 50-row FA4 graph. Its K/V bound is independent.
+            if (S_sig + valid_lang) % 2 != 0 and not (self.Sa == 50 and self.use_fa4):
                 valid_lang += 1
             if valid_lang > actual_lang:
                 raise ValueError(
@@ -1082,7 +1089,8 @@ class Pi05TorchFrontendThor:
             valid_prefix = Se
 
         if (self.graph_captured and self._lang_emb is not None
-                and self._S_lang == actual_lang and self.Se == Se):
+                and self._S_lang == actual_lang and self.Se == Se
+                and self._fixed_shape_active == fixed_shape):
             self._lang_emb.copy_(embeds)
             dec_start = valid_prefix if fixed_shape else Se
             self._dec_rope.copy_(
@@ -1256,10 +1264,14 @@ class Pi05TorchFrontendThor:
         ae_scale_count = self.steps * La * 4
         total_keys = self.total_keys
 
-        # Try cache first
+        # The cache key only contains the checkpoint and encoder extent.
+        # Distinguish action horizons even when the scale arrays have equal sizes.
+        metadata = dict(_CALIBRATION_CACHE_METADATA)
+        if self.Sa != 10:
+            metadata["action_horizon"] = self.Sa
         cached = load_calibration(self._checkpoint_path, Se)
         if (cached is not None
-                and cached.get("metadata") == _CALIBRATION_CACHE_METADATA
+                and cached.get("metadata") == metadata
                 and len(cached.get("enc_scales", [])) == Le * 4
                 and len(cached.get("ae_scales", [])) == ae_scale_count):
             self._enc_calib_scales = torch.tensor(
@@ -1410,7 +1422,7 @@ class Pi05TorchFrontendThor:
                 enc_alpha=self._enc_alpha_host,
                 ae_scales=self._ae_calib_scales.cpu().tolist(),
                 enc_w_scales=enc_ws,
-                metadata=_CALIBRATION_CACHE_METADATA,
+                metadata=metadata,
             )
         except Exception as e:
             logger.warning("Failed to save calibration cache: %s", e)
@@ -2622,16 +2634,24 @@ class Pi05TorchFrontendThor:
         # CFG path's β=1.0 output collapse cleanly to this cond-only
         # baseline — both use the same numpy seed → same R).
         R_np = np.random.randn(self.Sa, 32).astype(np.float16)
-        R = torch.from_numpy(R_np).to('cuda', non_blocking=True)
-        self._g_noise.view(-1, 32).copy_(R)
-        self._enc_ae_graph.replay()
-        torch.cuda.synchronize()
+        schedule = getattr(self, "_thor_schedule", None)
+        replay_io = schedule.replay_io if schedule is not None else None
+        if replay_io is None:
+            R = torch.from_numpy(R_np).to('cuda', non_blocking=True)
+            self._g_noise.view(-1, 32).copy_(R)
+            self._enc_ae_graph.replay()
+            torch.cuda.synchronize()
+        else:
+            replay_io.replay(self._enc_ae_graph, self._g_noise, R_np)
 
         latency_ms = (time.perf_counter() - t0) * 1000
         self.latency_records.append(latency_ms)
 
         # ---- Post-process ----
-        raw_actions = self._g_noise.float().cpu().numpy()
+        if replay_io is None:
+            raw_actions = self._g_noise.float().cpu().numpy()
+        else:
+            raw_actions = replay_io.actions()
         unnorm = unnormalize_actions(raw_actions, self.norm_stats)
         robot_actions = unnorm[:, :LIBERO_ACTION_DIM]
 

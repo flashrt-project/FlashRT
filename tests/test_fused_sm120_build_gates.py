@@ -38,7 +38,7 @@ def test_only_a_build_that_asks_for_them_compiles_the_kernels(option):
 
 def test_what_the_pipelines_share_is_bound_with_either_of_them():
     bindings = (ROOT / "csrc/bindings.cpp").read_text()
-    either = " || ".join(f"defined(FLASHRT_HAVE_{option})" for option in PIPELINES)
+    either = " || ".join(f"defined(FLASHRT_HAVE_{option})" for option in (*PIPELINES, "PI05_THOR_LITE"))
     assert bindings.count(f"#if {either}\n#define FLASHRT_HAVE_FUSED_PIPELINE\n") == 1
     outside = re.sub(rf"#if {re.escape(either)}\n.*?\n#endif", "", bindings, count=1, flags=re.S)
     for part in re.split(r"#ifdef FLASHRT_HAVE_FUSED_PIPELINE\n.*?\n#endif", outside, flags=re.S):

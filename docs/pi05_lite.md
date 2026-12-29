@@ -1,5 +1,8 @@
 # Pi0.5 Lite on RTX 5090
 
+[Jetson AGX Thor](pi05_lite_thor.md) can use the same fitted bundle with its
+native SM110 build. The commands and results on this page cover SM120.
+
 Lite runs one front and one wrist image through the [Fused NVFP4
 pipeline](pi05_rtx_fused_nvfp4.md) on SM120. It keeps 96 front and 160 wrist
 patches out of 512, preserves their positions and all text tokens, and

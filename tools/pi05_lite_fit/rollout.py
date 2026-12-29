@@ -46,6 +46,7 @@ def add_runtime_args(parser):
         default=os.getenv("PI05_LITE_LAUNCHER"),
         help="Executable wrapper for the Python policy command, e.g. a container launcher",
     )
+    parser.add_argument("--use-fa4", action="store_true", help="Use FA4 for Thor prefix attention")
     parser.add_argument("--render-all", action="store_true", help="Also render intermediate physics steps")
 
 
@@ -293,9 +294,10 @@ def _load_policy(args):
     import torch
 
     from flash_rt import flash_rt_kernels
-    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (
-        Pi05TorchFrontendRtxFusedNvfp4,
-    )
+    if __package__:
+        from .runtime import backend_info, frontend
+    else:
+        from runtime import backend_info, frontend
     from flash_rt.models.pi05.adaptive import _LIBRARY
     from flash_rt.models.pi05.adaptive import digest as file_hash
 
@@ -304,7 +306,8 @@ def _load_policy(args):
     ck = Path(args.checkpoint)
     if not os.getenv("FLASH_RT_PALIGEMMA_TOKENIZER"):
         raise ValueError("set FLASH_RT_PALIGEMMA_TOKENIZER in the policy environment")
-    model = Pi05TorchFrontendRtxFusedNvfp4(ck, pi05_lite=args.lite_dir)
+    options = {"use_fa4": True} if args.use_fa4 else {}
+    model = frontend(args.use_fa4)(ck, pi05_lite=args.lite_dir, **options)
     fixture = Path("examples/thor/assets/pi05_libero.npz")
     with np.load(fixture, allow_pickle=False) as f:
         frames = [{"image": f[f"img_{i}"], "wrist_image": f[f"wrist_{i}"]} for i in range(int(f["n"]))]
@@ -322,6 +325,7 @@ def _load_policy(args):
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(),
+        **backend_info(model),
     }
     if args.lite_dir:
         info.update(manifest=file_hash(args.lite_dir / "heads/manifest.json"), switch=file_hash(_LIBRARY))
@@ -404,6 +408,8 @@ def _policy(args, lite_dir):
         cmd += ["-u", str(SCRIPT), "--serve", "--socket", endpoint, "--checkpoint", str(args.checkpoint)]
         if lite_dir is not None:
             cmd += ["--lite-dir", str(lite_dir)]
+        if getattr(args, "use_fa4", False):
+            cmd.append("--use-fa4")
         if getattr(args, "openpi_batch", None):
             cmd += ["--openpi-batch", str(args.openpi_batch)]
         process = subprocess.Popen(cmd)
@@ -481,6 +487,7 @@ def run_episodes(args, starts, mode="plain", lite_dir=None, capture=False, *, on
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--use-fa4", action="store_true")
     parser.add_argument("--serve", action="store_true", required=True)
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--checkpoint", required=True)

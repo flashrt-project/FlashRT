@@ -3,6 +3,7 @@
 // The kernel-level GDC waits are compiled out here on purpose: the fork's
 // load() performs the wait after the weight prefetch.
 #include "kernels/pi05/thor/pi05_cutlass_fp4_gemm_variants_earlyb.cuh"
+#include "kernels/pi05/thor/pi05_cutlass_fp4_gemm.cuh"
 
 namespace flash_rt {
 namespace fp4 {
@@ -29,6 +30,15 @@ using E17 = Variant<Shape<_256, _64,_256>, Shape<_2,_1,_1>, false, 0, true, 0, f
 using E18 = Variant<Shape<_128, _64,_256>, Shape<_1,_1,_1>, true, 0, false, 0, false, false, cutlass::gemm::StaticPersistentScheduler>;   // forked kernel + static persistent scheduler (no CLC)
 using E19 = Variant<Shape<_256, _64,_256>, Shape<_2,_1,_1>, true, 0, true, 3, true, false, cutlass::gemm::StaticPersistentScheduler>;    // v28 configuration through the forked kernel + static scheduler
 }  // namespace variants_earlyb
+
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+// The ten-row expert prefetches three weight tiles while the preceding
+// activation finishes. Keep this choice local to the Lite graph.
+int pi05_lite_expert_gemm(void const* A, void const* SFA, void const* B, void const* SFB,
+                          void* D, int n, int k, float alpha, cudaStream_t stream) {
+  return variants_earlyb::E13::run_impl(A, SFA, B, SFB, D, 10, n, k, alpha, 0.f, stream, nullptr, true);
+}
+#endif
 
 int cutlass_fp4_gemm_variant_earlyb(int idx, void const* A, void const* SFA, void const* B, void const* SFB,
     void* D, int M, int N, int K, float alpha, float beta, cudaStream_t stream) {
