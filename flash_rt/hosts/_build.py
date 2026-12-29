@@ -198,6 +198,21 @@ def find_nvcc(cuda: str, sm: str, oldest: tuple = ()) -> tuple:
     return min(fitting, key=lambda p: abs(versions[p][1] - want[1])), None
 
 
+def _toolkit_root(nvcc: str) -> str | None:
+    """The toolkit ``nvcc`` belongs to; None for a wrapper elsewhere. CMake has to be told: where a distribution's own
+    CUDA package is installed too, it takes the libraries from there whatever the compiler is."""
+    path = pathlib.Path(shutil.which(nvcc) or nvcc).resolve()
+    return str(path.parents[1]) if path.name == "nvcc" and path.parent.name == "bin" else None
+
+
+def _check_cublas(path: pathlib.Path, cuda: str | None) -> None:
+    """BuildError if ``path`` was linked with the cuBLAS of another CUDA than torch's: it would load, and fail later."""
+    linked = {major.decode() for major in re.findall(rb"libcublas(?:Lt)?\.so\.(\d+)\0", path.read_bytes())}
+    if other := linked - {str(cuda).split(".")[0]}:
+        raise BuildError(f"{path.name} was linked with cuBLAS {', '.join(sorted(other))}, and PyTorch has CUDA {cuda}: "
+                         "CMake found another toolkit's library first. CUDA_HOME names the toolkit to use")
+
+
 def _toolchain(cuda: str, sm: str, oldest: tuple = ()) -> dict:
     missing = []
     nvcc, why = find_nvcc(cuda, sm, oldest)
@@ -333,6 +348,8 @@ def build(target, sm: str) -> pathlib.Path:
         _link_tree(source, tree)
         options = {**target.options, "GPU_ARCH": sm.removeprefix("sm"), "CMAKE_CUDA_COMPILER": tools["nvcc"],
                    "CUTLASS_DIR": str(cutlass), "Python3_EXECUTABLE": sys.executable}
+        if root := _toolkit_root(tools["nvcc"]):
+            options["CUDAToolkit_ROOT"] = root
         configure = [tools["cmake"], "-S", str(tree), "-B", str(directory / "objects")]
         if tools["ninja"]:
             configure += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={tools['ninja']}"]
@@ -348,6 +365,7 @@ def build(target, sm: str) -> pathlib.Path:
             if not made:
                 raise BuildError(f"the build made no {name}\nFull log: {directory / 'build.log'}")
             for path in made:
+                _check_cublas(path, torch.version.cuda)
                 shutil.move(path, directory / path.name)
                 files.append(path.name)
         (directory / _DONE).write_text(json.dumps({"files": files, "options": options, "source": str(source),

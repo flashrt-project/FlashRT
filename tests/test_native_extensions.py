@@ -267,7 +267,8 @@ else:
         print("x.cu(3): error: no such thing")
         sys.exit(2)
     for name in a[a.index("--target") + 1:]:
-        pathlib.Path(tree, "flash_rt", name + ".cpython.so").write_text("built")
+        links = pathlib.Path(tree, "csrc/links")
+        pathlib.Path(tree, "flash_rt", name + ".cpython.so").write_bytes(links.read_bytes() if links.exists() else b"built")
 """
 
 
@@ -318,6 +319,37 @@ def test_a_failed_build_says_what_failed_and_is_not_kept(source):
     assert _native._build.cached(TARGET, "sm80") is None
     (source / "csrc" / "broken").unlink()
     assert _native._build.build(TARGET, "sm80")
+
+
+@pytest.mark.parametrize("linked, refused", [(b"libcublas.so.13\0libcublasLt.so.13\0", False), (b"libcublas.so.11\0", True)])
+def test_a_build_linked_with_another_cudas_library_is_refused(source, monkeypatch, linked, refused):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    (source / "csrc" / "links").write_bytes(linked)
+    if refused:
+        with pytest.raises(_native._build.BuildError, match="linked with cuBLAS 11, and PyTorch has CUDA 13.0"):
+            _native._build.build(TARGET, "sm80")
+    assert bool(_native._build.cached(TARGET, "sm80") if refused else _native._build.build(TARGET, "sm80")) != refused
+
+
+def test_the_libraries_are_taken_from_the_compilers_toolkit(source, monkeypatch, tmp_path):
+    """Where a distribution's CUDA package is installed too, CMake takes its libraries unless the toolkit is named."""
+    pytest.importorskip("torch")
+    toolkit = tmp_path / "cuda-13.0"
+    for path in (toolkit / "bin" / "nvcc", tmp_path / "ccache"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+        path.chmod(0o755)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "nvcc").symlink_to(toolkit / "bin" / "nvcc")
+    (tmp_path / "wrapped").symlink_to(tmp_path / "ccache")
+    root = _native._build._toolkit_root
+    assert root(str(toolkit / "bin" / "nvcc")) == root(str(tmp_path / "bin" / "nvcc")) == str(toolkit)
+    assert root(str(tmp_path / "wrapped")) is None
+    tools = {**_native._build._toolchain("13.0", "sm80", ()), "nvcc": str(tmp_path / "bin" / "nvcc")}
+    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm, oldest: tools)
+    options = json.loads((_native._build.build(TARGET, "sm80") / "build.json").read_text())["options"]
+    assert options["CUDAToolkit_ROOT"] == str(toolkit)
 
 
 def test_a_library_the_toolkit_lacks_is_named():
