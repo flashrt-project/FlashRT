@@ -88,23 +88,41 @@ tier's; the cosine of the two action chunks is the worst of 8 LIBERO frames.
 |---|---|---|---|---|
 | π0.5 | RTX 5090 | 99.9 ms | 15.5 ms, fp8 | 0.999 |
 | GR00T N1.7 | RTX 5090 | 59.8 ms | 14.0 ms, fp8 | 0.999 |
-| π0 | RTX 5060 Ti | 132 ms | 56.9 ms, fp8 | 0.9997 |
+| π0 | RTX 5080 | 137 ms, 60 compiled | 30.1 ms, fp8 | 0.9997 |
+| π0 | RTX 5060 Ti | 132 ms compiled | 56.9 ms, fp8 | 0.9997 |
+| π0-FAST | RTX 5080 | 294 ms | 149 ms, bf16 | 0.973, see below |
 | π0-FAST | RTX 5060 Ti | 552 ms | 310 ms, bf16 | 0.985, see below |
+| X-VLA | RTX 5080 | 135 ms | 17.2 ms, nvfp4 | 0.9997 |
 | X-VLA | RTX 5060 Ti | 284 ms | 22.6 ms, nvfp4 | 0.9996 |
+| VLA-JEPA | RTX 5080 | 47 ms | 10.0 ms, fp8 | 0.998 |
 | VLA-JEPA | RTX 5060 Ti | 69 ms | 18.5 ms, fp8 | 0.998 |
+| LaWAM | RTX 5080 | 102 ms | 13.5 ms, w8a16 | 0.9999 |
 | LaWAM | RTX 5060 Ti | 145 ms | 20.0 ms, w8a16 | 0.9999 |
+| MolmoAct2 | RTX 5080 | 143 ms | 33.6 ms, nvfp4_fp8 | 0.9995 |
 | MolmoAct2 | RTX 5060 Ti | 257 ms | 50.1 ms, nvfp4_fp8 | 0.9995 |
+| DM05 | RTX 5080 | 347 ms | 48.7 ms, fp8 | 0.999 |
 | DM05 | RTX 5060 Ti | 361 ms | 85.6 ms, fp8 | 0.999 |
+
+Compiled is LeRobot with `compile_model`, which the π0 checkpoint turns on.
 
 π0-FAST writes its actions as tokens, and one token chosen otherwise changes the ones behind it. The pipeline's tokens
 differ from the policy's as often as the policy's own do between bfloat16 and float32, where the cosine falls to 0.977.
 
 The other tiers: DM05's and MolmoAct2's `nvfp4` take about an eighth less time and are further away (0.975 and 0.993);
-VLA-JEPA's `nvfp4` takes 9.0 ms, at 0.991.
+VLA-JEPA's `nvfp4` takes 9.0 ms on the RTX 5060 Ti, at 0.991.
 
-π0.5's faster tiers are further away than fp8 too. On `lerobot/pi05_libero_finetuned_v044`, which predicts 50 actions,
-the worst of the 8 frames is 0.9996 in fp8, 0.983 in nvfp4 and 0.990 in fused; on an RTX 5060 Ti a chunk takes 51, 34
-and 22 ms, LeRobot's own 214 ms.
+π0.5's faster tiers are further away than fp8 too. On `lerobot/pi05-libero`, which predicts 50 actions, seven of the 8
+frames are at 0.9995 or more in fp8, 0.985 in nvfp4 and 0.993 in fused. In the eighth the gripper moves earlier than
+in LeRobot's chunk, by one step in fp8 and fused and by three in nvfp4, which puts that frame at 0.985, 0.979 and
+0.939. bf16 is at 0.9999 in all of them. On an RTX 5060 Ti such a chunk takes 51 ms in fp8, 34 in nvfp4 and 22 in
+fused, LeRobot's own 214 ms.
+
+In closed loop that checkpoint does the same with and without the runtime. `lerobot-eval` on an RTX 5090, ten episodes
+for each of the 40 LIBERO tasks in three rounds, the same seeds and starting states for all three:
+
+| 1,200 episodes | LeRobot | fp8 | fused |
+|---|---|---|---|
+| success | 96.4 % | 96.5 % | 96.1 % |
 
 A tier with a calibration takes it from the first observation unless it is given one (`sample_batch`, `calibration`).
 What one frame shows is not the largest a policy will see, so the pipelines whose error grows with it hold their scales
@@ -123,7 +141,7 @@ If none works, the error gives the reason for each. The runtime never falls back
 The build compiles the kernels of the model asked for, not everything a native build of FlashRT has. It needs a CUDA
 toolkit of torch's major version (12.4 or later, 12.8 for SM120) with the development files of cuBLAS, g++, and
 `flash-rt[build]` (cmake, ninja, pybind11). It downloads the sources of the installed FlashRT version and CUTLASS, takes
-6 to 14 minutes a model on a desktop and longer on a Jetson, and leaves the package and any checkout untouched. On a
+6 to 15 minutes a model on a desktop and longer on a Jetson, and leaves the package and any checkout untouched. On a
 robot, run it beforehand:
 
 ```bash
