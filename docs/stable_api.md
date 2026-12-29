@@ -92,7 +92,9 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   keep their output conventions.
 - `decode_cuda_graph`, `decode_graph_steps`, `max_decode_steps` apply to
   Pi0-FAST.
-- `embodiment_tag` and `action_horizon` apply to GROOT.
+- `embodiment_tag` and `action_horizon` apply to GROOT. The full Pi0.5
+  Torch NVFP4 decoder on Thor also accepts `action_horizon=10` (default)
+  or `50`. With 50 actions, use 10 denoising steps.
 - `use_fp4`, `fp4_layers`, `use_awq`, `awq_alpha`, and
   `use_p1_split_gu` apply to the Pi0.5 torch and JAX NVFP4 encoder path on
   Thor. The JAX path loads Orbax checkpoints; the torch path loads
@@ -116,12 +118,11 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
                      use_fp4=True, use_fp4_decoder=True, use_fa4=True)
   ```
 
-- `use_fa4` selects the FA4 attention backend for SigLIP and encoder
-  attention on Pi0.5 torch/Thor. It is **not** part of the NVFP4 tier and
-  does not require `use_fp4`: both the FP8 frontend and its NVFP4 subclass
-  accept it, and the published NVFP4 speedups are measured against an FP8
-  baseline that also runs FA4. It raises on any other config, framework or
-  hardware.
+- `use_fa4` selects FA4 for SigLIP and encoder attention on Pi0.5
+  Torch/Thor. The 50-action decoder also uses FA4. The 10-action decoder
+  retains its specialized attention. Both the FP8 frontend and its NVFP4
+  subclass accept this option independently of `use_fp4`. Unsupported
+  configurations raise an error.
 - `use_fp4=True` with `config="groot_n17"` on Thor selects the GROOT N1.7
   NVFP4 tier (NVFP4 DiT action head + cross-KV, vectorized backbone
   kernels, FA4 attention when available). It takes no Pi0.5 sub-flags and
@@ -146,13 +147,13 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   lengths; Thor reuses same-length updates). `"fixed"` captures one max-length
   graph and masks padded state-prompt tokens with a device-side valid length;
   use it when live robot state changes make token lengths drift. The default
-  remains `"exact"`, so existing calls keep the exact-length path and the
-  50-step Pi0.5 action graph is unchanged.
+  remains `"exact"`. On Thor, fixed prompts with FA4 require the bundled
+  kernel that supports dense queries and variable key lengths.
 - `state_prompt_fixed_max_len` applies only to Pi0.5 Thor fixed mode. `None`
-  keeps the default 200-token state-prompt cap; serving code can lower it when
-  it knows the live state-prompt bound. The cap must cover the actual token
-  length. On Thor, a close cap such as 120 for a 117-token prompt measured
-  roughly a 1 ms normal overhead versus a warmed exact graph, while larger caps
+  keeps the default 200-token state-prompt cap. The Torch frontend accepts
+  1–256 tokens. The cap must cover the actual token length. On Thor, a cap
+  of 120 for a 117-token prompt measured roughly 1 ms of overhead versus
+  a warmed exact graph, while larger caps
   pay for the extra padded tokens. It can also be set with
   `FLASHRT_PI05_STATE_PROMPT_FIXED_MAX_LEN`.
 - `hardware="amd_cdna4"` (auto-detected on ROCm builds for gfx950 /
@@ -326,6 +327,12 @@ flash_rt.load_model(checkpoint, config="pi05", framework="torch", hardware="thor
                     awq_alpha=0.5, encoder_p1_combiner="epilogue_hw_nod",
                     encoder_down_variant=8)
 ```
+
+For [50-action chunks on two cameras](thor/pi05.md#full-50-action-chunks-on-two-cameras),
+set `action_horizon=50` and `num_steps=10`. To use the measured 20-SM schedule,
+change the combiner to `"epilogue_hw_nod_2sm"` and `encoder_down_variant`
+to `47` in the example above. The [Lite preset](pi05_lite_thor.md) uses
+a fitted bundle and returns 10 actions with adaptive denoising.
 
 The optimized decoder uses the Pi0.5-owned `flash_rt_pi05_thor` module.
 An absent module raises an error naming the required build flag. Encoder-only,
