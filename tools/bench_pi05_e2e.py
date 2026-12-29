@@ -24,6 +24,7 @@ def parse_args(argv=None):
     parser.add_argument("--lite-dir", type=Path, metavar="DIR",
                         help="Calibrated Lite bundle (lite.pt and heads/), required with --kernel-mode lite")
     parser.add_argument("--prompt", default="pick up the black bowl and place it on the plate")
+    parser.add_argument("--chunk-size", type=int, default=10, metavar="N", help="actions of a call")
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument("--seed", type=int, default=2026)
@@ -51,6 +52,8 @@ def parse_args(argv=None):
 
 def frontend_options(args):
     options = {"num_views": 2}
+    if args.chunk_size != 10:
+        options["chunk_size"] = args.chunk_size
     if args.kernel_mode in ("fused", "lite"):
         if args.kernel_mode == "lite":
             options["pi05_lite"] = args.lite_dir

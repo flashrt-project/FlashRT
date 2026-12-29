@@ -33,7 +33,9 @@ onto the device while the one in front still runs, and wait there.
 
 The kernels are in ``csrc/kernels/pi05/sm120`` and built with
 ``-DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON``. They are made for one sample of two
-224 x 224 views (512 image tokens), a prompt of 1 to 200 tokens and 10 actions.
+224 x 224 views (512 image tokens), a prompt of 1 to 200 tokens and 10 actions;
+for any other number of actions up to 64 the expert has a second set, whose
+blocks take four tiles of 16 rows.
 Which kernels take the language model's rows, and in how many blocks, depends on
 the number of tokens (:class:`Layout`), so there is a graph per prompt length.
 """
@@ -47,6 +49,7 @@ from flash_rt.runtime.kernel_graph import early
 VIEWS, SIDE, IMAGE_TOKENS = 2, 224, 512
 MAX_TOKENS = 200  # of a prompt
 HORIZON, ACTION_VALUES = 10, 32
+MAX_HORIZON = 64  # with the expert's kernels for more rows
 V_WIDTH, V_HEADS, V_HEAD, V_FFN, V_LAYERS = 1152, 16, 72, 4352, 27  # V_FFN: 4304 and 48 columns of zeros
 L_WIDTH, L_FFN, A_WIDTH, A_FFN = 2048, 16384, 1024, 4096
 HEADS, HEAD, LAYERS = 8, 256, 18  # of the language model and of the expert
@@ -69,6 +72,11 @@ PICTURE_BYTES, TOKEN_BYTES, NOISE_BYTES = SIDE * SIDE * 3, MAX_TOKENS * 4, HORIZ
 INPUTS = (*[PICTURE_BYTES] * VIEWS, TOKEN_BYTES, NOISE_BYTES)
 _OFFSETS = [sum(-(-size // 256) * 256 for size in INPUTS[:i]) for i in range(len(INPUTS) + 1)]
 TOKENS_AT, NOISE_AT, INPUT_BYTES = _OFFSETS[VIEWS:]
+
+
+def inputs(horizon: int = HORIZON) -> tuple:
+    """:data:`INPUTS` with the noise of ``horizon`` actions; it comes last, so the offsets are the same."""
+    return (*INPUTS[:-1], horizon * ACTION_VALUES * 4)
 
 
 # ── Kernels ──────────────────────────────────────────────────────────────
@@ -123,12 +131,34 @@ KERNELS = {
     "expert_decode": ((4, 1, 1), 256, 0),
 }
 
+def _rows_block(k, tiles, sums=0):
+    """Shared memory of a block with ``tiles`` x 16 rows of an operand; ``sums``: bytes of theirs, where they are apart."""
+    return tiles * (k // 256) * 2304 + sums + 32 + tiles * 128
+
+
+# The expert for another number of actions than HORIZON
+EXPERT_ROWS = {
+    "expert_rows_encode": ((2, 16, 1), 128, 0),
+    "expert_rows_qkv": ((80, 1, 1), 128, _rows_block(A_WIDTH, 4, 64 * 160)),
+    "expert_rows_attention_weights": (None, 128, 0),
+    **{f"expert_rows_attention_values_{steps}": ((8, HEADS, 2), 128, 0) for steps in range(17, 24)},
+    "expert_rows_attention_output": ((32, 1, 2), 256, _rows_block(L_WIDTH, 2, 4 * 32 * 160)),
+    "expert_rows_ffn_up": ((64, 1, 2), 256, _rows_block(A_WIDTH, 2, 32 * 544)),
+    "expert_rows_ffn_down": ((32, 1, 2), 512, _rows_block(A_FFN, 2)),
+    "expert_rows_ffn_down_last": ((32, 1, 2), 512, _rows_block(A_FFN, 2)),
+    "expert_rows_decode": (None, 256, 0),
+    "expert_rows_to_host": ((1, 1, 1), 256, 0),
+}
+
 BUILD = "a flash_rt_kernels built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON"
 
 
-def load_kernels() -> dict:
-    """{name: Kernel} of every kernel, in the current CUDA context."""
-    return _load_kernels(KERNELS)
+def load_kernels(horizon: int = HORIZON) -> dict:
+    """{name: Kernel} of every kernel a call with ``horizon`` actions has, in the current CUDA context."""
+    if horizon == HORIZON:
+        return _load_kernels(KERNELS)
+    shared = {name: shape for name, shape in KERNELS.items() if not name.startswith("expert_")}
+    return _load_kernels({**shared, **EXPERT_ROWS})
 
 
 def _load_kernels(table) -> dict:
@@ -147,15 +177,18 @@ def _load_kernels(table) -> dict:
 
 class Layout:
     """The language model's rows for a prompt of ``tokens`` tokens: which
-    kernels take them and in how many blocks."""
+    kernels take them and in how many blocks. And the expert's, ``horizon``."""
 
     image_tiles = V_TILES
     layer_records = LAYER_RECORDS
     prefix_steps = MAX_STEPS
 
-    def __init__(self, tokens: int):
+    def __init__(self, tokens: int, horizon: int = HORIZON):
         if not 1 <= tokens <= MAX_TOKENS:
             raise ValueError(f"the fused NVFP4 Pi0.5 pipeline takes prompts of 1 to {MAX_TOKENS} tokens, got {tokens}")
+        if not 1 <= horizon <= MAX_HORIZON:
+            raise ValueError(f"the fused NVFP4 Pi0.5 pipeline computes 1 to {MAX_HORIZON} actions, got {horizon}")
+        self.horizon, self.expert = horizon, "expert" if horizon == HORIZON else "expert_rows"
         self.rows = IMAGE_TOKENS + tokens
         self.tiles = tiles = -(-self.rows // TILE)
         self.steps = steps = -(-self.rows // 32)
@@ -163,14 +196,16 @@ class Layout:
         down = next(t for t in _DOWN if t[0] * t[1] >= tiles)
         output = next(t for t in _OUTPUT if 16 * -(-tiles // t) <= 170)
         self.up, self.down = f"prefix_ffn_up_{self.up_tiles}", f"prefix_ffn_down_{down[0]}x{down[1]}"
-        self.output, self.values = f"prefix_attention_output_{output}x4", f"expert_attention_values_{steps}"
+        self.output, self.values = f"prefix_attention_output_{output}x4", f"{self.expert}_attention_values_{steps}"
         self.passes = -(-tiles // self.up_tiles)
         self.lone_units = max(0, 4 * tiles - 170)  # of the FFN's columns, that no block of `up` is left for
         self.grids = {
             "prefix_words": (16 * (tiles - V_TILES), 1, 1), "prefix_qkv_6x4": (20 * -(-tiles // 6), 1, 1),
             "prefix_qkv_4x2": (8 * -(-tiles // 4), 1, 1), "prefix_attention": (HEADS * -(-tiles // 2), 1, 1),
             self.output: (16 * -(-tiles // output), 1, 1), "prefix_ffn_up_units": (self.lone_units, 1, 1),
-            "prefix_keys_values": (steps, 1, 1), "expert_attention_weights": ((steps + 2) // 2, HEADS, 1)}
+            "prefix_keys_values": (steps, 1, 1), "expert_attention_weights": ((steps + 2) // 2, HEADS, 1),
+            "expert_rows_attention_weights": ((steps + 3) // 2, HEADS, 2),
+            "expert_rows_decode": (4, 1, -(-horizon // TILE))}
 
     def up_plan(self) -> list:
         """What the 170 blocks of the FFN's first product take, five words each.
@@ -224,6 +259,25 @@ BUFFERS = {
     "a_down_operand": EXPERT_OPERAND, "a_decode_operand": TILE * A_WIDTH * 2,
     "a_attention_stats": TILE * 128, "a_ffn_stats": TILE * 128, "a_end_stats": TILE * 128,
 }
+
+
+_ROWS_OPERAND = 2 * 40960  # bytes: two copies of an operand with K = 1024, of 4 x 4 units of 2304 bytes each
+_ROWS_BUFFERS = {
+    "a_residual": MAX_HORIZON * A_WIDTH * 4, "a_query": HEADS * 4 * 4608, "a_own_key": 18432, "a_own_value": 32 * 4 * HEAD,
+    "a_weights": HEADS * 4 * ((MAX_STEPS + 4) * 512 + 16 * 2 * ((MAX_STEPS + 5) // 4 * 4) * 4),
+    "a_qkv_operand": _ROWS_OPERAND, "a_up_operand": _ROWS_OPERAND, "a_output_operand": 4 * 8 * 2304,
+    "a_down_operand": 4 * 16 * 2304, "a_decode_operand": MAX_HORIZON * A_WIDTH * 2,
+    "a_attention_stats": MAX_HORIZON * 128, "a_ffn_stats": MAX_HORIZON * 128, "a_end_stats": MAX_HORIZON * 128,
+}
+
+
+def buffers(horizon: int = HORIZON) -> dict:
+    """:data:`BUFFERS` for a call with ``horizon`` actions."""
+    if horizon == HORIZON:
+        return dict(BUFFERS)
+    # The kernels take the rows behind the last action too, from the zeros there.
+    return {**BUFFERS, **_ROWS_BUFFERS, "inputs": NOISE_AT + MAX_HORIZON * ACTION_VALUES * 4,
+            "a_x": MAX_HORIZON * ACTION_VALUES * 4}
 
 
 FIXED_PATHS = ("069", "0479", "035789", "0123456789")
@@ -286,7 +340,10 @@ def _policy(graph, kernels, b, w, prompt, layout, host, adaptive, state, project
         return graph.add(kernels[name], after=[early(node) for node in after if node is not None],
                          grid=grid or layout.grids.get(name), **arguments)
 
-    at = add("copy", None, count=INPUT_BYTES // 16, input=host["inputs"], output=b["inputs"])
+    if layout.horizon == HORIZON:
+        at = add("copy", None, count=INPUT_BYTES // 16, input=host["inputs"], output=b["inputs"])
+    else:
+        at = _copy(add, None, NOISE_AT + _noise_bytes(layout), host["inputs"], b["inputs"])
     main = _ends_of_vision(add, b, w, prompt, layout, at, project)
     expert = None
     for i in range(LAYERS):
@@ -295,27 +352,44 @@ def _policy(graph, kernels, b, w, prompt, layout, host, adaptive, state, project
         expert = add("prefix_keys_values", [expert, main], records=b["l_records"] + i * layout.layer_records,
                      layer_bytes=layout.layer_records, gains=w["key_gains"] + 4 * i, **_prefix(b, i, layout.prefix_steps))
         if i == 0:
-            expert = _start_step(add, b, w["expert"], 0, add("expert_start", expert, noise=b["inputs"] + NOISE_AT, x=b["a_x"]))
+            expert = _start_step(add, b, w["expert"], layout, 0, _start(add, b, layout, expert))
         expert = _expert_layer(add, b, w["expert"], prompt, layout, 0, i, expert)
         if i < LAYERS - 1:
             main = rest(add, b, w["language"], prompt, layout, i, main)
     action = w["expert"]
     if adaptive is not None:
-        first = _end_step(add, b, action, 0, expert, dt=-1.0)
+        first = _end_step(add, b, action, layout, 0, expert, dt=-1.0)
         adaptive.finish(graph, kernels, b, action, prompt, layout, host, first, state=state)
         return
     expert = _remaining_steps(add, b, action, prompt, layout, expert)
-    add("actions_to_host", expert, count=NOISE_BYTES // 16, input=b["a_x"], output=host["actions"], done=host["done"])
+    add("actions_to_host" if layout.horizon == HORIZON else "expert_rows_to_host", expert,
+        count=_noise_bytes(layout) // 16, input=b["a_x"], output=host["actions"], done=host["done"])
+
+
+def _noise_bytes(layout):
+    return layout.horizon * ACTION_VALUES * 4
+
+
+def _copy(add, at, size, source, to):
+    return add("copy", at, grid=(-(-size // 4096), 1, 1), count=size // 16, input=source, output=to)
+
+
+def _start(add, b, layout, at):
+    """The noise as what the first step starts from."""
+    noise = b["inputs"] + NOISE_AT
+    if layout.horizon == HORIZON:
+        return add("expert_start", at, noise=noise, x=b["a_x"])
+    return _copy(add, at, _noise_bytes(layout), noise, b["a_x"])
 
 
 def _remaining_steps(add, b, action, prompt, layout, at):
     """Decode the first evaluation and run the remaining steps on the same prefix."""
-    at = _end_step(add, b, action, 0, at)
+    at = _end_step(add, b, action, layout, 0, at)
     for step in range(1, len(action["steps"])):
-        at = _start_step(add, b, action, step, at)
+        at = _start_step(add, b, action, layout, step, at)
         for i in range(LAYERS):
             at = _expert_layer(add, b, action, prompt, layout, step, i, at)
-        at = _end_step(add, b, action, step, at)
+        at = _end_step(add, b, action, layout, step, at)
     return at
 
 
@@ -396,8 +470,13 @@ def _prefix(b, i, steps=MAX_STEPS):
             "values": b["a_values"] + i * rows * HEAD, "value_scale": b["a_value_scale"] + i * rows * 4}
 
 
-def _start_step(add, b, w, step, at):
-    return add("expert_encode", at, **w["encode"], x=b["a_x"], residual=b["a_residual"],
+def _rows(layout):
+    """For the kernels that ask how many rows are actions."""
+    return {} if layout.horizon == HORIZON else {"rows": layout.horizon}
+
+
+def _start_step(add, b, w, layout, step, at):
+    return add(f"{layout.expert}_encode", at, **w["encode"], x=b["a_x"], residual=b["a_residual"],
                output_scale=w["steps"][step]["layers"][0]["scale"], output=b["a_qkv_operand"],
                output_stats=b["a_attention_stats"], clear_stats=b["a_end_stats"])
 
@@ -405,27 +484,27 @@ def _start_step(add, b, w, step, at):
 def _expert_layer(add, b, w, prompt, layout, step, i, at):
     styles = w["steps"][step]
     weights, style, prefix = w["layers"][i], styles["layers"][i], _prefix(b, i, layout.prefix_steps)
-    last = i == LAYERS - 1
-    at = add("expert_qkv", at, **weights["qkv"], **style["qkv"], input=b["a_qkv_operand"],
+    last, expert = i == LAYERS - 1, layout.expert
+    at = add(f"{expert}_qkv", at, **weights["qkv"], **style["qkv"], input=b["a_qkv_operand"],
              input_stats=b["a_attention_stats"], eps=EPS, rope=prompt["rope"], query=b["a_query"], key=b["a_own_key"],
              value=b["a_own_value"])
-    at = add("expert_attention_weights", at, prefix=layout.rows, key=prefix["keys"], key_scale=prefix["key_scale"],
+    at = add(f"{expert}_attention_weights", at, **_rows(layout), prefix=layout.rows, key=prefix["keys"], key_scale=prefix["key_scale"],
              value_scale=prefix["value_scale"], own_key=b["a_own_key"], query=b["a_query"], scale=LOG2E / math.sqrt(HEAD),
              weights=b["a_weights"])
     at = add(layout.values, at, value=prefix["values"], own_value=b["a_own_value"], weights=b["a_weights"],
              output=b["a_output_operand"])
-    at = add("expert_attention_output", at, **weights["output"], **style["output"], input=b["a_output_operand"],
+    at = add(f"{expert}_attention_output", at, **weights["output"], **style["output"], input=b["a_output_operand"],
              residual=b["a_residual"], output=b["a_up_operand"], output_stats=b["a_ffn_stats"],
              clear_stats=b["a_attention_stats"])
-    at = add("expert_ffn_up", at, **weights["up"], **style["up"], input=b["a_up_operand"], input_stats=b["a_ffn_stats"],
+    at = add(f"{expert}_ffn_up", at, **weights["up"], **style["up"], input=b["a_up_operand"], input_stats=b["a_ffn_stats"],
              eps=EPS, output=b["a_down_operand"])
-    return add("expert_ffn_down_last" if last else "expert_ffn_down", at, **weights["down"], **style["down"],
+    return add(f"{expert}_ffn_down_last" if last else f"{expert}_ffn_down", at, **weights["down"], **style["down"],
                input=b["a_down_operand"], residual=b["a_residual"],
                output_scale=styles["scale"] if last else styles["layers"][i + 1]["scale"],
                output=b["a_decode_operand" if last else "a_qkv_operand"],
                output_stats=b["a_end_stats" if last else "a_attention_stats"], clear_stats=b["a_ffn_stats"])
 
 
-def _end_step(add, b, w, step, at, *, dt=None):
-    return add("expert_decode", at, weight=w["decode"], bias=w["steps"][step]["bias"], input=b["a_decode_operand"],
+def _end_step(add, b, w, layout, step, at, *, dt=None):
+    return add(f"{layout.expert}_decode", at, **_rows(layout), weight=w["decode"], bias=w["steps"][step]["bias"], input=b["a_decode_operand"],
                input_stats=b["a_end_stats"], eps=EPS, x=b["a_x"], dt=w["steps"][step]["dt"] if dt is None else dt)

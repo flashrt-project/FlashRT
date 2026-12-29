@@ -298,7 +298,8 @@ graph, waits for its word and returns its output, all without the interpreter
 ### Pi0.5 fused NVFP4 pipeline kernels (`-DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON`, `GPU_ARCH=120`)
 
 41 model-shaped kernels in `flash_rt_kernels` (default OFF), in
-`csrc/kernels/pi05/sm120`, on the same templates and registered in the same way:
+`csrc/kernels/pi05/sm120`, and 16 of the action expert for other numbers of
+actions than ten (`expert_rows_*`), on the same templates and registered in the same way:
 `pi05_fused_nvfp4_kernels()` and `pi05_fused_nvfp4_kernel_handle(name)`. The
 option builds `GraphHostCall` too. See
 [Pi0.5 on fused NVFP4 kernels](pi05_rtx_fused_nvfp4.md).

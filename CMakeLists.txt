@@ -1090,7 +1090,8 @@ if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
     csrc/kernels/pi05/sm120/pi05_fused_vision.cu
     csrc/kernels/pi05/sm120/pi05_fused_rows.cu
     csrc/kernels/pi05/sm120/pi05_fused_language.cu
-    csrc/kernels/pi05/sm120/pi05_fused_action.cu)
+    csrc/kernels/pi05/sm120/pi05_fused_action.cu
+    csrc/kernels/pi05/sm120/pi05_fused_action_rows.cu)
   set_target_properties(pi05_fused_sm120_obj PROPERTIES
     CUDA_STANDARD 17
     POSITION_INDEPENDENT_CODE ON
