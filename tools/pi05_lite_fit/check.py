@@ -30,8 +30,8 @@ def check_model(checkpoint, tokenizer):
     import sentencepiece
     import torch
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
-        raise RuntimeError("the Lite reproduction requires SM120")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((11, 0), (12, 0)):
+        raise RuntimeError("the Lite reproduction requires SM110 or SM120")
     if sentencepiece.SentencePieceProcessor(model_proto=tokenizer.read_bytes()).vocab_size() <= 0:
         raise ValueError("invalid PaliGemma tokenizer")
     stats = json.loads((checkpoint / "assets/physical-intelligence/libero/norm_stats.json").read_text())[
@@ -46,16 +46,16 @@ def check_model(checkpoint, tokenizer):
             raise ValueError("use the FP32 conversion of pi05_libero")
 
 
-def check_policy(tokenizer):
+def check_policy(tokenizer, use_fa4=False):
     env = os.environ.get("FLASH_RT_PALIGEMMA_TOKENIZER")
     if not env or not Path(env).samefile(tokenizer):
         raise ValueError("forward FLASH_RT_PALIGEMMA_TOKENIZER to the policy environment")
     import numpy as np
     import sentencepiece
+    import torch
 
     from flash_rt.core.utils.pi05_prompt import format_pi05_prompt
     from flash_rt.frontends.torch._pi05_fused_lite_weights import lite_tokenizer
-    from flash_rt.models.pi05 import pipeline_rtx_fused_lite as lite
     from flash_rt.models.pi05.adaptive import Adaptive, digest
 
     # Some OpenPI versions expect the caller to pad the eight physical state coordinates.
@@ -67,6 +67,14 @@ def check_policy(tokenizer):
         raise RuntimeError("the active policy tokenizer differs from the supplied PaliGemma model")
     if list(tokenize(text, max_len=200, state=state)) != expected:
         raise RuntimeError("wrong state tokens, use a separate FlashRT environment and --openpi-python")
+    if torch.cuda.get_device_capability() == (11, 0):
+        from flash_rt.models.pi05 import pipeline_thor_lite as lite
+
+        lite.Pipeline(use_fa4)
+    else:
+        if use_fa4:
+            raise ValueError("--use-fa4 is only available on Thor")
+        from flash_rt.models.pi05 import pipeline_rtx_fused_lite as lite
     lite.load_kernels()
     Adaptive({"actions": {"q01": [-1.0] * 7, "q99": [1.0] * 7}})
 
@@ -87,6 +95,7 @@ def check_openpi():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--use-fa4", action="store_true")
     parser.add_argument("component", choices=("simulator", "policy", "openpi"))
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--tokenizer", type=Path)
@@ -98,7 +107,7 @@ if __name__ == "__main__":
             parser.error("pass --checkpoint and --tokenizer")
         check_model(args.checkpoint, args.tokenizer)
         if args.component == "policy":
-            check_policy(args.tokenizer)
+            check_policy(args.tokenizer, args.use_fa4)
         else:
             check_openpi()
     print("Checked", args.component)

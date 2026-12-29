@@ -116,6 +116,39 @@ def test_lite_tokenizer_binds_the_loaded_model(monkeypatch, tmp_path, backend):
             encode("pick up")
 
 
+@pytest.mark.parametrize("thor", [False, True])
+def test_lite_frontend_rejects_wrong_tokenizer_before_upload(tmp_path, monkeypatch, thor):
+    import flash_rt
+    from flash_rt.core.utils import norm_stats
+    from flash_rt.frontends.torch import _pi05_fused_lite_weights as lite
+    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4
+    from flash_rt.frontends.torch.pi05_thor_lite import Pi05TorchFrontendThorLite
+    from flash_rt.models.pi05 import adaptive
+
+    frontend = Pi05TorchFrontendThorLite if thor else Pi05TorchFrontendRtxFusedNvfp4
+    pipeline = SimpleNamespace(load_kernels=lambda: {}, BUFFERS={})
+    monkeypatch.setattr(frontend, "_backend", lambda self, compact: (pipeline, None))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(norm_stats, "load_norm_stats", lambda *a, **kw: {})
+    monkeypatch.setattr(adaptive, "Adaptive", lambda *a: SimpleNamespace())
+    kernels = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "flash_rt.flash_rt_kernels", kernels)
+    monkeypatch.setitem(vars(flash_rt), "flash_rt_kernels", kernels)
+    active = hashlib.sha256(b"other tokenizer").hexdigest()
+    monkeypatch.setattr(lite, "lite_tokenizer", lambda: (None, active))
+    (tmp_path / "model.safetensors").touch()
+    (tmp_path / "lite.pt").write_bytes(b"store")
+    heads = tmp_path / "heads"
+    heads.mkdir()
+    (heads / "readout.npz").touch()
+    (heads / "manifest.json").write_text(json.dumps({
+        "plan_a_sha256": digest(tmp_path / "lite.pt"), "plan_a_stage": "a",
+        "tokenizer_sha256": hashlib.sha256(b"original").hexdigest(),
+    }))
+    with pytest.raises(ValueError, match="tokenizer digest mismatch"):
+        frontend(tmp_path, pi05_lite=tmp_path)
+
+
 def test_readout_is_tied_to_prefix_stage_and_store(tmp_path):
     ck = tmp_path / "ck"
     stats = ck / "assets/physical-intelligence/libero/norm_stats.json"
@@ -148,3 +181,30 @@ def test_readout_is_tied_to_prefix_stage_and_store(tmp_path):
     data.write_bytes(b"different weights")
     with pytest.raises(ValueError, match="Lite"):
         readout(tmp_path, ck, lite_store=data, tokenizer_sha256=tokenizer)
+
+
+@pytest.mark.parametrize("width", [3072, 16128])
+def test_thor_fit_reads_the_same_scale_atoms_as_deployment(tools, width):
+    from flash_rt.frontends.torch import _pi05_fused_lite_weights as lite
+    from flash_rt.frontends.torch import _pi05_thor_lite_weights as thor
+    from pi05_lite_fit.thor import _hidden
+
+    gen = torch.Generator().manual_seed(27)
+    pairs = torch.randint(256, (257, width // 2), dtype=torch.uint8, generator=gen)
+    scales = torch.randint(127, (384, width // 16), dtype=torch.uint8, generator=gen)
+    scratch = {"hidden": pairs.flatten(), "hidden_sf": thor.swizzle(scales).flatten()}
+    ids = torch.tensor([256, 254, 128, 127, 31, 32, 0])
+    actual = _hidden(scratch, len(pairs), width, ids)
+    assert torch.equal(actual, lite._decode(pairs[ids], scales[ids]))
+
+
+def test_thor_fa4_rejected_on_other_devices(tools, monkeypatch):
+    from pi05_lite_fit.runtime import is_thor
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    assert not is_thor()
+    with pytest.raises(ValueError, match="only available on Thor"):
+        is_thor(True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (11, 0))
+    assert is_thor() and is_thor(True)

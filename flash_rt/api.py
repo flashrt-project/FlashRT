@@ -384,7 +384,7 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             graph control, independent of infer(use_dit_graph=...). None keeps
             the frontend default.
         pi05_lite: directory with the calibrated Lite prefix and readouts.
-            Selects adaptive NVFP4 on Pi0.5 torch SM120. Omit num_steps.
+            Selects adaptive NVFP4 on Pi0.5 torch SM120 or Jetson Thor. Omit num_steps.
             See docs/pi05_lite.md.
         draft_checkpoint: Ora only. The DFlash 2 drafter directory paired with
             the policy (text turns are verified by the policy, so the drafter
@@ -595,6 +595,11 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             raise ValueError("pi05_lite requires Pi0.5 torch fused NVFP4")
         if num_steps is not None:
             raise ValueError("Pi0.5 Lite uses adaptive denoising, omit num_steps")
+        lite_preset_options = (
+            any(v is not None for v in (fp4_layers, use_awq, awq_alpha, use_p1_split_gu, encoder_p1_combiner))
+            or use_fp4_encoder_attn is False or use_fp4_siglip_ffn is False
+            or encoder_down_variant != 7 or decoder_gate_up_variant != 10
+        )
         use_fp4 = True
     for name, value in (("fuse_image_embeds", fuse_image_embeds),
                         ("use_backbone_graph", use_backbone_graph)):
@@ -860,8 +865,14 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
 
     from flash_rt.hardware import detect_arch, resolve_pipeline_class
     arch = detect_arch() if hardware == "auto" else hardware
-    if pi05_lite is not None and arch != "rtx_sm120":
-        raise ValueError("pi05_lite requires rtx_sm120")
+    if pi05_lite is not None and arch not in ("rtx_sm120", "thor"):
+        raise ValueError("pi05_lite requires rtx_sm120 or thor")
+    if pi05_lite is not None and arch == "thor":
+        if lite_preset_options:
+            raise ValueError("Pi0.5 Lite has fixed NVFP4 layers and kernels, omit Thor preset overrides")
+        if (action_horizon not in (None, 10) or action_dim not in (None, 7)
+                or state_prompt_fixed_max_len is not None or state_prompt_mode != "exact"):
+            raise ValueError("Pi0.5 Lite requires exact prompt lengths and 10x7 LIBERO actions")
     if config == "groot_n17" and arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4"):
         if use_fp4 or use_fp16:
             raise ValueError(
@@ -1131,7 +1142,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 "framework='torch', hardware='thor'; got "
                 f"config={config!r}, framework={framework!r}, hardware={arch!r}")
 
-    pipe_cls = resolve_pipeline_class(config, framework, arch)
+    if pi05_lite is not None and arch == "thor":
+        from flash_rt.frontends.torch.pi05_thor_lite import Pi05TorchFrontendThorLite
+        pipe_cls = Pi05TorchFrontendThorLite
+        # Lite owns its NVFP4 projections. Never fall back to the FP8 preset.
+        use_fp4 = False
+    else:
+        pipe_cls = resolve_pipeline_class(config, framework, arch)
 
     # GROOT N1.7 on RTX defaults to the framework-conforming FP8 frontend.
     # rtx_sm120 keeps the historical shared-base registration and is refined

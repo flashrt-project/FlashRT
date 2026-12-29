@@ -267,13 +267,19 @@ def _decode(pairs, scales):
             * fused._scale_values(scales).unsqueeze(-1)).flatten(-2)
 
 
-def unpack_wide(data, unit, n, k):
-    """Inverse of fused.wide_weight for offline calibration and verification."""
+def wide_components(data, n, k):
+    """Undo the SM120 lane permutation while keeping all FP4 and scale bits."""
     blocks = data.reshape(k // 128, n // 32, 2, 1152)
     pairs = blocks[..., :1024].reshape(k // 128, n // 32, 2, 2, 8, 4, 2, 2, 4)
     pairs = pairs.permute(1, 3, 6, 4, 0, 2, 7, 5, 8).reshape(n, k // 2)
     scales = blocks[..., 1024:].reshape(k // 128, n // 32, 2, 8, 4, 4)
     scales = scales.permute(1, 4, 3, 0, 2, 5).reshape(n, k // 16)
+    return pairs, scales
+
+
+def unpack_wide(data, unit, n, k):
+    """Inverse of fused.wide_weight for offline calibration and verification."""
+    pairs, scales = wide_components(data, n, k)
     return _decode(pairs, scales) * unit
 
 

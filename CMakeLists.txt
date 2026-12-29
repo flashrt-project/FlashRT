@@ -1086,7 +1086,7 @@ endif()
 if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
   message(STATUS "Pi0.5 fused NVFP4 kernels: ENABLED (SM120)")
   add_library(pi05_fused_sm120_obj OBJECT
-    csrc/kernels/pi05/sm120/pi05_fused_transfers.cu
+    csrc/kernels/pi05/pi05_graph_io.cu
     csrc/kernels/pi05/sm120/pi05_fused_vision.cu
     csrc/kernels/pi05/sm120/pi05_fused_rows.cu
     csrc/kernels/pi05/sm120/pi05_fused_language.cu
@@ -1103,10 +1103,30 @@ if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
       ${GPU_GENCODE}
     >
   )
+else()
+  message(STATUS "Pi0.5 fused NVFP4 kernels: DISABLED")
+endif()
+
+option(FLASHRT_ENABLE_PI05_THOR "Build optimized Pi0.5 SM110 kernels" OFF)
+option(FLASHRT_ENABLE_PI05_THOR_LITE "Build Pi0.5 Lite with native SM110 NVFP4 GEMMs" OFF)
+if(FLASHRT_ENABLE_PI05_THOR_LITE)
+  if(NOT GPU_ARCH STREQUAL "110" OR NOT FLASHRT_ENABLE_PI05_THOR)
+    message(FATAL_ERROR "FLASHRT_ENABLE_PI05_THOR_LITE requires GPU_ARCH=110 and FLASHRT_ENABLE_PI05_THOR=ON")
+  endif()
+  message(STATUS "Pi0.5 Lite kernels: ENABLED (SM110)")
+  add_library(pi05_thor_lite_obj OBJECT
+    csrc/kernels/pi05/pi05_graph_io.cu
+    csrc/kernels/pi05/thor/pi05_lite.cu)
+  set_target_properties(pi05_thor_lite_obj PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(pi05_thor_lite_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3 --ftz=true --fmad=false ${GPU_GENCODE}>)
+endif()
+
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4 OR FLASHRT_ENABLE_PI05_THOR_LITE)
   # Optional CUDA graph control for the adaptive denoising schedule.
   # This small target can also be built next to an existing fused extension.
   add_library(flash_rt_pi05_adaptive SHARED EXCLUDE_FROM_ALL
-    csrc/kernels/pi05/sm120/pi05_adaptive.cu)
+    csrc/kernels/pi05/pi05_adaptive.cu)
   set_target_properties(flash_rt_pi05_adaptive PROPERTIES
     CUDA_STANDARD 17
     CUDA_VISIBILITY_PRESET default
@@ -1115,8 +1135,6 @@ if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
   target_compile_options(flash_rt_pi05_adaptive PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false -O3 ${GPU_GENCODE}>)
   install(TARGETS flash_rt_pi05_adaptive LIBRARY DESTINATION flash_rt OPTIONAL)
-else()
-  message(STATUS "Pi0.5 fused NVFP4 kernels: DISABLED")
 endif()
 
 # ── GR00T N1.7 and Pi0.5 fused pipelines (sm_89) ──
@@ -3158,6 +3176,11 @@ if(FLASHRT_ENABLE_GROOT_N17_FUSED)
     FLASHRT_HAVE_GROOT_N17_FUSED=1)
 endif()
 
+if(FLASHRT_ENABLE_PI05_THOR_LITE)
+  target_sources(flash_rt_kernels PRIVATE $<TARGET_OBJECTS:pi05_thor_lite_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_PI05_THOR_LITE=1)
+endif()
+
 if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:pi05_fused_sm120_obj>)
@@ -3519,7 +3542,6 @@ else()
 endif()
 
 # Optional Pi0.5 Thor lowering. Shared kernels and other hardware stay unchanged.
-option(FLASHRT_ENABLE_PI05_THOR "Build optimized Pi0.5 SM110 kernels" OFF)
 if(FLASHRT_ENABLE_PI05_THOR)
   if(NOT GPU_ARCH STREQUAL "110" OR NOT ENABLE_SM100_CUTLASS)
     message(FATAL_ERROR "FLASHRT_ENABLE_PI05_THOR requires GPU_ARCH=110 and SM100 CUTLASS")
@@ -3548,6 +3570,14 @@ if(FLASHRT_ENABLE_PI05_THOR)
   target_compile_definitions(pi05_thor_obj PRIVATE CUTLASS_ARCH_MMA_SM100_SUPPORTED=1 CUTLASS_ENABLE_GDC_FOR_SM100=1)
   pybind11_add_module(flash_rt_pi05_thor csrc/kernels/pi05/thor/pi05_bindings.cpp)
   target_sources(flash_rt_pi05_thor PRIVATE $<TARGET_OBJECTS:pi05_thor_obj>)
+  if(FLASHRT_ENABLE_PI05_THOR_LITE)
+    target_compile_definitions(flash_rt_pi05_thor PRIVATE FLASHRT_HAVE_PI05_THOR_LITE=1)
+    add_dependencies(flash_rt_pi05_thor flash_rt_pi05_adaptive)
+    set_property(SOURCE
+      csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_geglu_il_sm100.cu
+      csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_variants_earlyb.cu
+      APPEND PROPERTY COMPILE_DEFINITIONS FLASHRT_HAVE_PI05_THOR_LITE=1)
+  endif()
   target_include_directories(flash_rt_pi05_thor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
   target_link_libraries(flash_rt_pi05_thor PRIVATE CUDA::cudart)
   set_target_properties(flash_rt_pi05_thor PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)

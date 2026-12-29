@@ -101,7 +101,7 @@ struct Variant {
   }
   static int run_impl(void const* A, void const* SFA, void const* B, void const* SFB,
                       void* D, int M, int N, int K, float alpha, float beta, cudaStream_t stream,
-                      PhaseCtaParams const* phase) {
+                      PhaseCtaParams const* phase, bool pdl = flash_rt::fp4::pdl_launch()) {
     if constexpr (Swapped) { std::swap(A, B); std::swap(SFA, SFB); std::swap(M, N); }
     auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, {M, K, 1});
     auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, {N, K, 1});
@@ -162,7 +162,7 @@ struct Variant {
     if (ws_sz > 0 && cudaMalloc(&ws, ws_sz) != cudaSuccess) return -1;
     st = gemm.initialize(args, ws, stream);
     if (st != cutlass::Status::kSuccess) { if (ws) cudaFree(ws); return static_cast<int>(st) | 0x20000; }
-    st = gemm.run(stream, nullptr, flash_rt::fp4::pdl_launch());
+    st = gemm.run(stream, nullptr, pdl);
     if (ws) cudaFree(ws);
     return (st == cutlass::Status::kSuccess) ? 0 : (static_cast<int>(st) | 0x30000);
   }

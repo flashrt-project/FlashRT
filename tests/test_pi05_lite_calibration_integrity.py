@@ -127,7 +127,10 @@ def test_reject_store_from_another_calibration(inputs, tmp_path, monkeypatch, ol
     assert not (tmp_path / "heads").exists()
 
 
-def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch):
+@pytest.mark.parametrize("thor", [False, True])
+def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch, thor):
+    from pi05_lite_fit import runtime
+
     from flash_rt.models.pi05.adaptive import readout
 
     def save(path, data):
@@ -143,8 +146,15 @@ def test_fit_binds_heads_to_corpus_tokenizer(inputs, tmp_path, monkeypatch):
     np.savez(fixture, n=0)
     tokenizer = inputs.z["tokenizer_sha256"]
     model = SimpleNamespace(set_prompt=lambda _: None, calibrate=lambda _: None, _arguments={"expert": {"steps": []}})
+
+    def build(expected_thor):
+        assert thor == expected_thor
+        return model
+
+    monkeypatch.setattr(runtime, "is_thor", lambda use_fa4: thor)
     monkeypatch.setitem(sys.modules, "flash_rt.frontends.torch.pi05_rtx_fused_nvfp4",
-                        SimpleNamespace(_FusedFrontend=lambda *a, **kw: model))
+                        SimpleNamespace(_FusedFrontend=lambda *a, **kw: build(False)))
+    monkeypatch.setitem(sys.modules, "pi05_lite_fit.thor", SimpleNamespace(FitFrontend=lambda *a: build(True)))
     monkeypatch.setattr(inputs.data, "deterministic", lambda: None)
     monkeypatch.setattr(inputs.data, "save", save)
     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *_: None)

@@ -24,10 +24,12 @@ OpenPI FP32 provides the reference actions.
 
 ## Environments
 
-Use Linux on SM120. The reference run used an RTX 5090, CUDA 13.2, PyTorch
-2.12.0a0 in NGC 26.05 and CUTLASS 4.4.2. Build the two targets in the
-[Lite build instructions](pi05_lite.md#build) and keep the repository's
-eight activation-calibration frames at `examples/thor/assets/pi05_libero.npz`.
+Use Linux on [SM120](pi05_lite.md#build) or [Jetson AGX Thor](pi05_lite_thor.md#build).
+The original run used an RTX 5090, CUDA 13.2, PyTorch 2.12.0a0 in NGC 26.05
+and CUTLASS 4.4.2. On Thor, pass `--use-fa4` to the `check` and `fit`
+stages; see [Pi0.5 Lite on Jetson AGX Thor](pi05_lite_thor.md) for the Thor
+build, closed-loop runs and measurements. Keep the repository's eight
+activation-calibration frames at `examples/thor/assets/pi05_libero.npz`.
 Run all commands from the FlashRT checkout. Use a directory outside the
 checkout for the recordings and the environments. Install the training
 data dependencies in the interpreter that runs `reproduce_pi05_lite.py`.
@@ -88,11 +90,18 @@ ulimit -Sn 4096
 Start with an empty `RUN`. The `cal` stage reads the pinned
 [LIBERO training split](https://huggingface.co/datasets/physical-intelligence/libero/tree/a4336d589d589045d1c56423ffdf3b88a0e19b1f).
 It runs on CPU and requires no model, tokenizer or simulator. The `fit`
-stage uses FlashRT on the RTX 5090.
+stage uses FlashRT on the evaluation GPU (SM120 or SM110). To use FA4 on
+Thor, append `--use-fa4` to the `fit` command.
 
 ```bash
 python tools/reproduce_pi05_lite.py --stage cal --out "$RUN"
 python tools/reproduce_pi05_lite.py --stage fit --checkpoint "$CK" --out "$RUN"
+```
+
+For the original RTX 5090 configuration, verify the reference files with
+the [checksum list](../tools/pi05_lite_fit/bundle.sha256).
+
+```bash
 checksums="$PWD/tools/pi05_lite_fit/bundle.sha256"
 (cd "$RUN" && sha256sum --check "$checksums")
 ```
@@ -134,8 +143,10 @@ gains on the first eight of those 152 fit observations. These are separate
 from the eight examples used by the inference pipeline.
 
 The [checksums](../tools/pi05_lite_fit/bundle.sha256) cover the calibration
-files, teacher targets, selector outputs and Lite bundle. The reference
-`model.safetensors` has SHA-256
+files, teacher targets, selector outputs and Lite bundle of the original
+RTX 5090 run. Use these checksums only for that reference run. A fresh
+Thor fit uses native activations and can produce different trajectories
+and weights. The reference `model.safetensors` has SHA-256
 `ebd56fb5f295a0432aad50516e1c6346b9568a12a1ac0179c9f7a61aa9720159`.
 The reference sampler used Python 3.12.3, NumPy 2.1.0, PyArrow 24.0.0,
 Pillow 12.2.0 and zlib 1.3 on Linux. Image decoders or archive formats can

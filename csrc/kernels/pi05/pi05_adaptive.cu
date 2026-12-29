@@ -1,4 +1,4 @@
-// SM120 Pi0.5. A completed first expert evaluation chooses one pre-built tail.
+// Pi0.5 on SM110 and SM120. A completed first expert evaluation chooses one pre-built tail.
 // The reduction sees exactly the ten physical gripper coordinates. Every graph
 // launch sets its own predicate, independently of all preceding observations.
 #include <cuda_runtime.h>

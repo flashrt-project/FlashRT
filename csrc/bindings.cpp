@@ -118,7 +118,7 @@
 #elif defined(FLASHRT_FP8_PREFILL)
 #include "kernels/fp8_prefill_fp16.cuh"
 #endif
-#if defined(FLASHRT_HAVE_GROOT_N17_FUSED) || defined(FLASHRT_HAVE_PI05_FUSED_NVFP4)
+#if defined(FLASHRT_HAVE_GROOT_N17_FUSED) || defined(FLASHRT_HAVE_PI05_FUSED_NVFP4) || defined(FLASHRT_HAVE_PI05_THOR_LITE)
 #define FLASHRT_HAVE_FUSED_PIPELINE
 #include "kernels/fused_sm120/fused_registry.h"
 #include "runtime/graph_host_call.h"
@@ -14209,6 +14209,9 @@ m.def("hyvla_vit_add_layer_norm_to_fp8_block128_bf16",
 #endif
 #ifdef FLASHRT_HAVE_PI05_FUSED_NVFP4
     bind_fused_kernels<flash_rt::fused::pi05::Model>(m, "pi05_fused_nvfp4_kernels", "pi05_fused_nvfp4_kernel_handle");
+#endif
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+    bind_fused_kernels<flash_rt::fused::pi05::Model>(m, "pi05_thor_lite_kernels", "pi05_thor_lite_kernel_handle");
 #endif
 #ifdef FLASHRT_HAVE_FUSED_PIPELINE
     using flash_rt::GraphHostCall;

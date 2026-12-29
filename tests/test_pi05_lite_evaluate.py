@@ -46,6 +46,26 @@ def encode(text, state):
     return [2, 3] if state is None else [2, 3, 4]
 
 
+def test_thor_fixture_uses_paired_views_and_fp16_noise(api, recording):
+    def prompt(text, state):
+        assert text == "pick up the black bowl and place it on the plate" and state is None
+        return [2, 3]
+
+    z, rows, _, identity = api.reference.prepare_thor_fixture(recording.parent, api.FIXTURE, prompt)
+    assert len(rows) == 8
+    assert identity["observations_sha256"] == api.reference.digest(api.FIXTURE)
+    with np.load(api.FIXTURE, allow_pickle=False) as fixture:
+        for i, row in enumerate(rows):
+            assert row.frame == i and not row.state and row.tokens == [2, 3]
+            np.testing.assert_array_equal(z["images"][i, 0], fixture[f"img_{i}"])
+            np.testing.assert_array_equal(z["images"][i, 1], fixture[f"wrist_{i}"])
+            noise = np.random.RandomState(20261007 + i).randn(10, 32).astype(np.float16)
+            assert row.noise.shape == (1, 10, 32) and row.noise.dtype == np.float32
+            np.testing.assert_array_equal(row.noise[0], noise.astype(np.float32))
+    with pytest.raises(ValueError, match="token count"):
+        api.reference.prepare_thor_fixture(recording.parent, api.FIXTURE, lambda *_: [])
+
+
 def test_replay_uses_episode_offsets_and_paired_draws(api, recording):
     z, rows, _, identity = api.reference.prepare(recording.parent, recording, encode, None)
     assert [r.frame for r in rows if r.state] == [0, 5, 9]

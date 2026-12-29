@@ -90,16 +90,10 @@ class _FusedFrontend:
         if adaptive_window is not None and denoise_schedule != "adaptive":
             raise ValueError("adaptive_window requires the adaptive schedule")
         self._lite_store = None
-        self._pipeline, self._tables = P, prompt_tables
-        if lite_store is not None:
-            from flash_rt.frontends.torch import _pi05_fused_lite_weights as aw
-            from flash_rt.models.pi05 import pipeline_rtx_fused_lite as ap
-            if weights is not None:
-                raise ValueError("lite_store requires an on-disk checkpoint")
-            self._pipeline, self._tables = ap, aw.prompt_tables
+        if lite_store is not None and weights is not None:
+            raise ValueError("lite_store requires an on-disk checkpoint")
         grid = P.denoise_grid(num_steps, denoise_schedule)
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
-            raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
+        self._pipeline, self._tables = self._backend(lite_store is not None)
         self._lifecycle_lock, self._reload_failed = threading.RLock(), False      # of `serialized`
         self.num_views, self.chunk_size, self._num_steps = P.VIEWS, int(chunk_size), len(grid)
         self.latency_records: list = []
@@ -131,18 +125,19 @@ class _FusedFrontend:
                 from flash_rt.models.pi05.adaptive import readout
                 tokenizer_sha256 = None
                 if lite_store is not None:
-                    self._lite_tokenize, tokenizer_sha256 = aw.lite_tokenizer()
+                    from flash_rt.frontends.torch._pi05_fused_lite_weights import lite_tokenizer
+
+                    self._lite_tokenize, tokenizer_sha256 = lite_tokenizer()
                 heads = readout(adaptive_readout, checkpoint_dir, lite_store=lite_store,
                                 tokenizer_sha256=tokenizer_sha256)
                 self._adaptive.heads = {
                     code: torch.from_numpy(head).to(self.device).contiguous() for code, head in heads.items()
                 }
             self._checkpoint = Checkpoint(self._checkpoint_path if weights is None else weights, self.device)
-            if lite_store is None:
-                self._weights = Weights(self._checkpoint, grid)
-            else:
-                self._lite_store = aw.Store(lite_store, self.device)
-                self._weights = aw.Weights(self._checkpoint, grid, self._lite_store)
+            if lite_store is not None:
+                from flash_rt.frontends.torch._pi05_fused_lite_weights import Store
+                self._lite_store = Store(lite_store, self.device)
+            self._weights = self._make_weights(grid)
             self._buffers = {name: torch.zeros(size, dtype=torch.uint8, device=self.device)
                              for name, size in sizes.items()}
         self._stream = torch.cuda.Stream(self.device)
@@ -154,6 +149,21 @@ class _FusedFrontend:
         self._prompt_pipeline_cache: dict = {}
         self._tokens = np.zeros(P.MAX_TOKENS, np.uint32)
         torch.cuda.synchronize()
+
+    def _backend(self, compact):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+            raise RuntimeError("the fused NVFP4 Pi0.5 pipeline runs on SM120")
+        if compact:
+            from flash_rt.frontends.torch import _pi05_fused_lite_weights as aw
+            from flash_rt.models.pi05 import pipeline_rtx_fused_lite as ap
+            return ap, aw.prompt_tables
+        return P, prompt_tables
+
+    def _make_weights(self, grid):
+        if self._lite_store is None:
+            return Weights(self._checkpoint, grid)
+        from flash_rt.frontends.torch import _pi05_fused_lite_weights as aw
+        return aw.Weights(self._checkpoint, grid, self._lite_store)
 
     # ── Prompt ────────────────────────────────────────────────────────────
 
@@ -167,7 +177,8 @@ class _FusedFrontend:
 
     def _set_tokens(self, ids, *, state=False) -> None:
         ids = np.asarray(ids, np.int64)
-        P.Layout(ids.size)                                   # refuses a length there are no kernels for
+        if not 1 <= ids.size <= P.MAX_TOKENS:
+            raise ValueError(f"the fused NVFP4 Pi0.5 pipeline takes prompts of 1 to {P.MAX_TOKENS} tokens, got {ids.size}")
         if ids.min() < 0 or ids.max() >= self._weights.vocabulary:
             raise ValueError(f"token ids of 0 to {self._weights.vocabulary - 1} expected, got {ids.min()} to {ids.max()}")
         tokens = np.zeros(P.MAX_TOKENS, np.uint32)
@@ -234,8 +245,8 @@ class _FusedFrontend:
             self._checkpoint = None
         if verbose:
             logger.info("Pi0.5 gains: %s", self.gains)
-        self.calibrated = True
         self._graph(self.current_prompt_len)
+        self.calibrated = True
 
     def calibrate_with_real_data(self, sample_observations) -> None:
         """Alias of :meth:`calibrate`."""
@@ -366,6 +377,22 @@ class _FusedFrontend:
                 pass
 
 
+def _lite_options(pi05_lite, num_steps, weights):
+    options = {}
+    if pi05_lite is not None:
+        if num_steps is not None:
+            raise ValueError("Pi0.5 Lite uses adaptive denoising, omit num_steps")
+        if weights is not None:
+            raise ValueError("Pi0.5 Lite requires an on-disk checkpoint")
+        root = pathlib.Path(pi05_lite)
+        for path in (root / "lite.pt", root / "heads/manifest.json", root / "heads/readout.npz"):
+            if not path.is_file():
+                raise FileNotFoundError(f"missing Pi0.5 Lite artifact: {path}. See docs/pi05_lite.md")
+        options = dict(lite_store=root / "lite.pt", denoise_schedule="adaptive",
+                       adaptive_readout=root / "heads", adaptive_window=5)
+    return options
+
+
 class Pi05TorchFrontendRtxFusedNvfp4(_FusedFrontend):
     """Run Fused, or supply a calibrated Lite directory for adaptive inference.
 
@@ -384,18 +411,7 @@ class Pi05TorchFrontendRtxFusedNvfp4(_FusedFrontend):
     def __init__(self, checkpoint_dir, num_views: int = P.VIEWS, chunk_size: int = P.HORIZON, num_steps: int | None = None,
                  vision_pool_factor: int = 1, vision_num_layers: "int | None" = None, cache_frames: int = 1,
                  state_prompt_mode: str = "exact", weights=None, *, pi05_lite=None):
-        options = {}
-        if pi05_lite is not None:
-            if num_steps is not None:
-                raise ValueError("Pi0.5 Lite uses adaptive denoising, omit num_steps")
-            if weights is not None:
-                raise ValueError("Pi0.5 Lite requires an on-disk checkpoint")
-            root = pathlib.Path(pi05_lite)
-            for path in (root / "lite.pt", root / "heads/manifest.json", root / "heads/readout.npz"):
-                if not path.is_file():
-                    raise FileNotFoundError(f"missing Pi0.5 Lite artifact: {path}. See docs/pi05_lite.md")
-            options = dict(lite_store=root / "lite.pt", denoise_schedule="adaptive",
-                           adaptive_readout=root / "heads", adaptive_window=5)
+        options = _lite_options(pi05_lite, num_steps, weights)
         super().__init__(checkpoint_dir, num_views=num_views, chunk_size=chunk_size, num_steps=num_steps,
                          vision_pool_factor=vision_pool_factor, vision_num_layers=vision_num_layers,
                          cache_frames=cache_frames, state_prompt_mode=state_prompt_mode, weights=weights, **options)

@@ -66,6 +66,18 @@ def test_full_pipeline_commands_use_only_fresh_inputs(recipe, tmp_path):
     assert not dest.exists()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_thor_fa4_only_reaches_the_policy_and_fitting(recipe, tmp_path, enabled):
+    args = recipe.parse_args(_args(tmp_path) + (["--use-fa4"] if enabled else []))
+    for stage, cmd in recipe.commands(args):
+        needs_attention = (
+            stage in ("replay", "closed")
+            or (stage == "check" and "policy" in cmd)
+            or (stage == "fit" and "tools/pi05_lite_teacher.py" not in cmd)
+        )
+        assert cmd.count("--use-fa4") == int(enabled and needs_attention)
+
+
 def test_teacher_check_does_not_claim_an_openpi_reference(recipe, tmp_path):
     a = recipe.parse_args(_args(tmp_path) + ["--reference", "teacher", "--policy-launcher", "./policy"])
     calls = list(recipe.commands(a))

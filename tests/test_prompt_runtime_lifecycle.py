@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,39 @@ class _FakeAttnBackend:
 
     def set_fixed_shape(self, enabled):
         self._fixed_shape = bool(enabled)
+
+
+def _rtx_frontend(frontend, pipeline):
+    """Exercise the public prompt cache without allocating a GPU model."""
+    pipe = object.__new__(frontend)
+    pipe._pipeline_cls = pipeline
+    pipe._lifecycle_lock = threading.RLock()
+    pipe._reload_failed = False
+    pipe.use_cuda_graph = False
+    pipe._denoise_trace = False
+    pipe._prefix_features = False
+    pipe._sde = False
+    pipe._rl_config = None
+    pipe.embedding_weight = None
+    pipe.max_prompt_len = 200
+    pipe.num_views = 2
+    pipe.chunk_size = 10
+    pipe._num_steps = 10
+    pipe._vision_pool_factor = 1
+    pipe._vision_num_layers = 27
+    pipe.pipeline = None
+    pipe.current_prompt_len = 0
+    pipe._prompt_pipeline_cache = {}
+    pipe._fixed_pipeline = None
+    pipe._state_prompt_mode = "exact"
+    pipe.graph_recorded = False
+    pipe.calibrated = False
+    pipe.gemm = None
+    pipe.fvk = None
+    pipe.attn_backend = _FakeAttnBackend()
+    pipe._build_pipeline_weights = lambda: {}
+    pipe._pipeline_precision_kwargs = lambda: {}
+    return pipe
 
 
 def test_pi05_rtx_caches_recurring_state_prompt_lengths(monkeypatch):
@@ -39,30 +73,9 @@ def test_pi05_rtx_caches_recurring_state_prompt_lengths(monkeypatch):
         prompt_len = next(lengths)
         return torch.zeros(prompt_len, 8, dtype=torch.bfloat16), prompt_len
 
-    pipe = object.__new__(pi05_rtx.Pi05TorchFrontendRtx)
-    pipe._rl_config = None
-    pipe.embedding_weight = None
-    pipe.max_prompt_len = 200
-    pipe.num_views = 2
-    pipe.chunk_size = 10
-    pipe._num_steps = 10
-    pipe._vision_pool_factor = 1
-    pipe._vision_num_layers = 27
-    pipe.pipeline = None
-    pipe.current_prompt_len = 0
-    pipe._prompt_pipeline_cache = {}
-    pipe._fixed_pipeline = None
-    pipe._state_prompt_mode = "exact"
-    pipe.graph_recorded = False
-    pipe.calibrated = False
-    pipe.gemm = None
-    pipe.fvk = None
-    pipe.attn_backend = _FakeAttnBackend()
-    pipe._build_pipeline_weights = lambda: {}
-    pipe._pipeline_precision_kwargs = lambda: {}
+    pipe = _rtx_frontend(pi05_rtx.Pi05TorchFrontendRtx, FakePipeline)
 
     monkeypatch.setattr(pi05_rtx, "_embed_prompt", fake_embed_prompt)
-    monkeypatch.setattr(pi05_rtx, "Pi05Pipeline", FakePipeline)
 
     state = np.zeros(8, dtype=np.float32)
     pipe.set_prompt("pick up", state=state)
@@ -101,27 +114,7 @@ def test_vla_model_warms_pi05_state_prompt_buckets(monkeypatch):
         prompt_len = next(lengths)
         return torch.zeros(prompt_len, 8, dtype=torch.bfloat16), prompt_len
 
-    pipe = object.__new__(pi05_rtx.Pi05TorchFrontendRtx)
-    pipe._rl_config = None
-    pipe.embedding_weight = None
-    pipe.max_prompt_len = 200
-    pipe.num_views = 2
-    pipe.chunk_size = 10
-    pipe._num_steps = 10
-    pipe._vision_pool_factor = 1
-    pipe._vision_num_layers = 27
-    pipe.pipeline = None
-    pipe.current_prompt_len = 0
-    pipe._prompt_pipeline_cache = {}
-    pipe._fixed_pipeline = None
-    pipe._state_prompt_mode = "exact"
-    pipe.graph_recorded = False
-    pipe.calibrated = False
-    pipe.gemm = None
-    pipe.fvk = None
-    pipe.attn_backend = _FakeAttnBackend()
-    pipe._build_pipeline_weights = lambda: {}
-    pipe._pipeline_precision_kwargs = lambda: {}
+    pipe = _rtx_frontend(pi05_rtx.Pi05TorchFrontendRtx, FakePipeline)
 
     def fake_calibrate(sample_observations):
         pipe.pipeline._graph = object()
@@ -131,7 +124,6 @@ def test_vla_model_warms_pi05_state_prompt_buckets(monkeypatch):
     pipe.calibrate_with_real_data = fake_calibrate
 
     monkeypatch.setattr(pi05_rtx, "_embed_prompt", fake_embed_prompt)
-    monkeypatch.setattr(pi05_rtx, "Pi05Pipeline", FakePipeline)
 
     model = VLAModel(pipe, framework="torch")
     image = np.zeros((224, 224, 3), dtype=np.uint8)

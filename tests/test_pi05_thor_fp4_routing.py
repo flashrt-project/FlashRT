@@ -108,6 +108,8 @@ def _install_stub_frontends(monkeypatch):
     for mod_name, cls_name, params in (
         ("flash_rt.frontends.torch.pi05_thor", "Pi05TorchFrontendThor",
          _FP8_PARAMS),
+        ("flash_rt.frontends.torch.pi05_thor_lite", "Pi05TorchFrontendThorLite",
+         ("num_views", "use_fa4", "pi05_lite", "state_prompt_mode")),
         ("flash_rt.frontends.torch.pi05_thor_fp4", "Pi05TorchFrontendThorFP4",
          _FP8_PARAMS + _FP4_EXTRA_PARAMS),
     ):
@@ -335,3 +337,22 @@ def test_frontend_defaults_cover_the_unexposed_preset_knobs(knob, param):
         assert bool(default) == bool(want)
     else:
         assert default == want
+
+
+@pytest.mark.parametrize("env", [False, True])
+def test_lite_selects_thor_without_legacy_fp8_fallback(monkeypatch, env):
+    from flash_rt import _extensions
+
+    monkeypatch.setattr(_extensions, "require", lambda *a, **kw: None)
+    _install_stub_frontends(monkeypatch)
+    _stub_fp4_extension(monkeypatch, available=False)
+    if env:
+        monkeypatch.setenv("FLASHRT_PI05_KERNEL_MODE", "lite")
+    else:
+        monkeypatch.delenv("FLASHRT_PI05_KERNEL_MODE", raising=False)
+    opts = {"use_fp4": True} if env else {"pi05_lite": "my-bundle"}
+    model = _load(monkeypatch, use_fa4=True, **opts)
+    assert type(model.pipeline)._stub_name == "Pi05TorchFrontendThorLite"
+    assert model.pipeline.kwargs["pi05_lite"] == ("/nonexistent/checkpoint/lite" if env else "my-bundle")
+    assert model.pipeline.kwargs["use_fa4"] is True
+    assert model.pipeline.kwargs["state_prompt_mode"] == "exact"
