@@ -451,7 +451,10 @@ def test_thor_takes_its_own_pipeline_and_names_what_it_does_not_compute(monkeypa
     (50, 5, 2, True, False, False), (10, 10, 2, True, True, False), (16, 10, 2, True, False, False)])
 def test_thor_nvfp4_takes_the_native_decoder_and_schedule_where_they_fit(monkeypatch, rows, steps, views, fa4, decoder,
                                                                          scheduled):
-    thor = pytest.importorskip("flash_rt.hosts.lerobot._pi05_thor", exc_type=ImportError)
+    try:
+        from flash_rt.hosts.lerobot import _pi05_thor as thor
+    except ImportError as why:
+        pytest.skip(f"the native Thor frontend does not import here: {why}")
     monkeypatch.setattr(thor.fa4_backend, "is_available", lambda: fa4)
     host = object.__new__(thor.HostPi05ThorFP4)
     host._chunk_size, host._asked_steps, host._asked_views = rows, steps, views
@@ -986,7 +989,8 @@ def test_the_converted_model_embeds_with_the_table_lerobot_trains():
     from safetensors.torch import load_file
     from flash_rt.frontends.torch.pi05_rtx import convert_pi05_safetensors
     _release()
-    weights = load_file(os.path.join(CKPT_PI05, "model.safetensors"))
+    weights = {name: weight for name, weight in load_file(os.path.join(CKPT_PI05, "model.safetensors")).items()
+               if not name.endswith(binding._EMBEDDINGS)}
     head, = (name for name in weights if name.endswith(binding._LM_HEAD))
     trained = weights[head] * 1.5
     converted = {}
