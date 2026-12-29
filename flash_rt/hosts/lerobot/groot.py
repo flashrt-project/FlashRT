@@ -299,7 +299,7 @@ class Frontends:
         return entry
 
 
-def build_frontend(policy, *, precision=None, hardware=None, batching="auto",
+def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, batching="auto",
                    **frontend_kwargs):
     """The native frontends computing ``policy``'s chunks, in a named precision tier.
 

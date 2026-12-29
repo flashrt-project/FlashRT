@@ -272,7 +272,7 @@ def _fused_frontend(policy, tier, hardware, checkpoint_dir, frontend_kwargs):
 
 
 def build_frontend(policy, *, precision=None, prompt_mode="fixed", checkpoint_dir=None,
-                   hardware=None, batching="auto", **frontend_kwargs):
+                   hardware=None, allow_unverified=False, batching="auto", **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks, in a named precision tier.
 
     The weights are the policy's own (``policy.state_dict()``, what it holds

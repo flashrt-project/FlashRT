@@ -118,7 +118,7 @@ def resolve_tier(precision, hardware: str) -> str:
     return _attach.resolve_tier(HARDWARE, precision, hardware)
 
 
-def build_frontend(policy, *, precision=None, hardware=None, **frontend_kwargs):
+def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks with the weights it holds now."""
     from flash_rt.hosts.lerobot._xvla_frontend import host_frontend_class
 

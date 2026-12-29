@@ -77,7 +77,7 @@ def _made(policy, views: int, make):
                     end=policy._paligemma_tokenizer.convert_tokens_to_ids(END), likely=_likely_tokens(policy))
 
 
-def build_frontend(policy, *, precision=None, hardware=None, num_views=None):
+def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, num_views=None):
     """The native frontend computing ``policy``'s tokens with the weights it holds now. ``num_views``: the robot's
     cameras, where they are fewer than the policy names; not given, the first batch tells."""
     from flash_rt.hosts.lerobot._pi0_fast_frontend import host_frontend_class

@@ -178,7 +178,9 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     without the wrapper.
 
     ``frontend`` is reused when given (no ``build_kwargs`` then), else built
-    by the binding's ``build_frontend`` with ``build_kwargs``.
+    by the binding's ``build_frontend`` with ``build_kwargs``. Of these,
+    ``allow_unverified`` has no effect; it is taken because configs written
+    for flash-rt 0.3.3 may have it.
 
     The calibration comes from, in this order: ``calibration`` as a dict or
     as the path of an existing file (checked against this frontend's model,

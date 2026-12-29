@@ -65,7 +65,7 @@ def native_tensors(state_dict) -> dict:
     return {name: names[name] for name in names.keys() if not name.endswith("language_model.embed_tokens.weight")}
 
 
-def build_frontend(policy, *, precision=None, hardware=None, **frontend_kwargs):
+def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks with the weights it holds now."""
     from flash_rt.hosts.lerobot._pi0_frontend import host_frontend_class
 

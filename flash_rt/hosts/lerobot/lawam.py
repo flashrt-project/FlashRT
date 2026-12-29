@@ -99,7 +99,7 @@ def native_config(policy, tier: str) -> dict:
     }
 
 
-def build_frontend(policy, *, precision=None, hardware=None, **frontend_kwargs):
+def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=False, **frontend_kwargs):
     """The native frontend computing ``policy``'s chunks with the weights it holds now."""
     from flash_rt.hosts.lerobot._lawam_frontend import host_frontend_class
 
