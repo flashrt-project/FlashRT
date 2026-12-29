@@ -120,10 +120,11 @@ In order, for the device the policy is on:
 
 If none works, the error gives the reason for each. The runtime never falls back to the policy's own forward pass.
 
-The build needs a CUDA toolkit of torch's major version (12.4 or later, 12.8 for SM120), g++, and `flash-rt[build]`
-(cmake, ninja, pybind11). It downloads the sources of the installed FlashRT version and CUTLASS, takes 6 to 14 minutes a
-model on a desktop and longer on a Jetson, and leaves the package and any checkout untouched. On a robot, run it
-beforehand:
+The build compiles the kernels of the model asked for, not everything a native build of FlashRT has. It needs a CUDA
+toolkit of torch's major version (12.4 or later, 12.8 for SM120) with the development files of cuBLAS, g++, and
+`flash-rt[build]` (cmake, ninja, pybind11). It downloads the sources of the installed FlashRT version and CUTLASS, takes
+6 to 14 minutes a model on a desktop and longer on a Jetson, and leaves the package and any checkout untouched. On a
+robot, run it beforehand:
 
 ```bash
 python -c "from flash_rt.hosts._native import ensure_native_extensions as e; e('pi05')"

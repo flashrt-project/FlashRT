@@ -42,7 +42,12 @@ def _made_with(name, monkeypatch, **options):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     policy = mock.MagicMock()
     del policy.model.get_base_model             # no adapter
-    binding.build_frontend(policy, hardware="rtx_sm120", **options)
+    try:
+        binding.build_frontend(policy, hardware="rtx_sm120", **options)
+    except ImportError as exc:
+        if "is not built" not in str(exc):
+            raise
+        pytest.skip(f"{name} needs the native extensions: {str(exc).splitlines()[0]}")
     return made
 
 

@@ -276,6 +276,15 @@ def _link_tree(source: pathlib.Path, tree: pathlib.Path) -> None:
             (tree / "flash_rt" / entry.name).symlink_to(entry)
 
 
+def _errors(lines: list) -> list:
+    """The lines that say what failed. CMake's first one says only where; what is missing follows it."""
+    found = []
+    for i, line in enumerate(lines):
+        if re.search(r"\berror\b|CMake Error|Killed|fatal", line, re.I):
+            found += lines[i:i + 4] if "CMake Error at" in line else [line]
+    return found[:8]
+
+
 def _run(command: list, log, what: str) -> None:
     """Run ``command`` into ``log``, saying every half minute how far it is."""
     log.write("$ " + " ".join(command) + "\n")
@@ -298,7 +307,7 @@ def _run(command: list, log, what: str) -> None:
         process.wait()
         raise
     if code:
-        errors = [x for x in tail if re.search(r"\berror\b|CMake Error|Killed|fatal", x, re.I)][:8] or tail[-8:]
+        errors = _errors(tail) or tail[-8:]
         raise BuildError(f"{what} failed (exit code {code}):\n  " + "\n  ".join(errors) + f"\nFull log: {log.name}")
 
 

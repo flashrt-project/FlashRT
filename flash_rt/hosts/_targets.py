@@ -9,8 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+# Kernel groups of single models that a native build has on by default. A build here has them only for a model that uses
+# them: they are compiled for nothing otherwise, and CUDA 12's ptxas refuses the first two on SM120.
+_GROUPS = {"FLASHRT_ENABLE_QWEN3_FP8_PREFILL": "OFF", "FLASHRT_ENABLE_MOTUS": "OFF", "FLASHRT_ENABLE_LINGBOT": "OFF",
+           "FLASHRT_ENABLE_AUDIO_CODEBOOK": "OFF"}
 # for the machine it is built on: no code for other architectures, no kernels of models no host binds
-_SLIM = {"CMAKE_BUILD_TYPE": "Release", "FLASHRT_SLIM_BUILD": "ON", "FA2_ARCH_NATIVE_ONLY": "ON"}
+_SLIM = {"CMAKE_BUILD_TYPE": "Release", "FLASHRT_SLIM_BUILD": "ON", "FA2_ARCH_NATIVE_ONLY": "ON", **_GROUPS}
 _RTX = ("flash_rt_kernels", "flash_rt_fa2")
 
 
@@ -65,11 +69,13 @@ MODELS = {
     "groot_n17-fused": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_GROOT_N17_FUSED": "ON"}, toolkit=(13, 0)),
                         "rtx_sm89": _and("rtx_sm89", options={"FLASHRT_ENABLE_FUSED_SM89": "ON"})},
     "vla_jepa": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_qwen3_vl_kernels"), toolkit=(13, 0),
-                                     options={**_SLIM, "FLASHRT_ENABLE_VLA_JEPA": "ON", "FLASHRT_BUILD_QWEN3_VL": "ON"})},
+                                     options={**_SLIM, "FLASHRT_ENABLE_VLA_JEPA": "ON", "FLASHRT_BUILD_QWEN3_VL": "ON",
+                                              "FLASHRT_ENABLE_QWEN3_FP8_PREFILL": "ON"})},
     "xvla": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_BUILD_XVLA": "ON"})},
     "lawam": {"rtx_sm120": Target(modules=(*_RTX, "flash_rt_lawam"), toolkit=(13, 0),
                                   options={**_SLIM, "FLASHRT_ENABLE_LAWAM": "ON"})},
-    "molmoact2": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_ENABLE_MOLMOACT2": "ON"}, toolkit=(13, 0))},
+    "molmoact2": {"rtx_sm120": Target(options={**_SLIM, "FLASHRT_ENABLE_MOLMOACT2": "ON",
+                                               "FLASHRT_ENABLE_QWEN3_FP8_PREFILL": "ON"}, toolkit=(13, 0))},
     "dm05": {"rtx_sm120": _and("rtx_sm120", options={"FLASHRT_ENABLE_DM05": "ON"}, modules=(*_RTX, "flash_rt_dm05"))},
 }
 
