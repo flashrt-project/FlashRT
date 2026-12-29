@@ -1,4 +1,4 @@
-"""Device-side selection of one Pi0.5 fused expert tail on SM120."""
+"""Device-side selection of one Pi0.5 expert tail on SM110 or SM120."""
 
 from __future__ import annotations
 
@@ -151,9 +151,7 @@ class Adaptive:
         avoids rounding a reconstructed velocity or repeating any transformer
         layers. The switch and return copy use full completion dependencies.
         """
-        codes = self.paths[state]
-
-        def tail(code, body):
+        def continuation(code, body):
             def add(name, after, **kwargs):
                 return body.add(
                     kernels[name],
@@ -164,7 +162,16 @@ class Adaptive:
 
             w = _steps(expert, code)
             start = add("expert_start", None, noise=b["inputs"] + P.NOISE_AT, x=b["a_x"])
-            node = P._remaining_steps(add, b, w, prompt, layout, start)
+            return P._remaining_steps(add, b, w, prompt, layout, start)
+
+        self.branch(graph, kernels, b, host, first, state, continuation)
+
+    def branch(self, graph, kernels, b, host, first, state, continuation):
+        """Attach each backend's tail, then the shared low-risk readout and host copy."""
+        codes = self.paths[state]
+
+        def tail(code, body):
+            node = continuation(code, body)
             if code == codes[0]:
                 factor = 0.15 if state else 0.10
                 if self.heads is None:

@@ -107,34 +107,42 @@ using Sm1xxBlkScaledConfig =
     typename Gemm::GemmKernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
 
 // ── Half-width (compact-store) instantiation — only the fusion op differs ──
-using FusionOperationHw = cutlass::epilogue::fusion::GeluMulCompactBlockScaleFactor<
+template <bool ScaleRows>
+using CompactOperation = cutlass::epilogue::fusion::GeluMulCompactBlockScaleFactor<
     OutputSFVectorSize,
     ElementD,
     ElementCompute,
     ElementSFD, LayoutSFDTag,
-    ElementC>;
+    ElementC, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest, ScaleRows>;
 
-using CollectiveEpilogueHw = typename cutlass::epilogue::collective::CollectiveBuilder<
+template <bool ScaleRows, class Tile = MmaTileShape, class Cluster = ClusterShape>
+using CompactEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     ArchTag, OperatorClass,
-    MmaTileShape, ClusterShape,
+    Tile, Cluster,
     cutlass::epilogue::collective::EpilogueTileAuto,
     ElementAccumulator, ElementAccumulator,
     ElementC, LayoutCTag, AlignmentC,
     ElementD, LayoutDTag, AlignmentD,
     cutlass::epilogue::collective::EpilogueScheduleAuto,
-    FusionOperationHw
+    CompactOperation<ScaleRows>
 >::CollectiveOp;
 
-using CollectiveMainloopHw = typename cutlass::gemm::collective::CollectiveBuilder<
+using FusionOperationHw = CompactOperation<false>;
+using CollectiveEpilogueHw = CompactEpilogue<false>;
+
+template <class Tile, class Cluster, class Epilogue>
+using CompactMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
     ArchTag, OperatorClass,
     ElementA, LayoutATag, AlignmentA,
     ElementB, LayoutBTag, AlignmentB,
     ElementAccumulator,
-    MmaTileShape, ClusterShape,
+    Tile, Cluster,
     cutlass::gemm::collective::StageCountAutoCarveout<
-        static_cast<int>(sizeof(typename CollectiveEpilogueHw::SharedStorage))>,
+        static_cast<int>(sizeof(typename Epilogue::SharedStorage))>,
     cutlass::gemm::collective::KernelScheduleAuto
 >::CollectiveOp;
+
+using CollectiveMainloopHw = CompactMainloop<MmaTileShape, ClusterShape, CollectiveEpilogueHw>;
 
 using GemmKernelHw = cutlass::gemm::kernel::GemmUniversal<
     Shape<int, int, int, int>,
@@ -320,7 +328,7 @@ static int run_geglu_il_hw(
     void*       compact_packed,
     void*       compact_sfa,
     int M, int N_il, int K,
-    cudaStream_t stream) {
+    cudaStream_t stream, float alpha = 1.f, float const* inv = nullptr, float gain = 1.f) {
   using StrideAT = typename GemmT::GemmKernel::StrideA;
   using StrideBT = typename GemmT::GemmKernel::StrideB;
   using StrideCT = typename GemmT::GemmKernel::StrideC;
@@ -354,6 +362,9 @@ static int run_geglu_il_hw(
         reinterpret_cast<ElementC*>(D_dummy), stride_C,
         reinterpret_cast<ElementD*>(D_dummy), stride_D }
   };
+  args.epilogue.thread.alpha = alpha;
+  args.epilogue.thread.norm_constant_ptr = inv;
+  args.epilogue.thread.output_gain = gain;
   args.epilogue.thread.compact_ptr    = reinterpret_cast<uint8_t*>(compact_packed);
   args.epilogue.thread.compact_sf_ptr = reinterpret_cast<uint8_t*>(compact_sfa);
 
@@ -400,6 +411,34 @@ int pi05_cutlass_fp4_gemm_geglu_il_hw_v10(
       A_packed, SFA, B_packed, SFB, D_dummy, compact_packed, compact_sfa,
       M, N_il, K, stream);
 }
+
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+namespace geglu_il {
+template <class Tile, class Cluster>
+struct LiteProduct {
+  using Epilogue = typename MakeNoD<CompactEpilogue<true, Tile, Cluster>>::type;
+  using Mainloop = CompactMainloop<Tile, Cluster, Epilogue>;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, Mainloop, Epilogue, void>;
+  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+};
+}  // namespace geglu_il
+
+int pi05_lite_geglu(void const* A, void const* SFA, void const* B, void const* SFB,
+                    void* dummy, void* out, void* sf, int m, int n, int k, float alpha,
+                    float const* inv, float gain, cudaStream_t stream) {
+  using namespace geglu_il;
+  // With 256 retained patches, two 256-row tiles cover every prompt.
+  // The full-width control starts at 513 rows and needs a third tile.
+  using Compact = LiteProduct<Shape<_256, _128, _256>, ClusterShape2Sm>::Gemm;
+  using Full = LiteProduct<MmaTileShape, ClusterShape>::Gemm;
+  if (m <= 512) {
+    return run_geglu_il_hw<Compact>(
+        A, SFA, B, SFB, dummy, out, sf, m, n, k, stream, alpha, inv, gain);
+  }
+  return run_geglu_il_hw<Full>(
+      A, SFA, B, SFB, dummy, out, sf, m, n, k, stream, alpha, inv, gain);
+}
+#endif
 
 int pi05_cutlass_fp4_gemm_geglu_il_hw_nod(
     void const* A_packed, void const* SFA,

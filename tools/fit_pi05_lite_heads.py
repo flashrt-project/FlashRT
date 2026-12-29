@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _pi05_lite_regression import PROMPT, replay, ridge
+from _pi05_lite_regression import PROMPT, replay, ridge, step_table
 from pi05_lite_teacher import PROMPTS, load_targets, provenance, target_metadata
 
 
@@ -46,6 +46,7 @@ def main():
     from pi05_lite_fit.data import corpus, deterministic, digest, save
 
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--use-fa4", action="store_true", help="Run the Thor prefix with FA4")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--observations", type=Path, required=True)
     p.add_argument("--teacher", type=Path, required=True)
@@ -81,11 +82,17 @@ def main():
     from flash_rt.models.pi05.adaptive import readout
 
     args.out.mkdir(parents=True, exist_ok=True)
-    model = _FusedFrontend(args.checkpoint, lite_store=args.store)
+    from pi05_lite_fit.runtime import backend_info, is_thor
+
+    if is_thor(args.use_fa4):
+        from pi05_lite_fit.thor import FitFrontend
+        model = FitFrontend(args.checkpoint, args.store, args.use_fa4)
+    else:
+        model = _FusedFrontend(args.checkpoint, lite_store=args.store)
     model.set_prompt(PROMPT)
     with np.load(args.fixture, allow_pickle=False) as f:
         model.calibrate([{"image": f[f"img_{i}"], "wrist_image": f[f"wrist_{i}"]} for i in range(int(f["n"]))])
-    full = {"steps": list(model._arguments["expert"]["steps"])}
+    full = {"steps": list(step_table(model))}
     heads, counts = {}, {}
     for mode, code in [("plain", "0479"), ("state", "069")]:
         # replay uses a fixed-grid graph. For the state branch, the ids must
@@ -96,6 +103,7 @@ def main():
     save(args.out / "readout.npz", heads)
     manifest = dict(
         **common,
+        **backend_info(model),
         format="pi05-plan-a-adaptive-v1",
         features=1070,
         routes=list(heads),

@@ -54,6 +54,13 @@ int pi05_cutlass_fp4_gemm_geglu_il_hw_v10(
     int M, int N_il, int K,
     cudaStream_t stream);
 
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+// Directly write GELU(alpha * gate * inv[row]) * (alpha * up * inv[row]) * gain as NVFP4.
+int pi05_lite_geglu(void const* A, void const* SFA, void const* B, void const* SFB,
+                    void* dummy, void* out, void* sf, int m, int n, int k, float alpha,
+                    float const* inv, float gain, cudaStream_t stream);
+#endif
+
 // No-D-store variants: identical contract, but the collective's own D store
 // is elided (D_dummy is never written; the pointer is still required for the
 // host-side TMA descriptor and may be the same small shared buffer).

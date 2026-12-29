@@ -31,6 +31,7 @@ def parse_args(argv=None):
         help="Local physical-intelligence/libero training dataset. By default, fetch the selected files from Hugging Face.",
     )
     p.add_argument("--resume", action="store_true", help="Resume an interrupted replay or closed stage")
+    p.add_argument("--use-fa4", action="store_true", help="Use FA4 in the Thor policy, fitting and evaluation")
     p.add_argument("--render-all", action="store_true", help="Render even the unused intermediate camera frames")
     p.add_argument(
         "--policy-launcher",
@@ -73,7 +74,8 @@ def commands(a):
     w = a.out
     data, model, fit = w / "recordings", w / "lite", w / "fit"
     ck = ["--checkpoint", a.checkpoint]
-    runtime = [*ck, "--jobs", str(a.jobs)]
+    attention = ["--use-fa4"] if a.use_fa4 else []
+    runtime = [*ck, "--jobs", str(a.jobs), *attention]
     if a.render_all:
         runtime.append("--render-all")
     if a.resume:
@@ -86,7 +88,7 @@ def commands(a):
         if stage == "check":
             script = "tools/pi05_lite_fit/check.py"
             yield "simulator", [a.sim_python, script, "simulator"]
-            yield stage, [*gpu, script, "policy", *ck, "--tokenizer", a.tokenizer]
+            yield stage, [*gpu, script, "policy", *ck, "--tokenizer", a.tokenizer, *attention]
             if a.reference == "openpi":
                 yield stage, [*op, script, "openpi", *ck, "--tokenizer", a.tokenizer]
         elif stage == "cal":
@@ -120,6 +122,7 @@ def commands(a):
                     *gpu,
                     "-u",
                     "tools/fit_pi05_selector.py",
+                    *attention,
                     *inputs,
                     "--out",
                     fit / "select",
@@ -135,6 +138,7 @@ def commands(a):
                     *gpu,
                     "-u",
                     "tools/fit_pi05_lite.py",
+                    *attention,
                     *ck,
                     "--rows",
                     fit / "select/rows.pt",
@@ -160,6 +164,7 @@ def commands(a):
                     *gpu,
                     "-u",
                     "tools/fit_pi05_lite_heads.py",
+                    *attention,
                     *inputs,
                     "--teacher",
                     fit / "teacher",

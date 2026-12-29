@@ -1,4 +1,4 @@
-"""Fit the compact FFNs of Pi0.5 Lite with actual SM120 operands.
+"""Fit the compact FFNs of Pi0.5 Lite with actual SM110 or SM120 operands.
 
 Use the paired --frames and --rows files and metrics.json from fit_pi05_selector.py.
 Each frame carries the demonstration manifest digest, its episode ID and
@@ -354,53 +354,54 @@ class Replay:
             out.append(residual(own["l_residual"], layout.rows)[ids])
         return torch.cat(out)
 
-    def fit_layer(self, index, layer, options):
-        samples = self.fit + self.held
-        n = sum(self.counts[j] for j in self.fit)
-        importance = torch.cat([self.states[j][3] for j in samples])
-        self._up(index, layer)
-        full, x = self.hidden(index, samples, stage="rows", output=True)
-        width = A.STAGES["a"][index]
-        group = 16 if options.group == "auto" and index < 16 else 1 if options.group == "auto" else int(options.group)
-        kept = channel_indices(full[:n], layer["down"], width, group=group, importance=importance[:n])
-        del full
-        if options.target == "fused":
-            self._down(index, *fused.wide_weight(layer["down"]))
-            target = self.ff_result(index, samples, "rows") - x
-        else:
-            target = dense_target(x, layer)
-        if not torch.isfinite(target).all():
-            raise ValueError(f"nonfinite layer-{index} target")
-        self._up(index, layer, kept)
-        h, _ = self.hidden(index, self.fit, stage="a")
-        w0 = layer["down"].index_select(1, kept)
-        fit = Ridge(h, target[:n], w0, importance[:n]) if options.ridge else None
-        del h
-        val = target[n:]
-        rw = importance[n:, None]
-        denom = (rw * val.square()).sum().clamp_min(1.0e-30)
-        losses, best, chosen = [], math.inf, None
-        for damping in (0.0, *options.ridge):
-            candidate = w0 if not damping else fit.solve(damping)
-            if not torch.isfinite(candidate).all():
-                raise ValueError(f"nonfinite layer-{index} regression")
-            packed, unit = fused.wide_weight(candidate)
-            self._down(index, packed, unit)
-            y = self.ff_result(index, self.held, "a") - x[n:]
-            score = float(torch.sqrt((rw * (y - val).square()).sum() / denom))
-            if not math.isfinite(score):
-                raise ValueError(f"nonfinite L{index} validation error")
-            losses.append({"ridge": damping, "relative_error": score})
-            if score < best:
-                best, chosen = score, (packed, unit, damping)
-        packed, unit, damping = chosen
-        self._down(index, packed, unit)
-        for j in samples:
-            self._ffn(index, j, "a", down=True)
-        entry = {"kept": kept.int().cpu(), "down": packed.cpu(), "unit": unit}
-        report = {"layer": index, "width": width, "group": group, "fit_rows": n, "val_rows": len(x) - n,
-                  "candidates": losses, "chosen": damping, "relative_error": best}
-        return entry, report
+
+def fit_layer(replay, index, layer, options):
+    samples = replay.fit + replay.held
+    n = sum(replay.counts[j] for j in replay.fit)
+    importance = torch.cat([replay.states[j][3] for j in samples])
+    replay._up(index, layer)
+    full, x = replay.hidden(index, samples, stage="rows", output=True)
+    width = A.STAGES["a"][index]
+    group = 16 if options.group == "auto" and index < 16 else 1 if options.group == "auto" else int(options.group)
+    kept = channel_indices(full[:n], layer["down"], width, group=group, importance=importance[:n])
+    del full
+    if options.target == "fused":
+        replay._down(index, *fused.wide_weight(layer["down"]))
+        target = replay.ff_result(index, samples, "rows") - x
+    else:
+        target = dense_target(x, layer)
+    if not torch.isfinite(target).all():
+        raise ValueError(f"nonfinite layer-{index} target")
+    replay._up(index, layer, kept)
+    h, _ = replay.hidden(index, replay.fit, stage="a")
+    w0 = layer["down"].index_select(1, kept)
+    fit = Ridge(h, target[:n], w0, importance[:n]) if options.ridge else None
+    del h
+    val = target[n:]
+    rw = importance[n:, None]
+    denom = (rw * val.square()).sum().clamp_min(1.0e-30)
+    losses, best, chosen = [], math.inf, None
+    for damping in (0.0, *options.ridge):
+        candidate = w0 if not damping else fit.solve(damping)
+        if not torch.isfinite(candidate).all():
+            raise ValueError(f"nonfinite layer-{index} regression")
+        packed, unit = fused.wide_weight(candidate)
+        replay._down(index, packed, unit)
+        y = replay.ff_result(index, replay.held, "a") - x[n:]
+        score = float(torch.sqrt((rw * (y - val).square()).sum() / denom))
+        if not math.isfinite(score):
+            raise ValueError(f"nonfinite L{index} validation error")
+        losses.append({"ridge": damping, "relative_error": score})
+        if score < best:
+            best, chosen = score, (packed, unit, damping)
+    packed, unit, damping = chosen
+    replay._down(index, packed, unit)
+    for j in samples:
+        replay._ffn(index, j, "a", down=True)
+    entry = {"kept": kept.int().cpu(), "down": packed.cpu(), "unit": unit}
+    report = {"layer": index, "width": width, "group": group, "fit_rows": n, "val_rows": len(x) - n,
+              "candidates": losses, "chosen": damping, "relative_error": best}
+    return entry, report
 
 
 def selector_inputs(rows_path, frames_path, limit):
@@ -432,12 +433,19 @@ def run(args):
     result = {"format": weights.FORMAT, "checkpoint": fingerprint, "rows": store.rows, "scored_in": A.SCORE_LAYER,
               "quotas": A.KEEP, "attention": store.attention, "ffn": {}}
     print("READY", len(train), len(valid), "checkpoint", fingerprint, flush=True)
-    replay = Replay(checkpoint, store, frames, train, valid, args)
+    from pi05_lite_fit.runtime import is_thor
+
+    if is_thor(args.use_fa4):
+        from pi05_lite_fit.thor import ThorReplay
+        replay = ThorReplay(checkpoint, store, frames, train, valid, args, row_weights)
+        report.update(backend="thor", use_fa4=args.use_fa4)
+    else:
+        replay = Replay(checkpoint, store, frames, train, valid, args)
     for i in range(P.LAYERS - 1):
         if (args.out.parent / "STOP").exists():
             raise InterruptedError("calibration stop requested")
         layer = checkpoint.language_layer(i)
-        entry, metrics = replay.fit_layer(i, layer, args)
+        entry, metrics = fit_layer(replay, i, layer, args)
         report["layers"].append(metrics)
         result["ffn"][i] = entry
         print("FIT", round(time.monotonic() - started, 2), json.dumps(metrics),
@@ -459,6 +467,7 @@ def main():
     parser.add_argument("--frames", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--pruned-out", type=Path)
+    parser.add_argument("--use-fa4", action="store_true", help="Run the Thor prefix with FA4")
     parser.add_argument("--source", default="cuda", choices=("cuda",))
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--limit", type=int, default=192)
@@ -483,8 +492,8 @@ def main():
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     with torch.cuda.device(args.device):
-        if torch.cuda.get_device_capability() != (12, 0):
-            parser.error("actual Lite FFN fitting needs SM120")
+        if torch.cuda.get_device_capability() not in ((11, 0), (12, 0)):
+            parser.error("actual Lite FFN fitting needs SM110 or SM120")
         run(args)
 
 

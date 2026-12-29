@@ -390,7 +390,8 @@ template <
   class ElementOutput,
   class ElementCompute,
   class ElementBlockScaleFactor,
-  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest,
+  bool ScaleRows = false
 >
 struct Sm100GeluMulCompactBlockScaleFactorRowStore {
   static_assert(size<1>(EpilogueTile{}) % SFVecSize == 0, "EpilogueTileN should be divisible by SFVecSize");
@@ -399,10 +400,11 @@ struct Sm100GeluMulCompactBlockScaleFactorRowStore {
 
   struct Arguments {
     ElementBlockScaleFactor* ptr_scale_factor = nullptr;  // unused (kept for arg shape)
-    ElementCompute const* norm_constant_ptr = nullptr;    // unused
+    ElementCompute const* norm_constant_ptr = nullptr;    // Lite: inverse RMS per activation row
     NormalConstStrideMNL norm_constant_stride = {};
     uint8_t* compact_ptr = nullptr;     // packed e2m1 [M, N/2] row-major
     uint8_t* compact_sf_ptr = nullptr;  // UE4M3 SFA tile-atom layout on (M, N/2)
+    ElementCompute output_gain = ElementCompute(1);
   };
 
   using Params = Arguments;
@@ -535,6 +537,9 @@ struct Sm100GeluMulCompactBlockScaleFactorRowStore {
       if (elem_less(c0, residue_tC_cD)) {
         const int row = tile_row_off + get<0>(c0);
         const int n0  = tile_col_off + get<1>(c0);
+        // Lite quantizes x * gamma before division by RMS. Correct both
+        // products here, just before GELU, and calibrate the Down input.
+        const float inv = ScaleRows ? params_ptr->norm_constant_ptr[row] : 1.f;
         uint8_t* cptr = params_ptr->compact_ptr
                         + static_cast<long>(row) * n_compact_bytes + (n0 >> 2);
         // One compact scale block (16 unique values) at a time keeps the
@@ -548,7 +553,11 @@ struct Sm100GeluMulCompactBlockScaleFactorRowStore {
             float g = static_cast<float>(frg_input[2 * SFVecSize * j + 2 * t]);
             float u = static_cast<float>(
                 frg_input[2 * SFVecSize * j + 2 * t + 1]);
-            vals[t] = gelu_tanh_(g) * u;
+            if constexpr (ScaleRows) {
+              vals[t] = gelu_tanh_(g * inv) * (u * inv) * params_ptr->output_gain;
+            } else {
+              vals[t] = gelu_tanh_(g) * u;
+            }
             const float a = fabsf(vals[t]);
             if (a > amax) amax = a;
           }
@@ -606,10 +615,11 @@ template <
   int SFVecsize, class EpilogueTile, class ElementOutput, class ElementCompute,
   class ElementBlockScaleFactor,
   class ElementSource = ElementOutput, class ElementScalar = ElementCompute,
-  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest,
+  bool ScaleRows = false
 >
 using Sm100GeluMulCompactRowBlockScaleFactor =
-  Sm90EVT<Sm100GeluMulCompactBlockScaleFactorRowStore<SFVecsize, EpilogueTile, ElementOutput, ElementCompute, ElementBlockScaleFactor, RoundStyle>,
+  Sm90EVT<Sm100GeluMulCompactBlockScaleFactorRowStore<SFVecsize, EpilogueTile, ElementOutput, ElementCompute, ElementBlockScaleFactor, RoundStyle, ScaleRows>,
     Sm90LinearCombination<ElementCompute, ElementCompute, ElementSource, ElementScalar, RoundStyle>
   >;
 
@@ -617,7 +627,8 @@ template <
   int SFVecSize, class ElementOutput, class ElementCompute,
   class ElementBlockScaleFactor, class GmemLayoutTagScalefactor,
   class ElementSource = ElementOutput, class ElementScalar = ElementCompute,
-  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest,
+  bool ScaleRows = false
 >
 struct GeluMulCompactBlockScaleFactor
     : LinCombBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute,
@@ -628,17 +639,17 @@ template <
   int StagesC, int StagesD, int FragmentSize, bool ReuseSmemC, bool DelayTmaStore,
   class ElementOutput, class ElementCompute, class ElementBlockScaleFactor,
   int SFVecSize, class ElementSource, class ElementScalar,
-  FloatRoundStyle RoundStyle, class CtaTileShapeMNK, class EpilogueTile
+  FloatRoundStyle RoundStyle, bool ScaleRows, class CtaTileShapeMNK, class EpilogueTile
 >
 struct FusionCallbacks<
     epilogue::Sm100TmaWarpSpecialized<StagesC, StagesD, FragmentSize, ReuseSmemC, DelayTmaStore>,
-    GeluMulCompactBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle>,
+    GeluMulCompactBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle, ScaleRows>,
     CtaTileShapeMNK,
     EpilogueTile
-> : Sm100GeluMulCompactRowBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, ElementSource, ElementScalar, RoundStyle> {
+> : Sm100GeluMulCompactRowBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, ElementSource, ElementScalar, RoundStyle, ScaleRows> {
 
-  using Impl = Sm100GeluMulCompactRowBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, ElementSource, ElementScalar, RoundStyle>;
-  using Operation = GeluMulCompactBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle>;
+  using Impl = Sm100GeluMulCompactRowBlockScaleFactor<SFVecSize, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementBlockScaleFactor, ElementSource, ElementScalar, RoundStyle, ScaleRows>;
+  using Operation = GeluMulCompactBlockScaleFactor<SFVecSize, ElementOutput, ElementCompute, ElementBlockScaleFactor, cutlass::layout::RowMajor, ElementSource, ElementScalar, RoundStyle, ScaleRows>;
 
   struct Arguments {
     ElementScalar alpha = ElementScalar(1);
@@ -655,6 +666,7 @@ struct FusionCallbacks<
     StrideBeta  dBeta  = {_0{}, _0{}, 0};
     uint8_t* compact_ptr = nullptr;
     uint8_t* compact_sf_ptr = nullptr;
+    ElementCompute output_gain = ElementCompute(1);
 
     operator typename Impl::Arguments() const {
       return
@@ -670,7 +682,7 @@ struct FusionCallbacks<
             {}
           },
           {block_scale_factor_ptr, norm_constant_ptr, dNormConst,
-           compact_ptr, compact_sf_ptr}
+           compact_ptr, compact_sf_ptr, output_gain}
         };
     }
   };

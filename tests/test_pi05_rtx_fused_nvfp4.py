@@ -58,7 +58,7 @@ EVERY_ONE = {**A.KERNELS, **P.EXPERT_ROWS}                 # the kernels of all 
 
 def _sources():
     """The text of every source, with the macros that make a kernel for several shapes written out."""
-    for path in sorted(SOURCES.glob("*.cu")):
+    for path in [SOURCES.parent / "pi05_graph_io.cu", *sorted(SOURCES.glob("*.cu"))]:
         text = path.read_text()
         for name, names, body in re.findall(r"^#define (\w+)\(([\w, ]+)\)\s*\\\n((?:.*\\\n)*.*\n)", text, re.M):
             def written_out(use):

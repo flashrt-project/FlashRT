@@ -2,6 +2,7 @@
 #include <pybind11/stl.h>
 #include <cuda_fp16.h>
 #include "pi05_schedule.cuh"
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -79,6 +80,38 @@ m.def("pi05_siglip_gemm_bias_res_fp16",
         }, py::arg("idx"), py::arg("A"), py::arg("SFA"), py::arg("B"), py::arg("SFB"), py::arg("bias"),
         py::arg("C"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"), py::arg("stream") = 0,
         "SigLIP Down GEMM (bias + residual, fp16 out) with a selectable MMA tile.");
+
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+m.def("pi05_lite_expert_gemm",
+      [](uintptr_t a, uintptr_t sfa, uintptr_t b, uintptr_t sfb, uintptr_t out,
+         int n, int k, float alpha, uintptr_t stream) {
+        constexpr auto name = "pi05_lite_expert_gemm";
+        const auto shape = fp4_kernel_shape({{"M", 10}, {"N", n}, {"K", k}});
+        require_fp4_ptrs(name, {{"A", a}, {"SFA", sfa}, {"B", b}, {"SFB", sfb}, {"out", out}}, shape);
+        require_fp4((k == 1024 && (n == 2560 || n == 8192)) ||
+                    (n == 1024 && (k == 2048 || k == 4096)), name, "expected a Pi0.5 expert matrix", shape);
+        require_fp4(std::isfinite(alpha) && alpha > 0, name, "expected a positive finite scale", shape);
+        return flash_rt::fp4::pi05_lite_expert_gemm(
+            to_ptr(a), to_ptr(sfa), to_ptr(b), to_ptr(sfb), to_ptr(out), n, k, alpha, to_stream(stream));
+      });
+
+m.def("pi05_lite_geglu",
+      [](uintptr_t a, uintptr_t sfa, uintptr_t b, uintptr_t sfb, uintptr_t dummy,
+         uintptr_t out, uintptr_t sf, int m, int n, int k, float alpha, uintptr_t inv,
+         float gain, uintptr_t stream) {
+        constexpr auto name = "pi05_lite_geglu";
+        const auto shape = fp4_kernel_shape({{"M", m}, {"N", n}, {"K", k}});
+        require_fp4_ptrs(name, {{"A", a}, {"SFA", sfa}, {"B", b}, {"SFB", sfb}, {"dummy", dummy},
+                               {"out", out}, {"sf", sf}, {"inv", inv}}, shape);
+        require_fp4(m >= 257 && m <= 712 && (n == 6144 || n == 32256 || n == 32768) && k == 2048,
+                    name, "expected a Pi0.5 prefix FFN", shape);
+        require_fp4(std::isfinite(alpha) && alpha > 0 && std::isfinite(gain) && gain > 0,
+                    name, "expected positive finite scales", shape);
+        return flash_rt::fp4::pi05_lite_geglu(
+            to_ptr(a), to_ptr(sfa), to_ptr(b), to_ptr(sfb), to_ptr(dummy), to_ptr(out), to_ptr(sf),
+            m, n, k, alpha, typed_ptr<float>(inv), gain, to_stream(stream));
+      });
+#endif
 
 m.def("pi05_cutlass_fp4_gemm_geglu_il_hw_nod",
         [](uintptr_t A_packed, uintptr_t SFA,

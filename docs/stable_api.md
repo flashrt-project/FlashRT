@@ -128,8 +128,11 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   falls back to the FP8 tier when the `flash_rt_fp4` extension is missing.
 - `pi05_lite` points to a fitted [Pi0.5 Lite bundle](pi05_lite.md) with
   `lite.pt`, `heads/readout.npz` and `heads/manifest.json`. It selects the
-  two-camera torch Fused NVFP4 path on SM120 and enables adaptive denoising.
-  Lite rejects a fixed `num_steps` and always returns ten seven-axis actions.
+  two-camera torch NVFP4 path on SM120 or [Jetson AGX Thor (SM110)](pi05_lite_thor.md)
+  and enables adaptive denoising. Lite rejects a fixed `num_steps` and always
+  returns ten seven-axis actions. Thor Lite uses exact prompt lengths, accepts
+  `use_fa4=True` and has a separate opt-in build. Omit AWQ and kernel preset
+  overrides when using its fitted FFNs.
   Alternatively, set `FLASHRT_PI05_KERNEL_MODE=lite` and pass `use_fp4=True`
   to load the bundle from `<checkpoint>/lite`. Existing routing is unchanged
   when neither option selects Lite.

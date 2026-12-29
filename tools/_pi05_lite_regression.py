@@ -31,6 +31,13 @@ def ridge(x, y):
     return packed
 
 
+def step_table(model):
+    """Mutable step list of the offline model. The full grid is saved by the caller."""
+    if isinstance(model._arguments, dict):
+        return model._arguments["expert"]["steps"]
+    return model._arguments.steps
+
+
 def replay(model, z, code, indices, out, full):
     """Materialize raw coordinates and the final expert representation offline only."""
     import torch
@@ -39,7 +46,7 @@ def replay(model, z, code, indices, out, full):
     from flash_rt.models.pi05.adaptive import _steps
 
     model._prompt_pipeline_cache.clear()
-    model._arguments["expert"]["steps"] = _steps(full, code)["steps"]
+    step_table(model)[:] = _steps(full, code)["steps"]
     y = np.empty((len(indices), 10, 32), np.float32)
     h = np.empty((len(indices), 10, 1024), np.float32) if code != "0" else None
     previous = -1
@@ -51,8 +58,8 @@ def replay(model, z, code, indices, out, full):
             previous = frame
         model.infer({"images": z["images"][frame]}, noise=z["noise"][frame, draw])
         # The synchronous frontend has completed. a_x is the normalized
-        # Euler state, a_residual is contiguous [16,1024] with 10 valid rows.
+        # Euler state, the first 10 expert residual rows are contiguous.
         y[i] = model._buffers["a_x"].view(torch.float32).view(10, 32).cpu().numpy()
         if h is not None:
-            h[i] = model._buffers["a_residual"].view(torch.float32).view(16, 1024)[:10].cpu().numpy()
+            h[i] = model._buffers["a_residual"].view(torch.float32).view(-1, 1024)[:10].cpu().numpy()
     return y[:, :, :7].copy(), h

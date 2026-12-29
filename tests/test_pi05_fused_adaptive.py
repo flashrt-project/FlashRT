@@ -49,7 +49,10 @@ def test_invalid_window(window):
         A.schedules(False, window)
 
 
-@GPU
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((11, 0), (12, 0))
+    or not A._LIBRARY.is_file(), reason="needs the SM110 or SM120 adaptive library",
+)
 @pytest.mark.parametrize("window", [5, 10])
 def test_switch_boundaries_and_lifetime(window):
     from flash_rt.runtime.kernel_graph import KernelGraph

@@ -23,8 +23,8 @@ def deterministic():
     torch.set_float32_matmul_precision("highest")
     torch.set_num_threads(1)
     torch.manual_seed(381136)
-    if torch.cuda.get_device_capability() != (12, 0):
-        raise RuntimeError("calibration currently supports SM120")
+    if torch.cuda.get_device_capability() not in ((11, 0), (12, 0)):
+        raise RuntimeError("calibration requires SM110 or SM120")
     torch.cuda.set_per_process_memory_fraction(0.45)
 
 

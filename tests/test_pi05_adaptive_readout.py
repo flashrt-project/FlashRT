@@ -78,9 +78,9 @@ def test_mismatched_release(tmp_path):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() != (12, 0)
+    or torch.cuda.get_device_capability() not in ((11, 0), (12, 0))
     or not A._LIBRARY.is_file(),
-    reason="SM120 with the adaptive library required",
+    reason="SM110 or SM120 with the adaptive library required",
 )
 def test_native_readout_matches_reference():
     torch.manual_seed(802)
@@ -175,21 +175,23 @@ def test_lite_benchmark_is_adaptive_only(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() != (12, 0)
+    or torch.cuda.get_device_capability() not in ((11, 0), (12, 0))
     or not A._LIBRARY.is_file()
     or not os.environ.get("PI05_LIBERO_PYTORCH_CHECKPOINT")
     or not os.environ.get("PI05_LITE_DIR"),
-    reason="needs SM120, the local FP32 checkpoint and fitted readouts",
+    reason="needs SM110 or SM120, the local FP32 checkpoint and fitted readouts",
 )
 @torch.no_grad()
 def test_fitted_graph_against_independently_decoded_short_endpoints():
     """Check deployed graph inputs, hidden layout, choice of head and physical output."""
     from flash_rt.core.utils.actions import unnormalize_actions
-    from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (
-        Pi05TorchFrontendRtxFusedNvfp4,
-    )
+    thor = torch.cuda.get_device_capability() == (11, 0)
+    if thor:
+        from flash_rt.frontends.torch.pi05_thor_lite import Pi05TorchFrontendThorLite as Frontend
+    else:
+        from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import Pi05TorchFrontendRtxFusedNvfp4 as Frontend
 
-    model = Pi05TorchFrontendRtxFusedNvfp4(
+    model = Frontend(
         os.environ["PI05_LIBERO_PYTORCH_CHECKPOINT"],
         pi05_lite=os.environ["PI05_LITE_DIR"],
     )
@@ -203,13 +205,14 @@ def test_fitted_graph_against_independently_decoded_short_endpoints():
     model.set_prompt(prompt)
     model.calibrate(obs)
     lo, hi = [np.asarray(model.norm_stats["state"][k][:8], np.float32) for k in ("q01", "q99")]
-    full = {"steps": model._arguments["expert"]["steps"]}
+    steps = model._arguments.steps if thor else model._arguments["expert"]["steps"]
+    full = {"steps": list(steps)}
     router = model._adaptive
     rng = np.random.default_rng(2026)
     for state in (False, True):
         code = A.schedules(state)[0]
         model._adaptive = router
-        model._arguments["expert"]["steps"] = full["steps"]
+        steps[:] = full["steps"]
         model._prompt_pipeline_cache.clear()
         for frame in obs:
             z = rng.standard_normal((10, 32), dtype=np.float32)
@@ -224,13 +227,15 @@ def test_fitted_graph_against_independently_decoded_short_endpoints():
 
         def raw_endpoint(path, frame=frame, z=z):
             model._prompt_pipeline_cache.clear()
-            model._arguments["expert"]["steps"] = A._steps(full, path)["steps"]
+            steps[:] = A._steps(full, path)["steps"]
             model.infer(frame, noise=z)
             return model._buffers["a_x"].view(torch.float32)[:320].cpu().numpy().reshape(10, 32)
 
         first = raw_endpoint("0")[:, :7].copy()
+        gripper = unnormalize_actions(first, model.norm_stats)[:, 6]
+        assert (gripper >= .8).all() or (gripper <= -.8).all()
         y = raw_endpoint(code).copy()
-        h = model._buffers["a_residual"].view(torch.float32).reshape(16, 1024)[:10].cpu().numpy().astype("d")
+        h = model._buffers["a_residual"].view(torch.float32).reshape(-1, 1024)[:10].cpu().numpy().astype("d")
         h /= np.sqrt((h * h).mean(-1, keepdims=True) + 1.0e-6)
         x = np.concatenate([first, y[:, :7] - first, z, h], 1)
         w = router.heads[code].cpu().numpy()

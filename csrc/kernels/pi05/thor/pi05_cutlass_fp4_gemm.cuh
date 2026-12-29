@@ -45,6 +45,11 @@ int pi05_cutlass_fp4_sq_fp16(
 // Runtime capability check — cheap, no-arg.
 bool pi05_has_nvfp4_sm110();
 
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+int pi05_lite_expert_gemm(void const* A, void const* SFA, void const* B, void const* SFB,
+                          void* D, int n, int k, float alpha, cudaStream_t stream);
+#endif
+
 // Parametric variant dispatcher for tile/schedule tuning experiments.
 int pi05_cutlass_fp4_gemm_variant(int idx,
     void const* A, void const* SFA, void const* B, void const* SFB,
