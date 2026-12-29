@@ -278,6 +278,9 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
     if fixed_shape and attn is None:
         raise ValueError("Pi0.5 Thor fixed_shape decoder requires attn backend")
 
+    schedule = dims.get("schedule")
+    if schedule is not None:
+        schedule.begin(stream, weights)
     variants = tuple(int(v) for v in dims['fp4_variants'])
     if len(variants) != 4 or any(v < 0 for v in variants):
         raise ValueError(
@@ -467,7 +470,10 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                     fvk_fp4.pi05_adarms_fp4_sfa_native_fp16(
                         x, sa_ptr, xn_fp4, xn_sfa, gate, S, D, stream)
 
-            if not dec_seq or l == 0:
+            if schedule is not None and schedule.nine_pairs and l:
+                fvk_fp4.pi05_qkv_nine(
+                    xn_fp4, xn_sfa, weights['qw_fp4'][l], weights['qw_sfb'][l], qkv, stream)
+            elif not dec_seq or l == 0:
                 rc = dec_gemm(
                     variant_qkv, xn_fp4, xn_sfa,
                     weights['qw_fp4'][l], weights['qw_sfb'][l], qkv,
@@ -571,7 +577,11 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                             f"Pi0.5 decoder FP4 MQA attention layer {l} "
                             f"failed rc={rc}")
                 else:
-                    if attn is not None:
+                    if schedule is not None:
+                        offset = l * total_keys * HD * 2
+                        fvk_fp4.pi05_decoder_attention(
+                            schedule.attention_plan, attn_out, Kc + offset, Vc + offset, logits, total_keys, stream)
+                    elif attn is not None:
                         attn.run("decoder", l, q_seq=S, kv_seq=total_keys,
                                  stream=stream)
                     else:
@@ -670,6 +680,8 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                     raise RuntimeError(
                         f"Pi0.5 decoder FP4 O+phase layer {l} failed rc={rc}")
             else:
+                if schedule is not None:
+                    schedule.prefetch(s, l)
                 if l2_touch and l2_touch_ahead == 1 and l2_touch_fork == 1:
                     # Fork after the attention chain: its KV-cache cold reads go first, then the pump.
                     ln = l + 1 if l + 1 < layers else (0 if s + 1 < steps else -1)
@@ -710,7 +722,12 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                     # ... with a smaller mainloop ring so several CTAs share an SM.
                     def geglu_v10(*a, _st=fused_geglu_swap_stages):
                         return fvk_fp4.cutlass_fp4_gemm_geglu_il_hw_nod_swap_stages(*a[:-1], _st, a[-1])
-                if dec_ares & 1:
+                if schedule is not None:
+                    fvk_fp4.pi05_resident_gu(
+                        xn_fp4, xn_sfa, weights['gwil_fp4'][l], weights['gwil_sfb'][l],
+                        hid_fp4, hid_sfa, stream)
+                    rc = 0
+                elif dec_ares & 1:
                     rc = fvk_fp4.pi05_dec_ares_geglu(
                         xn_fp4, xn_sfa,
                         weights['gwil_fp4'][l], weights['gwil_sfb'][l],
@@ -806,7 +823,9 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
                             fg, gate, x, sa_next_ptr,
                             xn_fp4, xn_sfa, gate, S, D, rht, stream)
                     else:
-                        fvk_fp4.pi05_gate_res_adarms_fp4_sfa_native_fp16(
+                        norm = (fvk_fp4.pi05_next_norm if schedule is not None and enc_seq == 782
+                                else fvk_fp4.pi05_gate_res_adarms_fp4_sfa_native_fp16)
+                        norm(
                             fg, gate, x, sa_next_ptr,
                             xn_fp4, xn_sfa, gate, S, D, stream)
                 else:
@@ -815,16 +834,22 @@ def decoder_forward_fp4(ctx, fvk, fvk_fp4, bufs, weights, dims, stream=0, *,
         fi = s * S * D3
         fs_ptr = fs + fi * 2
         if action_fused and dt is not None and action_f32 is not None:
-            rc = fvk_fp4.pi05_adarms_action_out_fp16(
-                x, fs_ptr, xn, gate, aow, aob, noise, S, D, 32, float(dt), stream)
-            if rc != 0:
-                raise RuntimeError(f"Pi0.5 decoder FP4 action_out step {s} failed rc={rc}")
+            if schedule is not None and S == 10 and D == 1024:
+                schedule.ops.pi05_action_out_10x1024(
+                    x, fs_ptr, xn, gate, aow, aob, noise, float(dt), stream)
+            else:
+                rc = fvk_fp4.pi05_adarms_action_out_fp16(
+                    x, fs_ptr, xn, gate, aow, aob, noise, S, D, 32, float(dt), stream)
+                if rc != 0:
+                    raise RuntimeError(f"Pi0.5 decoder FP4 action_out step {s} failed rc={rc}")
         else:
             fvk.adarms_fp16(x, fs_ptr, xn, gate, S, D, stream)
             _action_update_fp16(
                 ctx, fvk, xn, aow, aob, noise, S, 32, D,
                 stream, dt, action_f32, aob_dt)
         _copy_rtc_prefix(bufs, dims, stream, rtc_prefix_len)
+    if schedule is not None:
+        schedule.join()
     if l2_touch:
         rc = fvk_fp4.l2_touch_join(stream)
         if rc != 0:

@@ -177,12 +177,19 @@ using D8 = Down<Shape<_256, _128, _256>, Shape<_2, _1, _1>, cutlass::gemm::Strea
 using D9 = Down<Shape<_128, _128, _256>, Shape<_1, _1, _1>, cutlass::gemm::StreamKScheduler, 2>;   // split-K 2
 using D10 = Down<Shape<_256, _128, _256>, Shape<_2, _1, _1>, cutlass::gemm::StreamKScheduler, 2>;  // 2-SM + split-K 2
 using D11 = Down<Shape<_256, _128, _256>, Shape<_2, _1, _1>, cutlass::gemm::StreamKScheduler, 3>;  // 2-SM + split-K 3
+using D12 = Down<Shape<_256, _192, _256>, Shape<_2, _1, _1>>;
 }  // namespace siglip_ffn_v
+
+int pi05_siglip_resident_up(void const*, void const*, void const*, void const*, void const*,
+                            void*, void*, int, int, int, int, cudaStream_t);
 
 int pi05_siglip_gemm_bias_gelu_fp4out(int idx, void const* A, void const* SFA, void const* B, void const* SFB,
     void const* bias, void* D, void* SFD, int M, int N, int K, cudaStream_t s) {
   using namespace siglip_ffn_v;
   switch (idx) {
+    case 9:
+      if (M != 512 && M != 768) return -1;
+      return pi05_siglip_resident_up(A, SFA, B, SFB, bias, D, SFD, M, N, K, 9, s);
     case 0: return U0::run(A, SFA, B, SFB, bias, D, SFD, M, N, K, s);
     case 1: return U1::run(A, SFA, B, SFB, bias, D, SFD, M, N, K, s);
     case 2: return U2::run(A, SFA, B, SFB, bias, D, SFD, M, N, K, s);
@@ -197,6 +204,7 @@ int pi05_siglip_gemm_bias_res_fp16(int idx, void const* A, void const* SFA, void
     void const* bias, void const* C, void* D, int M, int N, int K, cudaStream_t s) {
   using namespace siglip_ffn_v;
   switch (idx) {
+    case 12: return D12::run(A, SFA, B, SFB, bias, C, D, M, N, K, s);
     case 0: return D0::run(A, SFA, B, SFB, bias, C, D, M, N, K, s);
     case 1: return D1::run(A, SFA, B, SFB, bias, C, D, M, N, K, s);
     case 2: return D2::run(A, SFA, B, SFB, bias, C, D, M, N, K, s);

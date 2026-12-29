@@ -23,5 +23,9 @@ int pi05_action_in_fp16(const void* noise, const void* w, const void* b, void* x
 int pi05_adarms_action_out_fp16(const void* x, const void* style, void* xn, void* gate, const void* aow,
                                 const void* aob, void* noise, int S, int D, int A, float dt, cudaStream_t stream);
 
+int pi05_action_out_10x1024(const void* x, const void* style, void* xn, void* gate,
+                            const void* aow, const void* aob, void* noise, float dt,
+                            cudaStream_t stream);
+
 }  // namespace fp4
 }  // namespace flash_rt

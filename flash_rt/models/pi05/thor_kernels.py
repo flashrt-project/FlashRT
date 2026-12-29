@@ -47,3 +47,11 @@ fp4.cutlass_fp4_gemm_variant = _optimized.pi05_cutlass_fp4_gemm_variant
 fp4.l2_touch_fork = _optimized.pi05_l2_touch_fork
 fp4.l2_touch_join = _optimized.pi05_l2_touch_join
 fp4.cutlass_fp4_gemm_geglu_il_hw_nod_swap = _optimized.pi05_cutlass_fp4_gemm_geglu_il_hw_nod_swap
+
+# Keep the optional route private to the Pi0.5 extension.
+fp4.pi05_qkv_nine = _optimized.pi05_qkv_nine
+fp4.pi05_next_norm = _optimized.pi05_next_norm
+fp4.pi05_decoder_attention = _optimized.pi05_decoder_attention
+fp4.quantize_fp8_static_fp16_v2 = _optimized.pi05_quantize_fp8_v2
+fp4.pi05_mixed_gu = _optimized.pi05_mixed_gu
+fp4.pi05_resident_gu = _optimized.pi05_resident_gu

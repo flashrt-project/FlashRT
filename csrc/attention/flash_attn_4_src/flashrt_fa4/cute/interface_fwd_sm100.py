@@ -330,6 +330,7 @@ def _flash_attn_fwd(
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
     gather_kv_indices: Optional[torch.Tensor] = None,
+    pi05_pdl: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -534,10 +535,16 @@ def _flash_attn_fwd(
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
+    # The fixed Thor SigLIP plan consumes 256 tokens per view in two Q tiles.
+    # Select this pipeline locally without changing the SM110 dispatch key.
+    thor_siglip = (
+        pi05_pdl and arch // 10 == 11 and head_dim == head_dim_v == 72
+        and batch_size in (2, 3) and max_seqlen_q == max_seqlen_k == 256
+    )
     if q_stage is not None:   # caller's choice (e.g. 2 on SM 11.0, where the default is 1)
         assert q_stage in (1, 2), "q_stage must be 1 or 2"
         q_stage = q_stage if seqlen_q_packgqa > tile_m else 1
-    elif arch // 10 == 10:
+    elif arch // 10 == 10 or thor_siglip:
         q_stage = 2 if seqlen_q_packgqa > tile_m else 1
     else:
         q_stage = 1
@@ -582,8 +589,10 @@ def _flash_attn_fwd(
         and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
     )
 
-    # hd=256 2CTA forward uses dedicated kernel (SM100 only; SM110 NVVM ICE)
-    use_dedicated_hd256_kernel = arch // 10 == 10 and head_dim == 256 and head_dim_v == 256
+    use_dedicated_hd256_kernel = (
+        (arch // 10 == 10 or (pi05_pdl and arch // 10 == 11))
+        and head_dim == 256 and head_dim_v == 256
+    )
     use_2cta_instrs = use_2cta_instrs or use_dedicated_hd256_kernel
 
     if softcap is not None:
@@ -694,6 +703,7 @@ def _flash_attn_fwd(
         disable_sparse_kv_bitmask = None
 
     compile_key = (
+        pi05_pdl,
         dtype,
         head_dim,
         head_dim_v,
@@ -890,8 +900,12 @@ def _flash_attn_fwd(
                     # pack_gqa is an auto-selected optimization; disable it for hd256 kernel
                     pack_gqa = False
 
+                if pi05_pdl and use_dedicated_hd256_kernel:
+                    from flashrt_fa4.cute.sm100_hd256_2cta_fmha_forward import (
+                        BlackwellFusedMultiHeadAttentionForward as thor_hd256,
+                    )
                 flash_fwd_obj_cls = (
-                    BlackwellFusedMultiHeadAttentionForward
+                    (thor_hd256 if pi05_pdl else BlackwellFusedMultiHeadAttentionForward)
                     if use_dedicated_hd256_kernel
                     else FlashAttentionForwardSm100
                 )
@@ -921,6 +935,7 @@ def _flash_attn_fwd(
                     use_2cta_instrs=use_2cta_instrs,
                     use_clc_scheduler=use_clc_scheduler,
                 )
+                fa_fwd.use_pdl = pi05_pdl
         elif arch // 10 == 12:
             # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
             assert not use_block_sparsity, "Block sparsity not supported on SM 12.0"

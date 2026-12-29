@@ -17,6 +17,28 @@ def _check(rc, kernel, layer, **shape):
         raise RuntimeError(f"{kernel} failed at encoder layer {layer} ({dims}) rc={rc}")
 
 
+def _final_kv_only(dims, weights, scratch, attention):
+    """Specialize only the ordinary FP8 projection with FP16 cache storage."""
+    if not dims.get("final_kv_only") or not scratch:
+        return False
+    return (
+        dims["Se"] in (526, 782)
+        and dims["total_keys"] == dims["Se"] + 10
+        and (dims["L"], dims["D"], dims["NH"], dims["HD"]) == (18, 2048, 8, 256)
+        and not (scratch.get("qkv_lt") or scratch.get("qkv_swap"))
+        and not weights.get("Kc8") and not weights.get("Vc8")
+        and "qkv" not in (attention.get(dims["L"] - 1) or {})
+    )
+
+
+def _qkv_projection(ptr, compact):
+    """Return the weight address, query width and row stride for the FP8 GEMM."""
+    # One byte per weight. The fused matrix contains consecutive Q, K and V rows.
+    if compact:
+        return ptr + 2048 * 2048, 0, 512
+    return ptr, 2048, 2560
+
+
 def encoder_forward_with_fp4_subset(
     gemm,
     fvk,
@@ -127,32 +149,47 @@ def encoder_forward_with_fp4_subset(
     if enc_touch and (not enc_touch_sink):
         raise ValueError("enc_l2_touch requires bufs['l2_touch_sink']")
 
-    def _enc_touch_regions(ln):
+    kv_only = _final_kv_only(dims, weights, fp4_scratch, attn_fp4)
+
+    static_tiles = dims.get("static_tiles", False)
+    if static_tiles and not kv_only:
+        raise ValueError("The static schedule requires a compact final projection")
+
+    def _enc_touch_regions(ln, mask=enc_touch_mask):
         regs = []
         if ln < 0 or ln >= int(dims["L"]):
             return regs
-        if enc_touch_mask & 1 and weights.get("qkv_w_bytes"):
-            regs.append((weights["qkv_w"][ln], int(weights["qkv_w_bytes"][ln])))
+        if mask & 1 and weights.get("qkv_w_bytes"):
+            ptr = weights["qkv_w"][ln]
+            size = int(weights["qkv_w_bytes"][ln])
+            if kv_only and ln == L - 1:
+                ptr, _, width = _qkv_projection(ptr, True)
+                size = width * D
+            regs.append((ptr, size))
         aw = attn_fp4.get(ln)
-        if enc_touch_mask & 2 and aw is not None and ("o" in aw):
+        if mask & 2 and aw is not None and ("o" in aw):
             regs.append((aw["o"]["packed"].data_ptr(), aw["o"]["packed"].numel()))
             regs.append((aw["o"]["sfb"].data_ptr(), aw["o"]["sfb"].numel()))
+        if mask & 16:
+            regs.append((weights["rope"], Se * HD * 2))
+        if mask & 32 and awq_inv_s_gu32.get(ln):
+            regs.append((awq_inv_s_gu32[ln], D * 4))
         wl = (fp4_weights or {}).get(ln)
         if wl is not None:
-            if enc_touch_mask & 4:
+            if mask & 4:
                 g = wl.get("gu_il") or wl.get("gate_up")
                 if g is not None:
                     regs.append((g["packed"].data_ptr(), g["packed"].numel()))
                     regs.append((g["sfb"].data_ptr(), g["sfb"].numel()))
-            if enc_touch_mask & 8:
+            if mask & 8:
                 d = wl.get("down_x") or wl.get("down")
                 if d is not None:
                     regs.append((d["packed"].data_ptr(), d["packed"].numel()))
                     regs.append((d["sfb"].data_ptr(), d["sfb"].numel()))
         return regs
 
-    def _enc_touch_launch(ln, where):
-        regs = _enc_touch_regions(ln)
+    def _enc_touch_launch(ln, where, mask=enc_touch_mask):
+        regs = _enc_touch_regions(ln, mask)
         if not regs:
             return
         rc = fvk_fp4.pi05_l2_touch_fork(
@@ -161,8 +198,8 @@ def encoder_forward_with_fp4_subset(
             enc_touch,
             enc_touch_hint,
             enc_touch_sink,
-            enc_touch_depth,
-            enc_touch_pace,
+            8 if static_tiles else enc_touch_depth,
+            24576 if static_tiles else enc_touch_pace,
             enc_touch_threads,
         )
         if rc != 0:
@@ -174,6 +211,7 @@ def encoder_forward_with_fp4_subset(
     awq_inv_s_gu32 = (fp4_scratch or {}).get("awq_inv_s_gu32") or {}
     for l in range(L):
         last = l == L - 1
+        query_width, row_stride = Q_dim, 2560
         is_fp4 = l in fp4_layers
         as_qkv = act_scales + (l * 4 + 0) * 4
         as_o = act_scales + (l * 4 + 1) * 4
@@ -254,18 +292,25 @@ def encoder_forward_with_fp4_subset(
                     stream,
                 )
             else:
-                fvk.cutlass_fp8_sq(
+                qkv_ptr = weights["qkv_w"][l]
+                if kv_only and last:
+                    qkv_ptr, query_width, row_stride = _qkv_projection(qkv_ptr, True)
+                rc = fvk.cutlass_fp8_sq(
                     x_fp8,
-                    weights["qkv_w"][l],
+                    qkv_ptr,
                     qkv,
                     Se,
-                    2560,
+                    row_stride,
                     D,
                     alpha_host[l * 4 + 0],
                     0.0,
                     stream,
                 )
+                _check(rc, "pi05_cutlass_fp8_sq", l, M=Se, N=row_stride, K=D)
         kv_elem_off = l * total_keys * HD
+        if static_tiles:
+            # O and the FFN scale can wait until this layer's QKV has launched.
+            _enc_touch_launch(l, f"layer {l} (O and AWQ)", 2 | 32)
         if enc_touch and enc_touch_fork == 0:
             _enc_touch_launch(l + 1, f"layer {l} (post-qkv)")
         if weights.get("Kc8"):
@@ -294,10 +339,10 @@ def encoder_forward_with_fp4_subset(
                 weights["Kc"],
                 weights["Vc"],
                 Se,
-                Q_dim,
+                query_width,
                 K_dim,
                 HD,
-                2560,
+                row_stride,
                 kv_elem_off,
                 HD,
                 stream,
@@ -306,7 +351,12 @@ def encoder_forward_with_fp4_subset(
             raise RuntimeError(f"encoder qkv split layer {l} failed rc={rc}")
         if not last:
             if attn is not None:
-                attn.run("encoder", l, q_seq=Se, stream=stream)
+                if static_tiles:
+                    # The projection reads FA4's separate output. The next layer
+                    # must still write Q into its original buffer.
+                    direct = attn.run("encoder", l, q_seq=Se, stream=stream, direct=True)
+                else:
+                    attn.run("encoder", l, q_seq=Se, stream=stream)
             else:
                 K_ptr = weights["Kc"] + kv_elem_off * 2
                 V_ptr = weights["Vc"] + kv_elem_off * 2
@@ -329,7 +379,7 @@ def encoder_forward_with_fp4_subset(
             if aw_attn is not None and "o" in aw_attn:
                 if rowops_v5 & 1 and True:
                     rc = fvk_fp4.rowops_quantize_fp4_sfa_v5(
-                        attn_out,
+                        direct if static_tiles else attn_out,
                         sc_at.packed.data_ptr(),
                         sc_at.sfa.data_ptr(),
                         Se,
@@ -473,7 +523,13 @@ def encoder_forward_with_fp4_subset(
                     )
                 if use_p1_split_gu and "gu_il" in fp4_weights[l]:
                     w_il = fp4_weights[l]["gu_il"]
-                    if p1_combiner in (
+                    if static_tiles:
+                        fvk_fp4.pi05_mixed_gu(
+                            Se, sc_gu.packed.data_ptr(), sc_gu.sfa.data_ptr(),
+                            w_il["packed"].data_ptr(), w_il["sfb"].data_ptr(),
+                            p1_dummy, sc_dn.packed.data_ptr(), sc_dn.sfa.data_ptr(), stream,
+                        )
+                    elif p1_combiner in (
                         "epilogue_hw",
                         "epilogue_hw_nod",
                         "epilogue_hw_nod_2sm",
@@ -662,7 +718,8 @@ def encoder_forward_with_fp4_subset(
                             stream,
                         )
                 if enc_touch and enc_touch_fork == 2:
-                    _enc_touch_launch(l + 1, f"layer {l} (pre-down)")
+                    _enc_touch_launch(l + 1, f"layer {l} (pre-down)",
+                                      (1 | 16) if static_tiles else enc_touch_mask)
                 if (
                     use_p1_split_gu
                     and "gu_il" in fp4_weights[l]
@@ -843,18 +900,14 @@ def siglip_forward_with_fp4_ffn(
         regs = sig_touch_regions.get(ln) if sig_touch else None
         if not regs:
             return
-        rc = fvk_fp4.pi05_l2_touch_fork(
-            regs,
-            stream,
-            sig_touch,
-            sig_touch_hint,
-            sig_touch_sink,
-            sig_touch_depth,
-            sig_touch_pace,
-            sig_touch_threads,
-        )
-        if rc != 0:
-            raise RuntimeError(f"SigLIP l2_touch {where} failed rc={rc}")
+        # A fork accepts 12 ranges. The last range carries the Up scales.
+        for start in range(0, len(regs), 12):
+            rc = fvk_fp4.pi05_l2_touch_fork(
+                regs[start:start + 12], stream, sig_touch, sig_touch_hint,
+                sig_touch_sink, sig_touch_depth, sig_touch_pace, sig_touch_threads,
+            )
+            if rc != 0:
+                raise RuntimeError(f"SigLIP l2_touch {where} failed rc={rc}")
 
     if fp4_weights is None or fp4_scratch is None:
         raise ValueError(
@@ -979,7 +1032,7 @@ def siglip_forward_with_fp4_ffn(
         if sig_touch and sig_touch_fork == 0:
             _sig_touch_launch(l + 1, f"layer {l} (post-qkv)")
         if attn is not None:
-            attn.run("siglip", 0, q_seq=spv, stream=stream)
+            attn.run("siglip", 0, q_seq=spv, stream=stream, direct=quant_fp8_v2)
         else:
             stride = 3 * D
             fvk.fmha_strided_full(
