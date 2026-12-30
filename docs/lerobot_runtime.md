@@ -6,8 +6,8 @@ processors, the action queue, the robot and the commands stay LeRobot's.
 
 - **Nine policies:** π0.5, GR00T N1.7, π0, π0-FAST, X-VLA, VLA-JEPA, LaWAM, MolmoAct2 and DM05.
 - **From desktop to robot:** GeForce RTX 50 and 40 series, L40S and L4, H100 and H200, A100 and A800, Jetson AGX Thor.
-- **Fast:** on an RTX 5090, GR00T N1.7 computes a chunk in 3.5 ms (LeRobot: 59.8 ms, compiled 47.3 ms) and π0.5 a
-  chunk of 50 actions in 5.8 ms (LeRobot: 99.9 ms, compiled 36.3 ms).
+- **Fast:** on an RTX 5090 with two cameras, GR00T N1.7 computes a chunk in 3.5 ms (LeRobot: 59.8 ms, compiled
+  47.3 ms) and π0.5 a chunk of 50 actions in 5.8 ms (LeRobot: 99.9 ms, compiled 36.3 ms), of 10 in 4.4 ms.
 - **Your checkpoints as they are:** fine-tuned weights, LoRA adapters, your cameras, chunk size and denoising steps.
 
 [Quick start](#quick-start) · [Policies and hardware](#policies-and-hardware) · [Precision](#choose-a-precision) ·
@@ -117,7 +117,7 @@ What `fused` takes:
 Details of single policies:
 
 - π0.5 on Thor: `nvfp4` computes the action decoder in NVFP4 for a `chunk_size` of 10 or 50 with 10 denoising steps, and
-  in FP8 for other sizes. 50 actions from two cameras are the fastest.
+  in FP8 for other sizes. 50 actions from two cameras are the fastest, at 22 ms; 10 actions take 25 ms.
 - π0 in `fp8` keeps the action expert in FP16. `"use_fp8_decoder": true` computes it in FP8 too, which is faster.
 - DM05 computes its action expert in INT8 for chunks of up to 16 actions and in BF16 for longer ones.
 - VLA-JEPA computes the vision tower in NVFP4 in `fp8` and `nvfp4`, and in BF16 in `bf16`.
@@ -271,47 +271,51 @@ The names are `pi05`, `pi05-fused`, `groot_n17`, `groot_n17-fused`, `pi0`, `pi0_
 
 ## Performance
 
-One call of `predict_action_chunk` at batch 1, two cameras, median; LeRobot eager → `flashrt`. The cosine compares the
-two action chunks on the same device and is the lowest of 8 LIBERO frames.
+One call of `predict_action_chunk` at batch 1, median. **Cameras** is the number of pictures in the call, **Actions**
+the length of the chunk the policy predicts in it (`chunk_size`); both change the latency. In brackets: the cosine to
+LeRobot's own chunk on the same device, the lowest of 8 LIBERO frames.
 
-**π0.5 and GR00T N1.7**
+**GR00T N1.7** (4 denoising steps) **and π0.5** (10 denoising steps)
 
-| | LeRobot | `flashrt`, default | `flashrt`, fastest |
-|---|---|---|---|
-| **GR00T N1.7**, 4 denoising steps | | | |
-| RTX 5090 | 59.8 ms | 14.0 ms, fp8 (0.999) | **3.5 ms**, fused (0.999) |
-| Jetson AGX Thor | 155 ms | 39 ms, fp8 (0.997) | **25 ms**, nvfp4 (0.997) |
-| L4 | 152 ms | 42 ms, fp8 (0.999) | |
-| **π0.5**, chunks of 50 actions, 10 denoising steps | | | |
-| RTX 5090 | 99.9 ms | 15.5 ms, fp8 (0.999) | **5.8 ms**, fused (0.989) |
-| RTX 5060 Ti | 214 ms | 51 ms, fp8 | **22 ms**, fused |
-| Jetson AGX Thor | 249 ms | 47 ms, fp8 (0.998) | **22 ms**, nvfp4 (0.981) |
-| L4 | 275 ms | 75 ms, fp8 (0.994) | |
-| H200 | 166 ms | 16.4 ms, bf16 (0.9999) | |
-| A800 | 239 ms | 37 ms, bf16 (0.998) | |
+| Policy | Device | Cameras | Actions | LeRobot, eager | `flashrt`, default | `flashrt`, fastest |
+|---|---|---:|---:|---:|---|---|
+| **GR00T N1.7** | RTX 5090 | 2 | 16 | 59.8 ms | 14.0 ms, fp8 (0.999) | **3.5 ms**, fused (0.999) |
+| | Jetson AGX Thor | 2 | 16 | 155 ms | 39 ms, fp8 (0.997) | **25 ms**, nvfp4 (0.997) |
+| | L4 | 2 | 16 | 152 ms | 42 ms, fp8 (0.999) | |
+| **π0.5** | RTX 5090 | 2 | 10 | 96 ms | 13.2 ms, fp8 (0.999) | **4.4 ms**, fused (0.993) |
+| | RTX 5090 | 2 | 50 | 99.9 ms | 15.5 ms, fp8 (0.999) | **5.8 ms**, fused (0.989) |
+| | RTX 5090 | 3 | 10 | 99 ms | 15.8 ms, fp8 (0.998) | **10.1 ms**, nvfp4 (0.992) |
+| | RTX 5090 | 3 | 50 | 101 ms | 19.1 ms, fp8 (0.998) | **13.4 ms**, nvfp4 (0.975) |
+| | RTX 5060 Ti | 2 | 50 | 214 ms | 51 ms, fp8 | **22 ms**, fused |
+| | Jetson AGX Thor | 2 | 10 | 276 ms | 47 ms, fp8 (0.999) | **25 ms**, nvfp4 (0.991) |
+| | Jetson AGX Thor | 2 | 50 | 249 ms | 47 ms, fp8 (0.998) | **22 ms**, nvfp4 (0.981) |
+| | Jetson AGX Thor | 3 | 10 | 248 ms | 54 ms, fp8 (0.999) | **30 ms**, nvfp4 (0.993) |
+| | Jetson AGX Thor | 3 | 50 | 252 ms | 55 ms, fp8 (0.998) | **31 ms**, nvfp4 (0.987) |
+| | L4 | 2 | 50 | 275 ms | 75 ms, fp8 (0.994) | |
+| | H200 | 2 | 50 | 166 ms | 16.4 ms, bf16 (0.9999) | |
+| | A800 | 2 | 50 | 239 ms | 37 ms, bf16 (0.998) | |
 
-With chunks of 10 actions, π0.5 takes 4.4 ms in `fused` on the RTX 5090 and 25 ms in `nvfp4` on Thor. With
-`torch.compile`, LeRobot takes 47.3 ms (GR00T N1.7) and 36.3 ms (π0.5) on the RTX 5090. The Thor numbers are with
-`flash-rt[thor-fa4]`.
+`fused` takes two cameras, so three run fastest in `nvfp4`. With `torch.compile`, LeRobot takes 47.3 ms (GR00T N1.7) and
+36.3 ms (π0.5, 50 actions) on the RTX 5090 with two cameras. The Thor numbers are with `flash-rt[thor-fa4]`.
 
-**The other policies**, in their default precision
+**The other policies**, LeRobot eager → `flashrt` in its default precision
 
-| Policy | RTX 5090 | RTX 5080 | RTX 5060 Ti | Cosine |
-|---|---|---|---|---|
-| π0 | 127 → **24.4 ms** | 137 → **30.1 ms** | 132 (compiled) → **56.9 ms** | 0.9997 |
-| X-VLA | 121 → **13.9 ms** | 135 → **17.2 ms** | 284 → **22.6 ms** | 0.9995 |
-| DM05 | 350 → **40.1 ms** | 347 → **48.7 ms** | 361 → **85.6 ms** | 0.999 |
-| π0-FAST | 238 → **119 ms** | 294 → **149 ms** | 552 → **310 ms** | 0.973 |
-| VLA-JEPA | 36 → **8.0 ms** | 47 → **10.0 ms** | 69 → **18.5 ms** | 0.998 |
-| LaWAM | 80 → **11.2 ms** | 102 → **13.5 ms** | 145 → **20.0 ms** | 0.9999 |
-| MolmoAct2 | 122 → **27.1 ms** | 143 → **33.6 ms** | 257 → **50.1 ms** | 0.9995 |
+| Policy | Cameras | Actions | RTX 5090 | RTX 5080 | RTX 5060 Ti | Cosine |
+|---|---:|---:|---|---|---|---|
+| π0 | 2 | 50 | 127 → **24.4 ms** | 137 → **30.1 ms** | 132 (compiled) → **56.9 ms** | 0.9997 |
+| X-VLA | 2 | 30 | 121 → **13.9 ms** | 135 → **17.2 ms** | 284 → **22.6 ms** | 0.9995 |
+| DM05 | 2 | 10 | 350 → **40.1 ms** | 347 → **48.7 ms** | 361 → **85.6 ms** | 0.999 |
+| π0-FAST | 2 | 10 | 238 → **119 ms** | 294 → **149 ms** | 552 → **310 ms** | 0.973 |
+| VLA-JEPA | 2 | 7 | 36 → **8.0 ms** | 47 → **10.0 ms** | 69 → **18.5 ms** | 0.998 |
+| LaWAM | 2 | 8 | 80 → **11.2 ms** | 102 → **13.5 ms** | 145 → **20.0 ms** | 0.9999 |
+| MolmoAct2 | 2 | 10 | 122 → **27.1 ms** | 143 → **33.6 ms** | 257 → **50.1 ms** | 0.9995 |
 
-The π0 checkpoint turns `torch.compile` on; with it LeRobot takes 43 ms on the RTX 5090 and 60 ms on the RTX 5080.
-π0-FAST writes its actions as tokens: the runtime chooses the same token as LeRobot in fp32 in 193 of 198 places,
-LeRobot in bf16 in 189. LaWAM and MolmoAct2 were timed on the RTX 5090 with their base checkpoints, which have the
-same shapes; the cosines are those of the LIBERO checkpoints.
+The chunk lengths are those of the LIBERO checkpoints. The π0 checkpoint turns `torch.compile` on; with it LeRobot takes
+43 ms on the RTX 5090 and 60 ms on the RTX 5080. π0-FAST writes its actions as tokens: the runtime chooses the same
+token as LeRobot in fp32 in 193 of 198 places, LeRobot in bf16 in 189. On the RTX 5090, LaWAM and MolmoAct2 were timed
+with their base checkpoints; their cosines are those of the LIBERO checkpoints on the other two cards.
 
-**Larger batches**, π0.5 in `fp8` on the RTX 5090
+**Larger batches**, π0.5 in `fp8` on the RTX 5090, two cameras, 50 actions
 
 | Batch | LeRobot | LeRobot, compiled | `flashrt` |
 |---|---|---|---|
@@ -319,8 +323,8 @@ same shapes; the cosines are those of the LIBERO checkpoints.
 | 4 | 161.7 ms | 93.8 ms | **36.7 ms** |
 | 16 | 482.3 ms | 313.5 ms | **123.1 ms** |
 
-**Closed loop.** `lerobot/pi05-libero` through `lerobot-eval` on an RTX 5090: 1,200 LIBERO episodes for each column,
-with the same seeds and starting states.
+**Closed loop.** `lerobot/pi05-libero` (two cameras, chunks of 50 actions, 10 of them executed) through `lerobot-eval`
+on an RTX 5090: 1,200 LIBERO episodes for each column, with the same seeds and starting states.
 
 | | LeRobot | fp8 | fused |
 |---|---|---|---|
