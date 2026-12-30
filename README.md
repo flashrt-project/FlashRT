@@ -584,6 +584,7 @@ The official Jetson Thor image is `ghcr.io/flashrt-project/flashrt-thor:thor-v0.
 | If you want to … | Read |
 |---|---|
 | **Run your first inference** | [Build & install](#build--install) — Docker and native Linux paths |
+| **Run a LeRobot policy with FlashRT** | [Install the runtime, evaluate on LIBERO and configure the policy server](docs/lerobot_runtime.md#quick-start) |
 | **See API examples for all 4 VLA models + the Qwen3.6 LLM** | [API snippets](#api-snippets) |
 | **Run Qwen3.6-27B NVFP4 (LLM, 256 K on RTX 5090; Spark/GB10 supported)** | [`docs/qwen36_nvfp4.md`](docs/qwen36_nvfp4.md) — quickstart, K selection, measured throughput · [`docs/qwen36_spark.md`](docs/qwen36_spark.md) — DGX Spark usage and performance · [`docs/qwen36_usage.md`](docs/qwen36_usage.md) — full parameter reference · [`serving/qwen36_agent/`](serving/qwen36_agent/README.md) — OpenAI-compatible HTTP server |
 | **Run Qwen3-8B NVFP4 text serving** | [`docs/qwen3_8b_nvfp4.md`](docs/qwen3_8b_nvfp4.md) · [`examples/qwen3_openai_server.py`](examples/qwen3_openai_server.py) |

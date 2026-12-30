@@ -5,6 +5,7 @@ FlashRT provides adapters and kernel implementations for robot-policy frameworks
 | Project | Implementation and usage |
 |---|---|
 | HF Kernels | [Kernel packages](https://huggingface.co/flashrt) and [source and usage](https://github.com/flashrt-project/FlashRT-HF-kernels) |
+| LeRobot policy runtime | [Run a LIBERO episode with `--policy.runtime=flashrt`](lerobot_runtime.md#quick-start) |
 | LeRobot, OpenPI, Isaac GR00T | [FlashRT-Structures host adapters](https://github.com/flashrt-project/FlashRT-Structures); standalone Thor reproduction: [OpenPI π0.5](thor/pi05.md) and [GR00T N1.7](thor/groot-n17.md) |
 | Transformers, Diffusers | [FlashRT-Structures adapters and examples](https://github.com/flashrt-project/FlashRT-Structures/tree/main/examples), using the [FlashRT kernel catalog](kernel_catalog.md) |
 | vLLM, SGLang | [FlashRT-Structures serving integrations](https://github.com/flashrt-project/FlashRT-Structures); [recorded demos](demos.md#llm) |
