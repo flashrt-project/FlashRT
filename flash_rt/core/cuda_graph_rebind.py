@@ -268,7 +268,9 @@ class GraphRebind:
         - the functors of PyTorch's own kernels (at::...): where this graph holds a slot address, `other` holds
           that address moved, or no address of these buffers. Nothing else of them is compared: the bytes such a
           kernel does not read hold whatever the host stack held, stale device addresses among them (a buffer only
-          those kernels address is not seen here: the caller's list of buffers has to be complete).
+          those kernels address is not seen here: the caller's list of buffers has to be complete). Their
+          one-byte parameters are objects without members (a stateless functor, a trivial offset calculator):
+          a byte nothing sets, not compared either.
         Returns the number of slot addresses."""
         theirs = _nodes(other.raw_cuda_graph())
         if len(theirs) != len(self.nodes):
@@ -300,7 +302,7 @@ class GraphRebind:
                 continue
             lay = a[3] if a[1] == _KERNEL else [(q, 8) for q in range(0, _COPY_BYTES, 8)]
             for o, n in lay:
-                if ma[o:o + n] == mb[o:o + n]:
+                if ma[o:o + n] == mb[o:o + n] or (n == 1 and loose[i]):
                     continue
                 for q in ([o] if n <= 8 else range((o + 7) // 8 * 8, o + n - 7, 8)):
                     va = int.from_bytes(ma[q:q + min(n, 8)], "little")

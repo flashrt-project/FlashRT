@@ -123,6 +123,31 @@ def test_check_against_a_capture_on_the_other_buffers(made):
         rb.check(other, B)                             # other work
 
 
+def test_check_leaves_out_the_bytes_nothing_sets(made):
+    """PyTorch's kernels take objects without members by value (a stateless functor, a trivial offset calculator): one
+    byte that nothing sets, so it holds what the host stack held (on a Jetson two captures of the same work differ
+    there). The check does not read such a byte; a count of the same kernel is compared as before."""
+    from flash_rt.core import cuda_graph_rebind as R
+    B, rb, st, scratch = made["B"], made["rb"], made["st"], made["scratch"]
+    direct = _capture(B, scratch, st)
+    own = [(i, a) for i, a in enumerate(rb.nodes) if a[1] == R._KERNEL and R._name(a[2].func).startswith(b"_ZN2at")]
+    found = [(i, a, o) for i, a in own for o, n in a[3] if n == 1]
+    if not found:
+        pytest.skip("this PyTorch build passes no one-byte object to the kernels of the test's work")
+    i, a, o = found[0]
+    count = next(off for off, n in a[3] if n == 4)         # the kernel's element count
+    for off, flip, ok in ((o, 0xFF, True), (count, 0x01, False)):
+        a[4][off] ^= flip
+        try:
+            if ok:
+                assert rb.check(direct, B) == rb.n_addresses
+            else:
+                with pytest.raises(RuntimeError, match="parameters differ"):
+                    rb.check(direct, B)
+        finally:
+            a[4][off] ^= flip
+
+
 def test_buffers_of_other_shapes_are_refused(made):
     with pytest.raises(ValueError):
         made["rb"].apply(made["B"][:-1])
