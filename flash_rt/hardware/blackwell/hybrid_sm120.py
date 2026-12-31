@@ -865,8 +865,8 @@ class Linear:
         pw = self.parts[0].w
         _rows_fp4(pw, _fp4_scratch(pw.K, y.device), y, R, epi, s)
 
-    def swiglu_ok(self, down: "Linear", R: int) -> bool:
-        """This [gate | up] writes the operand down.call_quantized reads itself (call_swiglu: a target's kernel)."""
+    def swiglu_fp4_ok(self, down: "Linear", R: int) -> bool:
+        """This [gate | up] writes the operand down.call_quantized reads itself (call_swiglu_fp4: a target's kernel)."""
         return False
 
     def rows_operand(self, R: int, device) -> "RowsOperand | None":

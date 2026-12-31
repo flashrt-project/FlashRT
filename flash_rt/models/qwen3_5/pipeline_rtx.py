@@ -716,8 +716,8 @@ class HybridDecoderRtx:
                     qg, qd = gm["gu"].fp4_operand(self.h.device), gm["down"].fp4_operand(self.h.device)
                     hy.call("frt_hy_norm_quant_rows_fp4_static", _p(self.h), H, rr, H, _p(L.post_norm), g.eps, 1.0,
                             _p(self.xn), H, _p(pg.act_scale), _p(qg.xq), _p(qg.xsf), _p(qg.xgs), sh, 1)
-                    if gm["gu"].swiglu_ok(gm["down"], rr):
-                        gm["gu"].call_swiglu(gm["down"], L.down_pqs, rr, s)
+                    if gm["gu"].swiglu_fp4_ok(gm["down"], rr):
+                        gm["gu"].call_swiglu_fp4(gm["down"], L.down_pqs, rr, s)
                     else:
                         gm["gu"].call_quantized(gu, rr, hy.EPI_BF16, s)
                         hy.call("frt_hy_silu_quant_rows_fp4_static", _p(gu), gu.stride(0), _p(L.down_pqs), rr, g.inter,

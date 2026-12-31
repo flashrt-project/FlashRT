@@ -271,15 +271,15 @@ class Linear(hy.Linear):
     def fp4_static_ok(self, R: int) -> bool:   # the operand kernels of that path are inside the GEMM here
         return not self._inline(R) and super().fp4_static_ok(R)
 
-    def swiglu_ok(self, down, R: int) -> bool:
-        """call_swiglu applies: this is [gate | up] and `down` reads its activation, both W4A4 at R rows on their
+    def swiglu_fp4_ok(self, down, R: int) -> bool:
+        """call_swiglu_fp4 applies: this is [gate | up] and `down` reads its activation, both W4A4 at R rows on their
         static scales, with the cluster kernel and UMMA_SWIGLU on."""
         return (UMMA_SWIGLU and bool(UMMA_CLUSTER & 1) and R >= UMMA_CLUSTER_MIN_ROWS and self.fp4_static_ok(R) and down.fp4_static_ok(R)
                 and self.parts[0].w.N == 2 * down.parts[0].w.K)
 
-    def call_swiglu(self, down, pqs, R: int, stream=None):
+    def call_swiglu_fp4(self, down, pqs, R: int, stream=None):
         """[gate | up] of the operand in fp4_operand() straight into the operand down.call_quantized reads: the values
-        of call_quantized into BF16 rows, then frt_hy_silu_quant_rows_fp4_static; requires swiglu_ok(down, R)."""
+        of call_quantized into BF16 rows, then frt_hy_silu_quant_rows_fp4_static; requires swiglu_fp4_ok(down, R)."""
         pw, dw = self.parts[0].w, down.parts[0].w
         rows_umma_cl(pw, self.fp4_operand(pw.data.device), None, R, 0, stream or torch.cuda.current_stream(),
                      swiglu=(pqs, dw.act_scale, down.fp4_operand(dw.data.device)))
