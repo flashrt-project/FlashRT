@@ -81,6 +81,8 @@ def _bind_sm100(lib):
             f = getattr(lib, cl)
             f.argtypes, f.restype = getattr(lib, name).argtypes, I
             setattr(lib, name, f)
+    lib.frt_hy_rows_umma_cl_knob(6, UMMA_CLUSTER_MIN_ROWS)   # FRT_HY_UMMA_CL_MIN_ROWS
+    hy.ROWS_FP4_PDL = UMMA_GIVEN_PDL
     lib.frt_hy_copy_rows.argtypes = [P, I, P, I, I, I, P, I]   # csrc/hybrid_sm100/copy_rows.cu
     lib.frt_hy_copy_rows.restype = I
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
@@ -191,6 +193,11 @@ def rows_umma_cl(pw, q, y, R: int, epi: int, stream, ctas: int = 0, swiglu=None,
 # LinearOptions.fp4_rows / fp8_rows and UMMA_MAX_ROWS. 4: so do the calls of up to 16 rows of BF16 weights, on the BF16
 # rows as they are, in place of the shared rows GEMM. The bits add up. Read when the library is bound
 UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "0"))
+# ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0
+UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1"))
+# frt_hy_rows_umma on a given NVFP4 operand as a dependent launch (same values; 0: as the shared layer launches its own
+# rows kernel, after the operand's kernel has finished)
+UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))
 # with UMMA_CLUSTER's NVFP4 bit: gate|up's epilogue writes down's NVFP4 operand (the values of the SwiGLU + quantization
 # kernel between the two, which is then not launched)
 UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "0")))
@@ -219,7 +226,7 @@ class Linear(hy.Linear):
         return R <= UMMA_MAX_ROWS and super()._fp8_rows(pw, R)
 
     def _inline(self, R: int) -> bool:
-        if any(UMMA_CLUSTER & (1 if p.w.fmt == hy.NVFP4 else 2) for p in self.parts):
+        if R >= UMMA_CLUSTER_MIN_ROWS and any(UMMA_CLUSTER & (1 if p.w.fmt == hy.NVFP4 else 2) for p in self.parts):
             return False   # the cluster kernel takes a given operand
         return INLINE and R <= INLINE_MAX_ROWS and all(
             self._fp8_rows(p.w, R) or (self._fp4_rows(p.w, R) and self._static(p.w)) for p in self.parts)
@@ -232,7 +239,7 @@ class Linear(hy.Linear):
             col += gm.w.N
 
     def _bf16_cluster(self, R: int) -> bool:
-        return bool(UMMA_CLUSTER & 4) and R <= self.ROWS_MAX and all(
+        return bool(UMMA_CLUSTER & 4) and UMMA_CLUSTER_MIN_ROWS <= R <= self.ROWS_MAX and all(
             p.w.fmt == hy.BF16 and p.w.K % 64 == 0 for p in self.parts)
 
     def __call__(self, x, y, R, epi=hy.EPI_BF16, stream=None):
@@ -267,7 +274,7 @@ class Linear(hy.Linear):
     def swiglu_ok(self, down, R: int) -> bool:
         """call_swiglu applies: this is [gate | up] and `down` reads its activation, both W4A4 at R rows on their
         static scales, with the cluster kernel and UMMA_SWIGLU on."""
-        return (UMMA_SWIGLU and bool(UMMA_CLUSTER & 1) and self.fp4_static_ok(R) and down.fp4_static_ok(R)
+        return (UMMA_SWIGLU and bool(UMMA_CLUSTER & 1) and R >= UMMA_CLUSTER_MIN_ROWS and self.fp4_static_ok(R) and down.fp4_static_ok(R)
                 and self.parts[0].w.N == 2 * down.parts[0].w.K)
 
     def call_swiglu(self, down, pqs, R: int, stream=None):

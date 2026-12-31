@@ -53,7 +53,8 @@ int frt_hy_rows_mx8_umma_cl(const void* w, const void* xq, const void* xsf, int 
                             int epilogue, const int* seg_end, const float* seg_scale, const void* row_scale,
                             cudaStream_t s, int pdl);
 
-// Experiments: how the blocks of the following launches are laid out and paced. No knob but ISSUERS changes a value.
+// Experiments: how the blocks of the following launches are laid out and paced. Only ISSUERS (and which kernel a call
+// takes: MIN_ROWS) changes a value.
 // The defaults come from the environment (FRT_HY_UMMA_CL_<name>), a call sets one for the process; returns the old value.
 #define FRT_HY_UMMA_CL_STAGES 0    // stages in flight per block at most (6)
 #define FRT_HY_UMMA_CL_PER_SM 1    // blocks that share an SM's shared memory (2)
@@ -61,6 +62,7 @@ int frt_hy_rows_mx8_umma_cl(const void* w, const void* xq, const void* xsf, int 
 #define FRT_HY_UMMA_CL_EARLY 3     // before the wait for the previous kernel: 1 the first weight stages, 2 the TMEM allocation (3)
 #define FRT_HY_UMMA_CL_COMMIT 4    // 0: a commit after every stage; 1: only where the stage's buffer is filled again
 #define FRT_HY_UMMA_CL_ISSUERS 5   // threads of a block that issue MMAs, 1 or 2 (0: by the shape); changes the sums' split
+#define FRT_HY_UMMA_CL_MIN_ROWS 6  // the entries with the shared interfaces send fewer rows to frt_hy_rows_umma (1)
 int frt_hy_rows_umma_cl_knob(int knob, int value);
 
 #ifdef __cplusplus

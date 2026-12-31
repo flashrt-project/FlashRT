@@ -19,6 +19,7 @@
 
 #include <cstdlib>
 
+#include "hybrid_sm100/rows_umma.h"
 #include "hybrid_sm100/rows_umma_cl.h"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
@@ -258,6 +259,7 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     if (tid < 32)    // UE8M0 127 = 2^0
       *reinterpret_cast<uint4*>(base + p.L.o_unit + tid * 16) = make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu);
   }
+  const float gs = SWIGLU && p.gs ? *p.gs : 1.f;
   PROBE(2);
   pdl_wait();   // the activation is the previous kernel's
   PROBE(3); PROBE(10);
@@ -270,19 +272,21 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
       for (int it = 0; it < min(n, S); ++it) weight(it);
     for (int it = 0; it < min(n, S); ++it) codes(it);
   }
+  // Every global load below is issued before the first one is waited for: the wait for the previous kernel is followed
+  // by one round trip, not by one per kind of data.
   // The rows a residual epilogue adds to are read here (nothing writes them any more) and used at the end; an item of
   // this block's epilogue is four rows of one output, a block alone on its tile has all rows of an output per thread.
   constexpr int kItems = 2;                       // items of a thread at most: 64 outputs x 4 / 128
   constexpr bool plain = !SWIGLU;
   const int items = own * (NB / 4);
   __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(p.y);
-  float old[NB];
+  __nv_bfloat16 old[NB];
   if (plain && p.epilogue == FRT_HY_EPI_ADD) {
     if (P == 1) {
       const int row = tile * 128 + tid;
 #pragma unroll
       for (int r = 0; r < NB; ++r)
-        if (r < p.R && row < p.N) old[r] = __bfloat162float(yb[(size_t)r * p.ldy + row]);
+        if (r < p.R && row < p.N) old[r] = yb[(size_t)r * p.ldy + row];
     } else {
 #pragma unroll
       for (int j = 0; j < kItems; ++j) {
@@ -291,12 +295,13 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
 #pragma unroll
           for (int k = 0; k < 4; ++k) {
             const int r = i / own * 4 + k;
-            if (r < p.R) old[4 * j + k] = __bfloat162float(yb[(size_t)r * p.ldy + row]);
+            if (r < p.R) old[4 * j + k] = yb[(size_t)r * p.ldy + row];
           }
         }
       }
     }
   }
+  const float xg = tid < p.R && p.xgs ? p.xgs[tid] : 1.f;
   // Scale factors in the layout tcgen05.cp reads: 32 rows of 16 B, row r's four bytes at 16 r (a copy takes 512 B: its
   // rows past 16 are the next block's and are not used). A stage's scales of a row are 16 bytes side by side in either
   // source layout: one load each, four at a time together.
@@ -330,7 +335,7 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
       }
     }
   }
-  if (tid < p.R) xgs[tid] = p.xgs ? p.xgs[tid] : 1.f;
+  if (tid < 16) xgs[tid] = xg;
   __syncthreads();
   PROBE(4);
   const uint32_t t0 = *tptr;
@@ -420,15 +425,16 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     acc[r] = __uint_as_float(d[0][r]);
     if (Q == 2) acc[r] += __uint_as_float(d[1][r]);
   }
-  __syncthreads();              // every warp has read its rows: the TMEM is the next kernel's
-  if (warp == 0) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(t0), "r"(p.L.tmem));
-
+  auto tmem_free = [&] {          // once every warp has read its rows
+    __syncthreads();
+    if (warp == 0) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(t0), "r"(p.L.tmem));
+  };
   // the FP32 value and its epilogue, for row r of output `row` (the arithmetic of frt_hy_rows_umma's)
-  auto store = [&](int r, int row, float a, float ws, float was) {
+  auto store = [&](int r, int row, float a, float ws, __nv_bfloat16 was) {
     const float v = p.xgs ? a * ws * xgs[r] : a * ws;
     const size_t at = (size_t)r * p.ldy + row;
     if (p.epilogue == FRT_HY_EPI_F32) reinterpret_cast<float*>(p.y)[at] = v;
-    else if (p.epilogue == FRT_HY_EPI_ADD) yb[at] = __float2bfloat16_rn(was + round_bf16(v));
+    else if (p.epilogue == FRT_HY_EPI_ADD) yb[at] = __float2bfloat16_rn(bf2f(was) + round_bf16(v));
     else yb[at] = __float2bfloat16_rn(v);
   };
   if (P == 1) {                 // the tile's sums are this block's
@@ -442,7 +448,9 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
           if (r < p.R) store(r, row, acc[r], ws, old[r]);
       }
     }
-    PROBE(8); PROBE(9);
+    PROBE(8);
+    tmem_free();
+    PROBE(9);
     return;
   }
 
@@ -459,64 +467,75 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     JITTER(6);
     mbar_arrive_cluster(in_block(BAR_RECV, to));                        // releases this thread's stores
   }
+  tmem_free();
   JITTER(7);
   mbar_wait_cluster(BAR_RECV);
   PROBE(7);
+  // the sum of the C blocks from `from` on, in block order, four blocks' loads at a time (-0 + v is v, v + -0 is v)
+  auto sum = [&](int from, int r4, int out) {
+    float4 a = make_float4(-0.f, -0.f, -0.f, -0.f);
+#pragma unroll 1
+    for (int c0 = 0; c0 < C; c0 += 4) {
+      float4 b[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c)
+        b[c] = c0 + c < C ? *reinterpret_cast<const float4*>(base + slot_of(from + c0 + c, r4, out)) : make_float4(-0.f, -0.f, -0.f, -0.f);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) { a.x += b[c].x; a.y += b[c].y; a.z += b[c].z; a.w += b[c].w; }
+    }
+    return a;
+  };
   if constexpr (plain) {
 #pragma unroll
     for (int j = 0; j < kItems; ++j) {
       const int i = tid + 128 * j, r4 = i / own, out = i % own, row = tile0 * 128 + o0 + out;
       if (i >= items || 4 * r4 >= p.R) break;
       if (row >= p.N) continue;                 // past the last tile's outputs; the thread's next item may not be
-      float4 a = *reinterpret_cast<const float4*>(base + slot_of(0, r4, out));
-#pragma unroll 1
-      for (int c = 1; c < C; ++c) {
-        const float4 b = *reinterpret_cast<const float4*>(base + slot_of(c, r4, out));
-        a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
-      }
+      const float4 a = sum(0, r4, out);
       const float ws = wsc[out], v[4] = {a.x, a.y, a.z, a.w};
 #pragma unroll
       for (int k = 0; k < 4; ++k)
         if (4 * r4 + k < p.R) store(4 * r4 + k, row, v[k], ws, old[4 * j + k]);
     }
   } else {
-    // one block of 16 columns of one row per item: gate and up as this product's BF16 rows would hold them, then
-    // frt_hy_silu_quant_rows_fp4_static's arithmetic
-    const float gs = p.gs ? *p.gs : 1.f;
-    const int I = p.N / 2, blks = own / 16;
-#pragma unroll 1
-    for (int i = tid; i < blks * p.R; i += 128) {
-      const int r = i / blks, b = i % blks;
-      float v[16];
-#pragma unroll 4
-      for (int k = 0; k < 16; ++k) {
-        const int out = b * 16 + k;
-        auto sum = [&](int h) {
-          float a = *reinterpret_cast<const float*>(base + slot_of(h * C, r >> 2, out) + 4 * (r & 3));
-#pragma unroll 1
-          for (int c = 1; c < C; ++c) a += *reinterpret_cast<const float*>(base + slot_of(h * C + c, r >> 2, out) + 4 * (r & 3));
-          const float ws = wsc[128 * h + out];
-          return round_bf16(p.xgs ? a * ws * xgs[r] : a * ws);
-        };
-        const float g = sum(0), u = sum(1);
-        const float sv = round_bf16(g / (1.f + expf(-g)));
-        const float mv = round_bf16(sv * u);
-        v[k] = round_bf16(mv * pqs[out]);
-      }
-      const int blk = (tile0 * 128 + o0) / 16 + b;
-      if (p.epilogue == FRT_HY_UMMA_CL_SWIGLU_BF16) {   // the next product takes the BF16 rows themselves
-        uint4* o = reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.oq) + (size_t)r * p.ldo + blk * 16);
+    // gate and up as this product's BF16 rows would hold them, then the activation, frt_hy_silu_mul(_scaled)'s
+    // arithmetic: four rows of one column per item, kept in a weight buffer (every stage of this block is consumed)
+    const bool to_bf16 = p.epilogue == FRT_HY_UMMA_CL_SWIGLU_BF16;
+    const int col0 = tile0 * 128 + o0;
+    float* act = reinterpret_cast<float*>(base);    // [16 rows][64]
 #pragma unroll
-        for (int k = 0; k < 2; ++k)
-          o[k] = make_uint4(pack_bf16x2(v[8 * k], v[8 * k + 1]), pack_bf16x2(v[8 * k + 2], v[8 * k + 3]),
-                            pack_bf16x2(v[8 * k + 4], v[8 * k + 5]), pack_bf16x2(v[8 * k + 6], v[8 * k + 7]));
-        continue;
+    for (int j = 0; j < kItems; ++j) {
+      const int i = tid + 128 * j, r4 = i / own, out = i % own;
+      if (i >= items || 4 * r4 >= p.R) break;
+      const float4 ga = sum(0, r4, out), ua = sum(C, r4, out);
+      const float gv[4] = {ga.x, ga.y, ga.z, ga.w}, uv[4] = {ua.x, ua.y, ua.z, ua.w};
+      const float wg = wsc[out], wu = wsc[128 + out], sc = pqs[out];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int r = 4 * r4 + k;
+        if (r >= p.R) break;
+        const float x = xgs[r];
+        const float g = round_bf16(p.xgs ? gv[k] * wg * x : gv[k] * wg), u = round_bf16(p.xgs ? uv[k] * wu * x : uv[k] * wu);
+        const float sv = round_bf16(g / (1.f + expf(-g)));
+        const float v = round_bf16(round_bf16(sv * u) * sc);
+        if (to_bf16) reinterpret_cast<__nv_bfloat16*>(p.oq)[(size_t)r * p.ldo + col0 + out] = __float2bfloat16_rn(v);
+        else act[r * 64 + out] = v;
       }
-      uint2 codes;
-      const uint8_t sq = quant_fp4(v, gs, &codes);
-      *reinterpret_cast<uint2*>(p.oq + (size_t)r * (I / 2) + blk * 8) = codes;
-      p.osf[(size_t)r * (I / 16) + blk] = sq;
-      if (blk == 0) p.ogs[r] = gs;
+    }
+    if (!to_bf16) {   // ... and its NVFP4 blocks of 16 columns, one per item: quant_rows_fp4_static's arithmetic
+      __syncthreads();
+      const int I = p.N / 2, blks = own / 16;
+      if (tid < blks * p.R) {                       // (at most 64)
+        const int r = tid / blks, b = tid % blks, blk = col0 / 16 + b;
+        const float4* q = reinterpret_cast<const float4*>(act + r * 64 + b * 16);
+        const float4 q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+        float v[16] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w};
+        uint2 codes;
+        const uint8_t sq = quant_fp4(v, gs, &codes);
+        *reinterpret_cast<uint2*>(p.oq + (size_t)r * (I / 2) + blk * 8) = codes;
+        p.osf[(size_t)r * (I / 16) + blk] = sq;
+        if (blk == 0) p.ogs[r] = gs;
+      }
     }
   }
   PROBE(8); PROBE(9);
@@ -549,9 +568,10 @@ bool tensor_map(CUtensorMap* m, CUtensorMapDataType dt, int elem, const void* p,
 
 int env_int(const char* name, int def) { const char* v = getenv(name); return v ? atoi(v) : def; }
 int* knobs() {
-  static int k[6] = {env_int("FRT_HY_UMMA_CL_STAGES", 6),  env_int("FRT_HY_UMMA_CL_PER_SM", 2),
+  static int k[7] = {env_int("FRT_HY_UMMA_CL_STAGES", 6),  env_int("FRT_HY_UMMA_CL_PER_SM", 2),
                      env_int("FRT_HY_UMMA_CL_SMEM", 100),  env_int("FRT_HY_UMMA_CL_EARLY", 3),
-                     env_int("FRT_HY_UMMA_CL_COMMIT", 0),  env_int("FRT_HY_UMMA_CL_ISSUERS", 0)};
+                     env_int("FRT_HY_UMMA_CL_COMMIT", 0),  env_int("FRT_HY_UMMA_CL_ISSUERS", 0),
+                     env_int("FRT_HY_UMMA_CL_MIN_ROWS", 1)};
   return k;
 }
 
@@ -677,13 +697,15 @@ int launch(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
 
 using namespace frt_hybrid;
 
+extern "C" int frt_hy_rows_fp4_umma(const frt_hy_rows_fp4_args* a, cudaStream_t s);   // csrc/hybrid_sm100/rows_umma.cu
+
 #ifdef FRT_HY_UMMA_PROBE
 // the following launches write their blocks' timestamps to buf (words: 16 per block, launch after launch)
 extern "C" void frt_hy_umma_cl_probe(unsigned long long* buf, long long words) { g_probe = buf; g_probe_left = words; }
 #endif
 
 extern "C" int frt_hy_rows_umma_cl_knob(int knob, int value) {
-  if (knob < 0 || knob > 5) return -1;
+  if (knob < 0 || knob > 6) return -1;
   const int old = knobs()[knob];
   knobs()[knob] = value;
   return old;
@@ -697,6 +719,7 @@ extern "C" int frt_hy_rows_umma_cl(const frt_hy_rows_umma_cl_args* a, cudaStream
 }
 
 extern "C" int frt_hy_rows_fp4_umma_cl(const frt_hy_rows_fp4_args* a, cudaStream_t s) {
+  if (a->R < knobs()[FRT_HY_UMMA_CL_MIN_ROWS]) return frt_hy_rows_fp4_umma(a, s);
   frt_hy_rows_umma_cl_args u = {};
   u.format = FRT_HY_NVFP4; u.w = a->units; u.w_sf = a->units_sf;
   u.R = a->R; u.N = a->N; u.K = a->K;
@@ -711,6 +734,8 @@ extern "C" int frt_hy_rows_fp4_umma_cl(const frt_hy_rows_fp4_args* a, cudaStream
 extern "C" int frt_hy_rows_mx8_umma_cl(const void* w, const void* xq, const void* xsf, int R, int N, int K, void* y, int ldy,
                                        int epilogue, const int* seg_end, const float* seg_scale, const void* row_scale,
                                        cudaStream_t s, int pdl) {
+  if (R < knobs()[FRT_HY_UMMA_CL_MIN_ROWS])
+    return frt_hy_rows_mx8_umma(w, xq, xsf, R, N, K, y, ldy, epilogue, seg_end, seg_scale, row_scale, s, pdl);
   frt_hy_rows_umma_cl_args u = {};
   u.format = FRT_HY_FP8; u.w = w;
   u.R = R; u.N = N; u.K = K;

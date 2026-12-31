@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_
 from test_hybrid_sm100_rows_umma import _case, _mx8_case, hy  # noqa: E402,F401
 
 BF16, F32, F64 = torch.bfloat16, torch.float32, torch.float64
-KNOBS = dict(stages=0, per_sm=1, smem=2, early=3, commit=4, issuers=5)
+KNOBS = dict(stages=0, per_sm=1, smem=2, early=3, commit=4, issuers=5, min_rows=6)
 
 
 def _s100():
@@ -91,6 +91,31 @@ def test_one_block_per_tile_is_the_kernel_without_clusters(hy):
     with knobs(hy, issuers=1):
         y = _run(hy, pw, q, 5, hy.EPI_F32, N, 1)
     assert ref.any() and torch.equal(y, ref)
+
+
+def test_shared_interfaces_and_their_row_threshold(hy):
+    """The entries with the shared layer's interfaces: this kernel from min_rows rows on, the other one below."""
+    s, gen = torch.cuda.current_stream(), torch.Generator(device="cuda").manual_seed(31)
+    fp4 = hy.lib().frt_hy_rows_fp4_umma_cl
+    fp4.argtypes, fp4.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int
+    N, K = 1024, 4096
+    pw, q, _, _ = _case(hy, N, K, 16, gen, row_scale=True)
+    for min_rows in (1, 13):
+        for R in (4, 16):
+            y, ref = torch.zeros(R, N, dtype=F32, device="cuda"), torch.zeros(R, N, dtype=F32, device="cuda")
+            a = hy.RowsFp4Args()
+            a.units, a.units_sf = pw.units.data_ptr(), pw.units_sf.data_ptr()
+            a.xq, a.xsf, a.xgs = q.xq.data_ptr(), q.xsf.data_ptr(), q.xgs.data_ptr()
+            a.R, a.N, a.K, a.y, a.ldy, a.epilogue = R, N, K, y.data_ptr(), N, hy.EPI_F32
+            a.row_scale = pw.row_scale.data_ptr()
+            with knobs(hy, min_rows=min_rows):
+                assert fp4(ctypes.byref(a), s.cuda_stream) == 0
+            if R >= min_rows:
+                _s100().rows_umma_cl(pw, q, ref, R, hy.EPI_F32, s)
+            else:
+                _s100().rows_umma(pw, ref, R, hy.EPI_F32, s, _s100().UMMA_Q, q=q)
+            torch.cuda.synchronize()
+            assert ref.any() and torch.equal(y, ref)
 
 
 @pytest.mark.parametrize("N,K", [(24576, 4096), (12288, 4096), (4096, 12288), (4096, 4096)])
