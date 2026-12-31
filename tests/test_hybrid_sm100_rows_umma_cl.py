@@ -1,0 +1,202 @@
+"""The tcgen05 rows GEMM with a CTA cluster per output tile (libflashrt_hybrid_sm100, csrc/hybrid_sm100/rows_umma_cl.cu)
+against an FP64 product of the decoded operands: W4A4 and W8A8, every epilogue, 1..16 rows, 1..8 blocks per tile. A
+row's bits do not depend on the other rows, on how many there are, on the pacing knobs or on the launch (eager,
+captured, back to back). The epilogue that writes the next product's NVFP4 operand against the product into BF16 rows
+and the kernel that makes the operand from them, bit for bit."""
+import ctypes
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+                                reason="needs an SM 10.0 GPU")
+
+from test_hybrid_sm100_rows_umma import _case, _mx8_case, hy  # noqa: E402,F401
+
+BF16, F32, F64 = torch.bfloat16, torch.float32, torch.float64
+KNOBS = dict(stages=0, per_sm=1, smem=2, early=3, commit=4, issuers=5)
+
+
+def _s100():
+    from flash_rt.hardware.blackwell import hybrid_sm100
+    return hybrid_sm100
+
+
+class knobs:
+    def __init__(self, hy, **kw):
+        self.f, self.kw = hy.lib().frt_hy_rows_umma_cl_knob, kw
+
+    def __enter__(self):
+        self.old = {k: self.f(KNOBS[k], v) for k, v in self.kw.items()}
+
+    def __exit__(self, *exc):
+        for k, v in self.old.items():
+            self.f(KNOBS[k], v)
+
+
+def _run(hy, pw, q, R, epi, N, ctas=0, h0=None, pad=0):
+    y = torch.zeros(R, N + pad, dtype=F32 if epi == hy.EPI_F32 else BF16, device="cuda") if h0 is None else h0.clone()
+    _s100().rows_umma_cl(pw, q, y, R, epi, torch.cuda.current_stream(), ctas=ctas)
+    torch.cuda.synchronize()
+    return y
+
+
+def _check(hy, pw, q, ref, mag, N, R, gen, ctas):
+    y = _run(hy, pw, q, R, hy.EPI_F32, N, ctas, pad=8)
+    err = ((y[:, :N].to(F64) - ref).abs() / (mag + 1e-30)).max().item()
+    assert err < 2e-6, err
+    assert not y[:, N:].any()
+    yb = _run(hy, pw, q, R, hy.EPI_BF16, N, ctas)
+    h0 = (torch.randn(R, N, device="cuda", generator=gen) * 3).to(BF16)
+    h = _run(hy, pw, q, R, hy.EPI_ADD, N, ctas, h0=h0)
+    assert torch.equal(yb, y[:, :N].to(BF16))
+    assert torch.equal(h, (h0.to(F32) + y[:, :N].to(BF16).to(F32)).to(BF16))
+
+
+@pytest.mark.parametrize("N,K", [(128, 256), (256, 2048), (4096, 4096), (12288, 4096), (24576, 4096), (4096, 12288), (384, 5120)])
+@pytest.mark.parametrize("R", [1, 3, 4, 8, 9, 12, 16])
+def test_fp4_product(hy, N, K, R):
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R)
+    half = N // 2 // 128 * 128
+    pw, q, ref, mag = _case(hy, N, K, R, gen, segs=[(half, 0.37), (N, 0.013)] if half else [(N, 0.37)])
+    _check(hy, pw, q, ref, mag, N, R, gen, 0)
+
+
+@pytest.mark.parametrize("ctas", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("R", [2, 16])
+def test_fp4_blocks_per_tile(hy, ctas, R):
+    gen = torch.Generator(device="cuda").manual_seed(ctas + R)
+    N, K = 2048, 4096
+    pw, q, ref, mag = _case(hy, N, K, R, gen, row_scale=True)
+    _check(hy, pw, q, ref, mag, N, R, gen, ctas)
+
+
+@pytest.mark.parametrize("N,K", [(128, 128), (12352, 4096), (4096, 4096), (2944, 8192), (200, 2048)])
+@pytest.mark.parametrize("R", [1, 3, 8, 9, 16])
+@pytest.mark.parametrize("row_scale", [False, True])
+def test_mx8_product(hy, N, K, R, row_scale):
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R)
+    pw, _, ref, mag = _mx8_case(hy, N, K, R, gen, row_scale)
+    _check(hy, pw, hy._mx8_scratch(K, torch.device("cuda", 0)), ref, mag, N, R, gen, 0)
+
+
+def test_one_block_per_tile_is_the_kernel_without_clusters(hy):
+    """With as many tiles as that kernel has blocks its runs are whole tiles: the same sums as one block per tile and
+    one issuer here."""
+    gen = torch.Generator(device="cuda").manual_seed(21)
+    N, K = 128 * 640, 1024
+    pw, q, _, _ = _case(hy, N, K, 5, gen, row_scale=True)
+    ref = torch.zeros(5, N, dtype=F32, device="cuda")
+    _s100().rows_umma(pw, ref, 5, hy.EPI_F32, torch.cuda.current_stream(), _s100().UMMA_Q, q=q)
+    with knobs(hy, issuers=1):
+        y = _run(hy, pw, q, 5, hy.EPI_F32, N, 1)
+    assert ref.any() and torch.equal(y, ref)
+
+
+@pytest.mark.parametrize("N,K", [(24576, 4096), (12288, 4096), (4096, 12288), (4096, 4096)])
+def test_rows_are_independent_of_each_other_and_of_their_number(hy, N, K):
+    gen = torch.Generator(device="cuda").manual_seed(N + K)
+    pw, q, _, _ = _case(hy, N, K, 16, gen)
+    full = _run(hy, pw, q, 16, hy.EPI_F32, N)
+    for R in (1, 3, 4, 8, 9, 12, 16):
+        # other contents in the operand's rows past the live ones
+        q.xq.view(16, -1)[R:] = torch.randint(0, 256, (16 - R, K // 2), dtype=torch.uint8, device="cuda", generator=gen)
+        assert torch.equal(_run(hy, pw, q, R, hy.EPI_F32, N), full[:R]), R
+        pw, q, _, _ = _case(hy, N, K, 16, torch.Generator(device="cuda").manual_seed(N + K))
+
+
+@pytest.mark.parametrize("N,K,ctas", [(24576, 4096, 0), (12288, 4096, 0), (4096, 12288, 0), (4096, 4096, 0), (2048, 4096, 2)])
+def test_pacing_knobs_keep_the_bits(hy, N, K, ctas):
+    gen = torch.Generator(device="cuda").manual_seed(N + K + 1)
+    for R in (3, 16):
+        pw, q, _, _ = _case(hy, N, K, R, gen, row_scale=True)
+        ref = _run(hy, pw, q, R, hy.EPI_F32, N, ctas)
+        for kw in (dict(stages=1), dict(stages=2), dict(stages=3, commit=1), dict(smem=50), dict(per_sm=3), dict(early=0),
+                   dict(early=1), dict(early=2, commit=1), dict(commit=1)):
+            with knobs(hy, **kw):
+                try:
+                    y = _run(hy, pw, q, R, hy.EPI_F32, N, ctas)
+                except RuntimeError as e:   # the block's buffers do not fit the smaller share of the shared memory
+                    assert "failed (1)" in str(e) and ("smem" in kw or "per_sm" in kw)
+                    continue
+            assert torch.equal(y, ref), (R, kw)
+
+
+class _Operand:
+    def __init__(self, K):
+        self.xq = torch.zeros(16 * K // 2, dtype=torch.uint8, device="cuda")
+        self.xsf = torch.zeros(16 * K // 16, dtype=torch.uint8, device="cuda")
+        self.xgs = torch.zeros(16, dtype=F32, device="cuda")
+
+    def bits(self):
+        return self.xq, self.xsf, self.xgs
+
+
+@pytest.mark.parametrize("N,K,ctas", [(24576, 4096, 0), (24576, 4096, 2), (24576, 4096, 4), (256, 256, 1), (1536, 2048, 0)])
+@pytest.mark.parametrize("R", [1, 3, 4, 8, 9, 12, 16])
+@pytest.mark.parametrize("row_scale", [False, True])
+def test_swiglu_operand_is_the_product_then_the_operand_kernel(hy, N, K, ctas, R, row_scale):
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R)
+    I = N // 2
+    pw, q, _, _ = _case(hy, N, K, R, gen, segs=[(I, 0.0021), (N, 0.0013)])
+    if row_scale:
+        pw.row_scale = (torch.rand(N, device="cuda", generator=gen) * 0.003).to(F32)
+    pqs = (torch.rand(I, device="cuda", generator=gen) + 0.5).to(BF16)
+    s = torch.cuda.current_stream()
+    eff = ctas or 1   # the shape's rule for the pair may differ from the plain product's
+    gu = _run(hy, pw, q, R, hy.EPI_BF16, N, eff)
+    gs = (gu.abs().max().float() ** 2 / (448 * 6) / 4).view(1)
+    a, b = _Operand(I), _Operand(I)
+    hy.call("frt_hy_silu_quant_rows_fp4_static", gu.data_ptr(), N, pqs.data_ptr(), R, I, gs.data_ptr(), *(t.data_ptr() for t in a.bits()),
+            s.cuda_stream, 0)
+    for _ in range(2):
+        _s100().rows_umma_cl(pw, q, None, R, 0, s, ctas=eff, swiglu=(pqs, gs, b))
+        torch.cuda.synchronize()
+        assert a.xq.any() and a.xsf.any()
+        for u, v in zip(a.bits(), b.bits()):
+            assert torch.equal(u, v)
+
+
+def _mlp_chain(hy, R, gen, layers=6):
+    """gate | up into down's operand, down onto the residual rows, the next layer's operand: dependent launches."""
+    H, I = 4096, 12288
+    s100 = _s100()
+    gu, qg, _, _ = _case(hy, 2 * I, H, R, gen, segs=[(I, 0.0021), (2 * I, 0.0013)])
+    dn, _, _, _ = _case(hy, H, I, R, gen, segs=[(H, 0.0009)])
+    gu.act_scale = torch.tensor([0.002], dtype=F32, device="cuda")
+    gs = torch.tensor([0.01], dtype=F32, device="cuda")
+    pqs = (torch.rand(I, device="cuda", generator=gen) + 0.5).to(BF16)
+    nw = (torch.randn(H, device="cuda", generator=gen) * 0.2).to(BF16)
+    h0 = (torch.randn(16, H, device="cuda", generator=gen) * 2).to(BF16)
+    h, xn, qa, qd = h0.clone(), torch.zeros(16, H, dtype=BF16, device="cuda"), _Operand(H), _Operand(I)
+
+    def run(s):
+        for _ in range(layers):
+            hy.call("frt_hy_norm_quant_rows_fp4_static", h.data_ptr(), H, R, H, nw.data_ptr(), 1e-6, 1.0, xn.data_ptr(), H,
+                    gu.act_scale.data_ptr(), *(t.data_ptr() for t in qa.bits()), s.cuda_stream, 1)
+            s100.rows_umma_cl(gu, qa, None, R, 0, s, swiglu=(pqs, gs, qd))
+            s100.rows_umma_cl(dn, qd, h, R, hy.EPI_ADD, s)
+    return h, h0, run
+
+
+@pytest.mark.parametrize("R", [1, 4, 16])
+def test_chain_in_a_graph_repeats(hy, R):
+    """Dependent launches back to back, eager and captured in a CUDA graph: the same bits, 200 times."""
+    gen = torch.Generator(device="cuda").manual_seed(R)
+    h, h0, run = _mlp_chain(hy, R, gen)
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        run(s)
+        s.synchronize()
+        ref = h.clone()
+        assert torch.isfinite(ref).all() and not torch.equal(ref, h0)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            run(s)
+        bad = torch.zeros((), dtype=torch.int64, device="cuda")
+        for i in range(200):
+            h.copy_(h0)
+            g.replay() if i % 4 else run(s)
+            bad += (h != ref).any()
+        s.synchronize()
+    assert bad.item() == 0
