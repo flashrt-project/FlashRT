@@ -404,3 +404,67 @@ def test_streamed_smallm_policy_stays_on_validated_target():
 
     assert RDNA35.streamed_smallm_max_rows == 0
     assert RDNA3.streamed_smallm_max_rows == RDNA4.streamed_smallm_max_rows == 16
+
+
+@pytest.mark.parametrize("use_openpi", [False, True])
+def test_pi05_processor_reuse_is_local_and_retokenizes_state(monkeypatch, use_openpi):
+    import sys
+    import numpy as np
+    import torch
+    from flash_rt.amd.models.pi05_rdna.w7900d import tokenizer_cache
+    from flash_rt.frontends.torch.pi05_checkpoint import _embed_prompt
+    from flash_rt.utils import paligemma_tokenizer
+
+    created = []
+
+    class Processor:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def tokenize(self, text, *, state):
+            return np.array([1, int(state[0] > 0)]), np.ones(2, dtype=bool)
+
+        def Encode(self, text, *, add_bos):
+            return [1, int("State: 192 " in text)]
+
+    module = SimpleNamespace(PaligemmaTokenizer=Processor) if use_openpi else None
+    monkeypatch.setitem(sys.modules, "openpi.models.tokenizer", module)
+    monkeypatch.setattr(paligemma_tokenizer, "load_paligemma_sentencepiece", Processor)
+    weights = torch.eye(2, dtype=torch.bfloat16)
+
+    def encode(value, cache=None):
+        return _embed_prompt("place", weights, state=np.array([value]),
+                             device="cpu", make_tokenizer=cache)[0]
+
+    cache = tokenizer_cache()
+    first = encode(-0.5, cache)
+    second = encode(0.5, cache)
+    assert len(created) == 1 and not torch.equal(first, second)
+    assert torch.equal(first, encode(-0.5, tokenizer_cache()))
+    assert torch.equal(first, encode(-0.5))
+    assert torch.equal(second, encode(0.5))
+    assert len(created) == 4
+
+
+def test_w7900d_requires_nt_policy_before_loading_weights(monkeypatch, tmp_path):
+    import flash_rt.amd
+    torch = pytest.importorskip("torch")
+    from flash_rt.amd.frontends.torch import pi05_rdna
+
+    _patch_rocm(monkeypatch, "gfx1100")
+    props = SimpleNamespace(name="AMD Radeon Pro W7900D", gcnArchName="gfx1100")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _index: props)
+    ext = _rdna_extension("gfx1100")
+    monkeypatch.delenv("FLASHRT_RDNA35_HIP_SMALLM", raising=False)
+    ext.pi05_decoder_w7900d_rdna = lambda *args: None
+    monkeypatch.setattr(flash_rt.amd, "flash_rt_amd_kernels", ext, raising=False)
+    monkeypatch.delenv("FLASHRT_RDNA35_GEMM_AUTOTUNE", raising=False)
+    monkeypatch.delenv("FLASHRT_RDNA35_GEMM_ALGOS", raising=False)
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setattr(pi05_rdna, "load_norm_stats", lambda *a, **kw: {
+        "actions": {"q01": [0.] * 7, "q99": [1.] * 7}})
+    monkeypatch.setattr(pi05_rdna, "convert_pi05_safetensors",
+                        lambda _: pytest.fail("loaded weights before checking the extension"))
+    with pytest.raises(RuntimeError, match="prefer_bf16_nt"):
+        pi05_rdna.Pi05TorchFrontendAmdRdna(tmp_path, action_dim=7)

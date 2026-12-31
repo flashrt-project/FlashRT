@@ -53,6 +53,12 @@ def _fp16_tensor_from_ptr(ptr: int, shape, strides=None, offset: int = 0):
     return torch.as_tensor(owner, device="cuda")
 
 
+# The softmax of ``attention_qkv_fp16``, ``_seqused`` and ``_state_masked``
+# normalises the first 1024 keys of a row and leaves the others as they are.
+# ``attention_qkv_fp16_seqused_v2`` takes a row of any width.
+SOFTMAX_MAX_KEYS = 1024
+
+
 class ThorFlashAttnBackend(AttentionBackendBase):
     """Pi0.5 attention backend on Thor (SM110).
 
@@ -97,9 +103,8 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 allocates the three int32 device scalars itself. JAX callers
                 pass CudaBuffer-backed pointers plus a setter callback to keep
                 this module independent of PyTorch.
-            use_fa4: explicitly require FA4 for SigLIP and encoder attention.
-                Construction fails if FA4 is unavailable. Decoder attention
-                remains on the lower-overhead fvk kernel.
+            use_fa4: require FA4 for SigLIP, the encoder and 50-row
+                decoder attention. Ten-row decoding keeps its existing path.
 
         Invariants enforced:
             * spec has the three expected sites with correct layer counts.
@@ -173,6 +178,7 @@ class ThorFlashAttnBackend(AttentionBackendBase):
 
         self._fixed_shape = False
         self._fixed_set_valid_len = None
+        self._enc_cu_k = self._dec_cu_k = None
         self.enc_seqused = None
         self.dec_seqused = None
         self.dec_devpos = None
@@ -185,10 +191,12 @@ class ThorFlashAttnBackend(AttentionBackendBase):
             try:
                 import torch
                 if torch.cuda.is_available():
-                    self.enc_seqused = torch.zeros(
-                        1, dtype=torch.int32, device="cuda")
-                    self.dec_seqused = torch.zeros(
-                        1, dtype=torch.int32, device="cuda")
+                    # B=1: share the final offset with the fvk valid-length
+                    # scalar. Replays see a new length without a CPU readback.
+                    self._enc_cu_k = torch.zeros(2, dtype=torch.int32, device="cuda")
+                    self._dec_cu_k = torch.zeros_like(self._enc_cu_k)
+                    self.enc_seqused = self._enc_cu_k[1:]
+                    self.dec_seqused = self._dec_cu_k[1:]
                     self.dec_devpos = torch.zeros(
                         1, dtype=torch.int32, device="cuda")
             except Exception:
@@ -196,6 +204,7 @@ class ThorFlashAttnBackend(AttentionBackendBase):
         self._enc_seqused_ptr = self._device_ptr(self.enc_seqused)
         self._dec_seqused_ptr = self._device_ptr(self.dec_seqused)
         self._dec_devpos_ptr = self._device_ptr(self.dec_devpos)
+        self._see_every_key()
 
     @staticmethod
     def _device_ptr(obj) -> int:
@@ -252,14 +261,13 @@ class ThorFlashAttnBackend(AttentionBackendBase):
     def set_fixed_shape(self, enabled: bool) -> None:
         """Enable/disable fixed-shape state-prompt masking.
 
-        When enabled, encoder and decoder standard attention use
-        ``attention_qkv_fp16_seqused``. The captured K/V max shape stays fixed;
+        FA4 and fvk read the valid length from device memory.
+        The captured K/V allocation keeps its maximum shape and
         :meth:`set_fixed_valid_len` updates the device-side valid lengths.
         """
-        if enabled and self._use_fa4:
+        if enabled and self._use_fa4 and self._enc_cu_k is None:
             raise RuntimeError(
-                "Pi0.5 use_fa4=True does not support fixed-shape state-prompt "
-                "attention")
+                "Pi0.5 FA4 does not support fixed-shape attention with pointer-only controls")
         if enabled and not (
             self._enc_seqused_ptr and self._dec_seqused_ptr
             and self._dec_devpos_ptr
@@ -267,7 +275,21 @@ class ThorFlashAttnBackend(AttentionBackendBase):
             raise RuntimeError(
                 "Thor fixed-shape attention requires enc_seqused, "
                 "dec_seqused, and dec_devpos device scalars")
+        if enabled and self._use_fa4 and not self._fixed_shape:
+            from .fa4_backend import require_dense_q_packed_kv
+            require_dense_q_packed_kv()
         self._fixed_shape = bool(enabled)
+        if not self._fixed_shape:
+            self._see_every_key()
+
+    def _see_every_key(self) -> None:
+        """The valid lengths of a prompt captured at its own length: all of it.
+
+        Only rows wider than ``SOFTMAX_MAX_KEYS`` read them in that mode.
+        """
+        wide = (self._spec.site("decoder").max_kv_seq > SOFTMAX_MAX_KEYS)
+        if wide and self._enc_seqused_ptr and self._dec_seqused_ptr:
+            self.set_fixed_valid_len(self._spec.site("encoder").max_kv_seq)
 
     def set_fixed_valid_len(self, valid_prefix_len: int) -> None:
         """Update device-side valid prefix length for fixed-shape replay."""
@@ -342,7 +364,7 @@ class ThorFlashAttnBackend(AttentionBackendBase):
     # ────────────────────────────────────────────────────────────────
     def run(self, site: str, layer_idx: int, q_seq: int,
             *, kv_seq: Optional[int] = None, stream: int = 0,
-            state_nk: Optional[int] = None) -> int:
+            state_nk: Optional[int] = None, direct: bool = False) -> int:
         """Dispatch the fvk attention kernel for (site, layer_idx).
 
         Returns the output device pointer int. For Thor the output
@@ -388,7 +410,8 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 with self._fa4_stream_context(stream):
                     self._fa4_fwd(
                         q_tensor, k_tensor, v_tensor, causal=False,
-                        num_splits=1, pack_gqa=False, out=output)
+                        num_splits=1, pack_gqa=False, out=output,
+                        **({"pi05_pdl": True} if direct else {}))
             else:
                 fvk.fmha_strided_full(Q, K, V, int(s["O"]),
                                        nv, q_seq, kv_seq, NH, NH, HD,
@@ -413,6 +436,10 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 raise ValueError(
                     f"site {site!r} uses state_masked kernel but no "
                     f"state_nk was provided to run()")
+            if kv_seq > SOFTMAX_MAX_KEYS:
+                raise NotImplementedError(
+                    f"state-masked attention takes at most {SOFTMAX_MAX_KEYS} "
+                    f"keys, got {kv_seq}")
             if not (0 < int(state_nk) <= kv_seq):
                 raise ValueError(
                     f"state_nk={state_nk} out of range (kv_seq={kv_seq})")
@@ -426,7 +453,7 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                 float(s["scale"]), stream,
             )
         elif kernel == "standard":
-            if self._use_fa4 and site == "encoder":
+            if self._use_fa4 and (site == "encoder" or (site == "decoder" and q_seq == 50)):
                 q_tensor = _fp16_tensor_from_ptr(
                     int(s["Q_O"]),
                     (1, q_seq, site_spec.num_q_heads, site_spec.head_dim))
@@ -438,19 +465,43 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                     int(s["logits"]),
                     (1, q_seq, site_spec.num_q_heads, site_spec.head_dim))
                 with self._fa4_stream_context(stream):
+                    if self._fixed_shape or site == "decoder" or direct or getattr(self, "pi05_packed_heads", False):
+                        # Noncausal MQA uses one shared K/V head. Flatten the
+                        # query heads into rows for the 2-CTA hd256 kernel.
+                        shape = (1, q_seq * site_spec.num_q_heads, 1, site_spec.head_dim)
+                        varlen = {}
+                        if self._fixed_shape:
+                            # Dense Q retains the full graph extent. Only K/V
+                            # are packed, with a device-side [0, valid] span.
+                            cu_k = self._enc_cu_k if site == "encoder" else self._dec_cu_k
+                            k_tensor = k_tensor.squeeze(0)
+                            v_tensor = v_tensor.squeeze(0)
+                            varlen = dict(cu_seqlens_k=cu_k, max_seqlen_k=kv_seq)
+                        self._fa4_fwd(q_tensor.view(shape), k_tensor, v_tensor,
+                                      causal=False, num_splits=1, pack_gqa=False,
+                                      out=output.view(shape), pi05_pdl=True, **varlen)
+                        if direct:
+                            return int(s["logits"])
+                        q_tensor.copy_(output)
+                        return int(s["Q_O"])
                     self._fa4_fwd(
                         q_tensor, k_tensor, v_tensor, causal=False,
                         num_splits=1, pack_gqa=True, out=output)
                     q_tensor.copy_(output)
                 return int(s["Q_O"])
-            if self._fixed_shape and site in ("encoder", "decoder"):
+            wide = kv_seq > SOFTMAX_MAX_KEYS
+            if self._fixed_shape or wide:
                 seqused = (self._enc_seqused_ptr if site == "encoder"
                            else self._dec_seqused_ptr)
+                if not seqused:
+                    raise RuntimeError(
+                        f"attention over {kv_seq} keys requires the "
+                        "enc_seqused and dec_seqused device scalars")
                 # v2 folds the seqused mask into the softmax kernel
                 # (one fewer launch per call); numerics identical.
                 attn_seqused = (
                     fvk.attention_qkv_fp16_seqused_v2
-                    if getattr(self, "use_fused_softmax", False)
+                    if wide or getattr(self, "use_fused_softmax", False)
                     else fvk.attention_qkv_fp16_seqused)
                 attn_seqused(
                     self._ctx_cpp,

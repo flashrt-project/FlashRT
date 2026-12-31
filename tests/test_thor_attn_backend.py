@@ -245,7 +245,7 @@ def test_required_fa4_unavailable_raises():
         fa4_backend.status = original_status
 
 
-def test_required_fa4_rejects_fixed_shape():
+def test_required_fa4_rejects_pointer_only_fixed_shape():
     from flash_rt.hardware.thor import fa4_backend
     from flash_rt.hardware.thor.attn_backend import (
         ThorFlashAttnBackend, make_pi05_attention_spec,
@@ -259,7 +259,8 @@ def test_required_fa4_rejects_fixed_shape():
         class _C: cpp = 0
         backend = ThorFlashAttnBackend(
             spec, _C(), siglip_slots=siglip, encoder_slots=encoder,
-            decoder_slots=decoder, use_fa4=True)
+            decoder_slots=decoder, use_fa4=True,
+            fixed_control=dict(enc_seqused=16, dec_seqused=32, dec_devpos=48))
         try:
             backend.set_fixed_shape(True)
         except RuntimeError as exc:
@@ -418,7 +419,7 @@ def main() -> int:
         test_reject_bad_D,
         test_reject_extra_site,
         test_required_fa4_unavailable_raises,
-        test_required_fa4_rejects_fixed_shape,
+        test_required_fa4_rejects_pointer_only_fixed_shape,
         test_fa4_writes_pipeline_owned_outputs,
         test_pi0_spec_decoder_extra,
         test_state_masked_requires_state_nk,

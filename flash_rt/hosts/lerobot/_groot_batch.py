@@ -67,6 +67,8 @@ from collections import OrderedDict
 
 import torch
 
+from flash_rt.models.groot_n17.pipeline_rtx_fp8 import VLSA_FC2_MIN_ROWS
+
 PAD_TOKEN_ID = 151643          # <|endoftext|>: the rows past a prompt (no real row reads them)
 GRAPHS_KEPT = 32
 SA, HORIZON, WIDTH, D_DIT, FF_DIT = 41, 40, 132, 1536, 6144
@@ -409,9 +411,10 @@ class GrootN17Fp8Batch:
             self.llm_bufs["lse_accum"] = buf(splits, cap, 16, R, dtype=torch.float32).data_ptr()
             self.llm_bufs["o_accum"] = buf(splits, cap, 16, R, 128, dtype=torch.float32).data_ptr()
         self.vlsa_h = buf(cap * R, 2048)
+        fc2_rows = max(cap * R, VLSA_FC2_MIN_ROWS)
         self.vlsa_bufs = {"h": self.vlsa_h.data_ptr(), "xn_fp8": buf(cap * R, 2048, dtype=_U8).data_ptr(),
-                          "o_out": buf(cap * R, 2048).data_ptr(), "fc1_out": buf(cap * R, 8192).data_ptr(),
-                          "fc1_fp8": buf(cap * R, 8192, dtype=_U8).data_ptr()}
+                          "o_out": buf(fc2_rows, 2048).data_ptr(), "fc1_out": buf(cap * R, 8192).data_ptr(),
+                          "fc1_fp8": buf(fc2_rows, 8192, dtype=_U8).zero_().data_ptr()}
         # action head
         self.ck_bb = buf(cap * R, 2048, dtype=_BF16)
         self.ck_text = buf(cap * self.text_max, 2048, dtype=_BF16)

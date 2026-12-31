@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -37,6 +38,10 @@ public:
   RdnaGemmRunner(const RdnaGemmRunner &) = delete;
   RdnaGemmRunner &operator=(const RdnaGemmRunner &) = delete;
 
+#if defined(FLASHRT_AMD_RDNA3)
+  bool prefer_bf16_nt(int rows, int columns, int inner, const std::string &tile,
+                      const std::string &variant);
+#endif
   void enable_lazy_autotune(int num_algorithms = 16);
   void begin_bf16_nt_calibration(int rows, int columns, int inner, bool biased,
                                  int num_algorithms = 32);

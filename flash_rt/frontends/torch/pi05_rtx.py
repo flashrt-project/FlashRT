@@ -430,8 +430,8 @@ def _get_tokenizer(max_len: int):
         tok = ("openpi", PaligemmaTokenizer(max_len=max_len))
         _TOKENIZERS[key] = tok
         return tok
-    except (ImportError, FileNotFoundError, OSError, RuntimeError):
-        pass
+    except (ImportError, FileNotFoundError, OSError, RuntimeError) as error:
+        missing = isinstance(error, ModuleNotFoundError)
     tok = _TOKENIZERS.get(("sp",))
     if tok is None:
         # Fallback: locate the SentencePiece model directly via the
@@ -442,18 +442,22 @@ def _get_tokenizer(max_len: int):
         )
         tok = ("sp", load_paligemma_sentencepiece())
         _TOKENIZERS[("sp",)] = tok
+    if missing:       # looking for a package that is not there takes some 30 us, on every prompt
+        _TOKENIZERS[key] = tok
     return tok
 
 
-def _prompt_token_ids(prompt_text: str, max_len: int = 48, state=None) -> list:
-    """Token ids for a prompt (host side), via the cached tokenizer."""
-    kind, tok = _get_tokenizer(max_len)
+def _prompt_token_ids(prompt_text: str, max_len: int = 48, state=None, *, tokenizer=None) -> list:
+    """Encode with the cached tokenizer unless a calibrated model pins one."""
+    kind, tok = _get_tokenizer(max_len) if tokenizer is None else tokenizer
     if kind == "openpi":
         try:
             tokens_np, mask_np = tok.tokenize(prompt_text, state=state)
             prompt_len = int(mask_np.sum())
             return [int(t) for t in tokens_np[:prompt_len]]
         except (FileNotFoundError, OSError, RuntimeError):
+            if tokenizer is not None:
+                raise  # A fallback could silently change the calibrated vocabulary.
             _TOKENIZERS.pop(("openpi", int(max_len)), None)
             kind, tok = _get_tokenizer(max_len)
             if kind == "openpi":

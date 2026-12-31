@@ -23,9 +23,12 @@ from flash_rt.frontends.torch.pi05_rtx import (  # noqa: F401  (the names the mo
     Pi05CFGBatchedPipeline,
     Pi05Pipeline,
     Pi05TorchFrontendRtx,
+    _precompute_decoder_styles,
     bf16,
 )
+from flash_rt.hosts.lerobot import _rtc
 from flash_rt.models.pi05._lifecycle import serialized
+from flash_rt.models.pi05.pipeline_rtx import ACTION_DIM, DEC_D, DEC_L
 
 
 def check_token_ids(ids, table) -> None:
@@ -36,6 +39,21 @@ def check_token_ids(ids, table) -> None:
     low, high = min(ids), max(ids)
     if low < 0 or high >= vocab:
         raise ValueError(f"prompt token ids must be in [0, {vocab}), the embedding table's rows; got {low} to {high}")
+
+
+def check_views(views: int) -> None:
+    if views < 1:
+        raise ValueError(f"{views} camera views; the pipeline takes one or more")
+
+
+def check_identity(theirs: dict, mine: dict, *, any_views: bool) -> None:
+    """A calibration is of one model, tier and set of shapes. ``any_views``: a frontend that has measured nothing yet
+    takes the calibration's camera count for its own."""
+    for key in [*mine, *sorted(set(theirs) - set(mine))]:
+        value = mine.get(key)
+        if theirs.get(key) != value and not (any_views and key == "num_views" and theirs.get(key)):
+            raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
+                             f"this frontend has {key}={value!r}")
 
 
 class HostPi05Mixin:
@@ -82,6 +100,9 @@ class HostPi05Mixin:
                 self._last_prompt_call = call
         if getattr(self, "_fp8_batch", None) is not None:
             self._fp8_batch.refresh_derived()
+        for pipe in self._live_pipelines():
+            if getattr(pipe, "_host_guided", None) is not None:
+                pipe._host_guided.forget_styles()
         if tokens:
             self.set_prompt_tokens(call[1], per_frame=call[2])
         torch.cuda.synchronize()
@@ -128,6 +149,26 @@ class HostPi05Mixin:
 
     CALIBRATION_FORMAT = 1
     BATCH_ROWS_MAX = 16
+
+    @serialized
+    def set_num_views(self, views: int) -> None:
+        """Take ``views`` cameras from the next prompt on. A pipeline is built for one count: those there are go, and
+        the calibration measured on them."""
+        check_views(views)
+        if views == self.num_views:
+            return
+        torch.cuda.synchronize()
+        if getattr(self, "_fp8_batch", None) is not None:
+            self._fp8_batch.release()
+            self._fp8_batch = None
+        self.num_views = views
+        self._img_buf = torch.empty(views, IMG_HW, IMG_HW, 3, dtype=bf16, device="cuda")
+        self._uint8_staging = None
+        self._calibration_state, self.calibration_provisional = None, False
+        # the native rebuild of what the prefix length sizes, asked for at the same prompt capacity
+        capacity, self.max_prompt_len = self.max_prompt_len, 0
+        self._ensure_prompt_capacity(capacity)
+
     @serialized
     def set_prompt_tokens(self, token_ids, *, per_frame: bool = True) -> None:
         """Set the prompt from token ids a host already produced.
@@ -269,7 +310,8 @@ class HostPi05Mixin:
 
         The identity must be this frontend's (same model weights, precision,
         views, chunk, steps and prompt mode) or it is refused with the first
-        field that differs. The scales go into the current pipeline, which
+        field that differs; a frontend that holds no calibration takes the
+        state's camera count (:meth:`set_num_views`). The scales go into the current pipeline, which
         is then warmed up, autotuned and captured; with per-length
         pipelines every later pipeline gets the same scales when it is first
         used (:meth:`set_prompt_tokens`). Before any prompt is set the state
@@ -279,12 +321,9 @@ class HostPi05Mixin:
         """
         if int(state.get("format", -1)) != self.CALIBRATION_FORMAT:
             raise ValueError(f"calibration format {state.get('format')!r}, expected {self.CALIBRATION_FORMAT}")
-        mine = self._calibration_identity()
         theirs = state.get("identity", {})
-        for key in mine:
-            if theirs.get(key) != mine[key]:
-                raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
-                                 f"this frontend has {key}={mine[key]!r}")
+        check_identity(theirs, self._calibration_identity(), any_views=not self.holds_calibration)
+        self.set_num_views(theirs["num_views"])
         previous = getattr(self, "_calibration_state", None)
         self._calibration_state = {"scales": dict(state["scales"]),
                                    "how": {k: v for k, v in state.items()
@@ -459,14 +498,16 @@ class HostPi05Mixin:
         return per_sample
 
     @serialized
-    def infer_normalized(self, observation: dict, *, noise=None, generator=None) -> torch.Tensor:
+    def infer_normalized(self, observation: dict, *, noise=None, generator=None, guidance=None) -> torch.Tensor:
         """The model's actions for one observation, normalised, on the device.
 
         Returns a new ``(chunk_size, 32)`` bf16 tensor, ordered on the
         caller's current stream; nothing goes through the host. Device
         inputs (``observation["image_tensors"]``, a CUDA ``noise``) are read
         after the work already queued on the caller's stream. ``noise`` and
-        ``generator`` are those of :meth:`infer`.
+        ``generator`` are those of :meth:`infer`. ``guidance``
+        (:class:`flash_rt.hosts.lerobot._rtc.Guidance`): the chunk these
+        actions continue.
         """
         if self.pipeline is None:
             raise RuntimeError("set_prompt must be called before infer_normalized")
@@ -479,6 +520,7 @@ class HostPi05Mixin:
         if getattr(self, "_isomorphic", False):
             raise RuntimeError("infer_normalized computes the deploy arithmetic; "
                                "use infer for arithmetic='train_isomorphic'")
+        guided = self._guided_pass() if guidance is not None else None
         caller = torch.cuda.current_stream()
         self._graph_torch_stream.wait_stream(caller)
         use_full = self._use_full_pipeline_for_next_frame()
@@ -487,6 +529,8 @@ class HostPi05Mixin:
             self._fill_noise(self._noise_buf, noise, generator)
             self._copy_tensor_to_pipeline_buf_stream(
                 self._noise_buf, self.pipeline.input_noise_buf, stream_int)
+            if guided is not None:
+                guided.load(guidance, self._noise_buf)
             if use_full:
                 self._fill_img_buf(observation)
                 self._copy_tensor_to_pipeline_buf_stream(
@@ -497,7 +541,9 @@ class HostPi05Mixin:
                 # A graph captured on another stream replays there: the
                 # inputs queued on this one must have landed first.
                 self._cudart.cudaStreamSynchronize(ctypes.c_void_p(stream_int))
-            if use_full:
+            if guided is not None:
+                out_ptr = guided.run(use_full, stream_int)
+            elif use_full:
                 out_ptr = self.pipeline.forward(stream=stream_int)
             else:
                 out_ptr = self.pipeline.forward_decode_only(stream=stream_int)
@@ -507,6 +553,20 @@ class HostPi05Mixin:
                 self._noise_out.numel() * 2, 3, stream_int)
         caller.wait_stream(self._graph_torch_stream)
         return self._noise_out.clone()
+
+    @serialized
+    def prepare_guidance(self) -> None:
+        """Capture what a call with ``guidance`` replays for the current prompt's pipeline, if it is not there yet
+        (tens of milliseconds, better not in the middle of a motion). The inputs of the last call are gone after it."""
+        self._guided_pass()
+
+    def _guided_pass(self) -> "GuidedPass":
+        pipe = self.pipeline
+        guided = getattr(pipe, "_host_guided", None)
+        if guided is None or guided.native is not pipe._graph:      # the native graph was captured again
+            pipe._host_guided = None
+            guided = pipe._host_guided = GuidedPass(self, pipe)
+        return guided
 
     def batch_refusal(self) -> str | None:
         """None when :meth:`infer_normalized_batch` runs on this frontend, else why it does not."""
@@ -581,6 +641,101 @@ class HostPi05Mixin:
                 f"image_tensors must be {(self.num_views, IMG_HW, IMG_HW, 3)}, "
                 f"got {tuple(pre.shape)}")
         return pre.to(device="cuda", dtype=bf16)
+
+
+class GuidedPass:
+    """A pipeline's pass with :class:`~flash_rt.hosts.lerobot._rtc.Blend` behind every denoising step, in graphs of its
+    own beside the native ones.
+
+    The native loop calls ``_copy_rtc_prefix`` before and behind each step (with a prefix of no rows, nothing to do);
+    while a graph is captured here, the one behind a step is the blend. The styles of the rows a policy takes as
+    finished actions (``Guidance.clean``) are written into the buffers both graphs read, and back afterwards."""
+
+    def __init__(self, frontend, pipe):
+        self.frontend, self.pipe, self.native = frontend, pipe, pipe._graph
+        state = _rtc.view(pipe.bufs["diffusion_noise"].ptr.value, (pipe.chunk_size, ACTION_DIM), bf16)
+        self.blend = _rtc.Blend(state, pipe.num_steps)
+        self._graphs, self._finished = {}, None
+        if self.native is not None:
+            handle = self._handle
+            torch.cuda.synchronize()
+            with torch.cuda.stream(torch.cuda.ExternalStream(handle.value or 0)):
+                from flash_rt.subgraphs.capture import capture_graph
+
+                whole = (True, False) if frontend._cache_frames > 1 else (True,)
+                self._graphs = {full: capture_graph(pipe, handle,
+                                                    lambda full=full: self._launch(full, handle.value or 0))
+                                for full in whole}
+            torch.cuda.synchronize()
+
+    @property
+    def _handle(self) -> ctypes.c_void_p:
+        stream = self.pipe._graph_stream
+        return stream if isinstance(stream, ctypes.c_void_p) else ctypes.c_void_p(int(stream or 0))
+
+    def _launch(self, full: bool, stream: int) -> None:
+        pipe, blend = self.pipe, self.blend
+        calls = iter(range(2 * blend.steps))
+
+        def around_a_step(prefix_len, stream=0):
+            call = next(calls)
+            if call % 2:
+                blend.step(call // 2)
+
+        pipe._copy_rtc_prefix = around_a_step
+        pipe._decoder_one_kernel = lambda *args: False          # that kernel has no place between two steps
+        try:
+            (pipe.run_pipeline if full else pipe.transformer_decoder)(stream=stream)
+        finally:
+            del pipe._copy_rtc_prefix, pipe._decoder_one_kernel
+        if next(calls, None) is not None:
+            raise RuntimeError("the pi0.5 pipeline did not go through its denoising steps")
+
+    def load(self, guidance, noise) -> None:
+        self.blend.load(guidance, noise)
+        if guidance.clean:
+            if self._finished is None:
+                self._finished = _rtc.FinishedRows(self._styles())
+            self._finished.take(guidance.fixed)
+
+    def run(self, full: bool, stream: int) -> int:
+        if self.native is None:
+            self._launch(full, stream)
+            handle = ctypes.c_void_p(stream)
+        else:
+            handle = self._handle
+            self._graphs[full].replay(handle)
+        self.pipe._cudart.cudaStreamSynchronize(handle)
+        if self._finished is not None:
+            self._finished.take(0)
+        return self.pipe.bufs["diffusion_noise"].ptr.value
+
+    def forget_styles(self) -> None:
+        """The model has other weights now, and the tables were written again from them."""
+        self._finished = None
+
+    def _styles(self) -> list:
+        steps, rows, width = self.blend.steps, self.pipe.chunk_size, 3 * DEC_D
+        by_layer = (steps, DEC_L, rows, width)
+        shapes = {"attn": by_layer, "ffn": by_layer, "final": (steps, rows, width)}
+        finished = finished_styles(self.frontend._ckpt_bf16)
+        return [(_rtc.view(self.pipe.bufs[f"decoder_style_{name}"].ptr.value, shape, bf16), finished[name])
+                for name, shape in shapes.items()]
+
+
+def finished_styles(ckpt: dict) -> dict:
+    """The adaptive norms' styles at time 0, one row for each norm, as the native table is made for the steps' times
+    (which has no entry for it: sin(0) = 0 and cos(0) = 1, whatever the periods)."""
+    embedding = torch.cat([torch.zeros(DEC_D // 2), torch.ones(DEC_D // 2)]).to("cuda", bf16)
+    weight, bias = (ckpt[f"decoder_time_mlp_in_{part}"].to("cuda", bf16) for part in "wb")
+    names = [n for n in ckpt if n.startswith(("decoder_time_mlp_out_", "decoder_pre_attn_norm_mod_",
+                                              "decoder_pre_ffn_norm_mod_", "decoder_final_norm_mod_"))]
+    # with no weight on its embedding, the table's only step gets this one's product
+    at_zero = {**{n: ckpt[n] for n in names}, "decoder_time_mlp_in_w": torch.zeros_like(weight),
+               "decoder_time_mlp_in_b": embedding @ weight + bias}
+    made = _precompute_decoder_styles(at_zero, 1, 1)
+    return {name: torch.from_numpy(np.ascontiguousarray(made[f"style_{name}"]).view(np.int16)).to("cuda").view(bf16)
+            for name in ("attn", "ffn", "final")}
 
 
 @functools.lru_cache(maxsize=None)

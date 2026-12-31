@@ -27,12 +27,16 @@ import os
 import sys
 from pathlib import Path
 
-# csrc/attention/flash_attn_4_src holds the vendored `flashrt_fa4` package.
+# The directory that holds the vendored `flashrt_fa4` package:
+# csrc/attention/flash_attn_4_src in a checkout, beside this file in an
+# installed package (setup.py copies it there).
 # parents: [0]=thor [1]=hardware [2]=flash_rt [3]=<repo root>
-_VENDOR_DIR = (
+_CHECKOUT_DIR = (
     Path(__file__).resolve().parents[3]
     / "csrc" / "attention" / "flash_attn_4_src"
 )
+_INSTALLED_DIR = Path(__file__).resolve().parent / "flash_attn_4_src"
+_VENDOR_DIR = _CHECKOUT_DIR if _CHECKOUT_DIR.is_dir() else _INSTALLED_DIR
 
 _FUNC = None          # flashrt_fa4.cute.flash_attn_func (autograd wrapper)
 _FWD = None           # flashrt_fa4.cute.interface_fwd_sm100._flash_attn_fwd
@@ -103,6 +107,20 @@ def status() -> str:
     """One-line human-readable status (``active`` or the failure reason)."""
     _load()
     return _REASON
+
+
+def require_dense_q_packed_kv() -> None:
+    """Reject a stale FA4 override before a packed-KV graph can deadlock."""
+    _load()
+    if _FWD is None:
+        raise RuntimeError(f"FA4 is unavailable ({_REASON})")
+    from flashrt_fa4.cute import sm100_hd256_2cta_fmha_forward as hd256
+
+    if not getattr(hd256, "SUPPORTS_DENSE_Q_PACKED_KV", False):
+        raise RuntimeError(
+            "Fixed Pi0.5 prompts require the bundled FA4 hd256 kernel with "
+            "dense Q and packed KV. Check LINGBOT_FA4_SRC and restart the process."
+        )
 
 
 def fa4_func():

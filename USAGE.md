@@ -216,7 +216,7 @@ model = flash_rt.load_model(
 | `config` | `str` | `"pi05"` | Model architecture config: `"pi05"`, `"pi0"`, `"groot"`, `"groot_n17"`, `"pi0fast"`, `"motus"`, `"wan22_ti2v_5b"`, `"cosmos3_video"`, `"cosmos3_edge"`, `"xvla"`, `"molmoact2"`, `"vla_jepa"`. `"xvla"` is torch/RTX SM120 only; select `nvfp4`/`fp8`/`bf16` with `xvla_precision`. Cosmos video/Edge routes use `set_prompt(...)` + `infer(...)`, not the VLA `predict()` convenience API. `"molmoact2"` is torch/RTX SM120/121 only, requires `-DFLASHRT_ENABLE_MOLMOACT2=ON`, and is constructed directly ([usage](docs/molmoact2_usage.md)). `"vla_jepa"` is registered for discovery only: it raises a redirect to the direct RTX SM120 frontend (per-call state + real-data calibration) and requires `-DFLASHRT_ENABLE_VLA_JEPA=ON`; see [VLA-JEPA usage](docs/vla_jepa_rtx.md). |
 | `decode_cuda_graph` | `bool` | `False` | **Pi0-FAST only.** Capture action-phase decode as CUDA Graph. Trades startup time for per-token speed. See [Pi0-FAST](#pi0-fast). |
 | `decode_graph_steps` | `int` | `80` | **Pi0-FAST only.** Number of action tokens to capture in the decode graph. Should cover your longest expected action sequence. |
-| `use_fp4` | `bool` | `False` | NVFP4 tier where one exists. **Pi0.5 torch + jax on Thor**: NVFP4 encoder FFN stack, resolving to the production preset (`fp4_layers=tuple(range(17))` + `use_awq=True` + `use_p1_split_gu=True`); see [NVFP4](#nvfp4-pi05-only). **GROOT N1.7 torch on Thor**: NVFP4 action head (see [GROOT N1.7 (Thor)](#groot-n17-thor)). **RTX SM120**: Pi0.5 torch runs the NVFP4 prefix + decoder tier ([docs](docs/pi05_prefix_nvfp4.md)) and GROOT N1.7 torch the NVFP4 action head ([docs](docs/groot_n17_rtx_nvfp4.md)). Other configs and hardware log a warning and use the FP8 route. |
+| `use_fp4` | `bool` | `False` | NVFP4 tier where one exists. **Pi0.5 torch + jax on Thor**: NVFP4 encoder FFN stack, resolving to the production preset (`fp4_layers=tuple(range(17))` + `use_awq=True` + `use_p1_split_gu=True`); see [NVFP4](#nvfp4-pi05-only). **GROOT N1.7 torch on Thor**: NVFP4 action head (see [GROOT N1.7 (Thor)](#groot-n17-thor)). **RTX SM120**: Pi0.5 torch runs the NVFP4 prefix + decoder tier ([docs](docs/pi05_prefix_nvfp4.md)) or, with `FLASHRT_PI05_KERNEL_MODE=fused`, the fused NVFP4 pipeline ([docs](docs/pi05_rtx_fused_nvfp4.md)), and GROOT N1.7 torch the NVFP4 action head ([docs](docs/groot_n17_rtx_nvfp4.md)). Other configs and hardware log a warning and use the FP8 route. |
 | `fp4_layers` | `tuple[int]` \| `None` | `None` | Encoder layer indices to FP4-quantize. `None` → resolved by the `use_fp4` preset. Passing an explicit tuple overrides the preset. Valid live FFN indices are 0-16; `(7,8,9)` and `range(17)`+AWQ are task-level validated. |
 | `use_awq` | `bool` \| `None` | `None` | Activation-aware weight quant. Required for the full 17-layer FP4 scope (without it, cos collapses to ~0.33). `None` → resolved by the `use_fp4` preset. |
 | `awq_alpha` | `float` | `0.5` | AWQ scaling exponent `s[k] = (a[k]/a.mean())^alpha`. |
@@ -310,6 +310,31 @@ warmed_lengths = model.warm_state_prompt_buckets(
 )
 print("prewarmed state prompt token lengths:", warmed_lengths)
 ```
+
+### Fused pipelines on RTX 4090 (Pi0.5 / GROOT N1.7)
+
+A build with `-DGPU_ARCH=89 -DFLASHRT_ENABLE_FUSED_SM89=ON` has kernels that run
+the whole call of either model, camera pictures to actions, as one graph: INT8
+vision tower and language model, INT4 weights in the action head, no calibration.
+They are opt-in, with one environment variable per model:
+
+```python
+import os
+
+import flash_rt
+
+os.environ["FLASHRT_PI05_KERNEL_MODE"] = "fused"         # or FLASHRT_GROOT_N17_KERNEL_MODE
+model = flash_rt.load_model("/path/to/pi05_libero", config="pi05", hardware="rtx_sm89")
+actions = model.predict([base_img, wrist_img], prompt="pick up the black bowl")
+```
+
+Pi0.5 takes two 224 x 224 uint8 pictures, prompts of 1 to 64 tokens and 10
+actions; GR00T N1.7 two 256 x 256 views, up to 32 text tokens and 40 actions.
+Other shapes raise a `ValueError`, and so does a robot state in Pi0.5's prompt,
+which takes more tokens than that. The device has to be SM89 with 128
+multiprocessors (RTX 4090); the frontends refuse others, such as an RTX 4080, with a
+`RuntimeError`. See [`docs/fused_sm89.md`](docs/fused_sm89.md) for the calls, numbers
+and limits.
 
 ### RTX full-FP16 path (Pi0.5 / GROOT)
 
@@ -627,9 +652,15 @@ On `rtx_sm120`, the FP8 backbone runs with fused producers (bias, residual,
 norm, RoPE and activation folded into the kernels that emit the next FP8
 operand; `FLASHRT_GROOT_N17_BB_FUSED=0` keeps the unfused sequence), and
 `use_fp4=True` selects the NVFP4 tier: the DiT and its cross-attention K/V
-projections run on NVFP4 while the backbone stays FP8. See
+projections run on NVFP4 while the backbone stays FP8. With it,
+`FLASHRT_GROOT_N17_KERNEL_MODE=fused` runs the whole policy, from camera
+pictures to actions, as one graph of fused kernels (INT8 backbone, no
+calibration; two 256 x 256 views, up to 32 text tokens, 40 actions); it needs
+a build with `-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`. See
 [`docs/groot_n17_rtx_nvfp4.md`](docs/groot_n17_rtx_nvfp4.md) for the kernels,
 numbers and switches.
+On `rtx_sm89` the same variable selects the
+[pipeline for the RTX 4090](#fused-pipelines-on-rtx-4090-pi05--groot-n17).
 
 Activation scales follow the FlashRT calibration convention
 ([Calibration](#calibration)): weight scales are baked at load, activation
@@ -1534,7 +1565,10 @@ Optional NVFP4 (Blackwell block-scaled FP4) quantization on the Pi0.5
 encoder FFN stack, enabled via a single flag `use_fp4=True`. This section
 covers **Pi0.5 torch and JAX on Thor**. On RTX SM120 the same flag selects a
 different tier (NVFP4 SigLIP, Gemma FFNs and decoder), documented in
-[`docs/pi05_prefix_nvfp4.md`](docs/pi05_prefix_nvfp4.md); GROOT N1.7 has its
+[`docs/pi05_prefix_nvfp4.md`](docs/pi05_prefix_nvfp4.md), and with
+`FLASHRT_PI05_KERNEL_MODE=fused` the pipeline of
+[`docs/pi05_rtx_fused_nvfp4.md`](docs/pi05_rtx_fused_nvfp4.md), which needs a
+build with `-DFLASHRT_ENABLE_PI05_FUSED_NVFP4=ON`; GROOT N1.7 has its
 own tiers on Thor and RTX SM120. Other configs (`pi0` / `groot` / `pi0fast`)
 log a warning and use the FP8 route.
 

@@ -49,6 +49,8 @@ More recordings and setup details: [demo gallery](docs/demos.md).
 
 **Dec 2026** — [FlashRT on Jetson AGX Thor](https://www.jetson-ai-lab.com/tutorials/flashrt_on_thor/) at [JAL](https://www.jetson-ai-lab.com/). The tutorial covers Docker setup, two-camera inference and LIBERO-10 evaluation for OpenPI π0.5 and Isaac GR00T N1.7. Thanks to [@adsahu-nv](https://github.com/adsahu-nv) for leading the effort and testing GR00T on Thor!
 
+**Dec 2026** — RTX 5090 update: camera pictures to actions as one CUDA graph of fused kernels, [π0.5 in **3.87 ms**](docs/pi05_rtx_fused_nvfp4.md) with ten denoising steps and [GR00T N1.7 in **3.50 ms**](docs/groot_n17_rtx_nvfp4.md#the-fused-pipeline-camera-pictures-to-actions-in-one-graph) with four.
+
 🎉 **[FlashRT-Train](https://github.com/LiangSu8899/FlashRT-Train)** is our native C++ engine for fast training and bitwise-consistent RL replay.
 
 **Dec 2026** — π0.5 now supports bitwise-consistent RL replay on SM80 and SM90. [#272](https://github.com/flashrt-project/FlashRT/pull/272) · [#273](https://github.com/flashrt-project/FlashRT/pull/273) · [#274](https://github.com/flashrt-project/FlashRT/pull/274)
@@ -158,6 +160,8 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 | Jetson AGX Thor | OpenPI NVFP4 + FA4, 2 cameras | **20.33 ms** | **49.2 Hz** | [Verified results](docs/thor/pi05.md#4-check-the-result) |
 | RTX 5090 | FP8, 2-view | **13.10 ms** | **76 Hz** | [Blackwell VLA](examples/blackwell/README.md#vla-latency-rtx-5090) |
 | RTX 5090 | FP4, 2-view | **8.75 ms** | **114 Hz** | [Pi0.5 NVFP4](docs/pi05_prefix_nvfp4.md#latest-verified-modes-2026-10-16) |
+| RTX 5090 | NVFP4 on fused kernels, 2 cameras, pictures to actions | **3.87 ms** | **258 Hz** | [Fused pipeline](docs/pi05_rtx_fused_nvfp4.md) |
+| RTX 4090 | INT8 prefix + INT4 action expert on fused kernels, 2 cameras, pictures to actions | **9.59 ms** | **104 Hz** | [Fused pipelines on RTX 4090](docs/fused_sm89.md) |
 | AMD Instinct MI350X | FP8, CDNA4 | **16.4 ms** | **61 Hz** | [AMD Pi0.5](docs/deployment_amd_pi05.md) |
 | NVIDIA H100 (PCIe) | BF16, 3-view, horizon 50 | **23.8 ms** | **42 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
 | NVIDIA H100 (PCIe) | BF16, 2-view, horizon 10 | **19.0 ms** | **53 Hz** | [Pi0.5 on SM90](docs/pi05_sm90.md#readings) |
@@ -165,6 +169,8 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 The Thor rows use OpenPI `pi05_libero`, two cameras and 10 denoising steps.
 These are steady-state medians from the public Thor image after 200 warmups and
 1,000 measured calls. Action cosine against OpenPI is 0.999905 (FP8) / 0.999707 (NVFP4).
+For the optional adaptive NVFP4 policy, see [Pi0.5 Lite on Thor](docs/pi05_lite_thor.md)
+for build instructions, latency and LIBERO closed-loop results.
 
 Using OpenPI's `pi05_libero` model, FlashRT achieved **94.29% success on LIBERO-10**. On RTX 5090 the NVFP4 tier scores **93.32%** on LIBERO-10
 over 10 seeds (5000 episodes; [protocol](docs/pi05_prefix_nvfp4.md#libero-10-closed-loop)).
@@ -209,9 +215,11 @@ over 10 seeds (5000 episodes; [protocol](docs/pi05_prefix_nvfp4.md#libero-10-clo
 | Jetson AGX Thor | FP8, DROID 2-view feature graph | **48.94 ms** | **20.4 Hz** | — |
 | RTX 5090 | FP8, 2-view base, full graph | **14.0 ms** | **71 Hz** | [GROOT N1.7 API](#groot-n17-rtx) |
 | RTX 5090 | NVFP4 action head + fused FP8 backbone, 2-view, full graph | **8.64 ms** | **116 Hz** | [GROOT N1.7 NVFP4](docs/groot_n17_rtx_nvfp4.md) |
+| RTX 5090 | INT8 backbone + NVFP4 action head on fused kernels, LIBERO-10, 2 cameras, pictures to actions | **3.50 ms** | **286 Hz** | [Fused pipeline](docs/groot_n17_rtx_nvfp4.md#the-fused-pipeline-camera-pictures-to-actions-in-one-graph) |
+| RTX 4090 | INT8 backbone + INT4 action head on fused kernels, LIBERO-10, 2 cameras, pictures to actions | **6.56 ms** | **152 Hz** | [Fused pipelines on RTX 4090](docs/fused_sm89.md) |
 | AMD Instinct MI350X | FP8 backbone + BF16 DiT, full frame | **16.0 ms** | **62 Hz** | [AMD deployment](docs/deployment_amd.md) |
 
-The LIBERO row uses four denoising steps, batch 1 and two CPU threads. Latency
+The Thor LIBERO row uses four denoising steps, batch 1 and two CPU threads. Latency
 includes input transfer, backbone and action head, measured as native medians.
 The older DROID feature-graph rows exclude image/text embedding generation and
 physical decoding.
@@ -576,6 +584,7 @@ The official Jetson Thor image is `ghcr.io/flashrt-project/flashrt-thor:thor-v0.
 | If you want to … | Read |
 |---|---|
 | **Run your first inference** | [Build & install](#build--install) — Docker and native Linux paths |
+| **Run a LeRobot policy with FlashRT** | [Install the runtime, evaluate on LIBERO and configure the policy server](docs/lerobot_runtime.md#quick-start) |
 | **See API examples for all 4 VLA models + the Qwen3.6 LLM** | [API snippets](#api-snippets) |
 | **Run Qwen3.6-27B NVFP4 (LLM, 256 K on RTX 5090; Spark/GB10 supported)** | [`docs/qwen36_nvfp4.md`](docs/qwen36_nvfp4.md) — quickstart, K selection, measured throughput · [`docs/qwen36_spark.md`](docs/qwen36_spark.md) — DGX Spark usage and performance · [`docs/qwen36_usage.md`](docs/qwen36_usage.md) — full parameter reference · [`serving/qwen36_agent/`](serving/qwen36_agent/README.md) — OpenAI-compatible HTTP server |
 | **Run Qwen3-8B NVFP4 text serving** | [`docs/qwen3_8b_nvfp4.md`](docs/qwen3_8b_nvfp4.md) · [`examples/qwen3_openai_server.py`](examples/qwen3_openai_server.py) |
@@ -1019,6 +1028,7 @@ cmake -B build -S . -DGPU_ARCH=121   # DGX Spark / GB10   (FA2 sm_121 AOT, NVFP4
 cmake -B build -S . -DGPU_ARCH=120   # RTX 5090           (FA2 sm_120 AOT, NVFP4 ON)
 cmake -B build -S . -DGPU_ARCH=90    # H100               (FA2 sm_90a AOT)
 cmake -B build -S . -DGPU_ARCH=89    # RTX 4090           (FA2 sm_80 AOT natively runs on Ada)
+                                     #   + -DFLASHRT_ENABLE_FUSED_SM89=ON: fused Pi0.5 and GR00T N1.7 pipelines
 cmake -B build -S . -DGPU_ARCH=86    # RTX 3090 / A10     (FA2 sm_80 AOT)
 cmake -B build -S . -DGPU_ARCH=80    # A100               (FA2 sm_80 AOT)
 ```
@@ -1048,7 +1058,7 @@ and the expected results. Build times, FA2 slim-build flags and ccache are in
 
 ## Supported Models
 
-- **Pi0.5** (`config="pi05"`) — [quickstart](#quick-start), [API reference](USAGE.md#api-reference), [NVFP4 notes](USAGE.md#nvfp4-pi05-only), [Thor example](examples/thor/README.md), [RTX 5090 example](examples/blackwell/README.md), [H100 (SM90) BF16](docs/pi05_sm90.md)
+- **Pi0.5** (`config="pi05"`) — [quickstart](#quick-start), [API reference](USAGE.md#api-reference), [NVFP4 notes](USAGE.md#nvfp4-pi05-only), [Thor example](examples/thor/README.md), [RTX 5090 example](examples/blackwell/README.md), [RTX 5090 fused NVFP4 pipeline](docs/pi05_rtx_fused_nvfp4.md), [H100 (SM90) BF16](docs/pi05_sm90.md)
 - **Pi0** (`config="pi0"`) — [API snippets](#api-snippets), [usage guide](USAGE.md#api-reference)
 - **GROOT N1.6** (`config="groot"`) — [API snippets](#api-snippets), [GROOT embodiment slots](#groot-n16-embodiment-slots)
 - **GROOT N1.7** (`config="groot_n17"`) — [Thor guide](docs/thor/groot-n17.md), [usage guide](USAGE.md#groot-n17-rtx), [API snippet](#groot-n17-rtx), [RTX NVFP4 tier](docs/groot_n17_rtx_nvfp4.md), [AMD](docs/deployment_amd_groot_n17.md), [Ascend](docs/deployment_npu_groot_n17.md)

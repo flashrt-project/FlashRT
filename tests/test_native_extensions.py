@@ -2,6 +2,8 @@
 local build, without network access, a compiler or CUDA binaries."""
 
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -47,7 +49,7 @@ def provider(monkeypatch, tmp_path):
             None, *repo.removeprefix("flashrt/flashrt-").rsplit("-", 1))
         if sm not in calls.published:
             raise FileNotFoundError(f"404: {repo}")
-        role = {"groot-n17": "groot_n17"}.get(name, name)
+        role = name.replace("-", "_")
         part = ModuleType(role)
         part.__file__ = role + ".so"
         setattr(part, role, object())
@@ -71,6 +73,27 @@ def test_local_build_skips_hub(monkeypatch, provider):
     assert not provider
 
 
+def test_a_local_build_needs_its_shared_library_too(monkeypatch, provider, tmp_path):
+    """On Thor the vision attention is in a library the frontends load by path, and go on without."""
+    name, variable = "libfmha_fp16_strided.so", "FLASHRT_FMHA_LIBRARY"
+    device(monkeypatch, "thor", (11, 0))
+    monkeypatch.setattr(_native._extensions, "present", lambda name: True)
+    monkeypatch.setenv(variable, "")
+    package, build = tmp_path / "package" / "flash_rt", tmp_path / "a_build"
+    for directory in (package, build):
+        directory.mkdir(parents=True)
+    monkeypatch.setattr(flash_rt, "__path__", [str(package), str(build)])
+    with pytest.raises(ImportError, match=f"{name} is not.*fmha_fp16_strided.*{variable}"):
+        _native.ensure_native_extensions("pi05")
+    (build / name).touch()
+    _native.ensure_native_extensions("pi05")
+    assert os.environ[variable] == str(build / name)
+    (tmp_path / "own.so").touch()
+    monkeypatch.setenv(variable, str(tmp_path / "own.so"))      # the one the user names comes first
+    _native.ensure_native_extensions("pi05")
+    assert os.environ[variable] == str(tmp_path / "own.so") and provider == []
+
+
 @pytest.mark.parametrize("local", PAIR)
 def test_partial_build_is_not_mixed(monkeypatch, local, provider):
     monkeypatch.setattr(_native._extensions, "present", lambda name: name == local)
@@ -83,8 +106,8 @@ def test_partial_build_is_not_mixed(monkeypatch, local, provider):
 def test_only_requested_model_and_stable_imports(first, second, provider):
     _native.ensure_native_extensions(first)
     _native.ensure_native_extensions(first)
-    assert provider == ["flashrt/flashrt-core-sm120", "flashrt/flashrt-fa2-sm120",
-                        "flashrt/flashrt-" + first.replace("_", "-") + "-sm120"]
+    assert provider == ["flashrt/flashrt-" + first.replace("_", "-") + "-sm120", "flashrt/flashrt-core-sm120",
+                        "flashrt/flashrt-fa2-sm120"]
     core = _native.kernels_for(first)
     # the frontends' own import: the composed module, the core's entries and the model's
     assert sys.modules["flash_rt.flash_rt_kernels"] is core and flash_rt.flash_rt_kernels is core
@@ -125,8 +148,26 @@ def test_components_published_for_other_hardware_are_found_by_name(monkeypatch, 
     provider.published += ("sm80",)
     monkeypatch.setattr(_native._build, "build", lambda *a: pytest.fail("built"))
     _native.ensure_native_extensions("pi05")
-    assert provider == ["flashrt/flashrt-core-sm80", "flashrt/flashrt-fa2-sm80", "flashrt/flashrt-pi05-sm80"]
+    assert provider == ["flashrt/flashrt-pi05-sm80", "flashrt/flashrt-core-sm80", "flashrt/flashrt-fa2-sm80"]
     assert hasattr(_native.kernels_for("pi05"), "pi05")
+
+
+def test_a_component_published_for_another_model_is_found_by_name(provider):
+    _native.ensure_native_extensions("pi0_new")
+    assert provider[0] == "flashrt/flashrt-pi0-new-sm120" and hasattr(_native.kernels_for("pi0_new"), "pi0_new")
+
+
+def test_a_model_with_a_module_no_component_fills_is_built(provider):
+    with pytest.raises(ImportError, match="no component fills flash_rt_qwen3_vl_kernels"):
+        _native.ensure_native_extensions("vla_jepa")
+    assert not provider
+
+
+def test_a_second_model_without_a_component_does_not_mix_with_the_hubs(monkeypatch, provider):
+    _native.ensure_native_extensions("pi05")
+    provider.published = ()
+    with pytest.raises(ImportError, match="run groot_n17 in a process of its own"):
+        _native.ensure_native_extensions("groot_n17")
 
 
 def _fake_build(tmp_path, target):
@@ -153,7 +194,7 @@ def test_without_a_component_the_extensions_are_built_and_imported(monkeypatch, 
         monkeypatch.delitem(sys.modules, "flash_rt." + name)
         monkeypatch.delitem(vars(flash_rt), name)
     _native.ensure_native_extensions("pi05")
-    assert built == ["sm80"] and provider == ["flashrt/flashrt-core-sm80"]
+    assert built == ["sm80"] and provider == ["flashrt/flashrt-pi05-sm80"]       # one question, no downloads
     from flash_rt import flash_rt_fa2, flash_rt_kernels
     assert flash_rt_kernels.built and flash_rt_fa2.built
     assert _native.kernels_for("pi05") is flash_rt_kernels
@@ -226,7 +267,8 @@ else:
         print("x.cu(3): error: no such thing")
         sys.exit(2)
     for name in a[a.index("--target") + 1:]:
-        pathlib.Path(tree, "flash_rt", name + ".cpython.so").write_text("built")
+        links = pathlib.Path(tree, "csrc/links")
+        pathlib.Path(tree, "flash_rt", name + ".cpython.so").write_bytes(links.read_bytes() if links.exists() else b"built")
 """
 
 
@@ -246,7 +288,7 @@ def source(monkeypatch, tmp_path):
     cmake.chmod(0o755)
     monkeypatch.setenv("FLASHRT_SOURCE_DIR", str(tree))
     monkeypatch.delenv("CUTLASS_DIR", raising=False)
-    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
+    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm, oldest: {"nvcc": "nvcc", "cmake": str(cmake), "ninja": None})
     return tree
 
 
@@ -262,7 +304,10 @@ def test_a_build_is_kept_and_leaves_the_sources_alone(source):
     assert sorted(json.loads((directory / "build.json").read_text())["files"]) == [n + ".cpython.so" for n in sorted(PAIR)]
     assert sorted(source.rglob("*")) == before and not (directory / "objects").exists()
     assert _native._build.cached(TARGET, "sm89") is None            # another device's is another build
-    (source / "csrc" / "kernel.cu").write_text("edited")            # so are edited sources
+    (source / "csrc" / "__pycache__").mkdir()                       # Python's, for a module imported from csrc
+    (source / "csrc" / "__pycache__" / "a.pyc").write_text("")
+    assert _native._build.cached(TARGET, "sm80") == directory
+    (source / "csrc" / "kernel.cu").write_text("edited")            # edited sources are another build too
     assert _native._build.cached(TARGET, "sm80") is None
 
 
@@ -274,6 +319,64 @@ def test_a_failed_build_says_what_failed_and_is_not_kept(source):
     assert _native._build.cached(TARGET, "sm80") is None
     (source / "csrc" / "broken").unlink()
     assert _native._build.build(TARGET, "sm80")
+
+
+@pytest.mark.parametrize("linked, refused", [(b"libcublas.so.13\0libcublasLt.so.13\0", False), (b"libcublas.so.11\0", True)])
+def test_a_build_linked_with_another_cudas_library_is_refused(source, monkeypatch, linked, refused):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    (source / "csrc" / "links").write_bytes(linked)
+    if refused:
+        with pytest.raises(_native._build.BuildError, match="linked with cuBLAS 11, and PyTorch has CUDA 13.0"):
+            _native._build.build(TARGET, "sm80")
+    assert bool(_native._build.cached(TARGET, "sm80") if refused else _native._build.build(TARGET, "sm80")) != refused
+
+
+def test_the_libraries_are_taken_from_the_compilers_toolkit(source, monkeypatch, tmp_path):
+    """Where a distribution's CUDA package is installed too, CMake takes its libraries unless the toolkit is named."""
+    pytest.importorskip("torch")
+    toolkit = tmp_path / "cuda-13.0"
+    for path in (toolkit / "bin" / "nvcc", tmp_path / "ccache"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+        path.chmod(0o755)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "nvcc").symlink_to(toolkit / "bin" / "nvcc")
+    (tmp_path / "wrapped").symlink_to(tmp_path / "ccache")
+    root = _native._build._toolkit_root
+    assert root(str(toolkit / "bin" / "nvcc")) == root(str(tmp_path / "bin" / "nvcc")) == str(toolkit)
+    assert root(str(tmp_path / "wrapped")) is None
+    tools = {**_native._build._toolchain("13.0", "sm80", ()), "nvcc": str(tmp_path / "bin" / "nvcc")}
+    monkeypatch.setattr(_native._build, "_toolchain", lambda cuda, sm, oldest: tools)
+    options = json.loads((_native._build.build(TARGET, "sm80") / "build.json").read_text())["options"]
+    assert options["CUDAToolkit_ROOT"] == str(toolkit)
+
+
+def test_a_library_the_toolkit_lacks_is_named():
+    said = ["-- Configuring done (2.3s)", "CMake Error at CMakeLists.txt:3326 (target_link_libraries):",
+            '  Target "flash_rt_kernels" links to:', "    CUDA::cublas", "  but the target was not found.  Possible reasons:",
+            "    * There is a typo in the target name.", "CMake Generate step failed."]
+    assert _native._build._errors(said) == said[1:5]
+
+
+BUILDS = {(model, arch): target for model, targets in {"base": _native._targets.TARGETS, **_native._targets.MODELS}.items()
+          for arch, target in targets.items()}
+
+
+def test_every_group_a_native_build_has_on_by_default_is_decided_here():
+    """A group added to CMakeLists.txt with a default of ON is compiled into every host's build until _targets.py says."""
+    cmake = (Path(__file__).resolve().parents[1] / "CMakeLists.txt").read_text()
+    default_on = set(re.findall(r'^\s*option\(\s*(FLASHRT_\w+)\s+"[^"]*"\s+ON\s*\)', cmake, re.M))
+    default_on -= {"FLASHRT_BUILD_FA2_PYTHON_ADAPTER"}              # a target of its own, which no host builds
+    assert default_on == set(_native._targets._GROUPS)
+    for build, target in BUILDS.items():
+        assert default_on <= target.options.keys(), build
+
+
+@pytest.mark.parametrize("group", ["FLASHRT_ENABLE_QWEN3_FP8_PREFILL", "FLASHRT_ENABLE_MOTUS"])
+def test_a_build_with_kernels_cuda_12_refuses_asks_for_cuda_13(group):
+    on = {build for build, target in BUILDS.items() if target.options[group] == "ON"}
+    assert all(BUILDS[build].toolkit >= (13, 0) for build in on), on
 
 
 def test_the_toolkit_has_torchs_cuda_major_version(monkeypatch):

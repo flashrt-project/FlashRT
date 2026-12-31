@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flash-rt"
-version = "0.3.2"
+version = "0.3.6"
 description = "FlashRT — realtime CUDA inference engine for small-batch, latency-sensitive AI workloads. Ships VLA frontends for Pi0, Pi0.5, Pi0-FAST, GROOT N1.6/N1.7."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -70,13 +70,12 @@ minimax-remover = ["diffusers", "einops", "scipy", "sageattention"]
 # https://github.com/Dao-AILab/flash-attention/releases — building
 # the sdist takes 30+ minutes on cold cloud images.
 flash-attn = ["flash-attn"]
-# Thor-only optional fast path: FlashAttention-4 (CuTe-DSL) denoise/prefix
-# attention for LingBot-VLA on Thor (sm_110). The forward / SM100-only source
-# is vendored (privately, as `flashrt_fa4`) at csrc/attention/flash_attn_4_src
-# (no flash-attn wheel needed); these are its runtime deps. Without them,
-# LingBot silently falls back to the fmha path (correct, ~+18ms@25). The loader
-# (flash_rt/hardware/thor/fa4_backend.py) sets CUTE_DSL_ARCH=sm_101a.
-# Requires an editable / source-tree install (pip install -e). pip install ".[thor-fa4]".
+# Thor-only fast path: FlashAttention-4 (CuTe-DSL) attention for Pi0.5, GR00T
+# N1.7 and LingBot-VLA on Thor (sm_110). The forward / SM100-only source is
+# vendored (privately, as `flashrt_fa4`) at csrc/attention/flash_attn_4_src and
+# ships in the wheel (no flash-attn wheel needed); these are its runtime deps.
+# The loader (flash_rt/hardware/thor/fa4_backend.py) sets CUTE_DSL_ARCH=sm_101a.
+# pip install "flash-rt[thor-fa4]", or pip install -e ".[thor-fa4]".
 thor-fa4 = ["nvidia-cutlass-dsl==4.5.1", "quack-kernels==0.4.1"]
 all = ["flash-rt[torch,jax,server,eval,minimax-remover,motus,chameleon,xvla,vla_jepa]"]
 

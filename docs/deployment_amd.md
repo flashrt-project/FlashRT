@@ -76,8 +76,9 @@ set for the target generation.
 Dependencies:
 
 - **hipBLASLt** — ships with ROCm and is required by both AMD source sets.
-  RDNA uses an instance-local BF16 algorithm cache populated by runtime
-  measurements before HIP Graph capture.
+  RDNA uses an instance-local BF16 algorithm cache. The
+  [W7900D Pi0.5 profile](deployment_amd_pi05.md#w7900d-prefix-projections)
+  uses exact-shape heuristics. Timed policies measure before HIP Graph capture.
 - **No CUTLASS/CK checkout for the native build.** The extension uses HIP C++
   plus compiler MFMA intrinsics on CDNA4 or WMMA builtins on RDNA 3, 3.5
   and 4.

@@ -317,9 +317,10 @@ def test_load_model_routes_pi05_torch_thor_decoder_fp4(monkeypatch):
     class ResolvedFrontend:
         def __init__(self, *args, **kwargs):
             raise AssertionError(
-                "decoder FP4 request must route to Pi05TorchFrontendThorFP4")
+                "decoder FP4 request must route to "
+                "Pi05TorchFrontendThorFP4Optimized")
 
-    class Pi05TorchFrontendThorFP4:
+    class Pi05TorchFrontendThorFP4Optimized:
         seen = None
 
         def __init__(self, checkpoint, *, num_views=2, autotune=3,
@@ -352,7 +353,9 @@ def test_load_model_routes_pi05_torch_thor_decoder_fp4(monkeypatch):
     fp4_ext = types.ModuleType("flash_rt.flash_rt_fp4")
     fp4_ext.has_nvfp4 = lambda: True
     fp4_mod = types.ModuleType("flash_rt.frontends.torch.pi05_thor_fp4")
-    fp4_mod.Pi05TorchFrontendThorFP4 = Pi05TorchFrontendThorFP4
+    fp4_mod.Pi05TorchFrontendThorFP4 = ResolvedFrontend  # the encoder-only tier
+    fp4_mod.Pi05TorchFrontendThorFP4Optimized = (
+        Pi05TorchFrontendThorFP4Optimized)
     monkeypatch.setitem(sys.modules, "flash_rt.flash_rt_fp4", fp4_ext)
     monkeypatch.setitem(
         sys.modules, "flash_rt.frontends.torch.pi05_thor_fp4", fp4_mod)
@@ -373,8 +376,8 @@ def test_load_model_routes_pi05_torch_thor_decoder_fp4(monkeypatch):
             use_p1_split_gu=False,
         )
 
-    assert isinstance(model._pipe, Pi05TorchFrontendThorFP4)
-    assert Pi05TorchFrontendThorFP4.seen == {
+    assert isinstance(model._pipe, Pi05TorchFrontendThorFP4Optimized)
+    assert Pi05TorchFrontendThorFP4Optimized.seen == {
         "checkpoint": "unused-checkpoint",
         "num_views": 2,
         "autotune": 0,

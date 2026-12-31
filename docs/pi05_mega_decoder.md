@@ -20,6 +20,10 @@ rt.calibrate(observations)
 actions = rt.infer(observations[0])["actions"]
 ```
 
+For one sample with a ten-row chunk, the
+[fused NVFP4 pipeline](pi05_rtx_fused_nvfp4.md) is faster and has a frontend of
+its own.
+
 The Torch RTX frontend selects both NVFP4 tiers with this one option.
 `FLASHRT_PI05_KERNEL_MODE=mega` selects the same mode when the Python
 argument is omitted. An explicit FP8 tier conflicts with `mega` and raises

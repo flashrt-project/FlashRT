@@ -1043,6 +1043,162 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
   )
 endif()
 
+# ── GR00T N1.7 fused pipeline (sm_120a) ──
+# A product with the norm, activation, residual and quantization around it in
+# one launch, for the shapes of this model only. Off by default: no other
+# model uses them. --fmad=false: a fused multiply-add is where the source
+# says fmaf.
+option(FLASHRT_ENABLE_GROOT_N17_FUSED "Build the fused GR00T N1.7 kernels (SM120)" OFF)
+if(FLASHRT_ENABLE_GROOT_N17_FUSED AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_GROOT_N17_FUSED requires GPU_ARCH=120 (current: ${GPU_ARCH})")
+endif()
+if(FLASHRT_ENABLE_GROOT_N17_FUSED)
+  message(STATUS "GR00T N1.7 fused kernels: ENABLED (SM120)")
+  add_library(groot_n17_fused_sm120_obj OBJECT
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_transfers.cu
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_vision.cu
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_language.cu
+    csrc/kernels/groot_n17/sm120/groot_n17_fused_action.cu)
+  set_target_properties(groot_n17_fused_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_compile_options(groot_n17_fused_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --fmad=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "GR00T N1.7 fused kernels: DISABLED")
+endif()
+
+# ── Pi0.5 fused NVFP4 pipeline (sm_120a) ──
+# The same for this model: a layer of the vision tower or the language model is
+# five launches, one of the action expert six. Off by default, --fmad=false as above.
+option(FLASHRT_ENABLE_PI05_FUSED_NVFP4 "Build the fused NVFP4 Pi0.5 kernels (SM120)" OFF)
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4 AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_PI05_FUSED_NVFP4 requires GPU_ARCH=120 (current: ${GPU_ARCH})")
+endif()
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
+  message(STATUS "Pi0.5 fused NVFP4 kernels: ENABLED (SM120)")
+  add_library(pi05_fused_sm120_obj OBJECT
+    csrc/kernels/pi05/pi05_graph_io.cu
+    csrc/kernels/pi05/sm120/pi05_fused_vision.cu
+    csrc/kernels/pi05/sm120/pi05_fused_rows.cu
+    csrc/kernels/pi05/sm120/pi05_fused_language.cu
+    csrc/kernels/pi05/sm120/pi05_fused_action.cu
+    csrc/kernels/pi05/sm120/pi05_fused_action_rows.cu)
+  set_target_properties(pi05_fused_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_compile_options(pi05_fused_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --fmad=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "Pi0.5 fused NVFP4 kernels: DISABLED")
+endif()
+
+option(FLASHRT_ENABLE_PI05_THOR "Build optimized Pi0.5 SM110 kernels" OFF)
+option(FLASHRT_ENABLE_PI05_THOR_LITE "Build Pi0.5 Lite with native SM110 NVFP4 GEMMs" OFF)
+if(FLASHRT_ENABLE_PI05_THOR_LITE)
+  if(NOT GPU_ARCH STREQUAL "110" OR NOT FLASHRT_ENABLE_PI05_THOR)
+    message(FATAL_ERROR "FLASHRT_ENABLE_PI05_THOR_LITE requires GPU_ARCH=110 and FLASHRT_ENABLE_PI05_THOR=ON")
+  endif()
+  message(STATUS "Pi0.5 Lite kernels: ENABLED (SM110)")
+  add_library(pi05_thor_lite_obj OBJECT
+    csrc/kernels/pi05/pi05_graph_io.cu
+    csrc/kernels/pi05/thor/pi05_lite.cu)
+  set_target_properties(pi05_thor_lite_obj PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(pi05_thor_lite_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3 --ftz=true --fmad=false ${GPU_GENCODE}>)
+endif()
+
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4 OR FLASHRT_ENABLE_PI05_THOR_LITE)
+  # Optional CUDA graph control for the adaptive denoising schedule.
+  # This small target can also be built next to an existing fused extension.
+  add_library(flash_rt_pi05_adaptive SHARED EXCLUDE_FROM_ALL
+    csrc/kernels/pi05/pi05_adaptive.cu)
+  set_target_properties(flash_rt_pi05_adaptive PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_VISIBILITY_PRESET default
+    CUDA_RUNTIME_LIBRARY Shared
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_compile_options(flash_rt_pi05_adaptive PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false -O3 ${GPU_GENCODE}>)
+  install(TARGETS flash_rt_pi05_adaptive LIBRARY DESTINATION flash_rt OPTIONAL)
+endif()
+
+# ── GR00T N1.7 and Pi0.5 fused pipelines (sm_89) ──
+# As above, for the RTX 4090: the whole call of either model in kernels made
+# for its shapes. Off by default.
+option(FLASHRT_ENABLE_FUSED_SM89 "Build the fused GR00T N1.7 and Pi0.5 kernels (SM89)" OFF)
+if(FLASHRT_ENABLE_FUSED_SM89 AND NOT GPU_ARCH STREQUAL "89")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_FUSED_SM89 requires GPU_ARCH=89 (current: ${GPU_ARCH})")
+endif()
+if(FLASHRT_ENABLE_FUSED_SM89)
+  message(STATUS "GR00T N1.7 and Pi0.5 fused kernels: ENABLED (SM89)")
+  add_library(fused_sm89_obj OBJECT
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_transfers.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_vision.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_language.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_cross.cu
+    csrc/kernels/groot_n17/sm89/groot_n17_sm89_action.cu
+    csrc/kernels/pi05/sm89/pi05_sm89_vision.cu
+    csrc/kernels/pi05/sm89/pi05_sm89_language.cu
+    csrc/kernels/pi05/sm89/pi05_sm89_action.cu)
+  set_target_properties(fused_sm89_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_compile_options(fused_sm89_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --fmad=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "GR00T N1.7 and Pi0.5 fused kernels for SM89: DISABLED")
+endif()
+
+# ── Fused FP8 prefill row kernels ──
+# Residual + norm + FP8 quantize, bias + GELU + FP8 quantize and the QKV split
+# with bias / norm / RoPE, one launch each, around per-tensor FP8 GEMMs on an
+# FP16 residual stream (csrc/kernels/fp8_prefill_fp16.cuh). No
+# architecture-specific instruction. SM120/SM121 builds always carry them (in
+# nvfp4_skinny_sm120_obj); elsewhere they are off by default, and the GR00T
+# N1.7 RTX FP8 backbone runs its unfused sequence without them.
+option(FLASHRT_ENABLE_FP8_PREFILL "Build the fused FP8 prefill row kernels" OFF)
+if(FLASHRT_ENABLE_FP8_PREFILL AND NOT (GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121"))
+  message(STATUS "Fused FP8 prefill row kernels: ENABLED (sm_${GPU_ARCH})")
+  add_library(fp8_prefill_obj OBJECT
+    csrc/kernels/fp8_prefill_fp16.cu)
+  set_target_properties(fp8_prefill_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(fp8_prefill_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+  )
+  target_compile_options(fp8_prefill_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+endif()
+
 # ── SM120a NVFP4 development probes ──
 # These are tuning/proof kernels, not runtime dependencies. Keep them behind an
 # explicit developer option so the public pybind module does not grow research
@@ -3013,11 +3169,42 @@ if(FLASHRT_ENABLE_MOLMOACT2)
     FLASHRT_HAVE_MOLMOACT2=1)
 endif()
 
+if(FLASHRT_ENABLE_GROOT_N17_FUSED)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:groot_n17_fused_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_GROOT_N17_FUSED=1)
+endif()
+
+if(FLASHRT_ENABLE_PI05_THOR_LITE)
+  target_sources(flash_rt_kernels PRIVATE $<TARGET_OBJECTS:pi05_thor_lite_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_PI05_THOR_LITE=1)
+endif()
+
+if(FLASHRT_ENABLE_PI05_FUSED_NVFP4)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_fused_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_PI05_FUSED_NVFP4=1)
+endif()
+
+if(FLASHRT_ENABLE_FUSED_SM89)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:fused_sm89_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_FUSED_SM89=1)
+endif()
+
 if(FLASHRT_ENABLE_VLA_JEPA)
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:vla_jepa_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     FLASHRT_HAVE_VLA_JEPA=1)
+endif()
+
+if(TARGET fp8_prefill_obj)
+  target_sources(flash_rt_kernels PRIVATE $<TARGET_OBJECTS:fp8_prefill_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_FP8_PREFILL=1)
 endif()
 
 # SM120a CUTLASS NVFP4 W4A16 GEMM (Qwen3.6 NVFP4 ckpt path).
@@ -3355,12 +3542,16 @@ else()
 endif()
 
 # Optional Pi0.5 Thor lowering. Shared kernels and other hardware stay unchanged.
-option(FLASHRT_ENABLE_PI05_THOR "Build optimized Pi0.5 SM110 kernels" OFF)
 if(FLASHRT_ENABLE_PI05_THOR)
   if(NOT GPU_ARCH STREQUAL "110" OR NOT ENABLE_SM100_CUTLASS)
     message(FATAL_ERROR "FLASHRT_ENABLE_PI05_THOR requires GPU_ARCH=110 and SM100 CUTLASS")
   endif()
   add_library(pi05_thor_obj OBJECT
+    csrc/kernels/pi05/thor/pi05_siglip_resident.cu
+    csrc/kernels/pi05/thor/pi05_schedule.cu
+    csrc/kernels/pi05/thor/pi05_static_tiles.cu
+    csrc/kernels/pi05/thor/pi05_static_qkv.cu
+    csrc/kernels/pi05/thor/pi05_resident_gu.cu
     csrc/kernels/pi05/thor/pi05_rowops.cu
     csrc/kernels/pi05/thor/pi05_rowops_swizzled.cu
     csrc/kernels/pi05/thor/pi05_l2_prefetch.cu
@@ -3384,8 +3575,16 @@ if(FLASHRT_ENABLE_PI05_THOR)
   target_compile_definitions(pi05_thor_obj PRIVATE CUTLASS_ARCH_MMA_SM100_SUPPORTED=1 CUTLASS_ENABLE_GDC_FOR_SM100=1)
   pybind11_add_module(flash_rt_pi05_thor csrc/kernels/pi05/thor/pi05_bindings.cpp)
   target_sources(flash_rt_pi05_thor PRIVATE $<TARGET_OBJECTS:pi05_thor_obj>)
+  if(FLASHRT_ENABLE_PI05_THOR_LITE)
+    target_compile_definitions(flash_rt_pi05_thor PRIVATE FLASHRT_HAVE_PI05_THOR_LITE=1)
+    add_dependencies(flash_rt_pi05_thor flash_rt_pi05_adaptive)
+    set_property(SOURCE
+      csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_geglu_il_sm100.cu
+      csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_variants_earlyb.cu
+      APPEND PROPERTY COMPILE_DEFINITIONS FLASHRT_HAVE_PI05_THOR_LITE=1)
+  endif()
   target_include_directories(flash_rt_pi05_thor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
-  target_link_libraries(flash_rt_pi05_thor PRIVATE CUDA::cudart)
+  target_link_libraries(flash_rt_pi05_thor PRIVATE CUDA::cudart CUDA::cublasLt)
   set_target_properties(flash_rt_pi05_thor PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
 endif()
 

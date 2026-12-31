@@ -56,9 +56,8 @@ VIS_D = 1152
 VIS_FFN = 4304
 # The repository NVFP4 GELU-epilogue GEMM requires M % 128 == 0 and
 # N % 32 == 0; the vision MLP width 4304 is padded to 4352 (zero weight
-# rows/columns) and the patch count 2187 to 2304 rows.
+# rows/columns) and the patches to whole 128-row tiles (``vis_tiled``).
 VIS_FFN_PAD = 4352
-VIS_PAD = 2304
 VIS_NH = 16
 VIS_HD = 72
 VIS_LAYERS = 25
@@ -115,12 +114,13 @@ class MolmoAct2Pipeline:
         prompt_len: static tokenised prompt length for the production task.
         num_steps: flow-matching steps (checkpoint default 10).
         use_fp8: run the large GEMMs on FP8 E4M3 weights/activations.
+        num_views: camera pictures in the prompt.
     """
 
     def __init__(self, gemm, fvk, fa2, weights, *, prompt_len: int,
                  num_steps: int = ACT_STEPS, use_fp8: bool = True,
                  act_dim: int = 14, action_horizon: int = ACT_HORIZON,
-                 vis_fused: bool = False):
+                 vis_fused: bool = False, num_views: int = NUM_VIEWS):
         self.gemm = gemm
         self.fvk = fvk
         self.fa2 = fa2
@@ -130,9 +130,15 @@ class MolmoAct2Pipeline:
         self.use_fp8 = bool(use_fp8)
         self.act_dim = int(act_dim)
         self.horizon = int(action_horizon)
-        # Fused NVFP4 GELU-epilogue vision MLP pads the 2187 patches to 2304
-        # rows; the residual scratch grows with it.
-        self.vis_pad = VIS_PAD if vis_fused else TOTAL_PATCHES
+        self.num_views = int(num_views)
+        if self.num_views < 1:
+            raise ValueError(f"num_views must be positive, got {num_views}")
+        self.total_patches = self.num_views * POS_TOKENS
+        self.total_pooled = self.num_views * POOL_TOKENS
+        # Fused NVFP4 GELU-epilogue vision MLP pads the patches to whole
+        # 128-row tiles (2187 -> 2304); the residual scratch grows with it.
+        self.vis_tiled = (self.total_patches + 127) // 128 * 128
+        self.vis_pad = self.vis_tiled if vis_fused else self.total_patches
         # FP8 w2 route: the MLP width is zero-padded 4304 -> 4352 so the
         # w2 reduction runs on a 128-multiple K (zero products are exact).
         self.vis_ffn = (VIS_FFN_PAD if weights.get("vis_w2_pad")
@@ -290,33 +296,33 @@ class MolmoAct2Pipeline:
 
         # ── vision ──
         # zero pad columns are written once here and never touched again
-        self._alloc("patches", TOTAL_PATCHES * PATCH_DIM_PAD, BF16, zero=True)
+        self._alloc("patches", self.total_patches * PATCH_DIM_PAD, BF16, zero=True)
         self._alloc("vx", self.vis_pad * VIS_D, BF16)
         self._alloc("vtmp", self.vis_pad * VIS_D, BF16)
-        self._alloc("vqkv", TOTAL_PATCHES * 3 * VIS_D, BF16)
-        self._alloc("vQ", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("vK", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("vV", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("vO", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("vmlp", TOTAL_PATCHES * self.vis_ffn, BF16)
+        self._alloc("vqkv", self.total_patches * 3 * VIS_D, BF16)
+        self._alloc("vQ", self.total_patches * VIS_D, BF16)
+        self._alloc("vK", self.total_patches * VIS_D, BF16)
+        self._alloc("vV", self.total_patches * VIS_D, BF16)
+        self._alloc("vO", self.total_patches * VIS_D, BF16)
+        self._alloc("vmlp", self.total_patches * self.vis_ffn, BF16)
         # fused NVFP4 GELU-epilogue vision MLP: packed FP4 operand +
         # swizzled per-16 output block scales (consumed by the w2 GEMM)
-        self._alloc("vis_ff4", VIS_PAD * VIS_FFN_PAD // 2, FP8)
-        self._alloc("vis_ff4_sf", int(np.ceil(VIS_PAD / 128)) * 512 *
+        self._alloc("vis_ff4", self.vis_tiled * VIS_FFN_PAD // 2, FP8)
+        self._alloc("vis_ff4_sf", int(np.ceil(self.vis_tiled / 128)) * 512 *
                     ((VIS_FFN_PAD // 16 + 3) // 4), FP8)
-        self._alloc("feat24", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("feat18", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("concat", TOTAL_PATCHES * VIS_FEAT_D, BF16)
-        self._alloc("pool_mean", TOTAL_POOLED * VIS_FEAT_D, BF16)
-        self._alloc("pool_q", TOTAL_POOLED * VIS_D, BF16)
-        self._alloc("pool_k", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("pool_v", TOTAL_PATCHES * VIS_D, BF16)
-        self._alloc("pool_attn", TOTAL_POOLED * VIS_D, BF16)
-        self._alloc("pool_out", TOTAL_POOLED * VIS_D, BF16)
-        self._alloc("proj1", TOTAL_POOLED * TXT_FFN, BF16)
-        self._alloc("proj3", TOTAL_POOLED * TXT_FFN, BF16)
-        self._alloc("proj", TOTAL_POOLED * TXT_D, BF16)
-        self._alloc("lse_vis", NUM_VIEWS * VIS_NH * POS_TOKENS, FP32)
+        self._alloc("feat24", self.total_patches * VIS_D, BF16)
+        self._alloc("feat18", self.total_patches * VIS_D, BF16)
+        self._alloc("concat", self.total_patches * VIS_FEAT_D, BF16)
+        self._alloc("pool_mean", self.total_pooled * VIS_FEAT_D, BF16)
+        self._alloc("pool_q", self.total_pooled * VIS_D, BF16)
+        self._alloc("pool_k", self.total_patches * VIS_D, BF16)
+        self._alloc("pool_v", self.total_patches * VIS_D, BF16)
+        self._alloc("pool_attn", self.total_pooled * VIS_D, BF16)
+        self._alloc("pool_out", self.total_pooled * VIS_D, BF16)
+        self._alloc("proj1", self.total_pooled * TXT_FFN, BF16)
+        self._alloc("proj3", self.total_pooled * TXT_FFN, BF16)
+        self._alloc("proj", self.total_pooled * TXT_D, BF16)
+        self._alloc("lse_vis", self.num_views * VIS_NH * POS_TOKENS, FP32)
         # ── action expert ──
         self._alloc("traj", self.horizon * ACT_MAX_DIM, BF16)
         self._alloc("vel", self.horizon * ACT_MAX_DIM, BF16)
@@ -340,12 +346,12 @@ class MolmoAct2Pipeline:
         self._alloc("seqused_k", 1, INT64)
         self.bufs["seqused_k"].upload(np.array([self.S], np.int32))
         # bf16 ones: gate-broadcast neutral element for fused residual adds
-        self._alloc("vis_o_fp8", TOTAL_PATCHES * VIS_D, FP8)
-        self._alloc("concat_fp8", TOTAL_PATCHES * VIS_FEAT_D, FP8)
-        self._alloc("mean_fp8", TOTAL_POOLED * VIS_D, FP8)
-        self._alloc("attn_fp8", TOTAL_POOLED * VIS_D, FP8)
-        self._alloc("p1_fp8", TOTAL_POOLED * TXT_FFN, FP8)
-        self._alloc("out_fp8", TOTAL_POOLED * VIS_D, FP8)
+        self._alloc("vis_o_fp8", self.total_patches * VIS_D, FP8)
+        self._alloc("concat_fp8", self.total_patches * VIS_FEAT_D, FP8)
+        self._alloc("mean_fp8", self.total_pooled * VIS_D, FP8)
+        self._alloc("attn_fp8", self.total_pooled * VIS_D, FP8)
+        self._alloc("p1_fp8", self.total_pooled * TXT_FFN, FP8)
+        self._alloc("out_fp8", self.total_pooled * VIS_D, FP8)
         self._alloc("vis_ones", VIS_D, BF16)
         # skinny NVFP4 action-expert GEMMs: K-split FP32 partials (two live
         # sets for the concurrent up/gate projections) + per-site a_gs.
@@ -358,15 +364,15 @@ class MolmoAct2Pipeline:
         self._alloc("skinny_ags", ACT_LAYERS * 7 * ACT_STEPS, FP32)
         self.bufs["vis_ones"].upload(np.full(VIS_D, 0x3F80, np.uint16))
         # fp8 activation scratch (largest activation: S x 19456)
-        self._alloc("fp8_act", max(S * (2 * TXT_FFN), TOTAL_POOLED * TXT_FFN,
-                                   TOTAL_PATCHES * self.vis_ffn,
+        self._alloc("fp8_act", max(S * (2 * TXT_FFN), self.total_pooled * TXT_FFN,
+                                   self.total_patches * self.vis_ffn,
                                    self.horizon * ACT_H), FP8)
         self._alloc("fp8_act_scale", 1, FP32)
         # NVFP4 activation scratch: packed nibbles + block scales + unit
         # global scale. Sized for the largest eligible activation.
         nv_n = max(S * TXT_D, S * TXT_Q_DIM, S * (2 * TXT_FFN),
-                   TOTAL_PATCHES * VIS_D, TOTAL_PATCHES * self.vis_ffn,
-                   TOTAL_POOLED * VIS_FEAT_D, TOTAL_POOLED * TXT_FFN,
+                   self.total_patches * VIS_D, self.total_patches * self.vis_ffn,
+                   self.total_pooled * VIS_FEAT_D, self.total_pooled * TXT_FFN,
                    self.horizon * ACT_H)
         self._alloc("nv_act", max(nv_n // 2, 16), FP8)
         self._alloc("nv_sf", max(nv_n // 16, 16), FP8)
@@ -387,10 +393,10 @@ class MolmoAct2Pipeline:
             self._alloc("nv_sf_ff2", self.fvk.nvfp4_sf_swizzled_bytes(
                 self.S_pad128, TXT_FFN), FP8)
         self._alloc("gemm_f32", max(S * (2 * TXT_FFN),
-                                    TOTAL_PATCHES * self.vis_ffn,
-                                    TOTAL_PATCHES * 3 * VIS_D,
-                                    TOTAL_POOLED * TXT_FFN,
-                                    TOTAL_PATCHES * VIS_D,
+                                    self.total_patches * self.vis_ffn,
+                                    self.total_patches * 3 * VIS_D,
+                                    self.total_pooled * TXT_FFN,
+                                    self.total_patches * VIS_D,
                                     self.horizon * ACT_H), FP32)
         return B
 
@@ -851,25 +857,25 @@ class MolmoAct2Pipeline:
         if self.vit_attn == "native":
             self.fvk.molmo_vit_attn_bf16(
                 qkv, qkv + VIS_D * 2, qkv + 2 * VIS_D * 2, O,
-                NUM_VIEWS, POS_TOKENS, VIS_NH, VIS_HD, 3 * VIS_D,
+                self.num_views, POS_TOKENS, VIS_NH, VIS_HD, 3 * VIS_D,
                 VIS_NH * VIS_HD, 1.0 / (VIS_HD ** 0.5), stream)
             return
         if self.vit_attn == "f16pv":
             self.fvk.molmo_vit_attn_f16pv(
                 qkv, qkv + VIS_D * 2, qkv + 2 * VIS_D * 2, O,
-                NUM_VIEWS, POS_TOKENS, VIS_NH, VIS_HD, 3 * VIS_D,
+                self.num_views, POS_TOKENS, VIS_NH, VIS_HD, 3 * VIS_D,
                 VIS_NH * VIS_HD, 1.0 / (VIS_HD ** 0.5), stream)
             return
         if self.vit_attn == "persist":
             self.fvk.molmo_vit_attn_bf16_persist(
                 qkv, qkv + VIS_D * 2, qkv + 2 * VIS_D * 2, O,
-                NUM_VIEWS, POS_TOKENS, VIS_NH, VIS_HD, 3 * VIS_D,
+                self.num_views, POS_TOKENS, VIS_NH, VIS_HD, 3 * VIS_D,
                 VIS_NH * VIS_HD, 1.0 / (VIS_HD ** 0.5),
                 self.vit_persist_blocks, stream)
             return
         self.fa2.fwd_bf16(
             qkv, qkv + VIS_D * 2, qkv + 2 * VIS_D * 2, O, lse, 0, 0,
-            NUM_VIEWS, POS_TOKENS, POS_TOKENS, VIS_NH, VIS_NH, VIS_HD,
+            self.num_views, POS_TOKENS, POS_TOKENS, VIS_NH, VIS_NH, VIS_HD,
             qs, qs, qs, os_, 1.0 / (VIS_HD ** 0.5), 0, stream)
 
     def _fa2(self, Q, K, V, O, lse, batch, sq, sk, nq, nkv, hd, causal,
@@ -895,7 +901,7 @@ class MolmoAct2Pipeline:
         img_u8 = self.input_images_ptr
         out = _p(self.bufs["patches"])
         per_img = POS_TOKENS * PATCH_DIM_PAD * 2
-        for v in range(NUM_VIEWS):
+        for v in range(self.num_views):
             self.fvk.molmo_resize_patchify_bf16(
                 img_u8 + v * IMG_H * IMG_W * 3, out + v * per_img,
                 IMG_H, IMG_W, 3, TILE, TILE, PATCH, stream=stream,
@@ -904,7 +910,7 @@ class MolmoAct2Pipeline:
     def vision_encoder(self, stream: int = 0) -> None:
         fvk = self.fvk
         b = self.bufs
-        P = TOTAL_PATCHES
+        P = self.total_patches
         patches = _p(b["patches"])
         x = _p(b["vx"])
         tmp = _p(b["vtmp"])
@@ -1009,7 +1015,7 @@ class MolmoAct2Pipeline:
                 self._fa2_fp8out(
                     Q, K, V, O, _p(b["lse_vis"]), _p(b["vis_o_fp8"]),
                     sc.ptr.value,
-                    NUM_VIEWS, POS_TOKENS, POS_TOKENS, VIS_NH, VIS_NH,
+                    self.num_views, POS_TOKENS, POS_TOKENS, VIS_NH, VIS_NH,
                     VIS_HD, stream)
             elif (qkv_packed and self.vit_attn == "native"
                   and self.fp8_calibrated and fp8_site
@@ -1019,7 +1025,7 @@ class MolmoAct2Pipeline:
                 sc = self._scale_buf(site)
                 rc = fvk.molmo_vit_attn_bf16_fp8out(
                     qkv, qkv + VIS_D * 2, qkv + 2 * VIS_D * 2,
-                    _p(b["vis_o_fp8"]), sc.ptr.value, NUM_VIEWS, POS_TOKENS,
+                    _p(b["vis_o_fp8"]), sc.ptr.value, self.num_views, POS_TOKENS,
                     VIS_NH, VIS_HD, 3 * VIS_D, VIS_NH * VIS_HD,
                     1.0 / (VIS_HD ** 0.5), stream)
                 if rc != 0:
@@ -1028,7 +1034,7 @@ class MolmoAct2Pipeline:
             elif qkv_packed:
                 self._fa2_vision_strided(qkv, O, _p(b["lse_vis"]), stream)
             else:
-                self._fa2(Q, K, V, O, _p(b["lse_vis"]), NUM_VIEWS,
+                self._fa2(Q, K, V, O, _p(b["lse_vis"]), self.num_views,
                           POS_TOKENS, POS_TOKENS, VIS_NH, VIS_NH, VIS_HD,
                           False, stream)
             o_mlp_nv = (f"vis_w1_{i}" in self.weights.get("nvfp4", {})
@@ -1090,25 +1096,25 @@ class MolmoAct2Pipeline:
                     # too (pad rows never feed real rows).
                     self._norm_quant(
                         x, ln2w, ln2b, 0, EPS, _p(b["nv_act"]),
-                        _p(b["nv_sf"]), _p(b["nv_one"]), VIS_PAD, VIS_D,
+                        _p(b["nv_sf"]), _p(b["nv_one"]), self.vis_tiled, VIS_D,
                         stream, pend[0] if pend else 0, 0)
                     pend = None
                 else:
                     flush()
-                    fvk.layer_norm(x, ln2w, ln2b, _p(b["vtmp"]), VIS_PAD,
+                    fvk.layer_norm(x, ln2w, ln2b, _p(b["vtmp"]), self.vis_tiled,
                                    VIS_D, EPS, stream=stream)
                     fvk.nvfp4_quant(
                         _p(b["vtmp"]), VIS_D, _p(b["nv_act"]),
-                        _p(b["nv_sf"]), _p(b["nv_one"]), VIS_PAD, VIS_D,
+                        _p(b["nv_sf"]), _p(b["nv_one"]), self.vis_tiled, VIS_D,
                         stream=stream)
                 fvk.nvfp4_gemm_bias_gelu_fp4out(
                     _p(b["nv_act"]), w_ptr, _p(b["nv_sf"]), sf_ptr, bias_ptr,
-                    _p(b["vis_ff4"]), _p(b["vis_ff4_sf"]), VIS_PAD,
+                    _p(b["vis_ff4"]), _p(b["vis_ff4_sf"]), self.vis_tiled,
                     VIS_FFN_PAD, VIS_D, alpha_ptr, _p(b["nv_one"]),
                     stream=stream)
                 self._gemm_nvfp4_pre(
                     w2_site, _p(b["vis_ff4"]), _p(b["vis_ff4_sf"]), tmp,
-                    VIS_PAD, VIS_D, VIS_FFN_PAD, stream)
+                    self.vis_tiled, VIS_D, VIS_FFN_PAD, stream)
                 nq = f"vis_qkv_{i + 1}"
                 if (defer_ok(i) and nq in self.weights.get("nvfp4", {})
                         and not (self.use_fp8 and nq in self.weights["fp8"])):
@@ -1229,7 +1235,7 @@ class MolmoAct2Pipeline:
     def image_adapter(self, stream: int = 0) -> None:
         fvk = self.fvk
         b = self.bufs
-        P, QP = TOTAL_PATCHES, TOTAL_POOLED
+        P, QP = self.total_patches, self.total_pooled
         concat = _p(b["concat"])
         idx = _p(b["pool_idx"])
         mean = _p(b["pool_mean"])
@@ -1344,7 +1350,7 @@ class MolmoAct2Pipeline:
         feats = _p(b["proj"])
         starts = self.weights["precomputed"]["img_row_start"]
         rows = POOL_TOKENS * TXT_D
-        for v in range(NUM_VIEWS):
+        for v in range(self.num_views):
             dst = emb + int(starts[v]) * TXT_D * 2
             src = feats + v * rows * 2
             fvk.add_bf16_out(dst, src, dst, rows, stream=stream)
@@ -1971,7 +1977,7 @@ class MolmoAct2Pipeline:
         if not getattr(self, "host_images_ptr", 0):
             return
         self._memcpy(self.input_images_ptr, self.host_images_ptr,
-                     NUM_VIEWS * IMG_H * IMG_W * 3, 1, stream)
+                     self.num_views * IMG_H * IMG_W * 3, 1, stream)
         self._memcpy(_p(self.bufs["state_in"]), self.host_state_ptr,
                      int(self.weights["precomputed"]["state_dim"]) * 4, 1,
                      stream)

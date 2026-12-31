@@ -38,6 +38,7 @@ from flash_rt.models.groot.pipeline_thor import (
 )
 
 import flash_rt.flash_rt_kernels as fvk
+from flash_rt.hardware.thor.vision_attention import load_strided_fmha
 from flash_rt.core.quant.calibrator import load_calibration, save_calibration
 
 logger = logging.getLogger(__name__)
@@ -149,10 +150,9 @@ class GrootTorchFrontendThor:
 
         # ── Load FMHA ──
         fmha_path = pathlib.Path(fvk.__file__).parent / "libfmha_fp16_strided.so"
-        if fmha_path.exists():
-            fvk.load_fmha_library(str(fmha_path))
-            fvk.load_fmha_strided_library(str(fmha_path))
-            logger.info("FMHA loaded: standard=%s, strided=OK", fvk.has_cutlass_fmha())
+        load_strided_fmha(fvk, [fmha_path])
+        fvk.load_fmha_library(str(fmha_path))
+        logger.info("FMHA loaded: standard=%s, strided=OK", fvk.has_cutlass_fmha())
 
         # ── Model dimensions (verified from checkpoint 2026-04-04) ──
         # SigLIP2 (27 layers, full attention, no RoPE)

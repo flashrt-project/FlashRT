@@ -308,6 +308,10 @@ class VLAModel:
             clear_weight_cache(self._pipe._checkpoint_path)
         self._pipe.calibrated = False
         self._pipe._real_data_calibrated = False
+        # The NVFP4 tiers collect their AWQ statistics once per calibration.
+        for collected in ("_awq_calibrated", "_sig_awq_calibrated"):
+            if hasattr(self._pipe, collected):
+                setattr(self._pipe, collected, False)
         self._current_prompt = None  # force re-set_prompt
         logger.info("Caches cleared. Next predict() will recalibrate.")
 
@@ -367,7 +371,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                compile_mode=None,
                fuse_image_embeds=None,
                use_backbone_graph=None,
-               draft_checkpoint=None):
+               draft_checkpoint=None,
+               pi05_lite=None):
     """Load a FlashRT model.
 
     Args:
@@ -378,6 +383,9 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         use_backbone_graph: GR00T N1.7 on RDNA only. Optional backbone
             graph control, independent of infer(use_dit_graph=...). None keeps
             the frontend default.
+        pi05_lite: directory with the calibrated Lite prefix and readouts.
+            Selects adaptive NVFP4 on Pi0.5 torch SM120 or Jetson Thor. Omit num_steps.
+            See docs/pi05_lite.md.
         draft_checkpoint: Ora only. The DFlash 2 drafter directory paired with
             the policy (text turns are verified by the policy, so the drafter
             changes speed, not the text). None: greedy text turns.
@@ -453,9 +461,10 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             slots. For a working demo pick one of ``"gr1"``,
             ``"robocasa_panda_omron"``, or ``"behavior_r1_pro"``. Any other
             tag prints a warning and emits noise-like actions.
-        action_horizon: GROOT only. Number of action steps to generate per
-            inference (default = ``ACTION_HORIZON_MAX`` = 50). Set to a
-            smaller value (e.g. 16 for LIBERO) to reduce DiT compute.
+        action_horizon: Action rows per inference. For the full Torch Pi0.5
+            NVFP4 preset on Thor, use 10 (default) or 50 with 10 denoising
+            steps. GR00T defaults to 50 (``ACTION_HORIZON_MAX``), and accepts
+            smaller values (e.g. 16 for LIBERO) to reduce DiT compute.
         use_fp4: Pi0.5 torch and JAX on Thor. If True, enable NVFP4
             quantization on the selected encoder FFN layers (Gate+Up + Down
             GEMMs). Requires SM100+ GPU (Thor SM110) and the flash_rt_fp4
@@ -484,14 +493,10 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             all 27 vision layers. ``None`` resolves to the preset (True with
             ``use_fp4_decoder=True``, False otherwise); an explicit bool
             overrides it. Requires ``use_fp4=True``.
-        use_fa4: Pi0.5 torch on Thor only. Explicitly require FA4 for SigLIP
-            and encoder attention. Default False. It is independent of the
-            NVFP4 flags and is supported on both the FP8 and the NVFP4
-            Pi0.5 Thor path — the published NVFP4 speedups are measured
-            against an FP8 baseline that also runs FA4. Missing runtime
-            dependencies and unsupported fixed-shape state-prompt mode raise
-            immediately; this option never selects an alternate attention
-            implementation.
+        use_fa4: Pi0.5 torch on Thor only. Require FA4 for SigLIP, encoder
+            attention and the 50-row decoder. Ten-row decoding keeps its
+            original attention kernel. Both exact and fixed state prompts
+            support FA4. Missing runtime dependencies raise immediately.
         fp4_layers: Tuple of encoder layer indices to FP4-quantize (only
             applies when use_fp4=True). ``None`` resolves to the production
             preset, all 17 live encoder FFN layers with AWQ + P1 split-GU.
@@ -579,6 +584,20 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     Returns:
         VLAModel instance with .predict() method.
     """
+    pi05_mode = os.environ.get("FLASHRT_PI05_KERNEL_MODE", "").lower()
+    if config == "pi05" and pi05_mode == "lite" and pi05_lite is None:
+        pi05_lite = os.path.join(checkpoint, "lite")
+    if pi05_lite is not None:
+        if (config, framework) != ("pi05", "torch") or use_fp16:
+            raise ValueError("pi05_lite requires Pi0.5 torch fused NVFP4")
+        if num_steps is not None:
+            raise ValueError("Pi0.5 Lite uses adaptive denoising, omit num_steps")
+        lite_preset_options = (
+            any(v is not None for v in (fp4_layers, use_awq, awq_alpha, use_p1_split_gu, encoder_p1_combiner))
+            or use_fp4_encoder_attn is False or use_fp4_siglip_ffn is False
+            or encoder_down_variant != 7 or decoder_gate_up_variant != 10
+        )
+        use_fp4 = True
     for name, value in (("fuse_image_embeds", fuse_image_embeds),
                         ("use_backbone_graph", use_backbone_graph)):
         if value is not None:
@@ -843,6 +862,14 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
 
     from flash_rt.hardware import detect_arch, resolve_pipeline_class
     arch = detect_arch() if hardware == "auto" else hardware
+    if pi05_lite is not None and arch not in ("rtx_sm120", "thor"):
+        raise ValueError("pi05_lite requires rtx_sm120 or thor")
+    if pi05_lite is not None and arch == "thor":
+        if lite_preset_options:
+            raise ValueError("Pi0.5 Lite has fixed NVFP4 layers and kernels, omit Thor preset overrides")
+        if (action_horizon not in (None, 10) or action_dim not in (None, 7)
+                or state_prompt_fixed_max_len is not None or state_prompt_mode != "exact"):
+            raise ValueError("Pi0.5 Lite requires exact prompt lengths and 10x7 LIBERO actions")
     if config == "groot_n17" and arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4"):
         if use_fp4 or use_fp16:
             raise ValueError(
@@ -1112,7 +1139,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 "framework='torch', hardware='thor'; got "
                 f"config={config!r}, framework={framework!r}, hardware={arch!r}")
 
-    pipe_cls = resolve_pipeline_class(config, framework, arch)
+    if pi05_lite is not None and arch == "thor":
+        from flash_rt.frontends.torch.pi05_thor_lite import Pi05TorchFrontendThorLite
+        pipe_cls = Pi05TorchFrontendThorLite
+        # Lite owns its NVFP4 projections. Never fall back to the FP8 preset.
+        use_fp4 = False
+    else:
+        pipe_cls = resolve_pipeline_class(config, framework, arch)
 
     # GROOT N1.7 on RTX defaults to the framework-conforming FP8 frontend.
     # rtx_sm120 keeps the historical shared-base registration and is refined
@@ -1125,7 +1158,25 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 "GROOT N1.7 on RTX defaults to FP8; there is no separate "
                 "non-FP16 BF16 fallback. For the non-quantized full-FP16 "
                 "reference pass use_fp16=True, use_fp8=False.")
-        if arch == "rtx_sm120" and use_fp4:
+        groot_kernels = os.environ.get("FLASHRT_GROOT_N17_KERNEL_MODE") or "skinny"
+        if (arch == "rtx_sm89" or use_fp4) and groot_kernels not in ("skinny", "fused"):
+            raise ValueError(
+                "FLASHRT_GROOT_N17_KERNEL_MODE must be skinny or fused, got "
+                f"{groot_kernels!r}")
+        if arch == "rtx_sm120" and use_fp4 and groot_kernels == "fused":
+            # The whole call on fused kernels (INT8 backbone, NVFP4 DiT).
+            from flash_rt.frontends.torch.groot_n17_rtx_fused import (
+                GrootN17TorchFrontendRtxFused,
+            )
+            pipe_cls = GrootN17TorchFrontendRtxFused
+        elif arch == "rtx_sm89" and groot_kernels == "fused":
+            # The whole call on fused kernels (INT8 backbone, INT4 DiT weights).
+            from flash_rt.frontends.torch.groot_n17_rtx_fused_sm89 import (
+                GrootN17TorchFrontendRtxFusedSm89,
+            )
+            pipe_cls = GrootN17TorchFrontendRtxFusedSm89
+            use_fp4 = False  # it has its own precisions
+        elif arch == "rtx_sm120" and use_fp4:
             # NVFP4 DiT action head on the skinny W4A4 family (FP8 backbone).
             from flash_rt.frontends.torch.groot_n17_rtx_fp4 import (
                 GrootN17TorchFrontendRtxFP4,
@@ -1136,6 +1187,26 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 GrootN17TorchFrontendRtxFP8,
             )
             pipe_cls = GrootN17TorchFrontendRtxFP8
+
+    # Pi0.5 on SM89, opt-in: the whole call on fused kernels (INT8 prefix,
+    # INT4 action expert weights).
+    if (config, framework, arch) == ("pi05", "torch", "rtx_sm89") and not use_fp16 \
+            and (os.environ.get("FLASHRT_PI05_KERNEL_MODE") or "").lower() == "fused":
+        from flash_rt.frontends.torch.pi05_rtx_fused_sm89 import (
+            Pi05TorchFrontendRtxFusedSm89,
+        )
+        no_counterpart = [name for name, given in (
+            ("use_fp8=False", not use_fp8),
+            ("cache_frames", cache_frames not in (None, 1)),
+            ("vision_pool_factor", vision_pool_factor not in (None, 1)),
+            ("vision_num_layers", vision_num_layers not in (None, 27)),
+            ("state_prompt_mode", state_prompt_mode != "exact")) if given]
+        if no_counterpart:
+            raise ValueError(
+                "FLASHRT_PI05_KERNEL_MODE=fused runs the whole model on every "
+                f"call; it does not take {', '.join(no_counterpart)}")
+        pipe_cls = Pi05TorchFrontendRtxFusedSm89
+        use_fp4 = False  # it has its own precisions
 
     # GROOT N1.7 on AMD CDNA4 defaults to the FP8-backbone frontend
     # (bf16 DiT), mirroring the RTX FP8 production tier; _PIPELINE_MAP
@@ -1255,9 +1326,18 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         # RTX SM120 NVFP4 tiers live in flash_rt_kernels (skinny W4A4 family
         # and the SM120 block-scaled GEMMs), not in the Thor flash_rt_fp4
         # extension. GROOT N1.7 was routed to its NVFP4 frontend above; Pi0.5
-        # gets the NVFP4 prefix and decoder tiers on the RTX frontend.
+        # gets the NVFP4 prefix and decoder tiers on the RTX frontend, or,
+        # with Fused or Lite, a frontend of its own that has
+        # the whole call on fused NVFP4 kernels.
         _rtx_nvfp4 = True
         use_fp4 = False
+        if config == "pi05" and not use_fp16 \
+                and (pi05_lite is not None or pi05_mode == "fused"):
+            from flash_rt.frontends.torch.pi05_rtx_fused_nvfp4 import (
+                Pi05TorchFrontendRtxFusedNvfp4,
+            )
+            pipe_cls = Pi05TorchFrontendRtxFusedNvfp4
+            _rtx_nvfp4 = False
     if use_fp4:
         _fp4_ok = (
             (config == "pi05" and framework in ("torch", "jax") and arch == "thor")
@@ -1345,6 +1425,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         from types import SimpleNamespace
         sig = SimpleNamespace(parameters=parameters)
     kwargs: dict = {"num_views": num_views}
+    if pi05_lite is not None:
+        kwargs["pi05_lite"] = pi05_lite
     for name, value in (("fuse_image_embeds", fuse_image_embeds),
                         ("use_backbone_graph", use_backbone_graph)):
         if value is None:
@@ -1384,6 +1466,11 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 f"{pipe_cls.__name__} (config={config}, arch={arch}) has no "
                 f"selectable INT8 tier; pass precision='auto'")
         kwargs["use_int8"] = precision == "int8"
+    if config == "pi05" and arch == "thor" and framework == "torch" and action_horizon is not None:
+        if "action_horizon" in sig.parameters:
+            kwargs["action_horizon"] = action_horizon
+        elif action_horizon != 10:
+            raise ValueError("This Thor Pi0.5 preset only supports 10 action rows")
     if use_fa4 and "use_fa4" in sig.parameters:
         kwargs["use_fa4"] = True
     if config == "pi0fast":

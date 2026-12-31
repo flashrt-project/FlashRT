@@ -42,6 +42,7 @@ import torch
 import torch.nn.functional as F
 
 import flash_rt.flash_rt_kernels as fvk
+from flash_rt.hardware.thor.vision_attention import load_strided_fmha
 from flash_rt.core.cuda_buffer import CudaBuffer
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
 from flash_rt.core.quant.calibrator import load_calibration, save_calibration
@@ -106,16 +107,7 @@ class Pi0TorchFrontendThor:
             str(pathlib.Path(__file__).parent.parent.parent.parent / "build" / "libfmha_fp16_strided.so"),
             "/workspace/libfmha_fp16_strided.so",
         ]
-        fmha_loaded = False
-        for p in fmha_paths:
-            if pathlib.Path(p).exists():
-                ret = fvk.load_fmha_strided_library(p)
-                if ret == 0:
-                    fmha_loaded = True
-                    logger.info("CUTLASS FMHA loaded from %s", p)
-                    break
-        if not fmha_loaded:
-            logger.warning("CUTLASS strided FMHA not found — SigLIP will use cuBLAS attention fallback")
+        logger.info("CUTLASS FMHA loaded from %s", load_strided_fmha(fvk, fmha_paths))
 
         # ---- Norm stats ----
         self._load_norm_stats(checkpoint_dir)
@@ -1248,7 +1240,13 @@ class Pi0TorchFrontendThor:
         return None
 
     def _recalibrate_with_real_data(self):
+        """Recalibrate using real SigLIP output, then recapture enc+ae graph.
+
+        Calibration and the graph warmup run the encoder on ``_enc_x`` in
+        place, so its content is put back for the caller.
+        """
         Se = self.Se; Le = self.Le; La = self.La
+        enc_input = self._enc_x[:Se].clone()
         total_keys = self.total_keys
         De = self.De; He = self.He; NHe = self.NHe; HDe = self.HDe
 
@@ -1383,6 +1381,7 @@ class Pi0TorchFrontendThor:
 
         # Recapture graph with updated scales
         self._capture_enc_ae_graph()
+        self._enc_x[:Se].copy_(enc_input)
         logger.info("Recalibrated with real data + graph recaptured")
 
     # -----------------------------------------------------------------------

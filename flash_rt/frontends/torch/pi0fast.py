@@ -25,6 +25,7 @@ import time
 from typing import Optional, Union
 
 from flash_rt.runtime.cuda_libraries import load_cudart
+from flash_rt.hardware.thor.vision_attention import load_strided_fmha
 from flash_rt.hardware.thor.shared_primitives import (
     siglip_forward,
     postln_project,
@@ -96,17 +97,12 @@ class Pi0FastTorchFrontend:
         self._ctx = fvk.FvkContext()
         self._gemm = fvk.GemmRunner()
 
-        # Load FMHA
-        fmha_paths = [
-            str(checkpoint_dir.parent / "libfmha_fp16_strided.so"),
-            str(pathlib.Path(__file__).parent.parent.parent / "libfmha_fp16_strided.so"),
-        ]
-        for p in fmha_paths:
-            if pathlib.Path(p).exists():
-                ret = fvk.load_fmha_strided_library(p)
-                if ret == 0:
-                    logger.info("CUTLASS FMHA loaded from %s", p)
-                    break
+        # Load FMHA (the SM120 vision tower does not use it)
+        if hasattr(fvk, 'cutlass_fp8_sq'):
+            logger.info("CUTLASS FMHA loaded from %s", load_strided_fmha(fvk, [
+                checkpoint_dir.parent / "libfmha_fp16_strided.so",
+                pathlib.Path(__file__).parent.parent.parent / "libfmha_fp16_strided.so",
+            ]))
 
         # Load norm stats
         self._load_norm_stats(checkpoint_dir)
@@ -1225,10 +1221,13 @@ class Pi0FastTorchFrontend:
         # Recalibrate with actual image data, then recapture prefill graph
         # (alpha_host values are baked into the captured graph).
         if not self._real_data_calibrated:
+            # The graph warmup runs the prefill on _enc_x in place.
+            enc_input = self._enc_x[:self.Se].clone()
             self._calibrate(self.Se, force=True)  # force: use real image data, not cache
             self._capture_prefill_graph()
             if self.decode_cuda_graph:
                 self._capture_decode_action_graph()
+            self._enc_x[:self.Se].copy_(enc_input)
             self._real_data_calibrated = True
             logger.info("Recalibrated with real image data, recaptured graphs")
 

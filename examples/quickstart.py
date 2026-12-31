@@ -17,6 +17,11 @@ Usage:
         --checkpoint /path/to/pi05_checkpoint \
         --benchmark 20
 
+    # Pi0.5 Lite on Thor with FA4:
+    python examples/quickstart.py \
+        --checkpoint /path/to/pi05_libero_pytorch_fp32 \
+        --hardware thor --pi05_lite /path/to/lite --use_fa4
+
     # Thorough autotune (JAX, try harder):
     python examples/quickstart.py \
         --checkpoint /path/to/orbax_checkpoint \
@@ -78,6 +83,11 @@ def main():
                              "FFN layers + AWQ + P1 split-GU "
                              "(LIBERO Spatial 491/500 = 98.2%%, matches FP8 "
                              "baseline). Requires Thor SM110 / SM100+.")
+    parser.add_argument('--pi05_lite', metavar='DIR',
+                        help="Fitted Pi0.5 Lite directory with lite.pt and heads/ "
+                             "for PyTorch on RTX SM120 or Jetson Thor.")
+    parser.add_argument('--use_fa4', action='store_true',
+                        help="Use FA4 for Pi0.5 PyTorch on Jetson Thor.")
     parser.add_argument('--use_fp16', action='store_true',
                         help="Run a full-FP16 baseline (no FP8 quantization, "
                              "no calibration) as an A/B precision reference. "
@@ -104,6 +114,8 @@ def main():
         embodiment_tag=args.embodiment_tag,
         action_horizon=args.action_horizon,
         use_fp4=args.use_fp4,
+        pi05_lite=args.pi05_lite,
+        use_fa4=args.use_fa4,
         use_fp16=args.use_fp16,
         use_fp8=not args.use_fp16,
     )

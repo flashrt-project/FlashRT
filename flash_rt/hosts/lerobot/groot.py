@@ -44,12 +44,11 @@ the same scales.
 from __future__ import annotations
 
 import gc
-import logging
 import sys
 
 import torch
 
-from flash_rt.hosts.lerobot import _attach
+from flash_rt.hosts.lerobot import _attach, _rtc
 from flash_rt.hosts.lerobot._groot_frontend import host_frontend_class
 from flash_rt.hosts.lerobot._attach import (
     Unsupported,
@@ -59,7 +58,6 @@ from flash_rt.hosts.lerobot._attach import (
     write_calibration,
 )
 
-logger = logging.getLogger(__name__)
 
 __all__ = ["Unsupported", "attach", "build_frontend", "calibrate", "check_supported", "detach",
            "predict_chunk", "read_calibration", "write_calibration"]
@@ -71,15 +69,23 @@ ACTION_WIDTH = 132
 # Per hardware: the tiers offered, the default, and whether this binding has
 # been checked against LeRobot on that hardware.
 HARDWARE = {
-    "rtx_sm120": {"tiers": ("fp8", "nvfp4"), "default": "fp8", "verified": True},
+    "rtx_sm120": {"tiers": ("fp8", "nvfp4", "fused"), "default": "fp8"},
+    "rtx_sm89": {"tiers": ("fp8", "fused"), "default": "fp8"},
+    "thor": {"tiers": ("fp8", "nvfp4"), "default": "fp8"},
 }
 
 # Each tier as the frontend class computing it. Both have the FP8 backbone (the
 # image path's ViT in FP16); "fp8" runs the DiT in bf16 with FP8 FFN and
-# self-attention QKV, "nvfp4" runs the DiT and its cross K/V on NVFP4.
+# self-attention QKV, "nvfp4" runs the DiT and its cross K/V on NVFP4. "fused" is another pipeline: the whole policy
+# in kernels made for two 256 x 256 views and up to 32 text tokens, a row at a time.
 TIERS = {
     "fp8": ("flash_rt.frontends.torch.groot_n17_rtx_fp8", "GrootN17TorchFrontendRtxFP8"),
     "nvfp4": ("flash_rt.frontends.torch.groot_n17_rtx_fp4", "GrootN17TorchFrontendRtxFP4"),
+}
+# Thor's own frontends: the same split, its ViT in FP8 on the image path too.
+THOR_TIERS = {
+    "fp8": ("flash_rt.frontends.torch.groot_n17_thor_fp8", "GrootN17TorchFrontendThorFP8"),
+    "nvfp4": ("flash_rt.frontends.torch.groot_n17_thor_fp4", "GrootN17TorchFrontendThorFP4"),
 }
 
 # The model the pipeline computes, as read from the policy's model config;
@@ -92,6 +98,11 @@ _MODEL = {
     "dit": (32, 32, 48, True, 1024), "vl_self_attention": (4, 32, 64),
     "llm": (16, 2048, 16, 8, 128), "mrope": ((24, 20, 20), 5_000_000.0, True),
     "vit": (24, (5, 11, 17), 16, 2, 2, 1024, 2048),
+}
+
+FUSED = {
+    "rtx_sm120": ("flash_rt.frontends.torch.groot_n17_rtx_fused", "GrootN17TorchFrontendRtxFused"),
+    "rtx_sm89": ("flash_rt.frontends.torch.groot_n17_rtx_fused_sm89", "GrootN17TorchFrontendRtxFusedSm89"),
 }
 
 PREFIX = "_groot_model."
@@ -149,15 +160,12 @@ def check_supported(policy) -> None:
     """Raise :class:`Unsupported` naming the first thing the pipeline does not compute."""
     from flash_rt.models.groot_n17.embodiments import EMBODIMENT_TAG_TO_INDEX
 
-    if hasattr(policy, "get_base_model"):
-        raise Unsupported("a PEFT-wrapped policy; merge the adapter (merge_and_unload) first")
+    _attach.refuse_adapter(policy)
     config = policy.config
     if getattr(config, "type", "groot") != "groot":
         raise Unsupported(f"policy type {config.type!r}; this binding computes groot")
     if not hasattr(policy, "_groot_model") or type(policy._groot_model).__name__ != "GR00TN17":
         raise Unsupported("a GR00T model other than N1.7; this binding computes N1.7")
-    if int(getattr(config, "lora_rank", 0) or 0) > 0:
-        raise Unsupported(f"LoRA layers (lora_rank={config.lora_rank}); merge them into the weights first")
     if config.embodiment_tag not in EMBODIMENT_TAG_TO_INDEX:
         raise Unsupported(f"embodiment {config.embodiment_tag!r}; the pipeline has {sorted(EMBODIMENT_TAG_TO_INDEX)}")
     facts = _model_facts(policy)
@@ -168,15 +176,20 @@ def check_supported(policy) -> None:
 
 def resolve_tier(precision: str | None, hardware: str) -> str:
     """The tier to run: ``precision`` or the hardware's default, refused where it is not offered."""
-    entry = HARDWARE.get(hardware)
-    if entry is None:
-        raise Unsupported(f"hardware {hardware!r}; this binding runs on {sorted(HARDWARE)}")
-    tier = entry["default"] if precision is None else precision
-    if tier not in TIERS:
-        raise Unsupported(f"precision {tier!r}; the tiers are {sorted(TIERS)}")
-    if tier not in entry["tiers"]:
-        raise Unsupported(f"precision {tier!r} on {hardware}; it offers {list(entry['tiers'])}")
-    return tier
+    return _attach.resolve_tier(HARDWARE, precision, hardware)
+
+
+def check_tier(policy, tier: str, hardware: str) -> None:
+    """Refuse the policy or the device ``tier`` does not run; asked before its kernels are downloaded or built."""
+    if tier != "fused":
+        return
+    from flash_rt.hosts.lerobot._groot_fused import P
+
+    cameras = len(policy.config.image_features)
+    if cameras != P.VIEWS:
+        raise Unsupported(f"{cameras} cameras; the fused pipeline takes {P.VIEWS}")
+    if hardware == "rtx_sm89":
+        _attach.refuse_other_sm89_devices("GR00T N1.7")
 
 
 class Frontends:
@@ -232,11 +245,31 @@ class Frontends:
         """The frontend of this row's layout (a fork built the first time the layout appears)."""
         entry = self.layouts.get(row["key"])
         if entry is None:
+            if self.lerobot_tier == "fused":
+                from flash_rt.hosts.lerobot._groot_fused import refusal
+
+                why = refusal(row)
+                if why is not None:
+                    raise Unsupported(f'{why}; the other precisions take it')
             frontend = self.base.fork()
             with self._rng_kept():
                 frontend.set_prompt(aux=row["aux"])
             entry = self.layouts[row["key"]] = frontend
         return entry
+
+    def _with_action_head(self, frontend, row: dict) -> None:
+        """The action head is built at a frontend's first inference (the fused one's with its prompt)."""
+        if self.lerobot_tier == "fused" or hasattr(frontend, "_k_dit_graph"):
+            return
+        with self._rng_kept():
+            frontend.infer(row["state"], aux=row["aux"], initial_noise=torch.zeros(1, ACTION_HORIZON, ACTION_WIDTH),
+                           num_inference_timesteps=self.steps)
+
+    def prepare_guidance(self, row: dict) -> None:
+        """Have the frontend of this row's layout ready for a chunk that continues another."""
+        frontend = self.for_row(row)
+        self._with_action_head(frontend, row)
+        frontend.prepare_guidance()
 
     def batch_for(self, rows: list):
         """The batched pass for ``rows`` (one image layout), or None where
@@ -251,12 +284,7 @@ class Frontends:
         ref = self.for_row(rows[0])
         if batched.refusal(ref, ran=False) is not None:
             return None
-        if not hasattr(ref, "_k_dit_graph"):
-            # the action head is built at a frontend's first inference
-            row = rows[0]
-            with self._rng_kept():
-                ref.infer(row["state"], aux=row["aux"], initial_noise=torch.zeros(1, ACTION_HORIZON, ACTION_WIDTH),
-                          num_inference_timesteps=self.steps)
+        self._with_action_head(ref, rows[0])
         if batched.refusal(ref) is not None:
             return None
         capacity = len(rows) if entry is None else min(BATCH_ROWS_MAX, max(len(rows), 2 * entry.capacity))
@@ -290,16 +318,22 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
     check_supported(policy)
     hardware = hardware or detect_arch()
     tier = resolve_tier(precision, hardware)
-    if not HARDWARE[hardware]["verified"] and not allow_unverified:
-        logger.warning("FlashRT: %s on %s runs the native pipeline of that hardware, which has not been checked "
-                       "against LeRobot there yet; compare its actions before running a robot on it "
-                       "(allow_unverified=True silences this)", tier, hardware)
-    module, name = TIERS[tier]
-    cls = host_frontend_class(getattr(importlib.import_module(module), name))
+    check_tier(policy, tier, hardware)
+    on_thor, fused = hardware == "thor", tier == "fused"
+    module, name = FUSED[hardware] if fused else (THOR_TIERS if on_thor else TIERS)[tier]
+    native = getattr(importlib.import_module(module), name)
     config = policy.config
     model = policy._groot_model
     frontend_kwargs = dict(frontend_kwargs)
-    frontend_kwargs.setdefault("image_embeds_from_pixels", True)    # LeRobot's processor gives pixel values
+    if fused:
+        from flash_rt.hosts.lerobot import _groot_fused
+
+        cls = _groot_fused.host_frontend_class(native)
+        frontend_kwargs["steps"] = model.action_head.num_inference_timesteps
+    else:
+        cls = host_frontend_class(native)
+        if not on_thor:         # its frontends have no such option: they always take pixel values here
+            frontend_kwargs.setdefault("image_embeds_from_pixels", True)    # LeRobot's processor gives pixel values
     base = cls(None, weights=_ModelNames(policy.state_dict()), num_views=len(config.image_features),
                embodiment_tag=config.embodiment_tag, device=f"cuda:{torch.cuda.current_device()}",
                **frontend_kwargs)
@@ -307,6 +341,8 @@ def build_frontend(policy, *, precision=None, hardware=None, allow_unverified=Fa
                           horizon=policy._bound_prediction_horizon(ACTION_HORIZON),
                           steps=model.action_head.num_inference_timesteps)
     frontends.lerobot_batching = batching
+    if on_thor and tier == "nvfp4":
+        _attach.look_for_fa4()
     return frontends
 
 
@@ -436,12 +472,11 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
     at its real prompt length; with ``batching`` "auto" the rows of one image
     layout run as one batched pass (at most ``BATCH_ROWS_MAX`` a pass; a row
     whose layout's pass is refused runs on its frontend), with "rows" one
-    after another. Real-time chunking (``inference_delay``,
-    ``prev_chunk_left_over``) is refused.
+    after another. With ``prev_chunk_left_over`` (and ``inference_delay``)
+    the chunks continue it as the policy's own do (real-time chunking), the
+    rows one after another.
     """
-    used = sorted(k for k, v in kwargs.items() if v is not None)
-    if used:
-        raise Unsupported(f"predict_action_chunk arguments {used} (real-time chunking)")
+    given = _rtc.split(kwargs)
     config = policy.config
     rows = model_rows(frontends, batch)
     device = torch.device(frontends.base.device)
@@ -459,7 +494,10 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
     horizon = frontends.horizon
     out = torch.empty((len(rows), horizon, action_dim), dtype=torch.float32, device=device)
     alone = list(range(len(rows)))
-    if getattr(frontends, "lerobot_batching", "auto") == "auto":
+    guidance = _rtc.overlapped(policy, given, batch["state"], noise, steps=frontends.steps)
+    if guidance is not None:
+        noise = torch.stack([guide.chunk for guide in guidance])        # what overlaps starts from the chunk before
+    elif getattr(frontends, "lerobot_batching", "auto") == "auto":
         groups: dict = {}
         for b, row in enumerate(rows):
             groups.setdefault(row["key"][1:], []).append(b)
@@ -476,15 +514,25 @@ def predict_chunk(frontends, policy, batch, noise=None, **kwargs):
     for b in sorted(alone):
         row = rows[b]
         frontend = frontends.for_row(row)
+        more = {}
+        if guidance is not None:
+            frontends.prepare_guidance(row)
+            more["guidance"] = guidance[b]
         actions = frontend.infer(row["state"], aux=row["aux"], initial_noise=noise[b:b + 1],
-                                 num_inference_timesteps=frontends.steps)
+                                 num_inference_timesteps=frontends.steps, **more)
         out[b] = actions[0, :horizon, :action_dim]
+        if guidance is not None:
+            guidance[b].settle(out[b])
+    if guidance is None and _rtc.enabled(policy) and not getattr(config, "use_relative_actions", False):
+        for row in rows:                # now, not in the call that continues these chunks
+            frontends.prepare_guidance(row)
     return out
 
 
 # ── attach / detach ───────────────────────────────────────────────────
 
 KERNEL_COMPONENT = "groot_n17"
+TIER_COMPONENTS = {"fused": "groot_n17-fused"}
 
 
 def attach(policy, frontend=None, **options):
@@ -492,7 +540,7 @@ def attach(policy, frontend=None, **options):
 
     ``frontend`` (a :class:`Frontends`) is reused when given, else built by
     :func:`build_frontend` with the build options (``precision``,
-    ``hardware``, ``allow_unverified``). The calibration options
+    ``hardware``). The calibration options
     (``calibration``, ``sample_batch``, ``calibration_percentile``) and
     ``offload_policy`` are :func:`flash_rt.hosts.lerobot._attach.attach`'s.
     A given frontend takes ``batching`` and no other build option.

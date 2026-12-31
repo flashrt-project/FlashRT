@@ -105,3 +105,80 @@ def test_reference_rows_requires_explicit_native_nt(dispatch):
     with pytest.raises(ValueError, match="reference_rows requires"):
         backend.linear(None, None, None, weight_transposed=True, reference_rows=72)
     assert dispatch.calls == [] and backend._runner.calls == []
+
+
+def test_pi05_profile_requires_exact_active_device_and_config(monkeypatch):
+    from flash_rt.amd.hardware.capabilities_rdna import RDNA3, RDNA35, RDNA4
+    from flash_rt.amd.models.pi05_rdna.w7900d import enabled
+
+    monkeypatch.delenv("FLASHRT_RDNA35_HIP_SMALLM", raising=False)
+    options = ("FLASHRT_RDNA35_GEMM_AUTOTUNE", "FLASHRT_RDNA35_GEMM_ALGOS")
+    for key in options:
+        monkeypatch.delenv(key, raising=False)
+    profile = dict(num_views=2, num_steps=10, chunk_size=10, cache_frames=1)
+    props = SimpleNamespace(name="AMD Radeon Pro W7900D", gcnArchName="gfx1100:sramecc-")
+    for target in (RDNA35, RDNA4):
+        assert not enabled(target, **profile)
+    for key in profile:
+        assert not enabled(RDNA3, **{**profile, key: profile[key] + 1})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", {1: props}.__getitem__)
+    assert enabled(RDNA3, **profile)
+    with monkeypatch.context() as disabled:
+        disabled.setenv("FLASHRT_RDNA35_HIP_SMALLM", "0")
+        assert not enabled(RDNA3, **profile)
+    for key in options:
+        with monkeypatch.context() as explicit:
+            explicit.setenv(key, "1")
+            assert not enabled(RDNA3, **profile)
+    props.gcnArchName = "gfx1201"
+    assert not enabled(RDNA3, **profile)
+    props.gcnArchName = "gfx1100"
+    for props.name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "unknown"):
+        assert not enabled(RDNA3, **profile)
+
+
+def test_pi05_w7900d_prefers_only_exact_down_descriptors_once(dispatch, monkeypatch):
+    from flash_rt.amd.models.pi05_rdna.w7900d import PrefixGemm
+
+    requests = []
+    monkeypatch.setattr(Runner, "prefer_bf16_nt",
+                        lambda self, *args: requests.append(args) or False, raising=False)
+    backend = PrefixGemm(dispatch.kernels, torch.bfloat16)
+    assert not backend.autotune and backend.native_nt
+    with FakeTensorMode():
+        weight = torch.empty((32768, 2048), device="cuda", dtype=torch.bfloat16).t()
+        down = weight.new_empty((2048, 16384)).t()
+        for rows in (513, 576, 577, 712, 713, 769, 968, 513):
+            x = torch.empty((rows, 2048), device="cuda", dtype=torch.bfloat16)
+            out = torch.empty((rows, 32768), device=x.device, dtype=x.dtype)
+            backend.linear(out, x, weight)
+            backend.linear(out.narrow(1, 16384, 16384), x, weight.narrow(1, 16384, 16384))
+            full, split = backend._runner.calls[-2:]
+            assert full[0] == split[0] == "bf16_nt"
+            assert full[1][4:9] == (rows, 32768, 2048, 2048, 32768)
+            assert split[1][4:9] == (rows, 16384, 2048, 2048, 32768)
+            hidden = x.new_empty((rows, 16384))
+            backend.linear(x, hidden, down)
+            assert backend._runner.calls[-1][1][4:9] == (rows, 2048, 16384, 16384, 2048)
+    assert not dispatch.calls
+    assert requests == [
+        (513, 2048, 16384, "_MT128x96x32_", "_SIA1_"),
+        (576, 2048, 16384, "_MT128x96x32_", "_SIA1_"),
+        (577, 2048, 16384, "_MT128x80x32_"),
+        (712, 2048, 16384, "_MT128x80x32_"),
+    ]
+
+
+@pytest.mark.parametrize("weight,bias", [
+    ((1152, 12, 7, 7), (1152,)),
+    ((1152, 3, 7, 28), (1152,)),
+    ((1152, 3, 14, 14), (1, 1152)),
+])
+def test_w7900d_rejects_incompatible_patch_layout(weight, bias):
+    from flash_rt.amd.models.pi05_rdna.w7900d import validate_patch
+
+    with pytest.raises(ValueError, match="SigLIP patch projection") as exc:
+        validate_patch({"vision_patch_embedding_w": torch.empty(weight, device="meta"),
+                        "vision_patch_embedding_b": torch.empty(bias, device="meta")})
+    assert f"got {weight} and {bias}" in str(exc.value)

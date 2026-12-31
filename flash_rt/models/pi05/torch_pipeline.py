@@ -263,6 +263,15 @@ class Pi05TorchPipeline:
         )
         self._save("projector", projected)
 
+    def _encoder_geglu(self, hidden, norm, weight, gate_up, gate, up):
+        if self.ops.merged_encoder_ffn:
+            self.gemm.linear(gate_up, norm, weight)
+            self.ops.gelu_mul_merged(hidden, gate_up)
+        else:
+            self.gemm.linear(gate, norm, weight[:, :ENC_H])
+            self.gemm.linear(up, norm, weight[:, ENC_H:])
+            self.ops.gelu_mul(hidden, gate, up)
+
     def _encoder(
         self,
         prompt_embeds: torch.Tensor,
@@ -344,16 +353,9 @@ class Pi05TorchPipeline:
                 encoder_x, encoder_norm, encoder_attn, encoder_x
             )
             gate_up_weight = self.w["encoder_ffn_gate_up_w"][index]
-            if self.ops.merged_encoder_ffn:
-                self.gemm.linear(
-                    encoder_gate_up, encoder_norm, gate_up_weight)
-                self.ops.gelu_mul_merged(encoder_hidden, encoder_gate_up)
-            else:
-                self.gemm.linear(
-                    encoder_gate, encoder_norm, gate_up_weight[:, :ENC_H])
-                self.gemm.linear(
-                    encoder_up, encoder_norm, gate_up_weight[:, ENC_H:])
-                self.ops.gelu_mul(encoder_hidden, encoder_gate, encoder_up)
+            self._encoder_geglu(
+                encoder_hidden, encoder_norm, gate_up_weight,
+                encoder_gate_up, encoder_gate, encoder_up)
             self.gemm.linear(
                 encoder_out, encoder_hidden, self.w["encoder_ffn_down_w"][index]
             )

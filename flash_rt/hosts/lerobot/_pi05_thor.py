@@ -1,80 +1,72 @@
-"""The pi0.5 Jetson AGX Thor frontend as a host drives it.
+"""The pi0.5 Jetson AGX Thor frontends as a host drives them.
 
-Thor's native frontend is a pipeline of its own (``pi05_thor``), not the RTX one, so what a host adds is here: the
-weights from memory, prompts as token ids, views the policy's processor prepared, a horizon other than the native 10
-rows, the caller's noise, the actions normalised on the device, and the calibration as a value. It subclasses the
-native class and reads its internals; the native frontend does not know about it.
+Thor's native frontends are a pipeline of their own (``pi05_thor`` and ``pi05_thor_fp4``), not the RTX one, so what a
+host adds is here: the weights from memory, prompts as token ids, views the policy's processor prepared, a horizon
+other than the native 10 and 50 rows, the caller's noise, the actions normalised on the device, and the calibration as a
+value. :class:`ThorHost` is mixed in front of the native classes and reads their internals; they do not know about it.
 """
 
 from __future__ import annotations
 
-import contextlib
+import base64
 import ctypes
+import gc
 import hashlib
-import tempfile
-import threading
-from pathlib import Path
+import re
 
 import numpy as np
 import torch
 
 from flash_rt.core.utils.pi05_prompt import PI05_STATE_PROMPT_MAX_LEN
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
-from flash_rt.hosts.lerobot._pi05_frontend import check_token_ids
+from flash_rt.frontends.torch.pi05_thor_fp4 import Pi05TorchFrontendThorFP4Optimized
+from flash_rt.hardware.thor import fa4_backend
+from flash_rt.hosts.lerobot import _rtc
+from flash_rt.hosts.lerobot._checkpoint import checkpoint_dir
+from flash_rt.hosts.lerobot._pi05_frontend import check_identity, check_token_ids, check_views
+from flash_rt.hosts.lerobot._thor_steps import capture_with_steps
 
 IMAGE_SHAPE = (224, 224, 3)
 ACTION_WIDTH = 32
-_loading = threading.Lock()
 
 
-class _Handle:
-    """A mapping of tensors read as ``safetensors.safe_open`` reads a file."""
-
-    def __init__(self, weights):
-        self._weights = weights
-
-    def keys(self):
-        return list(self._weights.keys())
-
-    def get_tensor(self, name):
-        return self._weights[name].to("cuda")
-
-
-@contextlib.contextmanager
-def _file_reads_as(path: Path, weights):
-    """While the native loader runs, ``path`` opens as ``weights``; every other file opens as it is."""
-    import safetensors
-
-    with _loading:
-        opened = safetensors.safe_open
-
-        def safe_open(name, *args, **kwargs):
-            return _Handle(weights) if str(name) == str(path) else opened(name, *args, **kwargs)
-
-        safetensors.safe_open = safe_open
-        try:
-            yield
-        finally:
-            safetensors.safe_open = opened
-
-
-class HostPi05Thor(Pi05TorchFrontendThor):
-    """Pi0.5 FP8 on Thor for a host; one observation at a time."""
+class ThorHost:
+    """What a host adds to a Thor frontend; mixed in front of the native class. One observation at a time."""
 
     CALIBRATION_FORMAT = 1
+    NATIVE_ROWS = (10, 50)
     calibration_provisional = False
 
-    def __init__(self, weights, *, num_views: int, chunk_size: int):
-        self._chunk_size = int(chunk_size)
+    def __init__(self, weights, *, num_views: int, chunk_size: int, num_steps: int = 10):
+        self._chunk_size, self._asked_steps, self._asked_views = int(chunk_size), int(num_steps), int(num_views)
         self._held = None
         self._applied = None
-        self._digest = _digest(weights)
-        with tempfile.TemporaryDirectory(prefix="flashrt-") as directory:
-            path = Path(directory) / "model.safetensors"
-            path.touch()                                    # the native constructor looks for the file
-            with _file_reads_as(path, weights):
-                super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0,
-                                 state_prompt_mode="fixed")
+        self._guided = None
+        self._weights, self._digest = weights, _digest(weights)
+        with checkpoint_dir({name: weights[name] for name in weights.keys()}) as directory:
+            super().__init__(directory, num_views=num_views, use_fp8=True, autotune=0, num_steps=num_steps,
+                             state_prompt_mode="fixed", **self._native_options())
+
+    def _native_options(self) -> dict:
+        """The native constructor's options beyond those every tier here takes. FlashAttention-4 computes the attention
+        where its runtime is installed (the ``thor-fa4`` extra)."""
+        return {"action_horizon": self._chunk_size if self._chunk_size in self.NATIVE_ROWS else self.NATIVE_ROWS[0],
+                "use_fa4": fa4_backend.is_available()}
+
+    def set_num_views(self, views: int) -> None:
+        """Take ``views`` cameras from here on. The native constructor sizes everything by the count, so the frontend
+        is built again from the same weights; a calibration measured on the other count goes."""
+        check_views(views)
+        if views == self.num_views:
+            return
+        weights, sizes = self._weights, {"chunk_size": self._chunk_size, "num_steps": self.steps}
+        host = {k: v for k, v in vars(self).items() if k.startswith("lerobot_")}
+        torch.cuda.synchronize()
+        self.__dict__.clear()
+        gc.collect()                                        # the native object refers to itself (runtime owner)
+        torch.cuda.empty_cache()
+        self.__init__(weights, num_views=views, **sizes)
+        self.__dict__.update(host)
 
     def _load_norm_stats(self, checkpoint_dir) -> None:
         self.norm_stats = None                              # actions leave normalised
@@ -105,7 +97,8 @@ class HostPi05Thor(Pi05TorchFrontendThor):
         self._g_noise = zeros(rows, ACTION_WIDTH)
 
     def effective_precision(self) -> dict:
-        return {"fp8": True, "int8": False, "prefix": "fp8", "decoder": "fp8", "decoder_kernel": "thor"}
+        return {"fp8": True, "int8": False, "prefix": "fp8", "decoder": "fp8", "decoder_kernel": "thor",
+                "attention": "fa4" if self.use_fa4 else "fmha"}
 
     # ── prompt ──
 
@@ -135,21 +128,21 @@ class HostPi05Thor(Pi05TorchFrontendThor):
         if self.calibration_provisional:
             raise RuntimeError("only blank images have been seen: no calibration on a real observation yet")
         return {"format": self.CALIBRATION_FORMAT, "identity": self._identity(),
-                "scales": {k: list(v) for k, v in self._held["scales"].items()}, **self._held["how"]}
+                "scales": {k: list(v) for k, v in self._held["scales"].items()}, **self._held["how"],
+                **self._more_to_save()}
 
     def load_calibration_state(self, state: dict) -> None:
         if int(state.get("format", -1)) != self.CALIBRATION_FORMAT:
             raise ValueError(f"calibration format {state.get('format')!r}, expected {self.CALIBRATION_FORMAT}")
-        mine, theirs = self._identity(), state.get("identity", {})
-        for key, value in mine.items():
-            if theirs.get(key) != value:
-                raise ValueError(f"calibration was measured with {key}={theirs.get(key)!r}; "
-                                 f"this frontend has {key}={value!r}")
+        theirs = state.get("identity", {})
+        check_identity(theirs, self._identity(), any_views=not self.holds_calibration)
+        self.set_num_views(theirs["num_views"])
         scales = {k: [float(x) for x in state["scales"][k]] for k in ("encoder", "decoder")}
         sizes = {"encoder": self._enc_calib_scales.numel(), "decoder": self._ae_calib_scales.numel()}
         if {k: len(v) for k, v in scales.items()} != sizes:
             raise ValueError(f"the calibration's scales are not this frontend's ({sizes})")
-        self._held = {"scales": scales, "how": {k: state.get(k) for k in ("method", "samples", "percentile")}}
+        self._held = {"scales": scales, "how": {k: state.get(k) for k in ("method", "samples", "percentile")},
+                      **self._more_from(state)}
         self.calibration_provisional = False
         if self.graph_captured:
             self._apply()
@@ -184,6 +177,13 @@ class HostPi05Thor(Pi05TorchFrontendThor):
         self.calibration_provisional = False
         self._apply()
 
+    def _more_to_save(self) -> dict:
+        """What a tier's calibration holds beside the scales, for the saved state, and back from one."""
+        return {}
+
+    def _more_from(self, state: dict) -> dict:
+        return {}
+
     def _calibrate(self, Se) -> None:
         """The native first prompt measures on blank images, or reads a cache kept by checkpoint file. Neither is
         wanted here: the graph starts on unit scales, and the held calibration replaces them before any inference."""
@@ -201,6 +201,7 @@ class HostPi05Thor(Pi05TorchFrontendThor):
         self._enc_alpha_host = [float(np.float32(a) * np.float32(w))
                                 for a, w in zip(self._enc_calib_scales.tolist(), self._enc_w_dev.tolist())]
         torch.cuda.synchronize()
+        self._guided = None
         with _generators_kept():
             self._capture_enc_ae_graph()
         self._real_data_calibrated = True
@@ -228,16 +229,154 @@ class HostPi05Thor(Pi05TorchFrontendThor):
         if code:
             raise RuntimeError(f"cudaMemcpy failed ({code})")
 
-    def infer_normalized(self, observation: dict, *, noise) -> torch.Tensor:
-        """The model's actions for one observation, normalised, on the device: ``(chunk_size, 32)``."""
+    def infer_normalized(self, observation: dict, *, noise, guidance=None) -> torch.Tensor:
+        """The model's actions for one observation, normalised, on the device: ``(chunk_size, 32)``. ``guidance``
+        (:class:`flash_rt.hosts.lerobot._rtc.Guidance`): the chunk these actions continue."""
         if self._held is None:
             raise RuntimeError("infer_normalized needs a calibration")
+        graph, finished = self._enc_ae_graph, None
+        if guidance is not None:
+            self.prepare_guidance()
+            graph, blend, finished = self._guided["graph"], self._guided["blend"], self._guided["finished"]
+            blend.load(guidance, noise.to("cuda"))
+            finished.take(guidance.fixed if guidance.clean else 0)
         self._see(observation["image_tensors"])
         self._g_noise.copy_(noise)
         torch.cuda.synchronize()
-        self._enc_ae_graph.replay()
+        graph.replay()
         torch.cuda.synchronize()
+        if finished is not None:
+            finished.take(0)
         return self._g_noise.clone()
+
+    def prepare_guidance(self) -> None:
+        """Capture what a call with ``guidance`` replays, if it is not there yet."""
+        if self._guided is not None and self._guided["native"] is self._enc_ae_graph:
+            return
+        self._guided = None
+        blend, native = _rtc.Blend(self._g_noise, self.steps), dict(self.__dict__)
+        finished = _rtc.FinishedRows(self._styles())
+        try:
+            with _generators_kept():
+                capture_with_steps(self._capture_enc_ae_graph, blend.step, blend.steps)
+            graph, reads = self._enc_ae_graph, dict(self.__dict__)      # buffers the native method made for this graph
+        finally:
+            self.__dict__.clear()
+            self.__dict__.update(native)
+        self._guided = {"native": self._enc_ae_graph, "graph": graph, "blend": blend, "finished": finished,
+                        "reads": reads}
+
+    def _styles(self) -> list:
+        """The norms' style tables by row, each with its style at the flow's end (time 0: sin 0 = 0, cos 0 = 1), made as
+        the native tables are for the steps' times."""
+        def silu(x):
+            x = x.float()
+            return (x * torch.sigmoid(x)).to(torch.float16)
+
+        half = self.Da // 2
+        embedding = torch.cat([torch.zeros(1, half), torch.ones(1, half)], dim=1).to("cuda", torch.float16)
+        hidden = silu(embedding @ self._time_mlp_in_w.t() + self._time_mlp_in_b)
+        hidden = silu(hidden @ self._time_mlp_out_w.t() + self._time_mlp_out_b)
+        by_layer = [torch.stack([hidden @ w.t() + b for w, b in zip(weights, biases)])
+                    for weights, biases in ((self._attn_mod_w, self._attn_mod_b), (self._ffn_mod_w, self._ffn_mod_b))]
+        shape = (self.steps, self.La, self.Sa, 3 * self.Da)
+        return [(self._sa_all.view(shape), by_layer[0]), (self._sf_all.view(shape), by_layer[1]),
+                (self._fs_all.view(self.steps, self.Sa, 3 * self.Da),
+                 hidden @ self._final_mod_w.t() + self._final_mod_b)]
+
+
+class HostPi05Thor(ThorHost, Pi05TorchFrontendThor):
+    """FP8 throughout."""
+
+
+class HostPi05ThorFP4(ThorHost, Pi05TorchFrontendThorFP4Optimized):
+    """NVFP4 in the encoder's feed-forward and output projections, the vision tower's feed-forward and the decoder; FP8
+    elsewhere. The options are those the native tier is published with (docs/thor/pi05.md). The native NVFP4 decoder
+    computes 10 or 50 action rows in 10 steps; a policy with another chunk_size or number of steps gets the FP8 decoder.
+    50 rows from two cameras with FlashAttention-4 run on the native fixed schedule.
+
+    Its weights are scaled per input channel by the activations' maxima (AWQ), so the calibration holds those too and
+    the weights are quantized again when it is applied."""
+
+    MAXIMA = ("gate_up", "down", "vision_up")
+    ENCODER_FFN = re.compile(r"paligemma\.model\.language_model\.layers\.\d+\.(mlp|post_attention_layernorm)\.")
+
+    def __init__(self, weights, **sizes):
+        super().__init__(weights, **sizes)
+        # the native first frame would measure these on itself
+        self._awq_calibrated = self._sig_awq_calibrated = True
+
+    def _native_options(self) -> dict:
+        common = super()._native_options()
+        fp4_decoder = self._chunk_size in self.NATIVE_ROWS and self._asked_steps == 10
+        scheduled = fp4_decoder and common["use_fa4"] and self._chunk_size == 50 and self._asked_views == 2
+        combiner, down = ("epilogue_hw_nod_2sm", 47) if scheduled else ("epilogue_hw_nod", 8)
+        return {**common, "use_fp4_encoder_ffn": True, "fp4_layers": tuple(range(17)), "use_awq": True,
+                "awq_alpha": 0.5, "use_p1_split_gu": True, "encoder_p1_combiner": combiner,
+                "encoder_down_variant": down, "use_fp4_encoder_attn": True, "use_fp4_siglip_ffn": True,
+                "use_fp4_decoder": fp4_decoder}
+
+    def effective_precision(self) -> dict:
+        return {**super().effective_precision(), "prefix": "nvfp4", "decoder": "nvfp4" if self.use_fp4_decoder else "fp8"}
+
+    def _identity(self) -> dict:
+        return {**super()._identity(), "precision": "nvfp4"}
+
+    def calibrate_samples(self, samples, *, percentile: float = 99.9) -> None:
+        """The FP8 scales, then the channel maxima with those scales in place (the native order)."""
+        from flash_rt.core.calibration import accumulate_amax
+
+        samples = list(samples)
+        # the vision tower as it was built: what is measured depends on the samples only, not on an earlier calibration
+        self._requant_sig_fp4_weights_with_awq(
+            {layer: torch.ones(w.shape[1], device="cuda") for layer, w in self._sig_fp4_up_fp16.items()})
+        super().calibrate_samples(samples, percentile=percentile)
+        seen: dict = {name: {} for name in self.MAXIMA}
+        for sample in samples:
+            with _generators_kept():
+                self.set_prompt([int(t) for t in sample["prompt_tokens"]], state=True)
+            self._see(sample["image_tensors"])
+            gate_up, down = self._collect_awq_activation_amax()
+            for name, of_layers in zip(self.MAXIMA, (gate_up, down, self._collect_siglip_awq_amax())):
+                for layer, amax in of_layers.items():
+                    seen[name].setdefault(int(layer), []).append(amax.float().cpu().numpy())
+        maxima = {name: {layer: (v[0] if len(v) == 1 else accumulate_amax(v, percentile=percentile)).astype(np.float32)
+                         for layer, v in of_layers.items()} for name, of_layers in seen.items()}
+        self._held = {**self._held, "maxima": maxima}
+        self._apply()
+
+    def _apply(self) -> None:
+        if self._held is not None and self._applied is not self._held and "maxima" in self._held:
+            # in place: the captured graphs read the same addresses
+            gate_up, down, vision_up = ({layer: torch.from_numpy(v).cuda() for layer, v in self._held["maxima"][n].items()}
+                                        for n in self.MAXIMA)
+            self._requantize_from_file(gate_up, down)
+            self._requant_sig_fp4_weights_with_awq(vision_up)
+        super()._apply()
+
+    def _requantize_from_file(self, gate_up: dict, down: dict) -> None:
+        """The native method, which reads the encoder's feed-forward weights from the checkpoint's file again."""
+        read = {name: self._weights[name] for name in self._weights.keys() if self.ENCODER_FFN.search(name)}
+        path = self._checkpoint_path
+        with checkpoint_dir(read) as directory:
+            self._checkpoint_path = f"{directory}/model.safetensors"
+            try:
+                self._requant_fp4_weights_with_awq(gate_up, down)
+            finally:
+                self._checkpoint_path = path
+
+    def _more_to_save(self) -> dict:
+        return {"maxima": {name: {str(layer): base64.b64encode(v.astype("<f4").tobytes()).decode()
+                                  for layer, v in of_layers.items()} for name, of_layers in self._held["maxima"].items()}}
+
+    def _more_from(self, state: dict) -> dict:
+        maxima = {name: {int(layer): np.frombuffer(base64.b64decode(v), dtype="<f4").astype(np.float32)
+                         for layer, v in state["maxima"][name].items()} for name in self.MAXIMA}
+        sizes = {"gate_up": dict.fromkeys(self._fp4_layers, self.De), "down": dict.fromkeys(self._fp4_layers, self.He),
+                 "vision_up": dict.fromkeys(self._sig_fp4_weights, self.sig_D)}
+        if {name: {layer: len(v) for layer, v in of_layers.items()} for name, of_layers in maxima.items()} != sizes:
+            raise ValueError("the calibration's channel maxima are not this frontend's")
+        return {"maxima": maxima}
 
 
 def _generators_kept():

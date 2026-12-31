@@ -26,7 +26,10 @@ import flash_rt.flash_rt_kernels as fvk
 from flash_rt.frontends.torch.pi05_thor import Pi05TorchFrontendThor
 from flash_rt.hardware.thor.shared_primitives import encoder_forward
 from flash_rt.models.pi05.pipeline_thor import decoder_forward, decoder_forward_fp4
-from flash_rt.hardware.thor.shared_primitives_fp4 import encoder_forward_with_fp4_subset
+from flash_rt.hardware.thor.shared_primitives_fp4 import (
+    encoder_forward_with_fp4_subset,
+    snapshot_ffn_input,
+)
 from flash_rt.executors.fp4_utils import (
     FP4ActScratch, pick_variant, quant_weight_nvfp4, quant_weight_nvfp4_inplace,
 )
@@ -103,7 +106,8 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                  use_fp4_encoder_attn: bool = False,
                  use_fp4_encoder_attn_qkv: bool = False,
                  use_fp4_siglip_ffn: bool = False,
-                 fp4_siglip_layers: Iterable[int] = None):
+                 fp4_siglip_layers: Iterable[int] = None,
+                 num_steps: int = 10):
         if use_fp4_decoder and not use_fp8:
             raise ValueError(
                 "use_fp4_decoder=True requires the FP8 Thor encoder path")
@@ -120,7 +124,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                          use_fp8=use_fp8,
                          state_prompt_mode=state_prompt_mode,
                          state_prompt_fixed_max_len=state_prompt_fixed_max_len,
-                         use_fa4=use_fa4)
+                         use_fa4=use_fa4, num_steps=num_steps)
 
         self.use_fp4_encoder_ffn = bool(use_fp4_encoder_ffn)
         self.use_fp4_decoder = bool(use_fp4_decoder)
@@ -982,6 +986,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
         act_dn = {l: torch.zeros(He, dtype=torch.float32, device='cuda') for l in self._fp4_layers}
         # Snapshot scratch buffers (one-per-FP4-layer to avoid re-alloc)
         x_snap = {l: torch.empty(Se, De, dtype=fp16, device='cuda') for l in self._fp4_layers}
+        x_scratch = torch.empty(Se, De, dtype=fp16, device='cuda')
         qkv_snap = {}
         h_snap = {l: torch.empty(Se, He, dtype=fp16, device='cuda') for l in self._fp4_layers}
 
@@ -993,7 +998,8 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
         K_dim = HDe
         attn_scale = 1.0 / math.sqrt(float(HDe))
 
-        x = self._enc_x            # fp16 [Se, De]   — current SigLIP output
+        # fp16 [Se, De] — current SigLIP output, kept for the inference that follows
+        x = self._enc_x[:Se].clone()
         x_fp8 = self._enc_x_fp8
         qkv = self._enc_qkv_buf
         attn_out = self._enc_attn
@@ -1045,17 +1051,12 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
 
             if l in self._fp4_layers:
                 # snapshot fp16 Gate+Up input
-                fvk_fp4.residual_add_rms_norm_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(),
-                    x_snap[l].data_ptr(), Se, De, 0)
-                # also update the production residual via fp8 path (for subsequent layers)
-                fvk.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(),
-                    Se, De, as_gu, 0)
-            else:
-                fvk.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(),
-                    Se, De, as_gu, 0)
+                snapshot_ffn_input(
+                    fvk_fp4, x.data_ptr(), fg.data_ptr(),
+                    x_scratch.data_ptr(), x_snap[l].data_ptr(), Se, De)
+            fvk.residual_add_rms_norm_fp8_noweight_fp16(
+                x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(),
+                Se, De, as_gu, 0)
 
             fvk.cutlass_fp8_t1(
                 x_fp8.data_ptr(), self._enc_gu_w[l].data_ptr(), gate.data_ptr(),
@@ -1094,7 +1095,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                     xn.pow(2).mean(dim=1, keepdim=True) + 1e-6)
                 act_qkv[l] = xn.abs().amax(dim=0)
         # Free snapshots
-        del x_snap, h_snap, qkv_snap
+        del x_snap, x_scratch, h_snap, qkv_snap
         torch.cuda.empty_cache()
         if collect_qkv:
             return act_gu, act_dn, act_qkv
@@ -1392,7 +1393,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                 })
         ae_dims = {
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
-            'steps': 10, 'layers': La, 'enc_seq': Se,
+            'steps': self.steps, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
             'fixed_shape': self._fixed_shape_active,
         }
@@ -1551,6 +1552,8 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         use_fp4_encoder_attn_qkv: bool = False,
         use_fp4_siglip_ffn: bool = False,
         fp4_siglip_layers: Iterable[int] = None,
+        num_steps: int = 10,
+        action_horizon: int = 10,
     ):
         global fvk_optimized, fp4_optimized
         from flash_rt.models.pi05.thor_kernels import (
@@ -1558,6 +1561,11 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             fp4 as fp4_optimized,
         )
 
+        if use_fp4_decoder and action_horizon == 50 and (
+            num_steps != 10 or decoder_weight_format != "nvfp4" or decoder_act_format != "nvfp4"
+            or decoder_rht or not decoder_fused_geglu
+        ):
+            raise ValueError("50-row Thor NVFP4 requires 10 steps, NVFP4 weights and activations, and fused GeGLU")
         if use_fp4_decoder and (not use_fp8):
             raise ValueError("use_fp4_decoder=True requires the FP8 Thor encoder path")
         if use_fp4_encoder_attn and (not use_fp4_encoder_ffn):
@@ -1577,6 +1585,8 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             state_prompt_mode=state_prompt_mode,
             state_prompt_fixed_max_len=state_prompt_fixed_max_len,
             use_fa4=use_fa4,
+            num_steps=num_steps,
+            action_horizon=action_horizon,
         )
         self.use_fp4_encoder_ffn = bool(use_fp4_encoder_ffn)
         self.use_fp4_decoder = bool(use_fp4_decoder)
@@ -1656,6 +1666,10 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         self.encoder_qkv_swap = 0
         self.encoder_fa4_pack = 1
         self.siglip_qkv_cutlass = 0
+        self._static_thor = (
+            self.use_fp4_decoder and self.encoder_down_variant == 47
+            and self.encoder_p1_combiner == "epilogue_hw_nod_2sm"
+        )
         self.siglip_l2_touch = 1
         self.siglip_l2_touch_mask = 5
         self.siglip_l2_touch_hint = 4
@@ -2406,8 +2420,9 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             "hid_act": FP4ActScratch(self.sig_S, H_pad, device="cuda"),
             "H_pad": H_pad,
             "rowops_v2": True,
-            "siglip_up_variant": 2,
-            "siglip_down_variant": 4,
+            "quant_fp8_v2": self._static_thor,
+            "siglip_up_variant": 9 if self._static_thor else 2,
+            "siglip_down_variant": 12 if self._static_thor and self.num_views == 3 else 4,
             "rowops_v5": 7,
             "ln32": self._sig_ln32_tables(),
         }
@@ -2686,7 +2701,8 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         attn = getattr(self, "_attn", None)
         if attn is not None:
             attn.siglip_attn_custom = int(getattr(self, "siglip_attn_custom", 0))
-            attn.fa4_pack_heads = int(getattr(self, "encoder_fa4_pack", 0))
+            # Calibration and inference must use the same FA4 reduction.
+            attn.pi05_packed_heads = bool(getattr(self, "_static_thor", False))
         if not getattr(self, "use_fp4_siglip_ffn", False) or not hasattr(
             self, "_sig_fp4_weights"
         ):
@@ -2705,16 +2721,33 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                     4, dtype=torch.int32, device="cuda"
                 )
                 fp4_optimized.pi05_l2_touch_init()
-            mask = 5
+            mask = 7 if self._static_thor else 5
             regs = {}
             for l in range(self.sig_L):
                 r = []
+                if self._static_thor:
+                    def region(t):
+                        return (t.data_ptr(), t.numel() * t.element_size())
+
+                    # The fork follows the previous layer's O projection.
+                    previous = self._sig_fp4_weights.get(l - 1)
+                    if previous is not None:
+                        r.extend(region(previous["down"][key]) for key in ("packed", "sfb"))
+                    ln = self._sig_ln32_keep
+                    r.extend((region(ln["ln_attn_w"][l]), region(ln["ln_attn_b"][l]),
+                              region(self._sig_qkv_b[l])))
                 if mask & 1:
                     t = self._sig_qkv_w[l]
                     r.append((t.data_ptr(), t.numel() * t.element_size()))
                 if mask & 2:
                     t = self._sig_o_w[l]
                     r.append((t.data_ptr(), t.numel() * t.element_size()))
+                if self._static_thor:
+                    r.extend((region(ln["ln_ffn_w"][l]), region(ln["ln_ffn_b"][l])))
+                    inv = getattr(self, "_sig_awq_inv_s32", None)
+                    if inv is not None and l in inv:
+                        r.append(region(inv[l]))
+                    r.append(region(self._sig_up_b[l]))
                 e = self._sig_fp4_weights.get(l)
                 if e is not None:
                     if mask & 4:
@@ -2739,7 +2772,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                     "sig_l2_touch_depth": 16,
                     "sig_l2_touch_pace": 12288,
                     "sig_l2_touch_threads": 128,
-                    "sig_l2_touch_fork": 0,
+                    "sig_l2_touch_fork": int(self._static_thor),
                     "sig_l2_touch_sink": self._decoder_l2_touch_sink.data_ptr(),
                 }
             )
@@ -2898,6 +2931,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         x_snap = {
             l: torch.empty(Se, De, dtype=fp16, device="cuda") for l in self._fp4_layers
         }
+        x_scratch = torch.empty(Se, De, dtype=fp16, device="cuda")
         qkv_snap = {}
         h_snap = {
             l: torch.empty(Se, He, dtype=fp16, device="cuda") for l in self._fp4_layers
@@ -2907,7 +2941,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         Q_dim = NHe * HDe
         K_dim = HDe
         attn_scale = 1.0 / math.sqrt(float(HDe))
-        x = self._enc_x
+        x = self._enc_x[:Se].clone()
         x_fp8 = self._enc_x_fp8
         qkv = self._enc_qkv_buf
         attn_out = self._enc_attn
@@ -2995,16 +3029,18 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                 0,
             )
             if l in self._fp4_layers:
-                fp4_optimized.residual_add_rms_norm_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_snap[l].data_ptr(), Se, De, 0
+                snapshot_ffn_input(
+                    fp4_optimized,
+                    x.data_ptr(),
+                    fg.data_ptr(),
+                    x_scratch.data_ptr(),
+                    x_snap[l].data_ptr(),
+                    Se,
+                    De,
                 )
-                fvk_optimized.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(), Se, De, as_gu, 0
-                )
-            else:
-                fvk_optimized.residual_add_rms_norm_fp8_noweight_fp16(
-                    x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(), Se, De, as_gu, 0
-                )
+            fvk_optimized.residual_add_rms_norm_fp8_noweight_fp16(
+                x.data_ptr(), fg.data_ptr(), x_fp8.data_ptr(), Se, De, as_gu, 0
+            )
             fvk_optimized.cutlass_fp8_t1(
                 x_fp8.data_ptr(),
                 self._enc_gu_w[l].data_ptr(),
@@ -3052,7 +3088,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
                 xn = xs.float()
                 xn = xn * torch.rsqrt(xn.pow(2).mean(dim=1, keepdim=True) + 1e-06)
                 act_qkv[l] = xn.abs().amax(dim=0)
-        del x_snap, h_snap, qkv_snap
+        del x_snap, x_scratch, h_snap, qkv_snap
         torch.cuda.empty_cache()
         if collect_qkv:
             return (act_gu, act_dn, act_qkv)
@@ -3358,7 +3394,37 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             "act_scales": self._enc_calib_scales.data_ptr(),
             "alpha_host": self._enc_alpha_host,
         }
+        # The final Q projection has no attention consumer. Require contiguous
+        # row-major FP8 weights before applying a byte offset to the last matrix.
+        tail_weight = self._enc_qkv_w[-1]
+        scheduled = self._static_thor
+        if scheduled:
+            from flash_rt.models.pi05.thor_schedule import ThorSchedule
+
+            if not (
+                ((self.num_views, Se) in ((2, 526), (3, 782))
+                 or (Sa == 50 and self.num_views == 2 and 514 <= Se <= 768 and Se % 2 == 0))
+                and (De, He, Le, NHe, HDe) == (2048, 16384, 18, 8, 256)
+                and Sa in (10, 50) and total_keys == Se + Sa and self._fp4_layers == frozenset(range(17))
+                and self.use_p1_split_gu and self.use_fp4_encoder_attn
+                and not self.use_fp4_encoder_attn_qkv and (Sa == 50 or not self._fixed_shape_active)
+                and self.decoder_weight_format == self.decoder_act_format == "nvfp4"
+                and self.decoder_fused_geglu and not self.decoder_rht
+                and self._decoder_fp4_variants == (28, 28, 10, 28)
+                and getattr(self._attn, "_use_fa4", False)
+                and self.pdl and torch.cuda.get_device_capability() == (11, 0)
+                and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 20
+            ):
+                raise ValueError("The Thor schedule needs full NVFP4 and a supported two- or three-camera prefix")
+            self._thor_schedule = ThorSchedule(Se, Sa)
         enc_dims = {
+            "static_tiles": scheduled,
+            "final_kv_only": (
+                scheduled
+                and tail_weight.dtype == torch.float8_e4m3fn
+                and tuple(tail_weight.shape) == (2560, 2048)
+                and tail_weight.is_contiguous()
+            ),
             "Se": Se,
             "D": De,
             "H": He,
@@ -3491,7 +3557,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             "H": Ha,
             "NH": 8,
             "HD": 256,
-            "steps": 10,
+            "steps": self.steps,
             "layers": La,
             "enc_seq": Se,
             "total_keys": total_keys,
@@ -3507,7 +3573,9 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             ae_dims["fused_geglu_swap"] = True
             ae_dims["fused_geglu_swap_persist"] = False
             ae_dims["fused_geglu_swap_stages"] = 0
-            ae_dims["dec_ares"] = 0
+            ae_dims["resident_gu"] = Sa == 50 and self.decoder_fused_geglu
+            ae_dims["vector_devpos"] = Sa == 50 and self._fixed_shape_active
+            ae_dims["direct_context"] = Sa == 50 and self.use_fa4
             ae_dims["attn_splitkv"] = False
             ae_dims["attn_mqa"] = False
             ae_dims["attn_mqa_fp8"] = False and (not 0)
@@ -3535,6 +3603,13 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             ae_dims["dec_seq_slots"] = 10
             if self._attn is not None:
                 self._attn.use_fused_softmax = self.decoder_fused_attn
+        if scheduled:
+            if not enc_dims["final_kv_only"]:
+                raise ValueError("The static schedule requires contiguous FP8 QKV weights")
+            # The fixed prefetch plan and 80-query attention are for ten actions.
+            if self._thor_schedule.decoder is not None:
+                ae_dims["schedule"] = self._thor_schedule.decoder
+                ae_dims["dec_l2_touch"] = 0
         fp4_layers = self._fp4_layers
         fp4_weights = self._fp4_weights if fp4_layers else None
         fp4_scratch = self._fp4_scratch_dict if fp4_layers else None

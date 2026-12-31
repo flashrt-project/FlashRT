@@ -9,7 +9,9 @@ batch, noise=None, **kwargs)``; :func:`attach` wires them into the policy.
 
 from __future__ import annotations
 
+import contextlib
 import gc
+import importlib
 import json
 import logging
 import os
@@ -30,6 +32,97 @@ logger = logging.getLogger(__name__)
 
 class Unsupported(RuntimeError):
     """The policy, the batch or the device asks for something this binding does not compute."""
+
+
+def look_for_fa4() -> None:
+    """Say how to get FlashAttention-4 where it is not installed: the Thor pipelines that use it are slower without."""
+    from flash_rt.hardware.thor import fa4_backend
+
+    if not fa4_backend.is_available():
+        logger.warning('FlashRT: FlashAttention-4 makes this policy faster on thor: pip install "flash-rt[thor-fa4]" (%s)',
+                       fa4_backend.status())
+
+
+def refuse_adapter(policy) -> None:
+    """A frontend is built from a policy's own tensors; :func:`attach` merges an adapter into them first."""
+    if hasattr(policy, "get_base_model"):
+        raise Unsupported("a PEFT-wrapped policy; attach() merges its adapter, building a frontend from it does not "
+                          "(policy.merge_and_unload())")
+
+
+def merged(policy, check_supported):
+    """``policy``, with the adapter of a PEFT wrapper (LoRA and its kin) merged into the weights: the policy itself, as
+    LeRobot's own classes hold it. The pipelines compute one set of weights, and the merged ones give the actions of
+    the weights plus the adapter. What the pipeline does not compute is refused before anything is merged. The wrapper
+    given is used up: PEFT merges in place."""
+    if not hasattr(policy, "get_base_model"):
+        return policy
+    check_supported(policy.get_base_model())
+    return merge_adapter(policy)
+
+
+def merge_adapter(wrapper):
+    """The module inside a PEFT wrapper, the adapter merged into its weights. In host memory: a layer's change is a
+    matrix of the layer's size in fp32, for a table of tokens gigabytes that a card holding the policy may not have."""
+    merge = getattr(wrapper, "merge_and_unload", None)
+    if merge is None:
+        kinds = sorted({str(getattr(c.peft_type, "value", c.peft_type)) for c in wrapper.peft_config.values()})
+        raise Unsupported(f"a PEFT adapter of type {', '.join(kinds)}: it cannot be merged into the weights")
+    t0, device = time.perf_counter(), next(wrapper.parameters()).device
+    with torch.no_grad():
+        wrapper.to("cpu")
+        module = merge().to(device)
+    logger.info("FlashRT: merged the policy's PEFT adapter into its weights in %.1f s", time.perf_counter() - t0)
+    return module
+
+
+def refuse_arguments(kwargs: dict) -> None:
+    used = sorted(k for k, v in kwargs.items() if v is not None)
+    if used:
+        raise Unsupported(f"predict_action_chunk arguments {used}")
+
+
+def refuse_rtc(policy) -> None:
+    """Refuse a policy set up for real-time chunking (``lerobot-rollout --inference.type=rtc`` does it before it asks
+    the runtime) where LeRobot's own policy does not compute it either."""
+    if getattr(policy.config, "rtc_config", None) is not None:
+        raise Unsupported(f"real-time chunking (rtc_config); LeRobot's {policy.config.type} has none")
+
+
+def check_model(facts: dict, expected: dict) -> None:
+    """Refuse a policy whose model is not the one the pipeline computes, with the first difference."""
+    for name, value in expected.items():
+        if facts[name] != value:
+            raise Unsupported(f"model {name} {facts[name]!r}; the pipeline computes {value!r}")
+
+
+def resolve_tier(table: dict, precision: "str | None", hardware: str) -> str:
+    """The tier to run: ``precision`` or the hardware's default, refused where ``table`` (a binding's ``HARDWARE``)
+    does not offer it."""
+    entry = table.get(hardware)
+    if entry is None:
+        raise Unsupported(f"hardware {hardware!r}; this binding runs on {sorted(table)}")
+    tier = entry["default"] if precision is None else precision
+    if tier not in entry["tiers"]:
+        raise Unsupported(f"precision {tier!r} on {hardware}; it offers {list(entry['tiers'])}")
+    return tier
+
+
+def refuse_other_sm89_devices(pipeline: str) -> None:
+    """The fused pipelines for SM89 are made for the RTX 4090's number of multiprocessors."""
+    from flash_rt.frontends.torch._fused_sm89_device import check_device
+
+    try:
+        check_device(pipeline, torch.cuda.current_device())
+    except RuntimeError as exc:
+        raise Unsupported(str(exc)) from None
+
+
+def native_frontend(table: dict, frontend: tuple, precision, hardware) -> tuple:
+    """(the tier to run, the native frontend class ``frontend`` names as (module, class)) on this hardware."""
+    hardware = hardware or detect_arch()
+    tier = resolve_tier(table, precision, hardware)
+    return tier, getattr(importlib.import_module(frontend[0]), frontend[1])
 
 
 def read_calibration(path) -> dict:
@@ -78,12 +171,25 @@ def calibrate_on_first_batch(frontend, samples, *, blank: bool) -> None:
         write_calibration(frontend.calibration_state(), path)
 
 
+@contextlib.contextmanager
+def own_context(device):
+    """What a frontend computes in, whatever the caller's loop has around the call (a thread of its own, autocast,
+    inference mode): ``device`` current, no autocast, and tensors a later call may write to in any mode."""
+    with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad(), torch.autocast("cuda", enabled=False):
+        yield
+
+
 def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=None, calibration_percentile=99.9,
            offload_policy=True, **build_kwargs):
     """Make ``policy.predict_action_chunk`` run on ``binding``'s frontend; returns ``policy``.
 
+    Of a policy in a PEFT wrapper the adapter is merged first (:func:`merged`), and the policy returned is the one
+    without the wrapper.
+
     ``frontend`` is reused when given (no ``build_kwargs`` then), else built
-    by the binding's ``build_frontend`` with ``build_kwargs``.
+    by the binding's ``build_frontend`` with ``build_kwargs``. Of these,
+    ``allow_unverified`` has no effect; it is taken because configs written
+    for flash-rt 0.3.3 may have it.
 
     The calibration comes from, in this order: ``calibration`` as a dict or
     as the path of an existing file (checked against this frontend's model,
@@ -102,6 +208,9 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     if frontend is not None and build_kwargs:
         raise Unsupported(f"{sorted(build_kwargs)} are options for building a frontend; "
                           "the frontend given is built already")
+    if calibration is not None and not hasattr(binding, "calibrate"):
+        raise Unsupported(f"calibration={calibration!r}: this pipeline has nothing to calibrate")
+    policy = merged(policy, binding.check_supported)
     binding.check_supported(policy)
     t0 = time.perf_counter()
     device = next(policy.parameters()).device
@@ -112,8 +221,11 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
     if frontend is None:
         with torch.cuda.device(device):
             # what this hardware does not run is refused before anything is downloaded or built for it
-            binding.resolve_tier(build_kwargs.get("precision"), build_kwargs.get("hardware") or detect_arch())
-            ensure_native_extensions(binding.KERNEL_COMPONENT)
+            hardware = build_kwargs.get("hardware") or detect_arch()
+            tier = binding.resolve_tier(build_kwargs.get("precision"), hardware)
+            if hasattr(binding, "check_tier"):
+                binding.check_tier(policy, tier, hardware)
+            ensure_native_extensions(getattr(binding, "TIER_COMPONENTS", {}).get(tier, binding.KERNEL_COMPONENT))
     if offload_policy:
         with torch.cuda.device(device):
             policy.to("cpu")
@@ -121,7 +233,7 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
         policy._flashrt_device = device
     built = None
     try:
-        with torch.cuda.device(device):
+        with own_context(device):
             built = frontend if frontend is not None else binding.build_frontend(policy, **build_kwargs)
             path = None
             if isinstance(calibration, dict):
@@ -156,7 +268,7 @@ def attach(binding, policy, frontend=None, *, sample_batch=None, calibration=Non
             # submodule on each call would cost more than the pipeline's
             # input staging.
             self.eval()
-        with torch.cuda.device(self._flashrt_compute_device):
+        with own_context(self._flashrt_compute_device):
             return binding.predict_chunk(self._flashrt_frontend, self, batch, noise=noise, **kwargs)
 
     policy._flashrt_frontend = frontend

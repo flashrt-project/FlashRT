@@ -34,8 +34,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from flash_rt.runtime.cuda_libraries import load_cudart
+from flash_rt.core.cuda_buffer import _cudart
 from flash_rt.core.utils.actions import unnormalize_actions, LIBERO_ACTION_DIM
+from flash_rt.frontends._fp8_layout import select_fp8_layout, to_nk
 from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
 from flash_rt.models.pi0.pipeline_rtx import (
     Pi0Pipeline,
@@ -70,7 +71,16 @@ def _interleave_qk(w: torch.Tensor, num_heads: int) -> torch.Tensor:
     )
 
 
-def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
+def _stack(layers: list) -> torch.Tensor:
+    """``torch.stack`` that empties the list: the layers' own tensors are not
+    kept beside the stack until the whole checkpoint is converted."""
+    out = torch.stack(layers)
+    layers.clear()
+    return out
+
+
+def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path],
+                            num_steps: int = NUM_STEPS_DEFAULT) -> dict:
     """Convert a Pi0 PyTorch safetensors file to the BF16 weight dict.
 
     Key transformations (matching pi05 for the shared vision/encoder
@@ -146,18 +156,18 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
         ln2_w_list.append(g(f"{lp}.layer_norm2.weight"))
         ln2_b_list.append(g(f"{lp}.layer_norm2.bias"))
 
-    ckpt["vision_attn_qkv_w"] = torch.stack(qkv_w_list)
-    ckpt["vision_attn_qkv_b"] = torch.stack(qkv_b_list)
-    ckpt["vision_attn_o_w"] = torch.stack(o_w_list)
-    ckpt["vision_attn_o_b"] = torch.stack(o_b_list)
-    ckpt["vision_ffn_up_w"] = torch.stack(up_w_list)
-    ckpt["vision_ffn_up_b"] = torch.stack(up_b_list)
-    ckpt["vision_ffn_down_w"] = torch.stack(down_w_list)
-    ckpt["vision_ffn_down_b"] = torch.stack(down_b_list)
-    ckpt["vision_pre_attn_norm_w"] = torch.stack(ln1_w_list)
-    ckpt["vision_pre_attn_norm_b"] = torch.stack(ln1_b_list)
-    ckpt["vision_pre_ffn_norm_w"] = torch.stack(ln2_w_list)
-    ckpt["vision_pre_ffn_norm_b"] = torch.stack(ln2_b_list)
+    ckpt["vision_attn_qkv_w"] = _stack(qkv_w_list)
+    ckpt["vision_attn_qkv_b"] = _stack(qkv_b_list)
+    ckpt["vision_attn_o_w"] = _stack(o_w_list)
+    ckpt["vision_attn_o_b"] = _stack(o_b_list)
+    ckpt["vision_ffn_up_w"] = _stack(up_w_list)
+    ckpt["vision_ffn_up_b"] = _stack(up_b_list)
+    ckpt["vision_ffn_down_w"] = _stack(down_w_list)
+    ckpt["vision_ffn_down_b"] = _stack(down_b_list)
+    ckpt["vision_pre_attn_norm_w"] = _stack(ln1_w_list)
+    ckpt["vision_pre_attn_norm_b"] = _stack(ln1_b_list)
+    ckpt["vision_pre_ffn_norm_w"] = _stack(ln2_w_list)
+    ckpt["vision_pre_ffn_norm_b"] = _stack(ln2_b_list)
     ckpt["vision_final_norm_w"] = g(f"{vp}.post_layernorm.weight")
     ckpt["vision_final_norm_b"] = g(f"{vp}.post_layernorm.bias")
 
@@ -194,11 +204,11 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
         enc_up_list.append(up_w.t().to(fp16))
         enc_down_list.append(g(f"{ep}.{i}.mlp.down_proj.weight").t())
 
-    ckpt["encoder_attn_qkv_w"] = torch.stack(enc_qkv_list)
-    ckpt["encoder_attn_o_w"] = torch.stack(enc_o_list)
-    ckpt["encoder_ffn_gate_w"] = torch.stack(enc_gate_list)
-    ckpt["encoder_ffn_up_w"] = torch.stack(enc_up_list)
-    ckpt["encoder_ffn_down_w"] = torch.stack(enc_down_list)
+    ckpt["encoder_attn_qkv_w"] = _stack(enc_qkv_list)
+    ckpt["encoder_attn_o_w"] = _stack(enc_o_list)
+    ckpt["encoder_ffn_gate_w"] = _stack(enc_gate_list)
+    ckpt["encoder_ffn_up_w"] = _stack(enc_up_list)
+    ckpt["encoder_ffn_down_w"] = _stack(enc_down_list)
 
     # ── Decoder (18 Gemma-300M layers) — Pi0 standard RMSNorm fold ──
     dp = "paligemma_with_expert.gemma_expert.model.layers"
@@ -228,11 +238,11 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
         dec_up_list.append(up_w.t().to(fp16))
         dec_down_list.append(g(f"{dp}.{i}.mlp.down_proj.weight").t())
 
-    ckpt["decoder_attn_qkv_w"] = torch.stack(dec_qkv_list)
-    ckpt["decoder_attn_o_w"] = torch.stack(dec_o_list)
-    ckpt["decoder_ffn_gate_w"] = torch.stack(dec_gate_list)
-    ckpt["decoder_ffn_up_w"] = torch.stack(dec_up_list)
-    ckpt["decoder_ffn_down_w"] = torch.stack(dec_down_list)
+    ckpt["decoder_attn_qkv_w"] = _stack(dec_qkv_list)
+    ckpt["decoder_attn_o_w"] = _stack(dec_o_list)
+    ckpt["decoder_ffn_gate_w"] = _stack(dec_gate_list)
+    ckpt["decoder_ffn_up_w"] = _stack(dec_up_list)
+    ckpt["decoder_ffn_down_w"] = _stack(dec_down_list)
 
     # Final norm — fold (1 + w) inline.
     final_norm_raw = g_raw(
@@ -261,7 +271,7 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
     ckpt["action_time_mlp_out_b"] = g("action_time_mlp_out.bias").contiguous()
 
     # action_out_proj — pre-scaled by -1/num_steps.
-    dt_scale = -1.0 / NUM_STEPS_DEFAULT
+    dt_scale = -1.0 / num_steps
     ckpt["decoder_action_out_proj_w"] = (
         g("action_out_proj.weight").t().contiguous() * dt_scale).contiguous()
     ckpt["decoder_action_out_proj_b"] = (
@@ -273,6 +283,12 @@ def convert_pi0_safetensors(safetensors_path: Union[str, pathlib.Path]) -> dict:
 
     logger.info("Converted %d Pi0 weight groups", len(ckpt))
     return ckpt
+
+
+def _checked_steps(num_steps: int) -> int:
+    if int(num_steps) != num_steps or num_steps < 1:
+        raise ValueError(f"num_steps must be a positive integer, got {num_steps!r}")
+    return int(num_steps)
 
 
 def _precompute_time_proj_all(ckpt: dict, chunk_size: int,
@@ -338,6 +354,9 @@ class Pi0TorchFrontendRtx:
     (``set_prompt`` / ``infer`` / ``calibrate_with_real_data`` /
     ``get_latency_stats``) so eval scripts can swap between Pi0 and Pi0.5.
     ``observation`` must include a ``"state"`` numpy array.
+
+    ``fp8_layout`` is how the FP8 weights are stored, ``"kn"`` or ``"nk"``;
+    by default the one the GPU has FP8 kernels for (``"nk"`` on SM89).
     """
 
     def __init__(self,
@@ -346,7 +365,9 @@ class Pi0TorchFrontendRtx:
                  chunk_size: int = CHUNK_SIZE_DEFAULT,
                  max_prompt_len: int = MAX_PROMPT_LEN_DEFAULT,
                  use_fp8: bool = True,
-                 use_fp8_decoder: bool = True):
+                 use_fp8_decoder: bool = True,
+                 fp8_layout: Optional[str] = None,
+                 num_steps: int = NUM_STEPS_DEFAULT):
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.num_views = int(num_views)
         self.chunk_size = int(chunk_size)            # Sa
@@ -354,6 +375,7 @@ class Pi0TorchFrontendRtx:
         self.max_prompt_len = int(max_prompt_len)
         self._use_fp8 = bool(use_fp8)
         self._use_fp8_decoder = bool(use_fp8_decoder)
+        self.num_steps = _checked_steps(num_steps)
 
         self.latency_records: list[float] = []
         self.calibrated = False
@@ -371,7 +393,8 @@ class Pi0TorchFrontendRtx:
                 "checkpoint (generated by "
                 "openpi_src/examples/convert_jax_model_to_pytorch.py)")
         self._checkpoint_path = str(safetensors_path)
-        raw_ckpt = convert_pi0_safetensors(safetensors_path)
+        raw_ckpt = convert_pi0_safetensors(
+            safetensors_path, num_steps=self.num_steps)
 
         self._ckpt_fp16: dict = {}
         for k, v in raw_ckpt.items():
@@ -383,9 +406,11 @@ class Pi0TorchFrontendRtx:
 
         # Pre-compute time_proj_all (keeps underlying tensor alive).
         self._time_proj_all = _precompute_time_proj_all(
-            self._ckpt_fp16, self.chunk_size, num_steps=NUM_STEPS_DEFAULT)
+            self._ckpt_fp16, self.chunk_size, num_steps=self.num_steps)
 
         # FP8 quantize large GEMMs.
+        from flash_rt import flash_rt_kernels as fvk
+        self.fp8_layout = select_fp8_layout(None, fp8_layout, kernels=fvk)
         self._fp8_weights: dict = {}
         self._fp8_store: list = []
         self._quantize_all_fp8()
@@ -401,7 +426,6 @@ class Pi0TorchFrontendRtx:
             num_encoder_layers=ENC_L,
             dtype=fp16)
 
-        from flash_rt import flash_rt_kernels as fvk
         self.fvk = fvk
         self.gemm = fvk.GemmRunner()
 
@@ -413,7 +437,7 @@ class Pi0TorchFrontendRtx:
             self.chunk_size, ACTION_DIM, dtype=fp16, device="cuda")
         self._state_buf_host = torch.empty(
             1, ACTION_DIM, dtype=fp16, device="cuda")
-        self._cudart = load_cudart()
+        self._cudart = _cudart
 
         logger.info("Pi0TorchFrontendRtx initialised (num_views=%d, Sa=%d)",
                     self.num_views, self.chunk_size)
@@ -445,6 +469,8 @@ class Pi0TorchFrontendRtx:
 
         def quant(name: str, w: torch.Tensor) -> None:
             w_fp8, scale = _quantize_fp8_e4m3(w.contiguous())
+            if self.fp8_layout == "nk":
+                w_fp8 = to_nk(w_fp8)
             store.append(w_fp8)
             store.append(scale)
             fp8[name] = (w_fp8.data_ptr(), scale.data_ptr())
@@ -474,7 +500,8 @@ class Pi0TorchFrontendRtx:
             quant(f"decoder_ffn_gate_up_w_{i}", gate_up)
             quant(f"decoder_ffn_down_w_{i}", W["decoder_ffn_down_w"][i])
 
-        logger.info("FP8 quantized %d Pi0 GEMM weights", len(fp8))
+        logger.info("FP8 quantized %d Pi0 GEMM weights (layout=%s)",
+                    len(fp8), self.fp8_layout)
 
     def _build_pipeline_weights(self) -> dict:
         W = self._ckpt_fp16
@@ -537,6 +564,7 @@ class Pi0TorchFrontendRtx:
             "decoder_action_out_proj_b": p("decoder_action_out_proj_b"),
             # FP8 quantized weights
             "fp8": self._fp8_weights,
+            "fp8_layout": self.fp8_layout,
         }
         return weights
 
@@ -568,7 +596,8 @@ class Pi0TorchFrontendRtx:
                 num_views=self.num_views,
                 max_prompt_len=prompt_len,
                 chunk_size=self.chunk_size,
-                use_fp8=use_fp8, use_fp8_decoder=use_fp8_decoder)
+                use_fp8=use_fp8, use_fp8_decoder=use_fp8_decoder,
+                num_steps=self.num_steps)
 
         embeds_np = embeds.contiguous().view(torch.uint16).cpu().numpy()
         self.pipeline.set_language_embeds(embeds_np)

@@ -1,6 +1,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <cuda_fp16.h>
+#include "pi05_schedule.cuh"
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -78,6 +80,38 @@ m.def("pi05_siglip_gemm_bias_res_fp16",
         }, py::arg("idx"), py::arg("A"), py::arg("SFA"), py::arg("B"), py::arg("SFB"), py::arg("bias"),
         py::arg("C"), py::arg("D"), py::arg("M"), py::arg("N"), py::arg("K"), py::arg("stream") = 0,
         "SigLIP Down GEMM (bias + residual, fp16 out) with a selectable MMA tile.");
+
+#ifdef FLASHRT_HAVE_PI05_THOR_LITE
+m.def("pi05_lite_expert_gemm",
+      [](uintptr_t a, uintptr_t sfa, uintptr_t b, uintptr_t sfb, uintptr_t out,
+         int n, int k, float alpha, uintptr_t stream) {
+        constexpr auto name = "pi05_lite_expert_gemm";
+        const auto shape = fp4_kernel_shape({{"M", 10}, {"N", n}, {"K", k}});
+        require_fp4_ptrs(name, {{"A", a}, {"SFA", sfa}, {"B", b}, {"SFB", sfb}, {"out", out}}, shape);
+        require_fp4((k == 1024 && (n == 2560 || n == 8192)) ||
+                    (n == 1024 && (k == 2048 || k == 4096)), name, "expected a Pi0.5 expert matrix", shape);
+        require_fp4(std::isfinite(alpha) && alpha > 0, name, "expected a positive finite scale", shape);
+        return flash_rt::fp4::pi05_lite_expert_gemm(
+            to_ptr(a), to_ptr(sfa), to_ptr(b), to_ptr(sfb), to_ptr(out), n, k, alpha, to_stream(stream));
+      });
+
+m.def("pi05_lite_geglu",
+      [](uintptr_t a, uintptr_t sfa, uintptr_t b, uintptr_t sfb, uintptr_t dummy,
+         uintptr_t out, uintptr_t sf, int m, int n, int k, float alpha, uintptr_t inv,
+         float gain, uintptr_t stream) {
+        constexpr auto name = "pi05_lite_geglu";
+        const auto shape = fp4_kernel_shape({{"M", m}, {"N", n}, {"K", k}});
+        require_fp4_ptrs(name, {{"A", a}, {"SFA", sfa}, {"B", b}, {"SFB", sfb}, {"dummy", dummy},
+                               {"out", out}, {"sf", sf}, {"inv", inv}}, shape);
+        require_fp4(m >= 257 && m <= 712 && (n == 6144 || n == 32256 || n == 32768) && k == 2048,
+                    name, "expected a Pi0.5 prefix FFN", shape);
+        require_fp4(std::isfinite(alpha) && alpha > 0 && std::isfinite(gain) && gain > 0,
+                    name, "expected positive finite scales", shape);
+        return flash_rt::fp4::pi05_lite_geglu(
+            to_ptr(a), to_ptr(sfa), to_ptr(b), to_ptr(sfb), to_ptr(dummy), to_ptr(out), to_ptr(sf),
+            m, n, k, alpha, typed_ptr<float>(inv), gain, to_stream(stream));
+      });
+#endif
 
 m.def("pi05_cutlass_fp4_gemm_geglu_il_hw_nod",
         [](uintptr_t A_packed, uintptr_t SFA,
@@ -319,7 +353,7 @@ m.def("pi05_cutlass_fp8_sq", [](uintptr_t A, uintptr_t B, uintptr_t D,
 m.def("pi05_qkv_split_rope_kvcache_fp16_vec", [](uintptr_t qkv, uintptr_t rope,
                                               uintptr_t Q, uintptr_t Kc, uintptr_t Vc,
                                               int S, int Q_dim, int K_dim, int HD, int qkv_stride,
-                                              long kc_offset, int kc_stride, uintptr_t stream) {
+                                              long kc_offset, int kc_stride, uintptr_t stream, uintptr_t devpos) {
         return pi05_qkv_split_rope_kvcache_fp16_vec(
                                      reinterpret_cast<const __half*>(qkv),
                                      reinterpret_cast<const __half*>(rope),
@@ -327,10 +361,11 @@ m.def("pi05_qkv_split_rope_kvcache_fp16_vec", [](uintptr_t qkv, uintptr_t rope,
                                      reinterpret_cast<__half*>(Kc),
                                      reinterpret_cast<__half*>(Vc),
                                      S, Q_dim, K_dim, HD, qkv_stride,
-                                     kc_offset, kc_stride, to_stream(stream));
+                                     kc_offset, kc_stride, to_stream(stream),
+                                     reinterpret_cast<const int*>(devpos));
     }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("Kc"), py::arg("Vc"),
        py::arg("S"), py::arg("Q_dim"), py::arg("K_dim"), py::arg("HD"), py::arg("qkv_stride"),
-       py::arg("kc_offset"), py::arg("kc_stride"), py::arg("stream") = 0);
+       py::arg("kc_offset"), py::arg("kc_stride"), py::arg("stream") = 0, py::arg("devpos") = 0);
 
 m.def("pi05_adarms_fp4_sfa_native_fp16",
         [](uintptr_t x, uintptr_t style, uintptr_t packed, uintptr_t sfa,
@@ -340,9 +375,9 @@ m.def("pi05_adarms_fp4_sfa_native_fp16",
           require_fp4_ptrs("pi05_adarms_fp4_sfa_native_fp16",
                            {{"x", x}, {"style", style}, {"packed", packed},
                             {"sfa", sfa}, {"gate", gate}}, shape);
-          require_fp4(seq_len == 10 && dim == 1024,
+          require_fp4((seq_len == 10 || seq_len == 50) && dim == 1024,
                       "pi05_adarms_fp4_sfa_native_fp16",
-                      "the Pi0.5 decoder business shape is seq_len=10, dim=1024",
+                      "expected 10 or 50 action rows of width 1024",
                       shape);
           flash_rt::fused_fp4::pi05_adarms_fp4_sfa_native_fp16(
               reinterpret_cast<const __half*>(x),
@@ -368,9 +403,9 @@ m.def("pi05_gate_res_adarms_fp4_sfa_native_fp16",
                             {"residual", residual}, {"style", style},
                             {"packed", packed}, {"sfa", sfa}, {"gate", gate}},
                            shape);
-          require_fp4(seq_len == 10 && dim == 1024,
+          require_fp4((seq_len == 10 || seq_len == 50) && dim == 1024,
                       "pi05_gate_res_adarms_fp4_sfa_native_fp16",
-                      "the Pi0.5 decoder business shape is seq_len=10, dim=1024",
+                      "expected 10 or 50 action rows of width 1024",
                       shape);
           flash_rt::fused_fp4::pi05_gate_res_adarms_fp4_sfa_native_fp16(
               reinterpret_cast<const __half*>(x),
@@ -386,4 +421,130 @@ m.def("pi05_gate_res_adarms_fp4_sfa_native_fp16",
         py::arg("style"), py::arg("packed"), py::arg("sfa"), py::arg("gate"),
         py::arg("seq_len"), py::arg("dim"), py::arg("stream") = 0,
         "Pi0.5 gated residual + AdaRMSNorm with native E2M1x2 conversion.");
+m.def("pi05_next_norm",
+        [](uintptr_t x, uintptr_t prev_gate, uintptr_t residual,
+           uintptr_t style, uintptr_t packed, uintptr_t sfa, uintptr_t gate,
+           int seq_len, int dim, uintptr_t stream) {
+          const auto shape = fp4_kernel_shape(
+              {{"seq_len", seq_len}, {"dim", dim}});
+          require_fp4_ptrs("pi05_next_norm",
+                           {{"x", x}, {"prev_gate", prev_gate},
+                            {"residual", residual}, {"style", style},
+                            {"packed", packed}, {"sfa", sfa}, {"gate", gate}},
+                           shape);
+          require_fp4(seq_len == 10 && dim == 1024,
+                      "pi05_next_norm",
+                      "the Pi0.5 decoder business shape is seq_len=10, dim=1024",
+                      shape);
+          flash_rt::fused_fp4::pi05_next_norm(
+              reinterpret_cast<const __half*>(x),
+              reinterpret_cast<const __half*>(prev_gate),
+              reinterpret_cast<__half*>(residual),
+              reinterpret_cast<const __half*>(style),
+              reinterpret_cast<uint8_t*>(packed),
+              reinterpret_cast<uint8_t*>(sfa),
+              reinterpret_cast<__half*>(gate), seq_len, dim,
+              reinterpret_cast<cudaStream_t>(stream));
+        },
+        py::arg("x"), py::arg("prev_gate"), py::arg("residual"),
+        py::arg("style"), py::arg("packed"), py::arg("sfa"), py::arg("gate"),
+        py::arg("seq_len"), py::arg("dim"), py::arg("stream") = 0,
+        "Pi0.5 gated residual + AdaRMSNorm with native E2M1x2 conversion.");
+
+  // Fixed-shape launches used only by the single-batch NVFP4 schedule.
+  auto checked = [](int status) {
+    if (status) throw std::runtime_error("Pi0.5 scheduled launch failed rc=" + std::to_string(status));
+  };
+  auto pointers = [](std::initializer_list<uintptr_t> values) {
+    for (auto ptr : values) {
+      if (!ptr || ptr % 16) throw std::invalid_argument("Pi0.5 needs 16-byte aligned non-null buffers");
+    }
+  };
+  m.def("pi05_action_out_10x1024", [=](uintptr_t x, uintptr_t style, uintptr_t xn,
+      uintptr_t gate, uintptr_t aow, uintptr_t aob, uintptr_t noise, float dt, uintptr_t stream) {
+    pointers({x, style, xn, gate, aow, aob, noise});
+    checked(flash_rt::fp4::pi05_action_out_10x1024(
+        to_ptr(x), to_ptr(style), to_ptr(xn), to_ptr(gate), to_ptr(aow), to_ptr(aob),
+        to_ptr(noise), dt, reinterpret_cast<cudaStream_t>(stream)));
+  }, "Preload action-head weights for [10, 1024] activations and 32 outputs.");
+  m.def("pi05_qkv_nine", [=](uintptr_t x, uintptr_t sx, uintptr_t w, uintptr_t sw,
+                             uintptr_t y, uintptr_t stream) {
+    pointers({x, sx, w, sw, y});
+    checked(flash_rt::pi05::qkv_nine(to_ptr(x), to_ptr(sx), to_ptr(w), to_ptr(sw),
+                                     to_ptr(y), to_stream(stream)));
+  }, "Project 10 x 1024 to 10 x 2560 with nine pairs of CTAs.");
+  m.def("pi05_mixed_gu", [=](int rows, uintptr_t x, uintptr_t sx, uintptr_t w, uintptr_t sw,
+                             uintptr_t dummy, uintptr_t y, uintptr_t sy, uintptr_t stream) {
+    if (rows != 782 && (rows < 514 || rows > 768 || rows % 2))
+      throw std::invalid_argument("Expected even two-camera prefix length (514..768) or 782 rows");
+    pointers({x, sx, w, sw, dummy, y, sy});
+    checked(flash_rt::pi05::mixed_gu(rows, typed_ptr<char>(x), typed_ptr<char>(sx), typed_ptr<char>(w),
+        typed_ptr<char>(sw), to_ptr(dummy), typed_ptr<char>(y), typed_ptr<char>(sy), to_stream(stream)));
+  }, "Encoder GeGLU for even two-camera prefixes or 782 rows, 2048 inputs and 32768 interleaved columns.");
+  m.def("pi05_resident_gu", [=](uintptr_t x, uintptr_t sx, uintptr_t w, uintptr_t sw,
+                                uintptr_t y, uintptr_t sy, uintptr_t stream, int rows) {
+    pointers({x, sx, w, sw, y, sy});
+    checked(flash_rt::fused_fp4::pi05_dec_ares_geglu(to_ptr(x), to_ptr(sx), to_ptr(w),
+        to_ptr(sw), to_ptr(y), to_ptr(sy), rows, 8192, 1024, to_stream(stream)));
+  }, py::arg("x"), py::arg("sx"), py::arg("w"), py::arg("sw"), py::arg("y"),
+     py::arg("sy"), py::arg("stream"), py::arg("rows") = 10,
+     "Decoder GeGLU for 10 or 50 rows of width 1024. Output is packed NVFP4 plus scales.");
+  m.def("pi05_quantize_fp8_v2", [=](uintptr_t x, uintptr_t y, uintptr_t scale, int n, uintptr_t stream) {
+    pointers({x, y});
+    if (!scale || scale % 4) throw std::invalid_argument("Invalid FP8 scale");
+    return flash_rt::fp4::quantize_fp8_static_fp16_v2(to_ptr(x), to_ptr(y), typed_ptr<float>(scale), n, to_stream(stream));
+  });
+  m.def("pi05_attention_plan", []() {
+    return py::capsule(flash_rt::pi05::new_attention(), "pi05.Lt", flash_rt::pi05::free_attention);
+  });
+  m.def("pi05_decoder_attention", [=](py::capsule plan, uintptr_t q, uintptr_t k, uintptr_t v,
+                                      uintptr_t logits, int keys, uintptr_t stream) {
+    pointers({q, k, v, logits});
+    void* handle = PyCapsule_GetPointer(plan.ptr(), "pi05.Lt");
+    if (!handle) throw py::error_already_set();
+    if (keys != 536 && keys != 792) throw std::invalid_argument("Invalid Pi0.5 attention");
+    checked(flash_rt::pi05::attention(handle, to_ptr(q), to_ptr(k), to_ptr(v),
+                                       to_ptr(logits), keys, to_stream(stream)));
+  }, "In-place FP16 decoder attention, 80 queries, one KV head, head width 256.");
+  m.def("pi05_signal", [=](uintptr_t word, int value, uintptr_t stream) {
+    if (!word || word % 4 || value < 1 || value >= 180) throw std::invalid_argument("Bad progress word");
+    checked(flash_rt::fp4::signal_step(typed_ptr<int>(word), value, to_stream(stream)));
+  });
+  m.def("pi05_prefetch", [=](const std::vector<std::vector<std::pair<uintptr_t, unsigned>>>& units,
+                              uintptr_t word, int step, int rows, uintptr_t stream) {
+    if (!word || word % 4 || step < 0 || step >= 10 || units.size() != 18 ||
+        (rows != 526 && rows != 782)) throw std::invalid_argument("Bad Pi0.5 prefetch step");
+    unsigned kv = unsigned(rows) * 512;
+    const unsigned sizes[] = {61440, 1310720, 163840, kv, kv, 1048576, 131072,
+                              61440, 4194304, 524288, 2097152, 262144};
+    flash_rt::fp4::L2StreamUnits u{};
+    int count = 0;
+    for (int i = 0; i < 18; ++i) {
+      if (units[i].size() != (step == 9 && i == 17 ? 0 : 12))
+        throw std::invalid_argument("Wrong prefetch region count");
+      for (unsigned j = 0; j < units[i].size(); ++j) {
+        auto [ptr, bytes] = units[i][j];
+        pointers({ptr});
+        if (bytes != sizes[j]) throw std::invalid_argument("Wrong prefetch interval");
+        // 18 weight tiles are enough for the first Gate/Up wave.
+        // Insert its scales after them, then issue the rest of the weights.
+        if (rows == 526 && j == 8) {
+          constexpr unsigned head = 18 * 128 * 1024 / 2;
+          u.ptr[count] = to_ptr(ptr);
+          u.bytes[count++] = head;
+        } else if (rows == 526 && j == 9) {
+          u.ptr[count] = to_ptr(ptr);
+          u.bytes[count++] = bytes;
+          constexpr unsigned head = 18 * 128 * 1024 / 2;
+          u.ptr[count] = to_ptr(units[i][8].first + head);
+          u.bytes[count++] = sizes[8] - head;
+        } else {
+          u.ptr[count] = to_ptr(ptr);
+          u.bytes[count++] = bytes;
+        }
+      }
+      u.unit_begin[i+1] = count;
+    }
+    checked(flash_rt::fp4::stream_weights(u, typed_ptr<int>(word), step * 18, rows, to_stream(stream)));
+  });
 }

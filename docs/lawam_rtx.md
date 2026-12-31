@@ -157,8 +157,9 @@ sequential (1-D) rotary positions for every token; the frontend matches it.
 The FP16-accumulate GEMMs run CUTLASS SM80 tensor-op tiles with the bias /
 GELU / SwiGLU epilogues fused. The tile and serial split-K count of every
 production shape come from `pipeline_rtx.F16ACC_PLANS` (measured on RTX 5060
-Ti), so every process forms the same FP16 sums; other shapes are timed on their
-first call. Tiles 8-10 are stream-K (the K iterations of the output tiles spread
+Ti), so every process forms the same FP16 sums. Another prompt length or number
+of cameras takes the plan of the nearest measured one; a product that is not in
+the table is timed on its first call. Tiles 8-10 are stream-K (the K iterations of the output tiles spread
 over the 36 SMs, partial tiles reduced in fixed order); the LLM down projection
 runs on them. Tiles 16.. select `lawam.gemm_f16acc_persistent`
 (`lawam_gemm_persistent_sm120.cu`): one CTA per SM walks a static schedule of

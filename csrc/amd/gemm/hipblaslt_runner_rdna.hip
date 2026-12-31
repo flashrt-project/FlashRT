@@ -9,6 +9,10 @@
 
 #include "hipblaslt_runner_rdna.h"
 
+#if defined(FLASHRT_AMD_RDNA3)
+#include <hipblaslt/hipblaslt-ext.hpp>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -98,6 +102,44 @@ void RdnaGemmRunner::set_bias(Entry &entry, void *bias) {
                                      sizeof(bias)),
       "hipblasLtMatmulDescSetAttribute(BIAS_POINTER)");
 }
+
+#if defined(FLASHRT_AMD_RDNA3)
+// Select only heuristics for the exact, contiguous, unbiased descriptor.
+// Kernel names are hints. Unknown naming schemes keep the default solution.
+bool RdnaGemmRunner::prefer_bf16_nt(int rows, int columns, int inner,
+                                    const std::string &tile,
+                                    const std::string &variant) {
+  Entry &entry = get_or_create(Operation::Bf16Nt, rows, columns, inner,
+                               inner, columns, nullptr);
+  hipblasLtMatmulPreference_t preference = nullptr;
+  check_hipblaslt(hipblasLtMatmulPreferenceCreate(&preference),
+                  "hipblasLtMatmulPreferenceCreate");
+  hipblasLtMatmulHeuristicResult_t pool[32]{};
+  int count = 0;
+  auto status = hipblasLtMatmulPreferenceSetAttribute(
+      preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+      &workspace_size_, sizeof(workspace_size_));
+  if (status == HIPBLAS_STATUS_SUCCESS) {
+    status = hipblasLtMatmulAlgoGetHeuristic(
+        handle_, entry.operation, entry.weight, entry.input, entry.output,
+        entry.output, preference, 32, pool, &count);
+  }
+  hipblasLtMatmulPreferenceDestroy(preference);
+  check_hipblaslt(status, "BF16 NT heuristic selection");
+  for (int i = 0; i < count; ++i) {
+    if (pool[i].state != HIPBLAS_STATUS_SUCCESS ||
+        pool[i].workspaceSize > workspace_size_)
+      continue;
+    const auto name = hipblaslt_ext::getKernelNameFromAlgo(handle_, pool[i].algo);
+    if (name.find(tile) != std::string::npos &&
+        name.find(variant) != std::string::npos) {
+      entry.algorithm = pool[i].algo;
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 
 // ── Descriptor and default-algorithm cache ──
 

@@ -19,6 +19,7 @@ Run::
 
 import gc
 import os
+import sys
 import time
 
 import numpy as np
@@ -133,6 +134,28 @@ def test_tokenizer_built_once_and_ids_match_direct_encoding():
     for _ in range(20):
         _prompt_token_ids("open the top drawer", 48)
     assert (time.perf_counter() - t0) / 20 < 0.005
+
+
+def test_a_missing_openpi_is_looked_for_once(monkeypatch):
+    from flash_rt.frontends.torch import pi05_rtx
+    from flash_rt.utils import paligemma_tokenizer
+    looked_for, sentencepiece = [], object()
+
+    class Finder:
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            if name.split(".")[0] == "openpi":
+                looked_for.append(name)
+                raise ModuleNotFoundError(name)
+
+    for name in [n for n in sys.modules if n.split(".")[0] == "openpi"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [Finder, *sys.meta_path])
+    monkeypatch.setattr(pi05_rtx, "_TOKENIZERS", {})
+    monkeypatch.setattr(paligemma_tokenizer, "load_paligemma_sentencepiece", lambda: sentencepiece)
+    for _ in range(3):
+        assert pi05_rtx._get_tokenizer(200) == ("sp", sentencepiece)
+    assert len(looked_for) == 1
 
 
 def _equal_length_prompts(n: int):

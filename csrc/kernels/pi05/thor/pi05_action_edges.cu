@@ -101,6 +101,100 @@ adarms_action_out_kernel(const __half* __restrict__ x, const __half* __restrict_
   }
 }
 
+constexpr int ROW_PER_THR = 4;
+
+// Same contract and arithmetic as adarms_action_out_kernel for D <= ROW_PER_THR * 256.
+__global__ void __launch_bounds__(256)
+adarms_action_out_batched_kernel(const __half* __restrict__ x, const __half* __restrict__ style,
+                         __half* __restrict__ xn_out, __half* __restrict__ gate_out,
+                         const __half* __restrict__ aow, const __half* __restrict__ aob,
+                         __half* __restrict__ noise, int S, int D, float dt) {
+  flashrt_pdl_wait_and_trigger();
+  const int s = blockIdx.x;
+  if (s >= S) return;
+  const __half* row = x + static_cast<size_t>(s) * D;
+  const __half* sc = style + static_cast<size_t>(s) * 3 * D;
+  const __half* sh = sc + D;
+  const __half* gt = sh + D;
+  __shared__ float shv[8];
+  __shared__ float red[8][ACT];
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  // All global loads of this thread go out here, before the first barrier. The style rows and the action head are
+  // read once per denoise step, so they are cold; loaded one loop iteration at a time each iteration is its own
+  // memory round trip, issued together they overlap each other and the block reductions below.
+  float xv[ROW_PER_THR];
+  __half scv[ROW_PER_THR], shf[ROW_PER_THR], gtv[ROW_PER_THR];
+  uint4 w4[ROW_PER_THR][ACT / 8];
+  #pragma unroll
+  for (int j = 0; j < ROW_PER_THR; ++j) {
+    const int i = threadIdx.x + 256 * j;
+    if (i < D) {
+      xv[j] = __half2float(row[i]);
+      scv[j] = sc[i]; shf[j] = sh[i]; gtv[j] = gt[i];
+      const uint4* wr = reinterpret_cast<const uint4*>(aow + static_cast<size_t>(i) * ACT);
+      #pragma unroll
+      for (int q = 0; q < ACT / 8; ++q) w4[j][q] = wr[q];
+    }
+  }
+  float ssq = 0.f;
+  #pragma unroll
+  for (int j = 0; j < ROW_PER_THR; ++j) { if (threadIdx.x + 256 * j < D) { const float v = xv[j]; ssq += v * v; } }
+  for (int o = 16; o > 0; o >>= 1) ssq += __shfl_xor_sync(0xffffffffu, ssq, o);
+  if (!lane) shv[wid] = ssq;
+  __syncthreads();
+  if (!wid) {
+    ssq = (lane < 8) ? shv[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) ssq += __shfl_xor_sync(0xffffffffu, ssq, o);
+  }
+  __syncthreads();
+  if (!threadIdx.x) shv[0] = ssq;
+  __syncthreads();
+  const float rstd = rsqrtf(shv[0] / D + 1e-6f);
+
+  float part[ACT];
+  #pragma unroll
+  for (int a = 0; a < ACT; ++a) part[a] = 0.f;
+  #pragma unroll
+  for (int j = 0; j < ROW_PER_THR; ++j) {
+    const int i = threadIdx.x + 256 * j;
+    if (i < D) {
+      const float v = xv[j] * rstd;
+      const __half xh = __float2half(v * (1.0f + __half2float(scv[j])) + __half2float(shf[j]));
+      xn_out[static_cast<size_t>(s) * D + i] = xh;
+      gate_out[static_cast<size_t>(s) * D + i] = gtv[j];
+      const float xf = __half2float(xh);
+      #pragma unroll
+      for (int q = 0; q < ACT / 8; ++q) {
+        const __half* wh = reinterpret_cast<const __half*>(&w4[j][q]);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) part[q * 8 + e] = fmaf(xf, __half2float(wh[e]), part[q * 8 + e]);
+      }
+    }
+  }
+  #pragma unroll
+  for (int a = 0; a < ACT; ++a) {
+    float p = part[a];
+    for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+    part[a] = p;
+  }
+  if (!lane) {
+    #pragma unroll
+    for (int a = 0; a < ACT; ++a) red[wid][a] = part[a];
+  }
+  __syncthreads();
+  if (threadIdx.x < ACT) {
+    const int a = threadIdx.x;
+    float delta = 0.f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) delta += red[w][a];
+    const __half dt_h = __float2half(dt);
+    const __half v = __float2half(delta + __half2float(aob[a]));
+    const __half step = __float2half(__half2float(v) * __half2float(dt_h));
+    __half* n = noise + static_cast<size_t>(s) * ACT + a;
+    *n = __float2half(__half2float(*n) + __half2float(step));
+  }
+}
+
 }  // namespace
 
 int pi05_action_in_fp16(const void* noise, const void* w, const void* b, void* x, int S, int D, int A, cudaStream_t stream) {
@@ -122,6 +216,18 @@ int pi05_adarms_action_out_fp16(const void* x, const void* style, void* xn, void
                    static_cast<__half*>(noise), S, D, dt);
   const cudaError_t e = cudaGetLastError();
   return (e == cudaSuccess) ? 0 : -static_cast<int>(e);
+}
+
+int pi05_action_out_10x1024(const void* x, const void* style, void* xn, void* gate,
+                            const void* aow, const void* aob, void* noise, float dt,
+                            cudaStream_t stream) {
+  const auto err = launch_maybe_pdl(
+      adarms_action_out_batched_kernel, dim3(10), dim3(256), 0, stream,
+      static_cast<const __half*>(x), static_cast<const __half*>(style),
+      static_cast<__half*>(xn), static_cast<__half*>(gate),
+      static_cast<const __half*>(aow), static_cast<const __half*>(aob),
+      static_cast<__half*>(noise), 10, 1024, dt);
+  return err == cudaSuccess ? 0 : -static_cast<int>(err);
 }
 
 }  // namespace fp4

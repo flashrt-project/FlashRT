@@ -90,7 +90,9 @@ def _source_id(source: pathlib.Path | None) -> str:
     if source is None:
         return "release"
     h = hashlib.sha256()
-    files = [source / "CMakeLists.txt"] + sorted(p for p in (source / "csrc").rglob("*") if p.is_file())
+    # not the bytecode Python leaves next to the modules it imports from there (flashrt_fa4): it is no source
+    files = [source / "CMakeLists.txt"] + sorted(
+        p for p in (source / "csrc").rglob("*") if p.is_file() and "__pycache__" not in p.parts)
     for path in files:
         h.update(f"{path.relative_to(source)}\0{path.stat().st_size}\0".encode())
         h.update(path.read_bytes())
@@ -171,13 +173,16 @@ def _nvcc_version(nvcc: str) -> tuple | None:
     return tuple(map(int, found.groups())) if found else None
 
 
-def find_nvcc(cuda: str, sm: str) -> tuple:
+def find_nvcc(cuda: str, sm: str, oldest: tuple = ()) -> tuple:
     """``(nvcc, None)`` of the toolkit to build with for a torch built with CUDA ``cuda``, or ``(None, why not)``.
 
     The extensions share torch's CUDA runtime and cuBLASLt, so the major version has to be torch's; among several
     toolkits recent enough for the device (:data:`OLDEST_TOOLKIT`) the nearest minor version is taken. One named by CUDACXX or CUDA_HOME is taken or refused."""
     want = tuple(map(int, cuda.split(".")[:2]))
-    oldest = OLDEST_TOOLKIT.get(sm, OLDEST_TOOLKIT["any"])
+    if oldest and want[0] < oldest[0]:
+        return None, (f"PyTorch built with CUDA {oldest[0]} and that toolkit (these kernels do not compile with CUDA "
+                      f"{want[0]}, which this PyTorch has)")
+    oldest = oldest or OLDEST_TOOLKIT.get(sm, OLDEST_TOOLKIT["any"])
     named = os.environ.get("CUDACXX") or (os.environ.get("CUDA_HOME") and os.environ["CUDA_HOME"] + "/bin/nvcc")
     if named:
         candidates = [named]
@@ -193,9 +198,24 @@ def find_nvcc(cuda: str, sm: str) -> tuple:
     return min(fitting, key=lambda p: abs(versions[p][1] - want[1])), None
 
 
-def _toolchain(cuda: str, sm: str) -> dict:
+def _toolkit_root(nvcc: str) -> str | None:
+    """The toolkit ``nvcc`` belongs to; None for a wrapper elsewhere. CMake has to be told: where a distribution's own
+    CUDA package is installed too, it takes the libraries from there whatever the compiler is."""
+    path = pathlib.Path(shutil.which(nvcc) or nvcc).resolve()
+    return str(path.parents[1]) if path.name == "nvcc" and path.parent.name == "bin" else None
+
+
+def _check_cublas(path: pathlib.Path, cuda: str | None) -> None:
+    """BuildError if ``path`` was linked with the cuBLAS of another CUDA than torch's: it would load, and fail later."""
+    linked = {major.decode() for major in re.findall(rb"libcublas(?:Lt)?\.so\.(\d+)\0", path.read_bytes())}
+    if other := linked - {str(cuda).split(".")[0]}:
+        raise BuildError(f"{path.name} was linked with cuBLAS {', '.join(sorted(other))}, and PyTorch has CUDA {cuda}: "
+                         "CMake found another toolkit's library first. CUDA_HOME names the toolkit to use")
+
+
+def _toolchain(cuda: str, sm: str, oldest: tuple = ()) -> dict:
     missing = []
-    nvcc, why = find_nvcc(cuda, sm)
+    nvcc, why = find_nvcc(cuda, sm, oldest)
     if why:
         missing.append(why)
     cmake = _program("cmake")
@@ -271,6 +291,15 @@ def _link_tree(source: pathlib.Path, tree: pathlib.Path) -> None:
             (tree / "flash_rt" / entry.name).symlink_to(entry)
 
 
+def _errors(lines: list) -> list:
+    """The lines that say what failed. CMake's first one says only where; what is missing follows it."""
+    found = []
+    for i, line in enumerate(lines):
+        if re.search(r"\berror\b|CMake Error|Killed|fatal", line, re.I):
+            found += lines[i:i + 4] if "CMake Error at" in line else [line]
+    return found[:8]
+
+
 def _run(command: list, log, what: str) -> None:
     """Run ``command`` into ``log``, saying every half minute how far it is."""
     log.write("$ " + " ".join(command) + "\n")
@@ -293,7 +322,7 @@ def _run(command: list, log, what: str) -> None:
         process.wait()
         raise
     if code:
-        errors = [x for x in tail if re.search(r"\berror\b|CMake Error|Killed|fatal", x, re.I)][:8] or tail[-8:]
+        errors = _errors(tail) or tail[-8:]
         raise BuildError(f"{what} failed (exit code {code}):\n  " + "\n  ".join(errors) + f"\nFull log: {log.name}")
 
 
@@ -306,7 +335,7 @@ def build(target, sm: str) -> pathlib.Path:
     with _locked(directory):
         if _finished(directory):
             return directory
-        tools = _toolchain(torch.version.cuda, sm)
+        tools = _toolchain(torch.version.cuda, sm, target.toolkit)
         if source is None:
             source = _fetch(SOURCE_URL.format(version=_version()),
                             cache_root() / "src" / f"FlashRT-{_version()}", "CMakeLists.txt",
@@ -319,6 +348,8 @@ def build(target, sm: str) -> pathlib.Path:
         _link_tree(source, tree)
         options = {**target.options, "GPU_ARCH": sm.removeprefix("sm"), "CMAKE_CUDA_COMPILER": tools["nvcc"],
                    "CUTLASS_DIR": str(cutlass), "Python3_EXECUTABLE": sys.executable}
+        if root := _toolkit_root(tools["nvcc"]):
+            options["CUDAToolkit_ROOT"] = root
         configure = [tools["cmake"], "-S", str(tree), "-B", str(directory / "objects")]
         if tools["ninja"]:
             configure += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={tools['ninja']}"]
@@ -334,6 +365,7 @@ def build(target, sm: str) -> pathlib.Path:
             if not made:
                 raise BuildError(f"the build made no {name}\nFull log: {directory / 'build.log'}")
             for path in made:
+                _check_cublas(path, torch.version.cuda)
                 shutil.move(path, directory / path.name)
                 files.append(path.name)
         (directory / _DONE).write_text(json.dumps({"files": files, "options": options, "source": str(source),

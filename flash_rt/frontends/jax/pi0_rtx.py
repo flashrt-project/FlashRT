@@ -38,12 +38,13 @@ from __future__ import annotations
 
 import logging
 import pathlib
-from typing import Union
+from typing import Optional, Union
 
 import ml_dtypes
 import numpy as np
 import torch
 
+from flash_rt.frontends._fp8_layout import select_fp8_layout
 from flash_rt.runtime.cuda_libraries import load_cudart
 from flash_rt.models.pi0.pipeline_rtx import (
     ACTION_DIM,
@@ -362,12 +363,14 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
         max_prompt_len: int = MAX_PROMPT_LEN_DEFAULT,
         use_fp8: bool = True,
         use_fp8_decoder: bool = True,
+        fp8_layout: Optional[str] = None,
+        num_steps: int = NUM_STEPS_DEFAULT,
     ):
         # Don't chain to Pi0TorchFrontendRtx.__init__ — it expects a
         # safetensors file. We replicate the body and swap the loader.
         from flash_rt.hardware.rtx.attn_backend import RtxFlashAttnBackend
         from flash_rt import flash_rt_kernels as fvk
-        from flash_rt.frontends.torch.pi0_rtx import _precompute_time_proj_all
+        from flash_rt.frontends.torch.pi0_rtx import _checked_steps, _precompute_time_proj_all
 
         checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.num_views = int(num_views)
@@ -376,6 +379,7 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
         self.max_prompt_len = int(max_prompt_len)
         self._use_fp8 = bool(use_fp8)
         self._use_fp8_decoder = bool(use_fp8_decoder)
+        self.num_steps = _checked_steps(num_steps)
 
         self.latency_records: list[float] = []
         self.calibrated = False
@@ -403,7 +407,7 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
         # Pre-scale decoder action output projection by -1/num_steps
         # (matches the torch frontend's pre-scaling step that bakes the
         # flow-matching residual coefficient into the weights).
-        dt_scale = -1.0 / NUM_STEPS_DEFAULT
+        dt_scale = -1.0 / self.num_steps
         self._ckpt_fp16["decoder_action_out_proj_w"] = (
             self._ckpt_fp16["decoder_action_out_proj_w"] * dt_scale
         ).contiguous()
@@ -413,9 +417,10 @@ class Pi0JaxFrontendRtx(Pi0TorchFrontendRtx):
 
         # ── Pre-compute time_proj_all (shared helper from torch frontend) ──
         self._time_proj_all = _precompute_time_proj_all(
-            self._ckpt_fp16, self.chunk_size, num_steps=NUM_STEPS_DEFAULT)
+            self._ckpt_fp16, self.chunk_size, num_steps=self.num_steps)
 
         # ── FP8 quantize large GEMMs (shared method) ──
+        self.fp8_layout = select_fp8_layout(None, fp8_layout, kernels=fvk)
         self._fp8_weights: dict = {}
         self._fp8_store: list = []
         self._quantize_all_fp8()
