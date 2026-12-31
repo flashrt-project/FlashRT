@@ -75,6 +75,16 @@ def _bind_sm100(lib):
     lib.frt_hy_copy_rows.restype = I
     lib.frt_hy_attn_rows_tma.argtypes = [P, P]                 # csrc/hybrid_sm100/attn_rows_tma.cu
     lib.frt_hy_attn_rows_tma.restype = I
+    lib.frt_hy_sincos_bf16_mismatches.argtypes = [P, I, I, P, P]
+    lib.frt_hy_sincos_bf16_mismatches.restype = I
+    lib.frt_hy_cert_argmax_tma.argtypes = [P, P, I, I, P, P, I]   # csrc/hybrid_sm100/cert_head_tma.cu
+    lib.frt_hy_cert_argmax_tma.restype = I
+    hy._PDL_LAST.add("frt_hy_cert_argmax_tma")
+    lib.frt_hy_put_host_seq.argtypes = [P, P, I, P, P, I]          # csrc/hybrid_sm100/round_ops.cu
+    lib.frt_hy_put_host_seq.restype = I
+    lib.frt_hy_df_block_begin.argtypes = [P] * 8 + [ctypes.c_float, P, P, P, I, I, P, I]
+    lib.frt_hy_df_block_begin.restype = I
+    hy._PDL_LAST.update(("frt_hy_put_host_seq", "frt_hy_df_block_begin"))
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
     lib.frt_hy_graph_set_nodes.argtypes = [P, P, ctypes.c_size_t, P, P, ctypes.c_size_t]
     lib.frt_hy_graph_set_nodes.restype = I
@@ -97,6 +107,34 @@ class AttnRowsTmaArgs(ctypes.Structure):
                 ("rot", _I), ("eps", _F), ("out", _P), ("gate", _P), ("ldg", _I), ("o_part", _P), ("ml_part", _P),
                 ("R", _I), ("heads", _I), ("kv_heads", _I), ("D", _I), ("chunk", _I), ("max_splits", _I), ("scale", _F),
                 ("window", _I), ("causal", _I), ("pdl", _I)]
+
+
+def cert_head_tma(cert):
+    """hy.CertHead `cert` on this target's kernels (frt_hy_cert_argmax_tma: the int8 copy streamed by TMA; the same
+    tokens). Returns cert; one with an int4 stage keeps its own entry."""
+    if cert is not None and cert.q4 is None:
+        cert.entry = "frt_hy_cert_argmax_tma"
+    return cert
+
+
+def drafter_block_begin(D, embed_map=None, embed_cache=None):
+    """draft()'s first step (the block's rows, their first norm, the anchor's position) of an Ora DFlash 2 drafter D as
+    one kernel, frt_hy_df_block_begin: the same values. embed_map / embed_cache: the device copy of some embedding
+    rows (OraRtx._embed_hot)."""
+    B, H, dev = D.B, D.H, D.dev
+    w = D.layers[0]["in_norm"]
+    mask = D.mask_embedding.reshape(1, H).contiguous()
+    normed = torch.empty_like(mask)                       # the norm of the mask rows: always the same row
+    hy.call("frt_hy_rmsnorm_strided", mask.data_ptr(), H, w.data_ptr(), normed.data_ptr(), H, 1, H, D.eps, 0.0,
+            torch.cuda.current_stream(dev).cuda_stream, 0)
+
+    def begin():
+        hy.call("frt_hy_df_block_begin", D.anchor.data_ptr(), D.anchor_pos.data_ptr(),
+                embed_map.data_ptr() if embed_map is not None else None,
+                embed_cache.data_ptr() if embed_cache is not None else None, D.embed.data_ptr(), mask.data_ptr(),
+                normed.data_ptr(), w.data_ptr(), D.eps, D.x.data_ptr(), D.hb.data_ptr(), D.pos32.data_ptr(), B, H,
+                torch.cuda.current_stream().cuda_stream, 1)
+    return begin
 
 
 def attn_rows_tma(stream: int, window: int = -1, pdl: int = 1, **kw):

@@ -150,6 +150,16 @@ def test_ring_equals_the_ring_kernels(sm100, R, causal):
             assert torch.equal(a, b), (R, p, splits, (a != b).sum().item())
 
 
+@pytest.mark.parametrize("dims", [64, 128])   # the decoder's rotary dimensions, the drafter's
+def test_rope_values_at_every_position(sm100, dims):
+    """cos and sin from one sincosf are cosf's and sinf's, at every position a 262144-token context can hold."""
+    inv = (1.0 / (1e7 ** (torch.arange(0, dims, 2, device="cuda", dtype=F32) / dims))).contiguous()
+    n = torch.full((1,), -1, dtype=I32, device="cuda")
+    sm100.hy.call("frt_hy_sincos_bf16_mismatches", inv.data_ptr(), dims // 2, 262144 + 1024, n.data_ptr(),
+                  torch.cuda.current_stream().cuda_stream)
+    assert int(n.item()) == 0
+
+
 def test_repeats_give_the_same_bits(sm100):
     """The same calls 200 times, back to back as the decoder launches them, next to other lengths."""
     c = Cache(16384, seed=5)

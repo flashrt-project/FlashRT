@@ -47,6 +47,10 @@ typedef struct {
 } frt_hy_attn_rows_tma_args;
 int frt_hy_attn_rows_tma(const frt_hy_attn_rows_tma_args* a, cudaStream_t s);
 
+// *out (device int) = the (position < positions, frequency) pairs whose BF16 cos / sin from sincosf differ from cosf's /
+// sinf's: 0 wherever the rope of this kernel equals frt_hy_attn_prep's (tests)
+int frt_hy_sincos_bf16_mismatches(const float* inv_freq, int freqs, int positions, int* out, cudaStream_t s);
+
 #ifdef __cplusplus
 }
 #endif
