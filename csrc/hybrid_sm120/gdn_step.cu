@@ -539,8 +539,8 @@ cudaError_t launch_cluster(void (*kern)(Arg), dim3 grid, dim3 block, dim3 cluste
 
 // Shared memory a block asks for beyond its own, so that an SM holds one block at a time where the device has room for
 // all of them that way: launched behind a kernel that still holds the SMs, the blocks otherwise go in pairs to the SMs
-// it leaves first (170 SMs, 128 blocks: 58 SMs with two of them, 100 with none), and two blocks an SM take their rows
-// half as fast. FRT_HY_GDN_STEP_PER_SM=0: no limit.
+// it leaves first (170 SMs, 128 blocks: 58 SMs with two of them, 100 with none), and a row takes 1.4 times as long
+// where two share an SM. FRT_HY_GDN_STEP_PER_SM=0: no limit.
 template <typename Arg>
 size_t one_block_per_sm(void (*kern)(Arg), dim3 grid, dim3 cluster) {
   static const int limit = getenv("FRT_HY_GDN_STEP_PER_SM") ? atoi(getenv("FRT_HY_GDN_STEP_PER_SM")) : 1;

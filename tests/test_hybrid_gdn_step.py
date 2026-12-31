@@ -217,6 +217,41 @@ def test_the_same_bits_every_time(hy, R):
     assert bad.item() == 0
 
 
+@pytest.mark.skipif(not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"), reason="needs CUDAGraph(keep_graph=True)")
+@pytest.mark.parametrize("R", [1, 3, 16])
+def test_a_captured_step_pointed_at_other_states(hy, R):
+    """The step in a CUDA graph whose addresses are then moved to another sequence's states and outputs
+    (core/cuda_graph_rebind.py: shared passes): the node keeps its cluster launch, the bytes are the chain's there."""
+    from flash_rt.core.cuda_graph_rebind import GraphRebind
+    c, other = Case(16, 32, 2, 8), Case(16, 32, 2, 9)
+    for k in ("x", "w", "nea", "dtb", "nw", "gs"):   # the same rows and weights, other states
+        setattr(other, k, getattr(c, k))
+    ref = _chain(hy, c, R, hy.COMMIT, 1), _chain(hy, other, R, hy.COMMIT, 1)
+    a, b = c.out(), other.out()
+    st = torch.cuda.Stream()
+    torch.cuda.synchronize()
+
+    def capture(case, buf):
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(st), torch.cuda.graph(g, stream=st):
+            _step(hy, case, R, hy.COMMIT, 1, b=buf, sync=False)
+        g.instantiate()
+        return g
+    g = capture(c, a)
+    rb = GraphRebind(g, list(a.values()))
+    assert rb.check(capture(other, b), list(b.values())) == rb.n_addresses
+    with torch.cuda.stream(st):
+        rb.apply(list(b.values()))
+        g.replay()
+        torch.cuda.synchronize()
+        _same(c.out(), a)                    # the buffers of the capture are as they were
+        _same(ref[1], b)
+        rb.apply(list(a.values()))
+        g.replay()
+    torch.cuda.synchronize()
+    _same(ref[0], a)
+
+
 def test_arguments_outside_the_kernel_are_refused(hy):
     c = Case(4, 8, 1, 5)
     with pytest.raises(RuntimeError):
