@@ -73,6 +73,8 @@ def _bind_sm100(lib):
     lib.frt_hy_rows_umma.restype = I
     lib.frt_hy_copy_rows.argtypes = [P, I, P, I, I, I, P, I]   # csrc/hybrid_sm100/copy_rows.cu
     lib.frt_hy_copy_rows.restype = I
+    lib.frt_hy_attn_rows_tma.argtypes = [P, P]                 # csrc/hybrid_sm100/attn_rows_tma.cu
+    lib.frt_hy_attn_rows_tma.restype = I
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
     lib.frt_hy_graph_set_nodes.argtypes = [P, P, ctypes.c_size_t, P, P, ctypes.c_size_t]
     lib.frt_hy_graph_set_nodes.restype = I
@@ -85,6 +87,25 @@ class RowsUmmaArgs(ctypes.Structure):
                 ("ldx", _I), ("norm_w", _P), ("eps", _F), ("offset", _F), ("xn", _P), ("ldn", _I), ("pqs", _P),
                 ("gs", _P), ("xq", _P), ("xsf", _P), ("xgs", _P), ("y", _P), ("ldy", _I), ("epilogue", _I),
                 ("seg_end", _I * 4), ("seg_scale", _F * 4), ("row_scale", _P), ("pdl", _I)]
+
+
+class AttnRowsTmaArgs(ctypes.Structure):
+    """frt_hy_attn_rows_tma_args (csrc/hybrid_sm100/attn_rows_tma.h)."""
+    _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    _fields_ = [("q", _P), ("qkv", _P), ("ldq", _I), ("k_off", _I), ("v_off", _I), ("q_norm", _P), ("k_norm", _P),
+                ("k", _P), ("v", _P), ("slots", _I), ("base", _P), ("pos3", _P), ("pos", _P), ("inv_freq", _P),
+                ("rot", _I), ("eps", _F), ("out", _P), ("gate", _P), ("ldg", _I), ("o_part", _P), ("ml_part", _P),
+                ("R", _I), ("heads", _I), ("kv_heads", _I), ("D", _I), ("chunk", _I), ("max_splits", _I), ("scale", _F),
+                ("window", _I), ("causal", _I), ("pdl", _I)]
+
+
+def attn_rows_tma(stream: int, window: int = -1, pdl: int = 1, **kw):
+    """frt_hy_attn_rows_tma: the rows attention of frt_hy_attn_prep + frt_hy_attn_rows_gated (qkv: the projection's
+    output) or of frt_hy_attn_ring(_causal) (window >= 0) with the same values. Fields as in AttnRowsTmaArgs."""
+    a = AttnRowsTmaArgs(window=window, pdl=pdl if hy.PDL else 0, **kw)
+    rc = hy.lib().frt_hy_attn_rows_tma(ctypes.byref(a), stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_attn_rows_tma failed ({rc})")
 
 
 # where frt_hy_rows_umma takes its activation operand from (FRT_HY_UMMA_*)
