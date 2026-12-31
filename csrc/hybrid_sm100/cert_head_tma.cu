@@ -18,6 +18,7 @@
 #include <algorithm>
 
 #include "hybrid_sm100/cert_head_tma.h"
+#include "hybrid_sm100/jitter.h"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/launch.cuh"
 
@@ -213,6 +214,7 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
 #pragma unroll
           for (int e = 0; e < 4; ++e) { h[i][e] = c[i][e]; c[i][e] = 0.f; }
       }
+      jitter();
       mb_wait(full + 8 * slot, (n / kNS) & 1);
       const uint32_t wat = sm + slot * kBox + wrow * 128, xat = xr + s * 4096;
       uint32_t seen = 0;
@@ -221,6 +223,7 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
         uint32_t a[4], q[4];
         ldm_x4(a, xat + (k >> 2) * 2048 + ((((k & 3) * 2) ^ xs) << 4));
         ldm_x4(q, wat + ((k ^ (wrow & 7)) << 4));
+        if (k == 6) jitter();
         seen |= q[0] | q[1] | q[2] | q[3] | a[3];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -384,6 +387,7 @@ __global__ void __launch_bounds__(64) exact_kernel(const __grid_constant__ Exact
       for (int r = 0; r < kRowsE; ++r) bulk_1d(sm + r * pitch, p.w + (size_t)ids[r] * rb, rb, bp);
       if (phase == 0) for (int r = 0; r < nx; ++r) bulk_1d(xat + r * pitch, p.x + (size_t)(x0 + r) * p.ldx, rb, bp);
     }
+    jitter();
     mb_wait(bp, phase & 1);
     const int half = p.K / 128;                                // chunks (64 columns) of a range
     const uint32_t wa = sm + g * pitch + warp * half * 128 + 32 * l, wb = wa + 8 * pitch;
@@ -419,6 +423,7 @@ __global__ void __launch_bounds__(64) exact_kernel(const __grid_constant__ Exact
         else best = key > best ? key : best;
       }
     }
+    jitter();
     __syncthreads();                           // the values above were computed from the last loads of this task
   }
   if (warp != 0) return;

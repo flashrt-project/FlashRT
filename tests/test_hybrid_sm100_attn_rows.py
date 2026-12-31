@@ -160,6 +160,42 @@ def test_rope_values_at_every_position(sm100, dims):
     assert int(n.item()) == 0
 
 
+@pytest.mark.parametrize("causal", [1, 0])
+@pytest.mark.parametrize("R", [16, 9, 4, 1])
+def test_ring_block_from_its_projection(sm100, R, causal):
+    """The drafter's block from the projection's output: frt_hy_df_qk + the ring attention, and the rings they leave."""
+    hy = sm100.hy
+    H, KV, D = 32, 8, 128
+    ring, win, ms, nq, kvs = (8192 if causal else 32768), (4095 if causal else 32768 - 16), 129, H * D, KV * D
+    g = torch.Generator(device="cuda").manual_seed(50 + R + causal)
+    rn = lambda *s, k=1.0: (torch.randn(*s, device="cuda", generator=g) * k).to(BF16)
+    k0, v0, qkv = rn(ring, KV, D), rn(ring, KV, D), rn(R, nq + 2 * kvs, k=1.5)
+    qn, kn = rn(D, k=0.2) + 1, rn(D, k=0.2) + 1
+    inv = (1.0 / (1e7 ** (torch.arange(0, D, 2, device="cuda", dtype=F32) / D))).contiguous()
+    op, ml = torch.zeros(ms * R * H * D, dtype=F32, device="cuda"), torch.zeros(ms * R * H * 2, dtype=F32, device="cuda")
+    pos, pos64 = torch.zeros(1, dtype=I32, device="cuda"), torch.zeros(1, dtype=torch.int64, device="cuda")
+    s = torch.cuda.current_stream().cuda_stream
+    for p in (0, 3, 120, 250, 1000, 2047, 4090, 4100, 8000, 8186, 8200, 12290, 16000):
+        pos.fill_(p)
+        pos64.fill_(p)
+        k, v, k1, v1 = k0.clone(), v0.clone(), k0.clone(), v0.clone()
+        q = torch.zeros(R, H, D, dtype=BF16, device="cuda")
+        a, b = torch.zeros(R, H, D, dtype=BF16, device="cuda"), torch.zeros(R, H, D, dtype=BF16, device="cuda")
+        hy.call("frt_hy_df_qk", qkv.data_ptr(), qkv.shape[1], nq, nq + kvs, qn.data_ptr(), kn.data_ptr(), q.data_ptr(),
+                k.data_ptr(), v.data_ptr(), pos64.data_ptr(), None, R, H, KV, D, ring, inv.data_ptr(), 1e-6, s, 1)
+        hy.call("frt_hy_attn_ring_causal" if causal else "frt_hy_attn_ring", q.data_ptr(), k.data_ptr(), v.data_ptr(),
+                pos.data_ptr(), a.data_ptr(), op.data_ptr(), ml.data_ptr(), R, H, KV, D, win, ring, 256, ms, 0, D ** -0.5,
+                s, 1)
+        sm100.attn_rows_tma(s, window=win, causal=causal, qkv=qkv.data_ptr(), ldq=qkv.shape[1], k_off=nq, v_off=nq + kvs,
+                            q_norm=qn.data_ptr(), k_norm=kn.data_ptr(), inv_freq=inv.data_ptr(), eps=1e-6,
+                            k=k1.data_ptr(), v=v1.data_ptr(), slots=ring, base=pos.data_ptr(), out=b.data_ptr(),
+                            o_part=op.data_ptr(), ml_part=ml.data_ptr(), R=R, heads=H, kv_heads=KV, D=D, chunk=256,
+                            max_splits=ms, scale=D ** -0.5)
+        torch.cuda.synchronize()
+        assert torch.equal(k, k1) and torch.equal(v, v1), (R, p)
+        assert torch.equal(a, b), (R, p, (a != b).sum().item())
+
+
 def test_repeats_give_the_same_bits(sm100):
     """The same calls 200 times, back to back as the decoder launches them, next to other lengths."""
     c = Cache(16384, seed=5)

@@ -23,6 +23,7 @@
 #include <cmath>
 
 #include "hybrid_sm100/attn_rows_tma.h"
+#include "hybrid_sm100/jitter.h"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -207,6 +208,56 @@ __device__ __forceinline__ void rotate(const uint32_t (&cs)[NCS], At at) {
     asm volatile("st.shared.u32 [%0], %1;" ::"r"(ahi), "r"(b) : "memory");
   }
 }
+// The drafter's rows (128 columns, 16 lanes a head, columns 8 (lane % 16) .. + 7; two heads a warp), as df_qk_kernel:
+// the mean square over four 32-column sums in order, bf16(bf16(x * inv) * w), every column rotated (halves 64 apart).
+__device__ __forceinline__ void ring_cs(const RowsTma& p, int pos, uint32_t cs[8]) {
+  const int lane = threadIdx.x & 31;
+  uint32_t v[2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {        // 64 frequencies, two a lane
+    float c, s;
+    sincosf(__fmul_rn((float)pos, p.inv_freq[lane + 32 * h]), &s, &c);
+    v[h] = pack_bf16x2(c, s);
+  }
+  const int j0 = 8 * (lane & 7);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const uint32_t a = __shfl_sync(0xffffffffu, v[0], (j0 + k) & 31), b = __shfl_sync(0xffffffffu, v[1], (j0 + k) & 31);
+    cs[k] = (j0 + k) < 32 ? a : b;
+  }
+}
+__device__ __forceinline__ uint4 ring_row(const float x[8], const float w[8], const uint32_t cs[8], float eps) {
+  const int lane = threadIdx.x & 31;
+  const bool hi = lane & 2, od = lane & 1;
+  float a[4], b[2];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {        // rms_inv's butterfly over each 32 columns
+    const float lo = x[k] * x[k], up = x[4 + k] * x[4 + k];
+    a[k] = __fadd_rn(hi ? up : lo, __shfl_xor_sync(0xffffffffu, hi ? lo : up, 2));
+  }
+#pragma unroll
+  for (int k = 0; k < 2; ++k) b[k] = __fadd_rn(od ? a[2 + k] : a[k], __shfl_xor_sync(0xffffffffu, od ? a[k] : a[2 + k], 1));
+  float v = __fadd_rn(hi ? b[1] : b[0], __shfl_xor_sync(0xffffffffu, hi ? b[0] : b[1], 2));
+  v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+  v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+  const int h0 = lane & 16;
+  float s = __shfl_sync(0xffffffffu, v, h0);
+#pragma unroll
+  for (int i = 1; i < 4; ++i) s = __fadd_rn(s, __shfl_sync(0xffffffffu, v, h0 + 4 * i));
+  const float inv = rsqrtf(__fadd_rn(s / 128.f, eps));
+  uint32_t out[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    float y[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) y[e] = round_bf16(__fmul_rn(round_bf16(__fmul_rn(x[2 * k + e], inv)), w[2 * k + e]));
+    const uint32_t o = __shfl_xor_sync(0xffffffffu, pack_bf16x2(y[0], y[1]), 8);
+    const float m0 = __fmul_rn(bf16hi(cs[2 * k]), bf16lo(o)), m1 = __fmul_rn(bf16hi(cs[2 * k + 1]), bf16hi(o));
+    const bool low = (lane & 8) == 0;
+    out[k] = pack_bf16x2(fmaf(y[0], bf16lo(cs[2 * k]), low ? -m0 : m0), fmaf(y[1], bf16lo(cs[2 * k + 1]), low ? -m1 : m1));
+  }
+  return make_uint4(out[0], out[1], out[2], out[3]);
+}
 __device__ __forceinline__ void unpack8(uint4 v, float x[8]) {
   x[0] = bf16lo(v.x); x[1] = bf16hi(v.x); x[2] = bf16lo(v.y); x[3] = bf16hi(v.y);
   x[4] = bf16lo(v.z); x[5] = bf16hi(v.z); x[6] = bf16lo(v.w); x[7] = bf16hi(v.w);
@@ -255,11 +306,13 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
   const int g = gq / p.nqh, qh = gq % p.nqh;
   float wq[8], wk[8];
   if (PREP) {
-    const uint4 a = *reinterpret_cast<const uint4*>(p.q_norm + 8 * lane), b = *reinterpret_cast<const uint4*>(p.k_norm + 8 * lane);
+    const int c = 8 * (lane & (D / 8 - 1));
+    const uint4 a = *reinterpret_cast<const uint4*>(p.q_norm + c), b = *reinterpret_cast<const uint4*>(p.k_norm + c);
     unpack8(a, wq);
     unpack8(b, wk);
+    if (MODE == 0)
 #pragma unroll
-    for (int k = 0; k < 8; ++k) { wq[k] = 1.f + wq[k]; wk[k] = 1.f + wk[k]; }
+      for (int k = 0; k < 8; ++k) { wq[k] = 1.f + wq[k]; wk[k] = 1.f + wk[k]; }
   }
   if (tid == 0) {
 #pragma unroll
@@ -290,7 +343,55 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
   // ---- the queries (and the new keys / values) into shared memory
   const int nq = p.R * kGroup;
   const uint32_t aux = sm + kAux, fresh = sm + kNew;
-  if (PREP) {
+  if (PREP && MODE != 0) {
+    // a warp: the four heads of one query row, two at a time (16 lanes each), and two rows of new keys / values
+    const int r = qh * QG * 4 + warp, u = lane & 15, hb = lane >> 4;
+    const bool have = warp < QG * 4 && r < p.R;
+    const bool own = (base - lo) / kUnit % p.lanes == lane0 || (T - 1 - lo) / kUnit % p.lanes == lane0;
+    uint4 raw[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)}, kraw[2], vraw[2];
+    if (have)
+#pragma unroll
+      for (int i = 0; i < 2; ++i)
+        raw[i] = *reinterpret_cast<const uint4*>(p.qkv + (size_t)r * p.ldq + (size_t)(g * kGroup + 2 * i + hb) * D + 8 * u);
+    if (own)
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const __nv_bfloat16* src = p.qkv + (size_t)min(warp + 8 * i, p.R - 1) * p.ldq + (size_t)g * D + 8 * u;
+        kraw[i] = *reinterpret_cast<const uint4*>(src + p.k_off);
+        vraw[i] = *reinterpret_cast<const uint4*>(src + p.v_off);
+      }
+    float x[8];
+    uint32_t cs[8];
+    if (have) {
+      ring_cs(p, base + r, cs);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        unpack8(raw[i], x);
+        raw[i] = ring_row(x, wq, cs, p.eps);
+      }
+    }
+    if (warp < QG * 4)
+#pragma unroll
+      for (int i = 0; i < 2; ++i) sts16(query_at(aux, warp * kGroup + 2 * i + hb, u, RB), raw[i]);
+    if (own) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int rr = min(warp + 8 * i, p.R - 1);
+        ring_cs(p, base + rr, cs);
+        unpack8(kraw[i], x);
+        const uint4 kn = ring_row(x, wk, cs, p.eps);
+        if (hb == 0) {
+          sts16(fresh + (warp + 8 * i) * RB + 16 * u, kn);
+          sts16(fresh + (16 + warp + 8 * i) * RB + 16 * u, vraw[i]);
+          if (qh == 0 && warp + 8 * i < p.R && (base - lo + rr) / kUnit % p.lanes == lane0) {
+            const size_t at = ((size_t)((base + rr) & p.ring_mask) * p.kv_heads + g) * D + 8 * u;
+            *reinterpret_cast<uint4*>(p.k + at) = kn;
+            *reinterpret_cast<uint4*>(p.v + at) = vraw[i];
+          }
+        }
+      }
+    }
+  } else if (PREP) {
     const int r = qh * QG * 4 + warp;
     const bool have = warp < QG * 4 && r < p.R;
     const int s_first = base / kUnit, s_last = (T - 1) / kUnit;    // the units of the new slots
@@ -415,6 +516,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
     const int kb = key_of(m), kt = kb + 16 * warp, nt = (min(T - kb, kBatch) + 15) / 16;
     const uint32_t at_k = sm + ((2 * m) % NSL) * SLOT, at_v = sm + ((2 * m + 1) % NSL) * SLOT;
     // -- scores: warp w the tile w of the batch, 16 keys, for QG x 16 rows
+    jitter();
     mb_wait(sm + kBars + 8 * ((2 * m) % NSL), ((2 * m) / NSL) & 1);
     complete(at_k, kb, false);
     float s[QG][2][4];
@@ -471,6 +573,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
         if (t == 0) *reinterpret_cast<float*>(smem_raw + kTmax + ((a * 16 + gid + 8 * j) * 8 + warp) * 4) = mx;
       }
+    jitter();
     __syncthreads();
     issue(2 * m + NSL);                       // K's slot is free: the maxima above were computed from its last loads
     // -- the online softmax's step at this tile, from the prefix maxima
@@ -521,6 +624,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
     }
     __syncthreads();
     // -- P.V: warp w the columns w D / 8 .., tile after tile
+    jitter();
     mb_wait(sm + kBars + 8 * ((2 * m + 1) % NSL), ((2 * m + 1) / NSL) & 1);
     complete(at_v, kb, true);
     const int d0 = warp * (D / 8);
@@ -609,6 +713,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         if (i < 7) fetch(i + 1, x[(i + 1) & 7]);
+        if (i == 6) jitter();
         product(i, x[i]);
         if (TS < 16 && i % TS == TS - 1) finish(i);
       }
@@ -622,6 +727,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
         if (i == nt - 1 || (TS < 16 && i % TS == TS - 1)) finish(i);
       }
     }
+    jitter();
     bar_n(__popc(last) >> 6);   // barrier 0, once the last loads of V's slot are back: the slot is free
     issue(2 * m + 1 + NSL);
   }
@@ -779,7 +885,7 @@ extern "C" int frt_hy_attn_rows_tma(const frt_hy_attn_rows_tma_args* a, cudaStre
   if (R < 1 || R > 16 || a->heads != kGroup * a->kv_heads || D != (ring ? 128 : 256) || a->chunk % 16) return 1;
   if (TS != 2 && TS != 4 && TS != 8 && TS != 16) return 1;
   if (TS != 16 && (R > 4 || ring)) return 1;
-  if (ring && (prep || (a->slots & (a->slots - 1)) || a->window + R > a->slots)) return 1;
+  if (ring && ((a->slots & (a->slots - 1)) || a->window + R > a->slots)) return 1;
   if (!ring && prep && a->rot != 64) return 1;
   if (!prep && !a->q) return 1;
   if (ring && (long long)a->max_splits * a->chunk < (long long)a->window + R) return 3;
@@ -807,9 +913,11 @@ extern "C" int frt_hy_attn_rows_tma(const frt_hy_attn_rows_tma_args* a, cudaStre
     else if (TS == 4) e = prep ? rows_go<256, 0, 1, 4, true>(tk, tv, p, blocks, s, a->pdl) : rows_go<256, 0, 1, 4, false>(tk, tv, p, blocks, s, a->pdl);
     else e = prep ? rows_go<256, 0, 1, 2, true>(tk, tv, p, blocks, s, a->pdl) : rows_go<256, 0, 1, 2, false>(tk, tv, p, blocks, s, a->pdl);
   } else if (QG == 2) {
-    e = a->causal ? rows_go<128, 2, 2, 16, false>(tk, tv, p, blocks, s, a->pdl) : rows_go<128, 1, 2, 16, false>(tk, tv, p, blocks, s, a->pdl);
+    if (prep) e = a->causal ? rows_go<128, 2, 2, 16, true>(tk, tv, p, blocks, s, a->pdl) : rows_go<128, 1, 2, 16, true>(tk, tv, p, blocks, s, a->pdl);
+    else e = a->causal ? rows_go<128, 2, 2, 16, false>(tk, tv, p, blocks, s, a->pdl) : rows_go<128, 1, 2, 16, false>(tk, tv, p, blocks, s, a->pdl);
   } else {
-    e = a->causal ? rows_go<128, 2, 1, 16, false>(tk, tv, p, blocks, s, a->pdl) : rows_go<128, 1, 1, 16, false>(tk, tv, p, blocks, s, a->pdl);
+    if (prep) e = a->causal ? rows_go<128, 2, 1, 16, true>(tk, tv, p, blocks, s, a->pdl) : rows_go<128, 1, 1, 16, true>(tk, tv, p, blocks, s, a->pdl);
+    else e = a->causal ? rows_go<128, 2, 1, 16, false>(tk, tv, p, blocks, s, a->pdl) : rows_go<128, 1, 1, 16, false>(tk, tv, p, blocks, s, a->pdl);
   }
   if (e != cudaSuccess) return rc_of(e);
   Merge mp = {};

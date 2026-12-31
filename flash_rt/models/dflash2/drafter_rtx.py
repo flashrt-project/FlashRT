@@ -34,7 +34,8 @@ RING = 4096
 class DFlash2DrafterRtx:
     block_begin = None   # the target's own first step of draft() (hybrid_sm100.drafter_block_begin; the same values)
     select_fn = "frt_hy_df_topk_v2"   # the fast_select entry (a target may name its own with the same arguments)
-    ring_attn = None   # the target's own rows attention over the rings (hybrid_sm100.attn_rows_tma; the same values)
+    ring_attn = None   # the target's own attention of a block over a ring, its queries, keys and values made in it
+    #                    (hybrid_sm100.attn_rows_tma; the same values)
 
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
                  scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024, vocab_ids=None,
@@ -345,22 +346,24 @@ class DFlash2DrafterRtx:
             hy.call("frt_hy_df_conv", self.hb.data_ptr(), H, self.coef.data_ptr(), ldc, 0, L["ac_base"][0].data_ptr(),
                     self.u.data_ptr(), None, None, None, B, H, self.G, self.eps, sh, 1)
             L["qkv"](self.u, self.qkv_b, B)
-            hy.call("frt_hy_df_qk", self.qkv_b.data_ptr(), self.qkv_b.shape[1], nq, nq + kvs, L["q_norm"].data_ptr(),
-                    L["k_norm"].data_ptr(), self.q_out.data_ptr(), self.ring_k[l].data_ptr(),
-                    self.ring_v[l].data_ptr(), self.anchor_pos.data_ptr(), None, B, self.nh, self.nkv, self.hd,
-                    self.rings[l], self.inv_freq.data_ptr(), self.eps, sh, 1)
             full = self.layer_types[l] == "full_attention"
             # Ora: sliding layers see their window and the block causally; full layers the whole kept context and
             # the block bidirectionally. Other exports: every layer windowed, block bidirectional.
             fn = "frt_hy_attn_ring_causal" if (self.ora and not full) else "frt_hy_attn_ring"
             win = self.rings[l] - B if full else (self.window - 1 if self.window else 1 << 30)
             if self.ring_attn is not None and self.ora:
-                self.ring_attn(sh, window=win, causal=int(not full), q=self.q_out.data_ptr(), k=self.ring_k[l].data_ptr(),
+                self.ring_attn(sh, window=win, causal=int(not full), qkv=self.qkv_b.data_ptr(), ldq=self.qkv_b.shape[1],
+                               k_off=nq, v_off=nq + kvs, q_norm=L["q_norm"].data_ptr(), k_norm=L["k_norm"].data_ptr(),
+                               inv_freq=self.inv_freq.data_ptr(), eps=self.eps, k=self.ring_k[l].data_ptr(),
                                v=self.ring_v[l].data_ptr(), slots=self.rings[l], base=self.pos32.data_ptr(),
                                out=self.att_out.data_ptr(), o_part=self.att_o.data_ptr(), ml_part=self.att_ml.data_ptr(),
                                R=B, heads=self.nh, kv_heads=self.nkv, D=self.hd, chunk=self.att_chunk,
                                max_splits=self.att_splits, scale=self.hd ** -0.5)
             else:
+                hy.call("frt_hy_df_qk", self.qkv_b.data_ptr(), self.qkv_b.shape[1], nq, nq + kvs, L["q_norm"].data_ptr(),
+                        L["k_norm"].data_ptr(), self.q_out.data_ptr(), self.ring_k[l].data_ptr(),
+                        self.ring_v[l].data_ptr(), self.anchor_pos.data_ptr(), None, B, self.nh, self.nkv, self.hd,
+                        self.rings[l], self.inv_freq.data_ptr(), self.eps, sh, 1)
                 hy.call(fn, self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
                         self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
                         B, self.nh, self.nkv, self.hd, win, self.rings[l], self.att_chunk, self.att_splits,
