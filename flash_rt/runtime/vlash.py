@@ -223,8 +223,12 @@ class AsyncVLAShRunner:
         current = self._current
         if current is None:
             raise RuntimeError("cannot project state without an active chunk")
+        # ``action_horizon`` limits the actions that the foreground can
+        # execute.  Project only that visible prefix so unserved model output
+        # cannot influence the next observation's state.
+        active_actions = current.actions[:self._horizon(current.actions)]
         projected, count = self.project_state(
-            state, current.actions, start_index=self._idx)
+            state, active_actions, start_index=self._idx)
         snapshot = self._observation_snapshotter(observation)
         prepared = self._state_setter(snapshot, projected)
         self.stats.chunks_started += 1
