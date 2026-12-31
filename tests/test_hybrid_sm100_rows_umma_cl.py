@@ -263,7 +263,7 @@ def _mlp_chain(hy, R, gen, layers=6):
     h0 = (torch.randn(16, H, device="cuda", generator=gen) * 2).to(BF16)
     h, xn, qa, qd = h0.clone(), torch.zeros(16, H, dtype=BF16, device="cuda"), _Operand(H), _Operand(I)
 
-    def run(s):
+    def run(s, h=h):
         for _ in range(layers):
             hy.call("frt_hy_norm_quant_rows_fp4_static", h.data_ptr(), H, R, H, nw.data_ptr(), 1e-6, 1.0, xn.data_ptr(), H,
                     gu.act_scale.data_ptr(), *(t.data_ptr() for t in qa.bits()), s.cuda_stream, 1)
@@ -293,3 +293,41 @@ def test_chain_in_a_graph_repeats(hy, R):
             bad += (h != ref).any()
         s.synchronize()
     assert bad.item() == 0
+
+
+@pytest.mark.skipif(not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"), reason="needs torch.cuda.CUDAGraph(keep_graph=True)")
+def test_a_graph_of_cluster_launches_runs_on_other_buffers(hy):
+    """core/cuda_graph_rebind.py on these launches (the shared passes' graphs are pointed at other sessions): the updated
+    nodes keep their cluster, and hold the parameters of a capture made on the other buffers."""
+    from flash_rt.core.cuda_graph_rebind import GraphRebind
+    R = 4
+    h, h0, run = _mlp_chain(hy, R, torch.Generator(device="cuda").manual_seed(17), layers=3)
+    others = [h0.flip(0).clone(), (h0 * 0.5).clone()]
+    s = torch.cuda.Stream()
+
+    def capture(buf):
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+            run(s, buf)
+        g.instantiate()
+        return g
+
+    want = []
+    with torch.cuda.stream(s):
+        for start in [h0] + others:
+            buf = start.clone()
+            run(s, buf)
+            want.append(buf)
+        s.synchronize()
+        g = capture(h)
+        rb = GraphRebind(g, [h], set_nodes=hy.lib().frt_hy_graph_set_nodes)
+        direct = capture(others[0])
+        assert rb.check(direct, [others[0]]) == rb.n_addresses > 0
+        for _ in range(3):
+            bufs = [b.clone() for b in [h0] + others]
+            for b in bufs:
+                rb.apply([b])
+                g.replay()
+            s.synchronize()
+            for b, w in zip(bufs, want):
+                assert not torch.equal(w, h0) and torch.equal(b, w)
