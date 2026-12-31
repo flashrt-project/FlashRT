@@ -71,6 +71,18 @@ def _bind_sm100(lib):
     lib.frt_hy_rows_mx8_umma.restype = I
     lib.frt_hy_rows_umma.argtypes = [P, P]
     lib.frt_hy_rows_umma.restype = I
+    lib.frt_hy_rows_umma_cl.argtypes = [P, P]                  # csrc/hybrid_sm100/rows_umma_cl.cu
+    lib.frt_hy_rows_umma_cl.restype = I
+    lib.frt_hy_rows_umma_cl_knob.argtypes = [I, I]
+    lib.frt_hy_rows_umma_cl_knob.restype = I
+    for bit, name, cl in ((1, "frt_hy_rows_fp4", "frt_hy_rows_fp4_umma_cl"),
+                          (2, "frt_hy_rows_mx8_umma", "frt_hy_rows_mx8_umma_cl")):
+        if UMMA_CLUSTER & bit:   # this format's calls take the kernel with a cluster per tile
+            f = getattr(lib, cl)
+            f.argtypes, f.restype = getattr(lib, name).argtypes, I
+            setattr(lib, name, f)
+    lib.frt_hy_rows_umma_cl_knob(6, UMMA_CLUSTER_MIN_ROWS)   # FRT_HY_UMMA_CL_MIN_ROWS
+    hy.ROWS_FP4_PDL = UMMA_GIVEN_PDL
     lib.frt_hy_copy_rows.argtypes = [P, I, P, I, I, I, P, I]   # csrc/hybrid_sm100/copy_rows.cu
     lib.frt_hy_copy_rows.restype = I
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
@@ -128,6 +140,67 @@ def rows_umma(pw, y: torch.Tensor, R: int, epi: int, stream, mode: int, x: torch
         raise RuntimeError(f"frt_hy_rows_umma failed ({rc})")
 
 
+class RowsUmmaClArgs(ctypes.Structure):
+    """frt_hy_rows_umma_cl_args (csrc/hybrid_sm100/rows_umma_cl.h)."""
+    _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    _fields_ = [("format", _I), ("w", _P), ("w_sf", _P), ("R", _I), ("N", _I), ("K", _I), ("xq", _P), ("xsf", _P),
+                ("xgs", _P), ("ldx", _I), ("y", _P), ("ldy", _I), ("epilogue", _I), ("seg_end", _I * 4),
+                ("seg_scale", _F * 4), ("row_scale", _P), ("ctas", _I), ("pqs", _P), ("gs", _P), ("oq", _P),
+                ("osf", _P), ("ogs", _P), ("ldo", _I), ("pdl", _I)]
+
+
+UMMA_CL_SWIGLU_FP4, UMMA_CL_SWIGLU_BF16 = 16, 17   # FRT_HY_UMMA_CL_SWIGLU_*
+
+
+def rows_umma_cl(pw, q, y, R: int, epi: int, stream, ctas: int = 0, swiglu=None, pdl: int = 1):
+    """One tcgen05 rows GEMM with a CTA cluster per output tile (frt_hy_rows_umma_cl) of pw and the rows q into
+    y [R, N]: the quantized scratch for an NVFP4 (with its units copy) or FP8 weight, the BF16 rows [R, K] themselves
+    for a BF16 weight; ctas: blocks per tile (0: by the shape). swiglu: pw is [gate | up] and the kernel writes the
+    next product's operand in place of y -- (pqs, the next weight's act_scale, its quantized scratch): NVFP4
+    (frt_hy_silu_quant_rows_fp4_static's values); (pqs or None, None, BF16 rows [R, N / 2]): BF16
+    (frt_hy_silu_mul_scaled's or frt_hy_silu_mul's)."""
+    a = RowsUmmaClArgs()
+    a.format, a.R, a.N, a.K, a.ctas, a.pdl = pw.fmt, R, pw.N, pw.K, ctas, pdl
+    if pw.fmt == hy.BF16:
+        a.w, a.xq, a.ldx = pw.data.data_ptr(), q.data_ptr(), q.stride(0)
+    else:
+        a.xq, a.xsf = q.xq.data_ptr(), q.xsf.data_ptr()
+    if pw.fmt == hy.NVFP4:
+        a.w, a.w_sf, a.xgs = pw.units.data_ptr(), pw.units_sf.data_ptr(), q.xgs.data_ptr()
+    elif pw.fmt == hy.FP8:
+        a.w = pw.data.data_ptr()
+    if swiglu is not None and swiglu[1] is None:
+        pqs, _, o = swiglu
+        a.epilogue, a.oq, a.ldo = UMMA_CL_SWIGLU_BF16, o.data_ptr(), o.stride(0)
+        a.pqs = pqs.data_ptr() if pqs is not None else None
+    elif swiglu is not None:
+        pqs, gs, o = swiglu
+        a.epilogue, a.pqs, a.gs = UMMA_CL_SWIGLU_FP4, pqs.data_ptr(), gs.data_ptr()
+        a.oq, a.osf, a.ogs = o.xq.data_ptr(), o.xsf.data_ptr(), o.xgs.data_ptr()
+    else:
+        a.y, a.ldy, a.epilogue = y.data_ptr(), y.stride(0), epi
+    for i, (e, sc) in enumerate(zip(pw.seg_end, pw.seg_scale)):
+        a.seg_end[i], a.seg_scale[i] = e, sc
+    a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
+    rc = hy.lib().frt_hy_rows_umma_cl(ctypes.byref(a), stream.cuda_stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_rows_umma_cl failed ({rc})")
+
+
+# VALUE-CHANGING (another split of a tile's K, so another order of the FP32 sums), off by default: the tcgen05 rows
+# calls of NVFP4 weights (1) and of FP8 weights (2) take their operand from the quantization kernels and run with a CTA
+# cluster per output tile (csrc/hybrid_sm100/rows_umma_cl.cu); which calls are tcgen05 rows calls stays with
+# LinearOptions.fp4_rows / fp8_rows and UMMA_MAX_ROWS. 4: so do the calls of up to 16 rows of BF16 weights, on the BF16
+# rows as they are, in place of the shared rows GEMM. The bits add up. Read when the library is bound
+UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "0"))
+# ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0
+UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1"))
+# frt_hy_rows_umma on a given NVFP4 operand as a dependent launch (same values; 0: as the shared layer launches its own
+# rows kernel, after the operand's kernel has finished)
+UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))
+# with UMMA_CLUSTER's NVFP4 bit: gate|up's epilogue writes down's NVFP4 operand (the values of the SwiGLU + quantization
+# kernel between the two, which is then not launched)
+UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "0")))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
@@ -153,6 +226,8 @@ class Linear(hy.Linear):
         return R <= UMMA_MAX_ROWS and super()._fp8_rows(pw, R)
 
     def _inline(self, R: int) -> bool:
+        if R >= UMMA_CLUSTER_MIN_ROWS and any(UMMA_CLUSTER & (1 if p.w.fmt == hy.NVFP4 else 2) for p in self.parts):
+            return False   # the cluster kernel takes a given operand
         return INLINE and R <= INLINE_MAX_ROWS and all(
             self._fp8_rows(p.w, R) or (self._fp4_rows(p.w, R) and self._static(p.w)) for p in self.parts)
 
@@ -163,12 +238,24 @@ class Linear(hy.Linear):
             rows_umma(gm.w, y[:, col:col + gm.w.N], R, epi, s, mode, **kw)
             col += gm.w.N
 
+    def _bf16_cluster(self, R: int) -> bool:
+        return bool(UMMA_CLUSTER & 4) and UMMA_CLUSTER_MIN_ROWS <= R <= self.ROWS_MAX and all(
+            p.w.fmt == hy.BF16 and p.w.K % 64 == 0 for p in self.parts)
+
     def __call__(self, x, y, R, epi=hy.EPI_BF16, stream=None):
+        if self._bf16_cluster(R) and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0:
+            s, col = stream or torch.cuda.current_stream(), 0
+            for gm in self.parts:
+                rows_umma_cl(gm.w, x, y[:, col:col + gm.w.N], R, epi, s)
+                col += gm.w.N
+            return
         if not self._inline(R):
             return super().__call__(x, y, R, epi, stream)
         self._each(y, R, epi, stream, UMMA_BF16, x=x)
 
     def norm_ok(self, R: int) -> bool:
+        if self._bf16_cluster(R):   # the norm on its own kernel, then the rows
+            return False
         if self._inline(R):
             return all(p.w.K <= 5120 for p in self.parts)
         return super().norm_ok(R)
@@ -183,6 +270,19 @@ class Linear(hy.Linear):
 
     def fp4_static_ok(self, R: int) -> bool:   # the operand kernels of that path are inside the GEMM here
         return not self._inline(R) and super().fp4_static_ok(R)
+
+    def swiglu_ok(self, down, R: int) -> bool:
+        """call_swiglu applies: this is [gate | up] and `down` reads its activation, both W4A4 at R rows on their
+        static scales, with the cluster kernel and UMMA_SWIGLU on."""
+        return (UMMA_SWIGLU and bool(UMMA_CLUSTER & 1) and R >= UMMA_CLUSTER_MIN_ROWS and self.fp4_static_ok(R) and down.fp4_static_ok(R)
+                and self.parts[0].w.N == 2 * down.parts[0].w.K)
+
+    def call_swiglu(self, down, pqs, R: int, stream=None):
+        """[gate | up] of the operand in fp4_operand() straight into the operand down.call_quantized reads: the values
+        of call_quantized into BF16 rows, then frt_hy_silu_quant_rows_fp4_static; requires swiglu_ok(down, R)."""
+        pw, dw = self.parts[0].w, down.parts[0].w
+        rows_umma_cl(pw, self.fp4_operand(pw.data.device), None, R, 0, stream or torch.cuda.current_stream(),
+                     swiglu=(pqs, dw.act_scale, down.fp4_operand(dw.data.device)))
 
     def mlp_down(self, gu, pqs, y, R, epi, stream=None) -> bool:
         """hy.Linear.mlp_down; at R <= 16 rows the down projection takes bf16(silu(g) * u * pqs) of gu inside its

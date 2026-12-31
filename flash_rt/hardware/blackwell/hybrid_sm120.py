@@ -830,6 +830,10 @@ class Linear:
         pw = self.parts[0].w
         _rows_fp4(pw, _fp4_scratch(pw.K, y.device), y, R, epi, s)
 
+    def swiglu_ok(self, down: "Linear", R: int) -> bool:
+        """This [gate | up] writes the operand down.call_quantized reads itself (call_swiglu: a target's kernel)."""
+        return False
+
     def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
         """The down projection of R > 16 rows straight from the gate|up product gu: the activation
         bf16(silu(g) * u * pqs) is quantized to the static NVFP4 operand in one kernel (never stored in BF16), then
@@ -997,6 +1001,10 @@ def _rows_mx8(pw: PackedWeight, q: _Mx8Scratch, y: torch.Tensor, R: int, epi: in
         raise RuntimeError(f"frt_hy_rows_mx8_umma failed ({rc})")
 
 
+# rows FP4 GEMMs on a given operand as dependent launches; a target whose kernel gains by it sets this when it binds
+ROWS_FP4_PDL = 0
+
+
 def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: int, s):
     a = RowsFp4Args()
     a.units, a.units_sf = pw.units.data_ptr(), pw.units_sf.data_ptr()
@@ -1005,7 +1013,7 @@ def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: in
     a.y, a.ldy, a.epilogue = y.data_ptr(), y.stride(0), epi
     for i, (e, sc) in enumerate(zip(pw.seg_end, pw.seg_scale)):
         a.seg_end[i], a.seg_scale[i] = e, sc
-    a.pdl = 0
+    a.pdl = ROWS_FP4_PDL if PDL else 0
     a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
     rc = lib().frt_hy_rows_fp4(ctypes.byref(a), s.cuda_stream)
     if rc:
