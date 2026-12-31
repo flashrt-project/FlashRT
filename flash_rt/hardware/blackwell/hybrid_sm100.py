@@ -84,7 +84,9 @@ def _bind_sm100(lib):
     lib.frt_hy_put_host_seq.restype = I
     lib.frt_hy_df_block_begin.argtypes = [P] * 8 + [ctypes.c_float, P, P, P, I, I, P, I]
     lib.frt_hy_df_block_begin.restype = I
-    hy._PDL_LAST.update(("frt_hy_put_host_seq", "frt_hy_df_block_begin"))
+    lib.frt_hy_df_topk_v3.argtypes = [P, I, I, I] + [P] * 8 + [I, ctypes.c_float, P, P, P, P, I]   # draft_select.cu
+    lib.frt_hy_df_topk_v3.restype = I
+    hy._PDL_LAST.update(("frt_hy_put_host_seq", "frt_hy_df_block_begin", "frt_hy_df_topk_v3"))
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
     lib.frt_hy_graph_set_nodes.argtypes = [P, P, ctypes.c_size_t, P, P, ctypes.c_size_t]
     lib.frt_hy_graph_set_nodes.restype = I
