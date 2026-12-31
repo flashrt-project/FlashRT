@@ -11,7 +11,10 @@
 // the owner's barrier. The owner adds the parts in block order (deterministic, whatever the order of arrival).
 //
 // FRT_HY_UMMA_CL_SWIGLU_FP4 pairs the tiles t of gate and of up in one cluster: an owner then has gate and up of the same
-// columns and writes the next product's NVFP4 operand (frt_hy_silu_quant_rows_fp4_static's values).
+// columns and writes the next product's NVFP4 operand (frt_hy_silu_quant_rows_fp4_static's values);
+// FRT_HY_UMMA_CL_SWIGLU_BF16 its BF16 rows (frt_hy_silu_mul's, or with pqs frt_hy_silu_mul_scaled's).
+//
+// BF16 weights take the BF16 rows as they are (kind::f16, no scale factors: 64 elements of K per stage).
 #include <cuda.h>
 
 #include <cstdlib>
@@ -107,7 +110,8 @@ struct Params {
   const float* row_scale;
   const __nv_bfloat16* pqs;     // the SwiGLU operand (FRT_HY_UMMA_CL_SWIGLU_FP4)
   const float* gs;
-  uint8_t* oq;
+  uint8_t* oq;                  // ([R][ldo] BF16 with FRT_HY_UMMA_CL_SWIGLU_BF16)
+  int ldo;
   uint8_t* osf;
   float* ogs;
 #ifdef FRT_HY_UMMA_PROBE
@@ -162,17 +166,17 @@ __device__ __forceinline__ uint8_t quant_fp4(float* v, float gs, uint2* codes) {
   return sq;
 }
 
-// FMT: FRT_HY_NVFP4 / FRT_HY_FP8; NB: activation rows of the MMA (8 or 16)
+// FMT: FRT_HY_NVFP4 / FRT_HY_FP8 / FRT_HY_BF16; NB: activation rows of the MMA (8 or 16)
+constexpr int kSfCols = 16 + 4 * kSfCopies;   // the weight's (16), the activation's
 template <int FMT, int NB>
 struct Shape {
-  static constexpr bool fp4 = FMT == FRT_HY_NVFP4;
+  static constexpr bool fp4 = FMT == FRT_HY_NVFP4, fp8 = FMT == FRT_HY_FP8;   // else BF16 on both sides, no scales
   static constexpr int weight = fp4 ? 16384 + 2048 : 16384;  // a weight box (and an NVFP4 weight's scale factors)
   static constexpr int act = NB * 128;                        // the activation's codes of a stage
   static constexpr int stage = weight + act;
-  static constexpr int sfb_stage = fp4 ? kSfCopies * 256 : 256;   // the activation's scale factors of a stage
+  static constexpr int sfb_stage = fp4 ? kSfCopies * 256 : fp8 ? 256 : 0;   // the activation's scale factors of a stage
+  static constexpr int sf_cols = fp4 || fp8 ? kSfCols : 0;                   // TMEM columns of a stage's scale factors
 };
-
-constexpr int kSfCols = 16 + 4 * kSfCopies;   // TMEM columns of a stage's scale factors: the weight's, the activation's
 
 // block `rank` of P owns the outputs [own_first(rank), own_first(rank + 1)) of a tile
 __device__ __forceinline__ int own_first(int rank, int P) { return 128 * rank / P; }
@@ -184,8 +188,9 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
                                                               const __grid_constant__ CUtensorMap tmSW,
                                                               const __grid_constant__ CUtensorMap tmX, Params p) {
   using Sh = Shape<FMT, NB>;
-  // E2M1 x E2M1 with UE4M3 scales, or E4M3 x E4M3 with UE8M0 scales; K-major operands, N = NB, M = 128
-  constexpr uint32_t kIdesc = (Sh::fp4 ? (1u << 7) | (1u << 10) : (1u << 23)) | ((uint32_t)(NB / 8) << 17) | (8u << 24);
+  // E2M1 x E2M1 with UE4M3 scales, E4M3 x E4M3 with UE8M0 scales, or BF16 x BF16; K-major operands, FP32 sums, N = NB,
+  // M = 128
+  constexpr uint32_t kIdesc = (Sh::fp4 ? (1u << 7) | (1u << 10) : Sh::fp8 ? (1u << 23) : (1u << 4) | (1u << 7) | (1u << 10)) | ((uint32_t)(NB / 8) << 17) | (8u << 24);
   extern __shared__ uint8_t raw[];
   uint8_t* base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw) + 1023) & ~uintptr_t(1023));
   const int S = p.L.S, P = p.P, C = p.C, Q = p.Q;
@@ -245,11 +250,11 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     if (SWIGLU) {
       if (tid < own) {
         wsc[128 + tid] = wscale(p, (tile0 + p.half) * 128 + o0 + tid);
-        pqs[tid] = bf2f(p.pqs[tile0 * 128 + o0 + tid]);
+        pqs[tid] = p.pqs ? bf2f(p.pqs[tile0 * 128 + o0 + tid]) : 1.f;
       }
     }
   }
-  if constexpr (!Sh::fp4) {
+  if constexpr (Sh::fp8) {
     if (tid < 32)    // UE8M0 127 = 2^0
       *reinterpret_cast<uint4*>(base + p.L.o_unit + tid * 16) = make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu);
   }
@@ -297,7 +302,7 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
   // source layout: one load each, four at a time together.
   constexpr int kLoads = 4;
 #pragma unroll 1
-  for (int i0 = tid; i0 < n * NB; i0 += 128 * kLoads) {
+  for (int i0 = tid; Sh::sfb_stage > 0 && i0 < n * NB; i0 += 128 * kLoads) {
     uint4 sw[kLoads];
 #pragma unroll
     for (int j = 0; j < kLoads; ++j) {
@@ -345,19 +350,19 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     const int q = warp - 1;
     const uint32_t tD = t0 + 16 * q;
     const uint32_t tUnit = t0 + 32;
-    if constexpr (!Sh::fp4) sf_to_tmem(tUnit, sUnit);    // (two issuers: the same bytes twice)
+    if constexpr (Sh::fp8) sf_to_tmem(tUnit, sUnit);    // (two issuers: the same bytes twice)
     for (int it = q; it < n; it += Q) {
       const int slot = it % S;
       const uint32_t st = sbase + slot * Sh::stage;
       JITTER(4);
       mbar_wait(BAR_FULL(slot), (it / S) & 1);
-      const uint32_t tSFA = t0 + 36 + kSfCols * slot, tSFB = tSFA + 16;
+      const uint32_t tSFA = t0 + 36 + Sh::sf_cols * slot, tSFB = tSFA + 16;
       if constexpr (Sh::fp4) {
 #pragma unroll
         for (int b = 0; b < 4; ++b) sf_to_tmem(tSFA + 4 * b, st + 16384 + 512 * b);
 #pragma unroll
         for (int b = 0; b < kSfCopies; ++b) sf_to_tmem(tSFB + 4 * b, sSFB + it * Sh::sfb_stage + 256 * b);
-      } else {
+      } else if constexpr (Sh::fp8) {
         sf_to_tmem(tSFB, sSFB + it * 256);
       }
 #pragma unroll
@@ -368,6 +373,10 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
           asm volatile("{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n"
                        " tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0], %1, %2, %3, [%5], [%6], p;\n}\n"
                        ::"r"(tD), "l"(da), "l"(db), "r"(kIdesc), "r"(acc), "r"(tSFA + 4 * b), "r"(tSFB + kSfCopies * b));
+        } else if constexpr (!Sh::fp8) {
+          asm volatile("{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n"
+                       " tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}\n"
+                       ::"r"(tD), "l"(da), "l"(db), "r"(kIdesc), "r"(acc));
         } else {   // one scale per 32 elements: byte b of the stage's word (the activation's scale factor id)
           asm volatile("{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n"
                        " tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%5], [%6], p;\n}\n"
@@ -473,7 +482,7 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
   } else {
     // one block of 16 columns of one row per item: gate and up as this product's BF16 rows would hold them, then
     // frt_hy_silu_quant_rows_fp4_static's arithmetic
-    const float gs = *p.gs;
+    const float gs = p.gs ? *p.gs : 1.f;
     const int I = p.N / 2, blks = own / 16;
 #pragma unroll 1
     for (int i = tid; i < blks * p.R; i += 128) {
@@ -495,6 +504,14 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
         v[k] = round_bf16(mv * pqs[out]);
       }
       const int blk = (tile0 * 128 + o0) / 16 + b;
+      if (p.epilogue == FRT_HY_UMMA_CL_SWIGLU_BF16) {   // the next product takes the BF16 rows themselves
+        uint4* o = reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.oq) + (size_t)r * p.ldo + blk * 16);
+#pragma unroll
+        for (int k = 0; k < 2; ++k)
+          o[k] = make_uint4(pack_bf16x2(v[8 * k], v[8 * k + 1]), pack_bf16x2(v[8 * k + 2], v[8 * k + 3]),
+                            pack_bf16x2(v[8 * k + 4], v[8 * k + 5]), pack_bf16x2(v[8 * k + 6], v[8 * k + 7]));
+        continue;
+      }
       uint2 codes;
       const uint8_t sq = quant_fp4(v, gs, &codes);
       *reinterpret_cast<uint2*>(p.oq + (size_t)r * (I / 2) + blk * 8) = codes;
@@ -514,7 +531,7 @@ typedef CUresult (*EncodeTiledFn)(CUtensorMap*, CUtensorMapDataType, cuuint32_t,
                                   CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 
 bool tensor_map(CUtensorMap* m, CUtensorMapDataType dt, int elem, const void* p, long long row_bytes, long long rows,
-                int box_elems, int box_rows, CUtensorMapSwizzle sw) {
+                int box_elems, int box_rows, CUtensorMapSwizzle sw, long long stride = 0) {
   static EncodeTiledFn fn = [] {
     void* fp = nullptr;
     cudaDriverEntryPointQueryResult q;
@@ -523,7 +540,7 @@ bool tensor_map(CUtensorMap* m, CUtensorMapDataType dt, int elem, const void* p,
   }();
   if (!fn) return false;
   cuuint64_t dims[2] = {(cuuint64_t)(row_bytes / elem), (cuuint64_t)rows};
-  cuuint64_t strides[1] = {(cuuint64_t)row_bytes};
+  cuuint64_t strides[1] = {(cuuint64_t)(stride ? stride : row_bytes)};
   cuuint32_t box[2] = {(cuuint32_t)box_elems, (cuuint32_t)box_rows};
   cuuint32_t es[2] = {1, 1};
   return fn(m, dt, 2, const_cast<void*>(p), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, sw,
@@ -555,11 +572,11 @@ int layout(int nmax, int P, int Q, int smax, int budget, Layout* L) {
     L->S = S;
     L->o_sfb = S * Sh::stage;
     L->o_unit = L->o_sfb + nmax * Sh::sfb_stage + 256;
-    L->o_recv = L->o_unit + (Sh::fp4 ? 0 : 512);
+    L->o_recv = L->o_unit + (Sh::fp8 ? 512 : 0);
     L->o_stat = L->o_recv + (P > 1 ? P * NB * ((127 + P) / P) * 4 : 0);
     L->o_bars = L->o_stat + (256 + 16 + 128) * 4;
     L->o_misc = L->o_bars + 8 * (2 * S + 3);
-    L->tmem = 36 + kSfCols * S <= 128 ? 128 : 256;
+    L->tmem = !Sh::sf_cols ? 32 : 36 + kSfCols * S <= 128 ? 128 : 256;
     const int bytes = L->o_misc + 16 + 1024;   // + alignment to 1024
     if (bytes <= budget) return bytes;
   }
@@ -591,12 +608,16 @@ cudaError_t go(const CUtensorMap& tw, const CUtensorMap& tsw, const CUtensorMap&
 
 template <int FMT>
 int launch(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
-  constexpr bool fp4 = FMT == FRT_HY_NVFP4;
-  const bool swiglu = a->epilogue == FRT_HY_UMMA_CL_SWIGLU_FP4;
-  const int row_bytes = fp4 ? a->K / 2 : a->K, tiles = (a->N + 127) / 128, stages = row_bytes / 128;
+  constexpr bool fp4 = FMT == FRT_HY_NVFP4, bf16 = FMT == FRT_HY_BF16;
+  const bool swiglu_fp4 = a->epilogue == FRT_HY_UMMA_CL_SWIGLU_FP4;
+  const bool swiglu = swiglu_fp4 || a->epilogue == FRT_HY_UMMA_CL_SWIGLU_BF16;
+  const int row_bytes = fp4 ? a->K / 2 : bf16 ? 2 * a->K : a->K, tiles = (a->N + 127) / 128, stages = row_bytes / 128;
   if (a->R < 1 || a->R > 16 || row_bytes % 128 || (fp4 && a->N % 128) || stages < 1) return 1;
-  if (((uintptr_t)a->xsf & 15) || (fp4 && !a->xgs)) return 1;
-  if (swiglu && (a->N % 256 || !a->pqs || !a->gs || !a->oq || !a->osf || !a->ogs)) return 1;
+  if (!bf16 && (((uintptr_t)a->xsf & 15) || (fp4 && !a->xgs))) return 1;
+  if (bf16 && (((uintptr_t)a->xq & 15) || a->ldx % 8 || a->ldx < a->K)) return 1;
+  if (swiglu && (a->N % 256 || !a->oq)) return 1;
+  if (swiglu_fp4 && (!a->pqs || !a->gs || !a->osf || !a->ogs)) return 1;
+  if (swiglu && !swiglu_fp4 && (((uintptr_t)a->oq & 15) || a->ldo % 8 || a->ldo < a->N / 2)) return 1;
   if (!swiglu && !a->y) return 1;
   const int* k = knobs();
   Params p = {};
@@ -624,7 +645,7 @@ int launch(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
   for (int i = 0; i < 4; ++i) { p.seg_end[i] = a->seg_end[i]; p.seg_scale[i] = a->seg_scale[i]; }
   p.row_scale = (const float*)a->row_scale;
   p.pqs = (const __nv_bfloat16*)a->pqs; p.gs = a->gs;
-  p.oq = (uint8_t*)a->oq; p.osf = (uint8_t*)a->osf; p.ogs = a->ogs;
+  p.oq = (uint8_t*)a->oq; p.ldo = a->ldo; p.osf = (uint8_t*)a->osf; p.ogs = a->ogs;
 #ifdef FRT_HY_UMMA_PROBE
   if (g_probe && g_probe_left >= (long long)blocks * 16) {
     p.probe = g_probe; g_probe += (long long)blocks * 16; g_probe_left -= (long long)blocks * 16;
@@ -638,7 +659,9 @@ int launch(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
   if (!bytes) return 1;
   CUtensorMap tw, tsw = {}, tx;
   if (!tensor_map(&tw, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, a->w, row_bytes, a->N, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B)) return 4;
-  if (!tensor_map(&tx, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, a->xq, row_bytes, 16, 128, NB, CU_TENSOR_MAP_SWIZZLE_128B)) return 4;
+  if (!tensor_map(&tx, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, a->xq, row_bytes, bf16 ? a->R : 16, 128, NB,
+                  CU_TENSOR_MAP_SWIZZLE_128B, bf16 ? 2ll * a->ldx : 0))   // (rows past R: zeros)
+    return 4;
   if (fp4 && !tensor_map(&tsw, CU_TENSOR_MAP_DATA_TYPE_UINT64, 8, a->w_sf, (long long)(a->K / 64) * 512, tiles, 256, 1,
                          CU_TENSOR_MAP_SWIZZLE_NONE))
     return 4;
@@ -669,6 +692,7 @@ extern "C" int frt_hy_rows_umma_cl_knob(int knob, int value) {
 extern "C" int frt_hy_rows_umma_cl(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
   if (a->format == FRT_HY_NVFP4) return launch<FRT_HY_NVFP4>(a, s);
   if (a->format == FRT_HY_FP8) return launch<FRT_HY_FP8>(a, s);
+  if (a->format == FRT_HY_BF16) return launch<FRT_HY_BF16>(a, s);
   return 1;
 }
 
@@ -681,7 +705,7 @@ extern "C" int frt_hy_rows_fp4_umma_cl(const frt_hy_rows_fp4_args* a, cudaStream
   for (int i = 0; i < 4; ++i) { u.seg_end[i] = a->seg_end[i]; u.seg_scale[i] = a->seg_scale[i]; }
   u.row_scale = a->row_scale;
   u.pdl = 1;   // the shared layer asks for none (its own rows kernel lost by it); this one's prologue is made for it
-  return u.epilogue == FRT_HY_UMMA_CL_SWIGLU_FP4 ? 1 : launch<FRT_HY_NVFP4>(&u, s);
+  return u.epilogue >= FRT_HY_UMMA_CL_SWIGLU_FP4 ? 1 : launch<FRT_HY_NVFP4>(&u, s);
 }
 
 extern "C" int frt_hy_rows_mx8_umma_cl(const void* w, const void* xq, const void* xsf, int R, int N, int K, void* y, int ldy,
@@ -694,5 +718,5 @@ extern "C" int frt_hy_rows_mx8_umma_cl(const void* w, const void* xq, const void
   u.y = y; u.ldy = ldy; u.epilogue = epilogue;
   for (int i = 0; i < 4; ++i) { u.seg_end[i] = seg_end[i]; u.seg_scale[i] = seg_scale[i]; }
   u.row_scale = row_scale; u.pdl = pdl;
-  return u.epilogue == FRT_HY_UMMA_CL_SWIGLU_FP4 ? 1 : launch<FRT_HY_FP8>(&u, s);
+  return u.epilogue >= FRT_HY_UMMA_CL_SWIGLU_FP4 ? 1 : launch<FRT_HY_FP8>(&u, s);
 }

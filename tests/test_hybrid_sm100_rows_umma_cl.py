@@ -1,8 +1,8 @@
 """The tcgen05 rows GEMM with a CTA cluster per output tile (libflashrt_hybrid_sm100, csrc/hybrid_sm100/rows_umma_cl.cu)
-against an FP64 product of the decoded operands: W4A4 and W8A8, every epilogue, 1..16 rows, 1..8 blocks per tile. A
+against an FP64 product of the decoded operands: W4A4, W8A8 and BF16, every epilogue, 1..16 rows, 1..8 blocks per tile. A
 row's bits do not depend on the other rows, on how many there are, on the pacing knobs or on the launch (eager,
-captured, back to back). The epilogue that writes the next product's NVFP4 operand against the product into BF16 rows
-and the kernel that makes the operand from them, bit for bit."""
+captured, back to back). The epilogues that write the next product's operand (NVFP4, BF16) against the product into BF16
+rows and the kernel that makes the operand from them, bit for bit."""
 import ctypes
 
 import pytest
@@ -155,6 +155,74 @@ def test_swiglu_operand_is_the_product_then_the_operand_kernel(hy, N, K, ctas, R
         assert a.xq.any() and a.xsf.any()
         for u, v in zip(a.bits(), b.bits()):
             assert torch.equal(u, v)
+
+
+# ------------------------------------------------------------------------------------------------ BF16 weights
+def _bf16_weight(hy, N, K, gen, row_scale=False, segs=None):
+    w = (torch.randn(N, K, device="cuda", generator=gen) * 0.05).to(BF16)
+    pw = hy.PackedWeight(hy.BF16, w.reshape(-1), None, N, K, segs or [(N, 1.0)])
+    ws = torch.ones(N, dtype=F64, device="cuda")
+    if row_scale:
+        pw.row_scale = (torch.rand(N, device="cuda", generator=gen) + 0.5).to(F32)
+        ws = pw.row_scale.to(F64)
+    elif segs:
+        ws[: segs[0][0]] = torch.tensor(segs[0][1], dtype=F32).to(F64)
+    return pw, w, ws
+
+
+@pytest.mark.parametrize("N,K", [(128, 64), (4096, 4096), (24576, 4096), (4096, 12288), (10240, 4096), (200, 2048), (12352, 4096)])
+@pytest.mark.parametrize("R", [1, 3, 4, 8, 9, 12, 16])
+@pytest.mark.parametrize("row_scale", [False, True])
+def test_bf16_product(hy, N, K, R, row_scale):
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R)
+    pw, w, ws = _bf16_weight(hy, N, K, gen, row_scale, None if row_scale or N < 256 else [(N // 2, 0.37), (N, 1.0)])
+    x = (torch.randn(R, K + 8, device="cuda", generator=gen) * 2).to(BF16)   # a row stride wider than K
+    ref = (x[:, :K].to(F64) @ w.to(F64).T) * ws[None]
+    mag = (x[:, :K].to(F64).abs() @ w.to(F64).abs().T) * ws[None].abs()
+    _check(hy, pw, x, ref, mag, N, R, gen, 0)
+
+
+@pytest.mark.parametrize("N,K", [(24576, 4096), (4096, 12288), (12352, 4096)])
+@pytest.mark.parametrize("fmt", ["bf16", "mx8"])
+def test_rows_of_bf16_and_mx8_products_are_independent(hy, N, K, fmt):
+    gen = torch.Generator(device="cuda").manual_seed(N + K)
+    if fmt == "bf16":
+        pw, _, _ = _bf16_weight(hy, N, K, gen)
+        x = (torch.randn(16, K, device="cuda", generator=gen) * 2).to(BF16)
+        rows = lambda R: x[:R].contiguous()
+    else:
+        pw, x, _, _ = _mx8_case(hy, N, K, 16, gen, True)
+
+        def rows(R):
+            q = hy._mx8_scratch(K, torch.device("cuda", 0))
+            q.xq.random_(0, 0x70)
+            hy.call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, K, q.xq.data_ptr(), q.xsf.data_ptr(),
+                    torch.cuda.current_stream().cuda_stream, 0)
+            return q
+    full = _run(hy, pw, rows(16), 16, hy.EPI_F32, N)
+    for R in (1, 3, 4, 8, 9, 12, 16):
+        assert torch.equal(_run(hy, pw, rows(R), R, hy.EPI_F32, N), full[:R]), R
+
+
+@pytest.mark.parametrize("N,K,ctas", [(24576, 4096, 1), (24576, 4096, 2), (24576, 4096, 4), (256, 64, 1)])
+@pytest.mark.parametrize("R", [1, 3, 8, 9, 16])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_swiglu_bf16_rows_are_the_product_then_the_swiglu_kernel(hy, N, K, ctas, R, scaled):
+    gen = torch.Generator(device="cuda").manual_seed(N + K + R)
+    I, s = N // 2, torch.cuda.current_stream()
+    pw, _, _ = _bf16_weight(hy, N, K, gen, segs=[(I, 0.37), (N, 0.9)])
+    x = (torch.randn(R, K, device="cuda", generator=gen)).to(BF16)
+    pqs = (torch.rand(I, device="cuda", generator=gen) + 0.5).to(BF16) if scaled else None
+    gu = _run(hy, pw, x, R, hy.EPI_BF16, N, ctas)
+    a = torch.zeros(R, I + 8, dtype=BF16, device="cuda")
+    if scaled:
+        hy.call("frt_hy_silu_mul_scaled", gu.data_ptr(), N, pqs.data_ptr(), a.data_ptr(), I + 8, R, I, s.cuda_stream, 0)
+    else:
+        hy.call("frt_hy_silu_mul", gu.data_ptr(), N, a.data_ptr(), I + 8, R, I, s.cuda_stream, 0)
+    b = torch.zeros_like(a)
+    _s100().rows_umma_cl(pw, x, None, R, 0, s, ctas=ctas, swiglu=(pqs, None, b))
+    torch.cuda.synchronize()
+    assert a.any() and torch.equal(a, b)
 
 
 def _mlp_chain(hy, R, gen, layers=6):

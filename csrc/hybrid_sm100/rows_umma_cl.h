@@ -12,19 +12,24 @@ extern "C" {
 // epilogue, besides FRT_HY_EPI_F32 / _BF16 / _ADD (hybrid_sm120.h): the NVFP4 operand of the product after a gated MLP's
 // [gate | up] (N = 2 I): the values frt_hy_silu_quant_rows_fp4_static makes from this product's BF16 rows
 #define FRT_HY_UMMA_CL_SWIGLU_FP4 16
+// ... or its BF16 rows, bf16(bf16(silu(gate)) * up) (frt_hy_silu_mul's values), times pqs where given
+// (frt_hy_silu_mul_scaled's)
+#define FRT_HY_UMMA_CL_SWIGLU_BF16 17
 
 // y[R, N] = act[R, K] . W[N, K]^T, R <= 16: the operands, scales and formats of frt_hy_rows_umma in mode FRT_HY_UMMA_Q
 // (csrc/hybrid_sm100/rows_umma.h). A 128-row tile of W belongs to one cluster of `ctas` blocks, which split its K evenly
 // and add their sums in block order through distributed shared memory: a row's bits are a function of N, K, the format
 // and `ctas`, not of R or of the other rows. They are not frt_hy_rows_umma's bits (another split of K).
 typedef struct {
-  int format;             // FRT_HY_NVFP4 (N % 128 == 0, K % 256 == 0) / FRT_HY_FP8 (K % 128 == 0)
+  int format;             // FRT_HY_NVFP4 (N % 128 == 0, K % 256 == 0) / FRT_HY_FP8 (K % 128 == 0) / FRT_HY_BF16 (w [N][K]
+                          // BF16, K % 64 == 0: a product of the BF16 values, nothing quantized)
   const void* w;
   const void* w_sf;
   int R, N, K;
-  const void* xq;         // [16 rows][K / 2] or [16 rows][K]
+  const void* xq;         // [16 rows][K / 2] or [16 rows][K]; BF16: the rows [R][ldx], 16-byte aligned, ldx % 8 == 0
   const void* xsf;        // 16-byte aligned
   const float* xgs;       // NVFP4
+  int ldx;                // BF16
   void* y;                // not written by FRT_HY_UMMA_CL_SWIGLU_FP4
   int ldy;
   int epilogue;
@@ -35,9 +40,10 @@ typedef struct {
   // FRT_HY_UMMA_CL_SWIGLU_FP4: v = bf16(bf16(bf16(silu(gate)) * up) * pqs), NVFP4 on the static global *gs
   const void* pqs;        // BF16 [N / 2]
   const float* gs;        // device scalar
-  void* oq;               // [R][N / 4]
+  void* oq;               // [R][N / 4]; SWIGLU_BF16: BF16 [R][ldo], ldo >= N / 2, ldo % 8 == 0
   void* osf;              // [R][N / 32]
   float* ogs;             // [R]: *gs
+  int ldo;
   int pdl;
 } frt_hy_rows_umma_cl_args;
 int frt_hy_rows_umma_cl(const frt_hy_rows_umma_cl_args* a, cudaStream_t s);

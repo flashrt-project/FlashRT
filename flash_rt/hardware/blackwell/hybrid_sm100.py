@@ -142,27 +142,36 @@ class RowsUmmaClArgs(ctypes.Structure):
     """frt_hy_rows_umma_cl_args (csrc/hybrid_sm100/rows_umma_cl.h)."""
     _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     _fields_ = [("format", _I), ("w", _P), ("w_sf", _P), ("R", _I), ("N", _I), ("K", _I), ("xq", _P), ("xsf", _P),
-                ("xgs", _P), ("y", _P), ("ldy", _I), ("epilogue", _I), ("seg_end", _I * 4), ("seg_scale", _F * 4),
-                ("row_scale", _P), ("ctas", _I), ("pqs", _P), ("gs", _P), ("oq", _P), ("osf", _P), ("ogs", _P),
-                ("pdl", _I)]
+                ("xgs", _P), ("ldx", _I), ("y", _P), ("ldy", _I), ("epilogue", _I), ("seg_end", _I * 4),
+                ("seg_scale", _F * 4), ("row_scale", _P), ("ctas", _I), ("pqs", _P), ("gs", _P), ("oq", _P),
+                ("osf", _P), ("ogs", _P), ("ldo", _I), ("pdl", _I)]
 
 
-UMMA_CL_SWIGLU_FP4 = 16   # FRT_HY_UMMA_CL_SWIGLU_FP4
+UMMA_CL_SWIGLU_FP4, UMMA_CL_SWIGLU_BF16 = 16, 17   # FRT_HY_UMMA_CL_SWIGLU_*
 
 
 def rows_umma_cl(pw, q, y, R: int, epi: int, stream, ctas: int = 0, swiglu=None, pdl: int = 1):
-    """One tcgen05 rows GEMM with a CTA cluster per output tile (frt_hy_rows_umma_cl) of pw (NVFP4 with its units
-    copy, or FP8) and the quantized rows q into y [R, N]; ctas: blocks per tile (0: by the shape). swiglu = (pqs, the
-    next weight's act_scale, its quantized scratch): pw is [gate | up] and the kernel writes the next product's NVFP4
-    operand (frt_hy_silu_quant_rows_fp4_static's values) in place of y."""
+    """One tcgen05 rows GEMM with a CTA cluster per output tile (frt_hy_rows_umma_cl) of pw and the rows q into
+    y [R, N]: the quantized scratch for an NVFP4 (with its units copy) or FP8 weight, the BF16 rows [R, K] themselves
+    for a BF16 weight; ctas: blocks per tile (0: by the shape). swiglu: pw is [gate | up] and the kernel writes the
+    next product's operand in place of y -- (pqs, the next weight's act_scale, its quantized scratch): NVFP4
+    (frt_hy_silu_quant_rows_fp4_static's values); (pqs or None, None, BF16 rows [R, N / 2]): BF16
+    (frt_hy_silu_mul_scaled's or frt_hy_silu_mul's)."""
     a = RowsUmmaClArgs()
     a.format, a.R, a.N, a.K, a.ctas, a.pdl = pw.fmt, R, pw.N, pw.K, ctas, pdl
-    a.xq, a.xsf = q.xq.data_ptr(), q.xsf.data_ptr()
+    if pw.fmt == hy.BF16:
+        a.w, a.xq, a.ldx = pw.data.data_ptr(), q.data_ptr(), q.stride(0)
+    else:
+        a.xq, a.xsf = q.xq.data_ptr(), q.xsf.data_ptr()
     if pw.fmt == hy.NVFP4:
         a.w, a.w_sf, a.xgs = pw.units.data_ptr(), pw.units_sf.data_ptr(), q.xgs.data_ptr()
-    else:
+    elif pw.fmt == hy.FP8:
         a.w = pw.data.data_ptr()
-    if swiglu is not None:
+    if swiglu is not None and swiglu[1] is None:
+        pqs, _, o = swiglu
+        a.epilogue, a.oq, a.ldo = UMMA_CL_SWIGLU_BF16, o.data_ptr(), o.stride(0)
+        a.pqs = pqs.data_ptr() if pqs is not None else None
+    elif swiglu is not None:
         pqs, gs, o = swiglu
         a.epilogue, a.pqs, a.gs = UMMA_CL_SWIGLU_FP4, pqs.data_ptr(), gs.data_ptr()
         a.oq, a.osf, a.ogs = o.xq.data_ptr(), o.xsf.data_ptr(), o.xgs.data_ptr()
@@ -177,9 +186,10 @@ def rows_umma_cl(pw, q, y, R: int, epi: int, stream, ctas: int = 0, swiglu=None,
 
 
 # VALUE-CHANGING (another split of a tile's K, so another order of the FP32 sums), off by default: the tcgen05 rows
-# calls of NVFP4 weights (1), of FP8 weights (2) or of both (3) take their operand from the quantization kernels and run
-# with a CTA cluster per output tile (csrc/hybrid_sm100/rows_umma_cl.cu). Which calls are tcgen05 rows calls stays with
-# LinearOptions.fp4_rows / fp8_rows and UMMA_MAX_ROWS. Read when the library is bound
+# calls of NVFP4 weights (1) and of FP8 weights (2) take their operand from the quantization kernels and run with a CTA
+# cluster per output tile (csrc/hybrid_sm100/rows_umma_cl.cu); which calls are tcgen05 rows calls stays with
+# LinearOptions.fp4_rows / fp8_rows and UMMA_MAX_ROWS. 4: so do the calls of up to 16 rows of BF16 weights, on the BF16
+# rows as they are, in place of the shared rows GEMM. The bits add up. Read when the library is bound
 UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "0"))
 # with UMMA_CLUSTER's NVFP4 bit: gate|up's epilogue writes down's NVFP4 operand (the values of the SwiGLU + quantization
 # kernel between the two, which is then not launched)
@@ -221,12 +231,24 @@ class Linear(hy.Linear):
             rows_umma(gm.w, y[:, col:col + gm.w.N], R, epi, s, mode, **kw)
             col += gm.w.N
 
+    def _bf16_cluster(self, R: int) -> bool:
+        return bool(UMMA_CLUSTER & 4) and R <= self.ROWS_MAX and all(
+            p.w.fmt == hy.BF16 and p.w.K % 64 == 0 for p in self.parts)
+
     def __call__(self, x, y, R, epi=hy.EPI_BF16, stream=None):
+        if self._bf16_cluster(R) and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0:
+            s, col = stream or torch.cuda.current_stream(), 0
+            for gm in self.parts:
+                rows_umma_cl(gm.w, x, y[:, col:col + gm.w.N], R, epi, s)
+                col += gm.w.N
+            return
         if not self._inline(R):
             return super().__call__(x, y, R, epi, stream)
         self._each(y, R, epi, stream, UMMA_BF16, x=x)
 
     def norm_ok(self, R: int) -> bool:
+        if self._bf16_cluster(R):   # the norm on its own kernel, then the rows
+            return False
         if self._inline(R):
             return all(p.w.K <= 5120 for p in self.parts)
         return super().norm_ok(R)
