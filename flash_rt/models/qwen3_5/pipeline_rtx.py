@@ -89,6 +89,10 @@ class DecoderOptions:
     # one committed DeltaNet row (decode): the conv kernel advances the conv state of the channels it read
     # (frt_hy_gdn_conv1, same values) instead of a separate state kernel
     gdn_conv1: bool = False
+    # the state step of a DeltaNet layer in calls of at most 16 rows (decode, tails, bound rows, verification without a
+    # lazy fold): 1: the conv, the recurrence and the gated norm in one launch (frt_hy_gdn_step, same bytes); 2: which
+    # also writes the output projection's operand where that call takes a static NVFP4 one; 0: a kernel each
+    gdn_step: int = 0
     # long rows (with norm_quant and mlp_fused_quant): GEMMs that take the next elementwise step into their epilogue
     # where the target has them (Thor, csrc/hybrid_sm110: gate|up + SwiGLU + the down projection's operand; the
     # per-row-scaled output projection + the residual update), the same values
@@ -394,6 +398,31 @@ class HybridDecoderRtx:
     def _gemm(self, lin, x, y, R, epi, s):
         lin(x, y, R, epi, s)
 
+    def _gdn_step(self, L, j, lin_out, mode, qkvz, qk, vb, ab, ab_lo, R, s, bound, run, par) -> int:
+        """The state step of DeltaNet layer j for R <= 16 rows from the projection's rows on (opt.gdn_step): 1 with the
+        gated rows in self.gated, 2 when the output projection's operand is written too (lin_out.call_operand)."""
+        g = self.g
+        op = lin_out.static_operand(R, qkvz.device) if self.opt.gdn_step == 2 else None
+        K = g.lin_v
+
+        def step(b, r, n, sh):   # rows r .. r + n - 1 on b's states. They were last written a pass ago: read early
+            hy.gdn_step(sh, x=_rp(qkvz, r), z=_rp(qkvz, r) + 2 * g.lin_qkv, ab=_rp(ab, r), ldx=qkvz.stride(0),
+                        ldab=ab.stride(0), ab_lo=ab_lo, R=n, kh=g.lin_k_heads, vh=g.lin_v_heads, mode=mode,
+                        state_early=1, conv_w=_p(L.conv_w), conv_state=_p(b.conv_state[j]),
+                        rec_state=_p(b.rec_state[j]), neg_exp_a=_p(L.neg_exp_a), dt_bias=_p(L.dt_bias),
+                        norm_w=_p(L.norm_w), eps=g.eps, qk=_rp(qk, r), v=_rp(vb, r), ldv=vb.stride(0),
+                        mix=_p(self.mix) + r * K * 2, gated=_p(self.gated) + r * K * 2,
+                        gs=_p(op.gs) if op else None, xq=_p(op.xq) + r * (K // 2) if op else None,
+                        xsf=_p(op.xsf) + r * (K // 16) if op else None, xgs=_p(op.xgs) + 4 * r if op else None, pdl=1)
+        if bound is None:
+            step(self, 0, R, s.cuda_stream)
+        elif par:
+            self._fork_runs(s, len(bound), lambda i, st: step(bound[i], i * run, run, st.cuda_stream))
+        else:
+            for i, b in enumerate(bound):
+                step(b, i * run, run, s.cuda_stream)
+        return 2 if op else 1
+
     # ------------------------------------------------------------------------------------------ programs
     def rows(self, R: int, mode: int, pos3: bool = False, parity: int = 0, pending: torch.Tensor | None = None,
              snaps=(), last_row_out: bool = False, bound=None, segs=None, run: int = 1):
@@ -484,7 +513,10 @@ class HybridDecoderRtx:
                         ab_lo = 0
                     lazy = mode == hy.PEEK and pending is not None
                     wy = o.gdn_long == "wy" and mode == hy.COMMIT and R > VERIFY_ROWS and not snaps
-                    if lazy:   # previous verification's accepted rows (other set) folded first
+                    stepped = 0
+                    if o.gdn_step and R <= VERIFY_ROWS and not lazy and not snaps:   # the whole state step, one launch
+                        stepped = self._gdn_step(L, j, lin_out, mode, qkvz, qk, vb, ab, ab_lo, R, s, bound, run, par_b)
+                    elif lazy:   # previous verification's accepted rows (other set) folded first
                         ps = self.v_sets[1 - parity]
                         pq = ps["qkvz"][j]
                         p_ab = _p(pq) + 2 * abo if self.ab_fused else _p(ps["ab"][j])
@@ -559,7 +591,9 @@ class HybridDecoderRtx:
                     else:
                         hy.call("frt_hy_gdn_conv", _p(qkvz), qkvz.stride(0), _p(L.conv_w), _p(self.conv_state[j]),
                                 _p(qk), _p(vb), vb.stride(0), R, None, g.lin_qkv, g.lin_k_heads, mode, sh, 1)
-                    if lazy:
+                    if stepped:
+                        pass
+                    elif lazy:
                         hy.call("frt_hy_gdn_recur_lazy", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R,
                                 g.lin_k_heads, g.lin_v_heads, _p(ps["qk"][j]), _p(ps["v"][j]), p_ab, _p(pending),
@@ -584,11 +618,14 @@ class HybridDecoderRtx:
                         hy.call("frt_hy_gdn_recur", _p(qk), _p(vb), vb.stride(0), _p(ab), ab.stride(0), ab_lo,
                                 _p(L.neg_exp_a), _p(L.dt_bias), _p(self.rec_state[j]), _p(self.mix), R, None,
                                 g.lin_k_heads, g.lin_v_heads, mode, sh, 1)
-                    self._gated_norm(lin_in, R, g.lin_qkv, _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
-                                     _p(L.norm_w), _p(self.gated), R, g.lin_v_heads, g.eps, sh,
-                                     to=lin_out if fuse_mid else None)
+                    if not stepped:
+                        self._gated_norm(lin_in, R, g.lin_qkv, _p(self.mix), _p(qkvz) + g.lin_qkv * 2, qkvz.stride(0),
+                                         _p(L.norm_w), _p(self.gated), R, g.lin_v_heads, g.eps, sh,
+                                         to=lin_out if fuse_mid else None)
                     if fuse_mid:
                         acc_rs = self._out_long(lin_out, self.gated[:, : g.lin_v], R, s)
+                    elif stepped == 2:
+                        lin_out.call_operand(self.h, R, hy.EPI_ADD, s)
                     else:
                         self._gemm(gm["out"], self.gated[:, : g.lin_v], self.h, R, hy.EPI_ADD, s)
                 else:
