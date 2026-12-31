@@ -58,8 +58,11 @@ class OraSession:
         self.model["temp"].fill_(m.t_base0)
         self.model["prev"].fill_(-1)
         self.model["repeat_slot"].fill_(m.L.horizon - 1)
-        self.k = torch.empty_like(d.k_cache)        # rows [0, self.rows) are this episode's
-        self.v = torch.empty_like(d.v_cache)
+        # rows [0, self.rows) are this episode's. The rows past them are read too: the long-row attention of a shared
+        # observation runs on these buffers and loads keys and values in whole tiles, and a masked value still goes
+        # through 0 x value, which is NaN for one that is not finite
+        self.k = torch.zeros_like(d.k_cache)
+        self.v = torch.zeros_like(d.v_cache)
         self.rows = 0
         self.host_len = 0
         self.vision = torch.zeros_like(m.vision.result)

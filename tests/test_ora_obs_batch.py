@@ -600,3 +600,14 @@ def test_refused_before_anything_is_written(model, sessions):
     with pytest.raises(ValueError):
         m.observe_batch(sessions[:2], [_frames(1), bad], [_state(1), _state(2)])
     assert all(_same(x, _parked(s)) for x, s in zip(before, sessions[:2]))
+
+
+def test_a_new_session_holds_no_junk_past_its_rows(model):
+    """A shared observation runs its long-row attention on the sessions' own K / V buffers and loads them in whole
+    tiles: the slots past a session's rows are read too, and a masked value that is not finite still gives NaN
+    (0 x NaN). So a new session's caches are zeros, whatever the memory they are given held before."""
+    m = model
+    junk = [torch.full_like(t, float("nan")) for t in (m.dec.k_cache, m.dec.v_cache)]
+    del junk                                 # the allocator hands these blocks to the next request of their size
+    s = m.new_session(seed=1)
+    assert not bool(s.k.any()) and not bool(s.v.any())
