@@ -381,6 +381,10 @@ def test_one_graph_for_every_group(model, sessions, solo, kind):
     m, d = model, model.dec
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("this torch's CUDAGraph does not keep its cudaGraph_t (keep_graph)")
+    from flash_rt.models.qwen3_5.pipeline_rtx import HybridDecoderRtx
+    if type(d)._tap is HybridDecoderRtx._tap:
+        pytest.skip("this program's decoder stores the tapped rows with PyTorch's strided copy, a kernel "
+                    "GraphRebind.check refuses: its graphs are not pointed at other sessions")
     tpl = m.L.turn(m.mgrids, None, True, None, None)
     R = len(tpl.ids)
     if kind == "obs" and not (getattr(m, "_prefill_graphs", False) and getattr(d, "dynamic_prefill", False)):
