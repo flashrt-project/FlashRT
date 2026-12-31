@@ -221,7 +221,8 @@ class GdnStepArgs(ctypes.Structure):
     _fields_ = [("x", _P), ("z", _P), ("ab", _P), ("ldx", _I), ("ldab", _I), ("ab_lo", _I), ("R", _I), ("kh", _I),
                 ("vh", _I), ("mode", _I), ("state_early", _I), ("conv_w", _P), ("conv_state", _P), ("rec_state", _P),
                 ("neg_exp_a", _P), ("dt_bias", _P), ("norm_w", _P), ("eps", ctypes.c_float), ("qk", _P), ("v", _P),
-                ("ldv", _I), ("mix", _P), ("gated", _P), ("gs", _P), ("xq", _P), ("xsf", _P), ("xgs", _P), ("pdl", _I)]
+                ("ldv", _I), ("mix", _P), ("gated", _P), ("operand", _I), ("op_row", _I), ("op_rows", _I), ("gs", _P),
+                ("xq", _P), ("xsf", _P), ("xgs", _P), ("pdl", _I)]
 
 
 def gdn_step(stream: int, **kw):
@@ -684,12 +685,14 @@ def _mx8_scratch(K: int, device) -> _Mx8Scratch:
     return s
 
 
-class _StaticOperand(NamedTuple):
-    """An NVFP4 rows operand to be written by a producer: the global scale and the buffers of _Fp4Scratch."""
-    gs: torch.Tensor
+class RowsOperand(NamedTuple):
+    """A rows call's activation operand for a producer to write (Linear.rows_operand): kind 1 MXFP8 (_Mx8Scratch), 2
+    NVFP4 on the static global scale gs (_Fp4Scratch) -- frt_hy_gdn_step_args.operand."""
+    kind: int
     xq: torch.Tensor
     xsf: torch.Tensor
-    xgs: torch.Tensor
+    gs: "torch.Tensor | None" = None
+    xgs: "torch.Tensor | None" = None
 
 
 def _fp4_scratch(K: int, device) -> _Fp4Scratch:
@@ -862,18 +865,28 @@ class Linear:
         pw = self.parts[0].w
         _rows_fp4(pw, _fp4_scratch(pw.K, y.device), y, R, epi, s)
 
-    def static_operand(self, R: int, device) -> "_StaticOperand | None":
+    def rows_operand(self, R: int, device) -> "RowsOperand | None":
         """Where a producer can write this R-row call's activation operand itself (then call_operand): the call is one
-        W4A4 rows GEMM on a static scale, whether or not its kernel could also make the operand; else None."""
+        W8A8 rows GEMM, or one W4A4 rows GEMM on a static scale -- whether or not its kernel could also make the
+        operand from the rows; else None."""
         pw = self.parts[0].w
-        if len(self.parts) != 1 or not self._fp4_rows(pw, R) or not self._static(pw):
+        if len(self.parts) != 1:
             return None
-        q = _fp4_scratch(pw.K, device)
-        return _StaticOperand(pw.act_scale, q.xq, q.xsf, q.xgs)
+        if self._fp8_rows(pw, R):
+            q = _mx8_scratch(pw.K, device)
+            return RowsOperand(1, q.xq, q.xsf)
+        if self._fp4_rows(pw, R) and self._static(pw):
+            q = _fp4_scratch(pw.K, device)
+            return RowsOperand(2, q.xq, q.xsf, pw.act_scale, q.xgs)
+        return None
 
     def call_operand(self, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
-        """The rows GEMM on the operand a producer wrote into static_operand(R)."""
-        self.call_quantized(y, R, epi, stream)
+        """The rows GEMM on the operand a producer wrote into rows_operand(R)."""
+        pw = self.parts[0].w
+        if self._fp8_rows(pw, R):
+            _rows_mx8(pw, _mx8_scratch(pw.K, y.device), y, R, epi, stream or torch.cuda.current_stream())
+        else:
+            self.call_quantized(y, R, epi, stream)
 
     def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
         """The down projection of R > 16 rows straight from the gate|up product gu: the activation

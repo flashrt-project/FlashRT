@@ -3,8 +3,9 @@
 // The state step of a gated DeltaNet layer for R <= 16 rows of one sequence in one launch: what frt_hy_gdn_conv (or
 // frt_hy_gdn_conv1), frt_hy_gdn_recur and frt_hy_gated_norm do one after another between the input projection and the
 // output projection, with the same bytes in every buffer those three write (the arithmetic and its order per value are
-// theirs: gdn.cu, rows_ops.cu). Optionally the gated rows also leave as the next product's NVFP4 operand
-// (frt_hy_quant_rows_fp4_static's bytes). SM 9.0 and later (block clusters).
+// theirs: gdn.cu, rows_ops.cu). Optionally the gated rows also leave as the next product's operand: MXFP8
+// (frt_hy_quant_mx8's bytes) or NVFP4 on a static scale (frt_hy_quant_rows_fp4_static's). SM 9.0 and later (block
+// clusters).
 //
 //   int frt_hy_gdn_step(const frt_hy_gdn_step_args* a, cudaStream_t s)      (the struct below)
 //
@@ -21,6 +22,10 @@
 //   - the gated norm needs the sum of squares over the whole head: the head's 4 blocks write their lane sums into each
 //     other's shared memory, one cluster barrier, and every block finishes its own columns. The convolution state
 //     (COMMIT) is written after that barrier too: every block of the key head has read it by then.
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -47,10 +52,15 @@ typedef struct {
   int ldv;
   void* mix;              // [R][vh * 128]: the recurrence's output, or null
   void* gated;            // [R][vh * 128], or null
-  const float* gs;        // FP32 [1]: the static global scale of the operand below, or null: no operand
-  void* xq;               // [R][vh * 64] E2M1
-  void* xsf;              // [R][vh * 8] E4M3
-  float* xgs;             // FP32 [R]
+  int operand;            // the gated rows as an operand of op_rows rows, this call's from row op_row on. 0: none.
+                          // 1: MXFP8, xq [16][vh * 128] E4M3, xsf UE8M0 per 32 in 128 x 4 tiles (the unit scales of
+                          // the rows past op_rows come from the call with op_row 0). 2: NVFP4, xq [16][vh * 64] E2M1,
+                          // xsf [16][vh * 8] E4M3, xgs [16] = *gs
+  int op_row, op_rows;
+  const float* gs;        // FP32 [1]: the static global scale (operand 2)
+  void* xq;
+  void* xsf;
+  float* xgs;             // FP32 (operand 2)
   int pdl;
 #ifdef FRT_HY_GDN_STEP_PROBE
   void* probe;            // [blocks][64] u64, see PROBE
@@ -80,9 +90,16 @@ __device__ __forceinline__ unsigned long long gtimer() {
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
   return t;
 }
-// [blocks][64]: 0 / 1 globaltimer at entry / exit, 2 .. clock64 at the phase boundaries, 16 + r the start of row r
+__device__ __forceinline__ unsigned long long sm_id() {
+  unsigned t;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(t));
+  return t;
+}
+// [blocks][64]: 0 / 1 globaltimer at entry / exit, 2 .. 10 clock64 at the phase boundaries, 16 + r the start of row r,
+// 48 globaltimer after the wait, 49 the SM
 #define PROBE(i) \
-  if (tid == 0) p.probe[((size_t)blockIdx.y * gridDim.x + blockIdx.x) * 64 + (i)] = (i) < 2 ? gtimer() : (unsigned long long)clock64()
+  if (tid == 0) p.probe[((size_t)blockIdx.y * gridDim.x + blockIdx.x) * 64 + (i)] = \
+      (i) == 49 ? sm_id() : (i) < 2 || (i) == 48 ? gtimer() : (unsigned long long)clock64()
 #else
 #define PROBE(i)
 #endif
@@ -125,14 +142,20 @@ __device__ __forceinline__ void st_cluster(float* smem, unsigned rank, float v) 
 #endif
 }
 
-// frt_hy_quant_rows_fp4_static's conversions
-__device__ __forceinline__ uint8_t e4m3_of(float f) {
-  uint16_t r = 0;
-#if FRT_HY_HAS_E4M3
-  asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.f), "f"(f));
-#endif
-  return (uint8_t)(r & 0xFF);
+// frt_hy_quant_mx8's block exponent: the smallest e with bm <= 448 * 2^e, in [-127, 127]. bm = m 2^E with m in [1, 2):
+// 448 = 1.75 * 2^8, so e = E - 8, one more where m > 1.75; a subnormal bm ends at the lower clamp, an infinite one at
+// the upper
+__device__ __forceinline__ int mx8_exp(float bm) {
+  const uint32_t b = __float_as_uint(bm);
+  const int E = (int)(b >> 23) - 127;
+  const int e = E - 8 + ((b & 0x7FFFFFu) > 0x600000u ? 1 : 0);
+  return E == 128 ? 127 : max(-127, e);
 }
+__device__ __forceinline__ float mx8_inv(int e) {   // 2^-e (e = 127: subnormal)
+  return e < 127 ? __uint_as_float((uint32_t)(127 - e) << 23) : __uint_as_float(0x00400000u);
+}
+
+// frt_hy_quant_rows_fp4_static's conversions
 __device__ __forceinline__ uint16_t e2m1x4(const float* v) {   // element 0 in the low nibble
   uint32_t r = 0;
 #if FRT_HY_HAS_E2M1
@@ -159,6 +182,7 @@ struct GdnStep {
   __nv_bfloat16* v;
   int ldv;
   __nv_bfloat16 *mix, *gated;
+  int operand, op_row, op_rows;
   const float* gs;
   uint8_t *xq, *xsf;
   float* xgs;
@@ -236,7 +260,7 @@ __global__ void __launch_bounds__(kThr) gdn_step_kernel(const __grid_constant__ 
   JITTER(3);
   cluster_wait();   // every block of the cluster runs: its shared memory exists
   pdl_wait();
-  PROBE(3);
+  PROBE(3); PROBE(48); PROBE(49);
   if (!p.state_early) ld16(reinterpret_cast<const float*>(st), S);
 
   // ---- all rows' q, k, v, SiLU(z) and gates into shared memory
@@ -442,43 +466,64 @@ __global__ void __launch_bounds__(kThr) gdn_step_kernel(const __grid_constant__ 
     const size_t c0 = (size_t)h * kDk + cb * kColsB + g4 * 4;
     if (on && p.gated)
       *reinterpret_cast<uint2*>(p.gated + (size_t)ro * p.vh * kDk + c0) = make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]));
-    if (p.gs) {   // blocks of 16 columns: 4 neighbouring threads
+    const int rq = p.op_row + ro, K = p.vh * kDk;
+    float bm = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+    if (p.operand == 1) {   // a scale per 32 columns: this block's
+#pragma unroll
+      for (int d = 1; d < 8; d <<= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, d));
+      const int e = mx8_exp(bm);
+      const float iv = mx8_inv(e);
+      if (on) {
+        *reinterpret_cast<uint32_t*>(p.xq + (size_t)rq * K + c0) =
+            cvt_e4m3(y[0] * iv) | ((uint32_t)cvt_e4m3(y[1] * iv) << 8) | ((uint32_t)cvt_e4m3(y[2] * iv) << 16) |
+            ((uint32_t)cvt_e4m3(y[3] * iv) << 24);
+        if (g4 == 0) p.xsf[sf_offset(rq, c0 / 32, (K / 32 + 3) / 4)] = (uint8_t)(e + 127);
+      }
+    } else if (p.operand == 2) {   // a scale per 16 columns: 4 neighbouring threads
       const float gs = *p.gs;
-      float bm = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
-      bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
-      bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
-      const uint8_t sq = e4m3_of(bm / 6.f / gs);
+#pragma unroll
+      for (int d = 1; d < 4; d <<= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, d));
+      const uint8_t sq = cvt_e4m3(bm / 6.f / gs);
       const float sd = e4m3_to_f32(sq) * gs;
       const float iv = sd > 0.f ? 1.f / sd : 0.f;
 #pragma unroll
       for (int c = 0; c < 4; ++c) y[c] *= iv;
       const uint16_t code = e2m1x4(y);
       if (on) {
-        const size_t K = (size_t)p.vh * kDk;
-        *reinterpret_cast<uint16_t*>(p.xq + ro * (K / 2) + c0 / 2) = code;
-        if ((g4 & 3) == 0) p.xsf[ro * (K / 16) + c0 / 16] = sq;
-        if (c0 == 0) p.xgs[ro] = gs;
+        *reinterpret_cast<uint16_t*>(p.xq + (size_t)rq * (K / 2) + c0 / 2) = code;
+        if ((g4 & 3) == 0) p.xsf[(size_t)rq * (K / 16) + c0 / 16] = sq;
+        if (c0 == 0) p.xgs[rq] = gs;
       }
     }
   }
+  if (p.operand == 1 && p.op_row == 0 && tid >= p.op_rows && tid < 128)
+    p.xsf[sf_offset(tid, h * 4 + cb, (p.vh * 4 + 3) / 4)] = 127;
   PROBE(10); PROBE(1);
 }
 
-// out[0] / out[1]: BF16 inputs on which silu_to_bf16 / silu_f32 (inside silu_in_range) differ from the expressions
+// BF16 inputs on which silu_to_bf16 / silu_f32 (inside silu_in_range) / mx8_exp and mx8_inv (magnitudes) differ from
+// the expressions they stand for
 __global__ void math_check_kernel(int* out) {
   const uint32_t u = blockIdx.x * 256 + threadIdx.x;
   const float g = bf16lo(u);
   if (g != g) return;
   if (__float_as_uint(silu_to_bf16(g)) != __float_as_uint(round_bf16(silu_exact(g)))) atomicAdd(out, 1);
   if (silu_in_range(g) && __float_as_uint(silu_f32(g)) != __float_as_uint(silu_exact(g))) atomicAdd(out + 1, 1);
+  const float bm = fabsf(g);
+  int e = bm > 0.f ? (int)ceilf(log2f(bm / 448.f)) : -127;
+  if (bm > 0.f && ldexpf(448.f, e - 1) >= bm) e -= 1;
+  if (bm > 0.f && ldexpf(448.f, e) < bm) e += 1;
+  e = max(-127, min(127, e));
+  if (e != mx8_exp(bm) || __float_as_uint(ldexpf(1.f, -e)) != __float_as_uint(mx8_inv(e))) atomicAdd(out + 2, 1);
 }
 
 template <typename Arg>
-cudaError_t launch_cluster(void (*kern)(Arg), dim3 grid, dim3 block, dim3 cluster, cudaStream_t stream, int pdl,
-                           const Arg& arg) {
+cudaError_t launch_cluster(void (*kern)(Arg), dim3 grid, dim3 block, dim3 cluster, size_t smem, cudaStream_t stream,
+                           int pdl, const Arg& arg) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = grid;
   cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
   cfg.stream = stream;
   cudaLaunchAttribute attr[2];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -490,6 +535,45 @@ cudaError_t launch_cluster(void (*kern)(Arg), dim3 grid, dim3 block, dim3 cluste
   cfg.attrs = attr;
   cfg.numAttrs = 2;
   return cudaLaunchKernelEx(&cfg, kern, arg);
+}
+
+// Shared memory a block asks for beyond its own, so that an SM holds one block at a time where the device has room for
+// all of them that way: launched behind a kernel that still holds the SMs, the blocks otherwise go in pairs to the SMs
+// it leaves first (170 SMs, 128 blocks: 58 SMs with two of them, 100 with none), and two blocks an SM take their rows
+// half as fast. FRT_HY_GDN_STEP_PER_SM=0: no limit.
+template <typename Arg>
+size_t one_block_per_sm(void (*kern)(Arg), dim3 grid, dim3 cluster) {
+  static const int limit = getenv("FRT_HY_GDN_STEP_PER_SM") ? atoi(getenv("FRT_HY_GDN_STEP_PER_SM")) : 1;
+  if (!limit) return 0;
+  struct Known { void* kern; unsigned clusters, size; size_t smem; };
+  static std::mutex mu;
+  static std::vector<Known> known;
+  std::lock_guard<std::mutex> lock(mu);
+  const unsigned clusters = grid.x * grid.y * grid.z / cluster.x;
+  for (const Known& k : known)
+    if (k.kern == (void*)kern && k.clusters == clusters && k.size == cluster.x) return k.smem;
+  int d = 0, most = 0, fit = 0;
+  cudaGetDevice(&d);
+  cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, d);   // an SM's shared memory less 1 KB
+  size_t smem = 0;
+  const long long pad = most / 2 + 1024 - (long long)sizeof(StepSmem);         // two blocks: more than an SM has
+  if (pad > 0) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(kThr);
+    cfg.dynamicSmemBytes = (size_t)pad;
+    cudaLaunchAttribute attr;
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = cluster.x;
+    attr.val.clusterDim.y = attr.val.clusterDim.z = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)pad) == cudaSuccess &&
+        cudaOccupancyMaxActiveClusters(&fit, kern, &cfg) == cudaSuccess && fit >= (int)clusters)
+      smem = (size_t)pad;
+  }
+  known.push_back({(void*)kern, clusters, cluster.x, smem});
+  return smem;
 }
 
 int sm_major() {
@@ -509,11 +593,13 @@ using namespace frt_hybrid;
 
 // 1: arguments outside the kernel, 2: a device without block clusters (or without the FP4 conversions the operand needs)
 extern "C" int frt_hy_gdn_step(const frt_hy_gdn_step_args* a, cudaStream_t s) {
-  if (sm_major() < 9 || (a->gs && sm_major() < 10)) return 2;
+  if (sm_major() < 9 || (a->operand == 2 && sm_major() < 10)) return 2;
   const int ratio = a->kh > 0 ? a->vh / a->kh : 0;
   if (a->R < 1 || a->R > kRowsMax || ratio < 1 || ratio > 2 || a->vh != ratio * a->kh || a->ldx % 2) return 1;
   if (a->mode != FRT_HY_COMMIT && a->mode != FRT_HY_PEEK) return 1;
-  if (a->gs && !(a->xq && a->xsf && a->xgs)) return 1;
+  if (a->operand < 0 || a->operand > 2) return 1;
+  if (a->operand && (!a->xq || !a->xsf || a->op_row < 0 || a->op_row + a->R > a->op_rows || a->op_rows > kRowsMax)) return 1;
+  if (a->operand == 2 && !(a->gs && a->xgs)) return 1;
   GdnStep p;
   memset(&p, 0, sizeof p);   // the padding too: a captured graph's parameters are compared byte by byte
   p.x = (const __nv_bfloat16*)a->x; p.z = (const __nv_bfloat16*)a->z; p.ab = (const __nv_bfloat16*)a->ab;
@@ -523,17 +609,19 @@ extern "C" int frt_hy_gdn_step(const frt_hy_gdn_step_args* a, cudaStream_t s) {
   p.nea = a->neg_exp_a; p.dtb = a->dt_bias; p.nw = (const __nv_bfloat16*)a->norm_w; p.eps = a->eps;
   p.qk = a->qk; p.v = (__nv_bfloat16*)a->v; p.ldv = a->ldv;
   p.mix = (__nv_bfloat16*)a->mix; p.gated = (__nv_bfloat16*)a->gated;
-  p.gs = a->gs; p.xq = (uint8_t*)a->xq; p.xsf = (uint8_t*)a->xsf; p.xgs = a->xgs;
+  p.operand = a->operand; p.op_row = a->op_row; p.op_rows = a->op_rows; p.gs = a->gs;
+  p.xq = (uint8_t*)a->xq; p.xsf = (uint8_t*)a->xsf; p.xgs = a->xgs;
 #ifdef FRT_HY_GDN_STEP_PROBE
   p.probe = (unsigned long long*)a->probe;
 #endif
   const dim3 grid(4 * ratio, a->kh), cluster(4 * ratio, 1, 1);
   auto* kern = a->R <= 4 ? gdn_step_kernel<1> : a->R <= 8 ? gdn_step_kernel<2> : gdn_step_kernel<4>;
-  return rc_of(launch_cluster<GdnStep>(kern, grid, dim3(kThr), cluster, s, a->pdl, p));
+  const size_t smem = one_block_per_sm(kern, grid, cluster);
+  return rc_of(launch_cluster<GdnStep>(kern, grid, dim3(kThr), cluster, smem, s, a->pdl, p));
 }
 
-// Exhaustive comparison of the kernel's branch-free SiLUs with the expressions they stand for: mismatches (device) [2]
+// Exhaustive comparison of the kernel's branch-free forms with the expressions they stand for: mismatches (device) [3]
 extern "C" int frt_hy_gdn_step_math_mismatches(int* mismatches, cudaStream_t s) {
-  cudaMemsetAsync(mismatches, 0, 8, s);
+  cudaMemsetAsync(mismatches, 0, 12, s);
   return rc_of(launch_k(math_check_kernel, dim3(256), dim3(256), 0, s, 0, mismatches));
 }

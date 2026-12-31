@@ -91,7 +91,8 @@ class DecoderOptions:
     gdn_conv1: bool = False
     # the state step of a DeltaNet layer in calls of at most 16 rows (decode, tails, bound rows, verification without a
     # lazy fold): 1: the conv, the recurrence and the gated norm in one launch (frt_hy_gdn_step, same bytes); 2: which
-    # also writes the output projection's operand where that call takes a static NVFP4 one; 0: a kernel each
+    # also writes the output projection's operand where that call takes a quantized one (Linear.rows_operand); 0: a
+    # kernel each
     gdn_step: int = 0
     # long rows (with norm_quant and mlp_fused_quant): GEMMs that take the next elementwise step into their epilogue
     # where the target has them (Thor, csrc/hybrid_sm110: gate|up + SwiGLU + the down projection's operand; the
@@ -402,7 +403,9 @@ class HybridDecoderRtx:
         """The state step of DeltaNet layer j for R <= 16 rows from the projection's rows on (opt.gdn_step): 1 with the
         gated rows in self.gated, 2 when the output projection's operand is written too (lin_out.call_operand)."""
         g = self.g
-        op = lin_out.static_operand(R, qkvz.device) if self.opt.gdn_step == 2 else None
+        op = lin_out.rows_operand(R, qkvz.device) if self.opt.gdn_step == 2 else None
+        okw = {} if op is None else dict(operand=op.kind, op_rows=R, xq=_p(op.xq), xsf=_p(op.xsf),
+                                         gs=_p(op.gs) if op.kind == 2 else None, xgs=_p(op.xgs) if op.kind == 2 else None)
         K = g.lin_v
 
         def step(b, r, n, sh):   # rows r .. r + n - 1 on b's states. They were last written a pass ago: read early
@@ -412,8 +415,7 @@ class HybridDecoderRtx:
                         rec_state=_p(b.rec_state[j]), neg_exp_a=_p(L.neg_exp_a), dt_bias=_p(L.dt_bias),
                         norm_w=_p(L.norm_w), eps=g.eps, qk=_rp(qk, r), v=_rp(vb, r), ldv=vb.stride(0),
                         mix=_p(self.mix) + r * K * 2, gated=_p(self.gated) + r * K * 2,
-                        gs=_p(op.gs) if op else None, xq=_p(op.xq) + r * (K // 2) if op else None,
-                        xsf=_p(op.xsf) + r * (K // 16) if op else None, xgs=_p(op.xgs) + 4 * r if op else None, pdl=1)
+                        op_row=r, pdl=1, **okw)
         if bound is None:
             step(self, 0, R, s.cuda_stream)
         elif par:

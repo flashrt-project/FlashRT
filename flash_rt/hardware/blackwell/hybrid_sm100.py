@@ -184,8 +184,9 @@ class Linear(hy.Linear):
     def fp4_static_ok(self, R: int) -> bool:   # the operand kernels of that path are inside the GEMM here
         return not self._inline(R) and super().fp4_static_ok(R)
 
-    def call_operand(self, y, R, epi=hy.EPI_BF16, stream=None):   # launched dependent, as the kernels it replaces
-        self._each(y, R, epi, stream, UMMA_Q, q=hy._fp4_scratch(self.K, y.device))
+    def call_operand(self, y, R, epi=hy.EPI_BF16, stream=None):   # both formats launched dependent
+        q = (hy._mx8_scratch if self._fp8_rows(self.parts[0].w, R) else hy._fp4_scratch)(self.K, y.device)
+        self._each(y, R, epi, stream, UMMA_Q, q=q)
 
     def mlp_down(self, gu, pqs, y, R, epi, stream=None) -> bool:
         """hy.Linear.mlp_down; at R <= 16 rows the down projection takes bf16(silu(g) * u * pqs) of gu inside its
