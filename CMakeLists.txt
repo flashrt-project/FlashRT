@@ -2301,6 +2301,7 @@ if(FLASHRT_ENABLE_HYBRID_SM120)
     csrc/hybrid_sm120/dflash2.cu
     csrc/hybrid_sm120/gdn.cu
     csrc/hybrid_sm120/gdn_chunk.cu
+    csrc/hybrid_sm120/gdn_step.cu
     csrc/hybrid_sm120/gdn_wy.cu
     csrc/hybrid_sm120/lt_gemm.cu
     csrc/hybrid_sm120/norm_quant.cu

@@ -10,6 +10,7 @@ import ctypes
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -212,6 +213,30 @@ class RowsFp4Args(ctypes.Structure):
                 ("K", ctypes.c_int), ("y", ctypes.c_void_p), ("ldy", ctypes.c_int), ("epilogue", ctypes.c_int),
                 ("seg_end", ctypes.c_int * 4), ("seg_scale", ctypes.c_float * 4), ("pdl", ctypes.c_int),
                 ("row_scale", ctypes.c_void_p)]
+
+
+class GdnStepArgs(ctypes.Structure):
+    """frt_hy_gdn_step_args (csrc/hybrid_sm120/gdn_step.cu)."""
+    _P, _I = ctypes.c_void_p, ctypes.c_int
+    _fields_ = [("x", _P), ("z", _P), ("ab", _P), ("ldx", _I), ("ldab", _I), ("ab_lo", _I), ("R", _I), ("kh", _I),
+                ("vh", _I), ("mode", _I), ("state_early", _I), ("conv_w", _P), ("conv_state", _P), ("rec_state", _P),
+                ("neg_exp_a", _P), ("dt_bias", _P), ("norm_w", _P), ("eps", ctypes.c_float), ("qk", _P), ("v", _P),
+                ("ldv", _I), ("mix", _P), ("gated", _P), ("operand", _I), ("op_row", _I), ("op_rows", _I), ("gs", _P),
+                ("xq", _P), ("xsf", _P), ("xgs", _P), ("pdl", _I)]
+
+
+def gdn_step(stream: int, **kw):
+    """The state step of a DeltaNet layer for R <= 16 rows (frt_hy_gdn_step: the bytes of frt_hy_gdn_conv,
+    frt_hy_gdn_recur and frt_hy_gated_norm in one launch; SM 9.0 and later). kw: GdnStepArgs' fields, tensors by
+    their address."""
+    if not PDL:
+        kw["pdl"] = 0
+    a = GdnStepArgs(**kw)
+    f = lib().frt_hy_gdn_step
+    f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int
+    rc = f(ctypes.byref(a), stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_gdn_step failed ({rc})")
 
 
 class LtGemmArgs(ctypes.Structure):
@@ -660,6 +685,16 @@ def _mx8_scratch(K: int, device) -> _Mx8Scratch:
     return s
 
 
+class RowsOperand(NamedTuple):
+    """A rows call's activation operand for a producer to write (Linear.rows_operand): kind 1 MXFP8 (_Mx8Scratch), 2
+    NVFP4 on the static global scale gs (_Fp4Scratch) -- frt_hy_gdn_step_args.operand."""
+    kind: int
+    xq: torch.Tensor
+    xsf: torch.Tensor
+    gs: "torch.Tensor | None" = None
+    xgs: "torch.Tensor | None" = None
+
+
 def _fp4_scratch(K: int, device) -> _Fp4Scratch:
     key = (str(device), K)
     s = _FP4S.get(key)
@@ -833,6 +868,29 @@ class Linear:
     def swiglu_ok(self, down: "Linear", R: int) -> bool:
         """This [gate | up] writes the operand down.call_quantized reads itself (call_swiglu: a target's kernel)."""
         return False
+
+    def rows_operand(self, R: int, device) -> "RowsOperand | None":
+        """Where a producer can write this R-row call's activation operand itself (then call_operand): the call is one
+        W8A8 rows GEMM, or one W4A4 rows GEMM on a static scale -- whether or not its kernel could also make the
+        operand from the rows; else None."""
+        pw = self.parts[0].w
+        if len(self.parts) != 1:
+            return None
+        if self._fp8_rows(pw, R):
+            q = _mx8_scratch(pw.K, device)
+            return RowsOperand(1, q.xq, q.xsf)
+        if self._fp4_rows(pw, R) and self._static(pw):
+            q = _fp4_scratch(pw.K, device)
+            return RowsOperand(2, q.xq, q.xsf, pw.act_scale, q.xgs)
+        return None
+
+    def call_operand(self, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
+        """The rows GEMM on the operand a producer wrote into rows_operand(R)."""
+        pw = self.parts[0].w
+        if self._fp8_rows(pw, R):
+            _rows_mx8(pw, _mx8_scratch(pw.K, y.device), y, R, epi, stream or torch.cuda.current_stream())
+        else:
+            self.call_quantized(y, R, epi, stream)
 
     def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
         """The down projection of R > 16 rows straight from the gate|up product gu: the activation

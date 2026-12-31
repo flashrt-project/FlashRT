@@ -284,6 +284,10 @@ class Linear(hy.Linear):
         rows_umma_cl(pw, self.fp4_operand(pw.data.device), None, R, 0, stream or torch.cuda.current_stream(),
                      swiglu=(pqs, dw.act_scale, down.fp4_operand(dw.data.device)))
 
+    def call_operand(self, y, R, epi=hy.EPI_BF16, stream=None):   # both formats launched dependent
+        q = (hy._mx8_scratch if self._fp8_rows(self.parts[0].w, R) else hy._fp4_scratch)(self.K, y.device)
+        self._each(y, R, epi, stream, UMMA_Q, q=q)
+
     def mlp_down(self, gu, pqs, y, R, epi, stream=None) -> bool:
         """hy.Linear.mlp_down; at R <= 16 rows the down projection takes bf16(silu(g) * u * pqs) of gu inside its
         kernel."""
