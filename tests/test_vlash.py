@@ -81,6 +81,43 @@ def test_vlash_uses_available_actions_when_fewer_than_t_remain():
         runner.close()
 
 
+def test_vlash_projection_respects_configured_action_horizon():
+    class HorizonAdapter:
+        def __init__(self):
+            self.states = []
+            self.background_seen = threading.Event()
+            self.calls = 0
+
+        def infer_actions(self, observation):
+            self.states.append(np.asarray(observation["state"]).copy())
+            call = self.calls
+            self.calls += 1
+            if call == 1:
+                self.background_seen.set()
+            return np.arange(1 if call == 0 else 10,
+                             6 if call == 0 else 15,
+                             dtype=np.float64)[:, None]
+
+    adapter = HorizonAdapter()
+    runner = AsyncVLAShRunner(
+        adapter,
+        VLAShConfig(
+            action_hz=20,
+            lookahead_steps=3,
+            action_horizon=2,
+            start_next_at=0,
+        ),
+    )
+    try:
+        runner.reset({"state": np.array([0.0])}, state=[0.0])
+        assert runner.next_action({"state": np.array([0.0])}, state=[0.0]).item() == 1
+        assert adapter.background_seen.wait(timeout=1.0)
+        # Only actions 1 and 2 are executable with action_horizon=2.
+        assert np.array_equal(adapter.states[1], [3.0])
+    finally:
+        runner.close()
+
+
 def test_vlash_action_quantization_is_disabled_by_default():
     runner = AsyncVLAShRunner(
         RecordingAdapter(), VLAShConfig(action_hz=20, lookahead_steps=1))
