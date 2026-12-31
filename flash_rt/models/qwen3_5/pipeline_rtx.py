@@ -96,6 +96,9 @@ class DecoderOptions:
     # long-row gated norms take their FP32 SiLU of a BF16 z from a 65536-entry table where the target has it (Thor:
     # the values of the expression), one lookup instead of expf + an IEEE division
     silu_table: bool = False
+    # decode and verification rows' attention, the queries, keys and values made in it, fed by TMA where the target has
+    # the kernel (SM 10.0: frt_hy_attn_rows_tma, two launches instead of four; the same values)
+    attn_tma: bool = False
 
 
 def _rp(t: torch.Tensor, r: int) -> int:
@@ -383,6 +386,12 @@ class HybridDecoderRtx:
                 _p(self.pf_o), _p(self.pf_ml), _p(self.pf_ctr), R, T, g.heads, g.kv_heads, g.head_dim, 0, self.scale,
                 sh, 0)
 
+    def _attn_decode(self, L, j, seq, qkv, R, out, part, pos3, sh) -> bool:
+        """Layer j's attention of R <= VERIFY_ROWS rows over sequence seq's cache, from the projection's output (address
+        qkv) to the gated output (address out), in the target's own kernels; part: the partials scratch. False: none
+        here, the caller launches attn_prep and the rows attention (hybrid_sm100: DecoderOptions.attn_tma)."""
+        return False
+
     def _attn_split(self, R):
         """(keys per split, splits, target splits) of the rows attention for R rows."""
         if self.opt.attn_target_splits:
@@ -601,6 +610,8 @@ class HybridDecoderRtx:
                         def attn_b(i_, sh_, part=0):
                             b, r = bound[i_], i_ * run
                             op, ml = self.part_runs[part]
+                            if self._attn_decode(L, j, b, _rp(big, r), run, _p(self.gated) + r * hd2, (op, ml), None, sh_):
+                                return
                             hy.call("frt_hy_attn_prep", _rp(big, r), big.stride(0), _p(L.q_norm), _p(L.k_norm),
                                     _rp(self.q, r), _p(b.k_cache[j]), _p(b.v_cache[j]), _p(b.kv_len), None, _p(b.pos),
                                     _p(w.inv_freq), run, g.heads, g.kv_heads, g.head_dim, g.rotary_dim, g.eps, sh_, 1)
@@ -630,6 +641,10 @@ class HybridDecoderRtx:
                                 attn_run(si, sh)
                         self._attn_gate(lin_in, R, _p(self.mix), _p(big), big.stride(0), _p(self.gated), R,
                                         g.heads, g.head_dim, sh, to=lin_out if fuse_mid else None)
+                    elif R <= VERIFY_ROWS and self._attn_decode(L, j, self, _p(big), R, _p(self.gated),
+                                                                (self.o_part, self.ml_part),
+                                                                self.pos3 if pos3 else None, sh):
+                        pass
                     else:
                         self._attn_prep(lin_in, R, _p(big), big.stride(0), _p(L.q_norm), _p(L.k_norm), _p(self.q),
                                         _p(self.k_cache[j]), _p(self.v_cache[j]), _p(self.kv_len),

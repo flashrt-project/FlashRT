@@ -32,6 +32,10 @@ RING = 4096
 
 
 class DFlash2DrafterRtx:
+    block_begin = None   # the target's own first step of draft() (hybrid_sm100.drafter_block_begin; the same values)
+    select_fn = "frt_hy_df_topk_v2"   # the fast_select entry (a target may name its own with the same arguments)
+    ring_attn = None   # the target's own rows attention over the rings (hybrid_sm100.attn_rows_tma; the same values)
+
     def __init__(self, drafter_dir, target_embed: torch.Tensor, head_fn, target_vocab: int, device="cuda",
                  scratch: "hy.PrefillScratch | None" = None, max_ctx_rows: int = 1024, vocab_ids=None,
                  fp4: bool = False, max_seq: int = 16384, target_head: torch.Tensor | None = None,
@@ -310,14 +314,8 @@ class DFlash2DrafterRtx:
         self.ring_pos.index_copy_(0, slot, pos)
 
     # ------------------------------------------------------------------------------------------- draft
-    @torch.no_grad()
-    def draft(self):
-        """Drafts for the block anchored at (self.anchor, self.anchor_pos) -> self.drafts [B-1]."""
-        if not self.use_kernels:
-            return self.draft_reference()
-        sh = torch.cuda.current_stream().cuda_stream
-        B, H, nq, kvs = self.B, self.H, self.nh * self.hd, self.nkv * self.hd
-        ntap = self.ktaps * self.G
+    def _block_begin(self, B: int, H: int, sh: int):
+        """The block's rows (anchor, masks) into x, their first norm into hb, the anchor's position into pos32."""
         self.ids32[:1].copy_(self.anchor)
         self.ids32[1:].fill_(self.mask_id)
         # Ora: only the anchor row comes from the (host) table; the mask rows are the learned mask embedding
@@ -328,6 +326,19 @@ class DFlash2DrafterRtx:
         hy.call(self.rms, self.x.data_ptr(), H, self.layers[0]["in_norm"].data_ptr(), self.hb.data_ptr(), H,
                 B, H, self.eps, 0.0, sh, 1)
         self.pos32.copy_(self.anchor_pos)
+
+    @torch.no_grad()
+    def draft(self):
+        """Drafts for the block anchored at (self.anchor, self.anchor_pos) -> self.drafts [B-1]."""
+        if not self.use_kernels:
+            return self.draft_reference()
+        sh = torch.cuda.current_stream().cuda_stream
+        B, H, nq, kvs = self.B, self.H, self.nh * self.hd, self.nkv * self.hd
+        ntap = self.ktaps * self.G
+        if self.block_begin is not None:
+            self.block_begin()
+        else:
+            self._block_begin(B, H, sh)
         ldc = self.coef.shape[1]
         for l, L in enumerate(self.layers):
             L["ac_proj"](self.hb, self.coef, B)
@@ -343,10 +354,17 @@ class DFlash2DrafterRtx:
             # the block bidirectionally. Other exports: every layer windowed, block bidirectional.
             fn = "frt_hy_attn_ring_causal" if (self.ora and not full) else "frt_hy_attn_ring"
             win = self.rings[l] - B if full else (self.window - 1 if self.window else 1 << 30)
-            hy.call(fn, self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
-                    self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
-                    B, self.nh, self.nkv, self.hd, win, self.rings[l], self.att_chunk, self.att_splits,
-                    0 if self.ora else hy.attn_target_splits(self.nkv), self.hd ** -0.5, sh, 1)
+            if self.ring_attn is not None and self.ora:
+                self.ring_attn(sh, window=win, causal=int(not full), q=self.q_out.data_ptr(), k=self.ring_k[l].data_ptr(),
+                               v=self.ring_v[l].data_ptr(), slots=self.rings[l], base=self.pos32.data_ptr(),
+                               out=self.att_out.data_ptr(), o_part=self.att_o.data_ptr(), ml_part=self.att_ml.data_ptr(),
+                               R=B, heads=self.nh, kv_heads=self.nkv, D=self.hd, chunk=self.att_chunk,
+                               max_splits=self.att_splits, scale=self.hd ** -0.5)
+            else:
+                hy.call(fn, self.q_out.data_ptr(), self.ring_k[l].data_ptr(), self.ring_v[l].data_ptr(),
+                        self.pos32.data_ptr(), self.att_out.data_ptr(), self.att_o.data_ptr(), self.att_ml.data_ptr(),
+                        B, self.nh, self.nkv, self.hd, win, self.rings[l], self.att_chunk, self.att_splits,
+                        0 if self.ora else hy.attn_target_splits(self.nkv), self.hd ** -0.5, sh, 1)
             L["o"](self.att_out.view(B, nq), self.o, B)
             hy.call("frt_hy_df_conv", self.o.data_ptr(), H, self.coef.data_ptr(), ldc, ntap, L["ac_base"][1].data_ptr(),
                     None, self.x.data_ptr(), L["post_norm"].data_ptr(), self.hb.data_ptr(), B, H, self.G, self.eps,
@@ -370,7 +388,7 @@ class DFlash2DrafterRtx:
                 self.vmap.data_ptr() if self.vmap is not None else None,
                 self.ids_out.data_ptr() if self.ids_out is not None else None)
         if self.fast_select:
-            hy.call("frt_hy_df_topk_v2", *args, self.sel_scratch.data_ptr(), sh, 1)
+            hy.call(self.select_fn, *args, self.sel_scratch.data_ptr(), sh, 1)
         else:
             hy.call("frt_hy_df_topk", *args, sh, 1)
         return self.drafts
