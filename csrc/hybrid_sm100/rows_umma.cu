@@ -103,7 +103,7 @@ struct Params {
   int seg_end[4];
   float seg_scale[4];
   const float* row_scale;
-  float* ws;                    // partial sums [G][2][128][16]
+  float* ws;                    // partial sums [G][2][16 rows][128 outputs]
   int* cnt;                     // per tile: the blocks that left partial sums (zero between calls)
 #ifdef FRT_HY_UMMA_PROBE
   unsigned long long* probe;    // [G][16]: globaltimer at entry / after the wait / at exit, clock64 at the phase boundaries
@@ -308,19 +308,31 @@ __global__ void __launch_bounds__(128, 1) rows_umma_kernel(const __grid_constant
     }
     // scale factors in the layout tcgen05.cp reads: 32 rows of 16 B, row r's four bytes at 16 r (a copy takes 512 B:
     // its rows past 16 are the next block's and are not used)
-    if constexpr (Sh::fp4) {   // linear [R][K/16]: the block of 64 elements b of a stage at 256 B * b
-      const int nb16 = p.K / 16;
-      for (int i = threadIdx.x; i < n * 4 * NB; i += 128) {
-        const int it = i / (4 * NB), b = (i / NB) & 3, r = i % NB;
-        const uint32_t w = r < p.R ? *reinterpret_cast<const uint32_t*>(p.xsf + (size_t)r * nb16 + 4 * (4 * STAGE_OF(it) + b))
-                                   : 0u;
-        *reinterpret_cast<uint32_t*>(sfb_p + (it * 4 + b) * 256 + r * 16) = w;
-      }
-    } else {                   // tiled: the first 16 rows of the stage's 512 B block as they are
-      for (int i = threadIdx.x; i < n * 16; i += 128) {
-        const int it = i / 16, r = i % 16;
-        *reinterpret_cast<uint4*>(sfb_p + it * 256 + r * 16) =
-            *reinterpret_cast<const uint4*>(p.xsf + (size_t)STAGE_OF(it) * 512 + r * 16);
+    // A stage's scales of a row are 16 bytes side by side in either layout: one load each, a thread's loads together
+    // before its stores, so 16 rows wait for the memory as often as one.
+    constexpr int kLoads = Sh::max_run * NB / 128 > 0 ? Sh::max_run * NB / 128 : 1;
+    uint4 sw[kLoads];
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+      const int i = threadIdx.x + 128 * j, it = i / NB, r = i % NB;
+      if (i < n * NB && r < p.R)
+        sw[j] = *reinterpret_cast<const uint4*>(Sh::fp4 ? p.xsf + (size_t)r * (p.K / 16) + 16 * STAGE_OF(it)      // [R][K/16]
+                                                        : p.xsf + (size_t)STAGE_OF(it) * 512 + r * 16);           // tiled
+      else
+        sw[j] = make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+      const int i = threadIdx.x + 128 * j, it = i / NB, r = i % NB;
+      if (i >= n * NB) break;
+      if constexpr (Sh::fp4) {   // the block of 64 elements b of a stage at 256 B * b
+        uint8_t* o = sfb_p + it * 1024 + r * 16;
+        *reinterpret_cast<uint32_t*>(o) = sw[j].x;
+        *reinterpret_cast<uint32_t*>(o + 256) = sw[j].y;
+        *reinterpret_cast<uint32_t*>(o + 512) = sw[j].z;
+        *reinterpret_cast<uint32_t*>(o + 768) = sw[j].w;
+      } else {
+        *reinterpret_cast<uint4*>(sfb_p + it * 256 + r * 16) = sw[j];
       }
     }
   } else {
@@ -488,15 +500,16 @@ __global__ void __launch_bounds__(128, 1) rows_umma_kernel(const __grid_constant
     }
     __syncthreads();
   } else {
-    // this block's partial sums, then the tiles' counters: the block that finds every other one of a tile arrived
-    // adds the tile's partial sums in block order and writes y
+    // this block's partial sums (a warp's of one row are a 128-byte line: a store and a load per row and warp), then
+    // the tiles' counters: the block that finds every other one of a tile arrived adds the tile's partial sums in
+    // block order and writes y
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
       if (q == 1 && nB == 0) break;
-      float* o = p.ws + (((size_t)c * 2 + q) * 128 + lrow) * 16;
+      float* o = p.ws + ((size_t)c * 2 + q) * (16 * 128) + lrow;
 #pragma unroll
       for (int r = 0; r < NB; ++r)
-        if (r < p.R) o[r] = __uint_as_float(d[q][r]);
+        if (r < p.R) o[r * 128] = __uint_as_float(d[q][r]);
     }
     __threadfence();
     __syncthreads();
@@ -515,30 +528,27 @@ __global__ void __launch_bounds__(128, 1) rows_umma_kernel(const __grid_constant
       const int row = t * 128 + lrow;
       if (row < p.N) {
         const float ws = wscale(p, row);
-        // A block's partial sums of this output row are its NB rows side by side (64 B): every row's sum is taken
-        // from the same loads, four blocks' at a time -- one after another the loads wait for each other, and row by
-        // row a 16-row call paid that wait sixteen times. Each row's sum is still the blocks' in block order.
+        // Every row's sum is taken from the same loads, kAt blocks' at a time -- one after another the loads wait for
+        // each other. Each row's sum is the blocks' in block order (-0 + v is v, and v + -0 is v).
+        constexpr int kAt = 4;
         float acc[NB];
-        for (int c0 = cf; c0 <= cl; c0 += 4) {
-          uint4 part[4][NB / 4];
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const int cc = min(c0 + i, cl);
-            const uint4* src = reinterpret_cast<const uint4*>(
-                p.ws + (((size_t)cc * 2 + (cc == cf ? qf : 0)) * 128 + lrow) * 16);
+        for (int r = 0; r < NB; ++r) acc[r] = -0.f;
+#pragma unroll 1
+        for (int c0 = cf; c0 <= cl; c0 += kAt) {
+          const float* src = p.ws + (size_t)c0 * 2 * (16 * 128) + lrow;
+          const int first_run = c0 == cf ? qf * (16 * 128) : 0;
+          float part[kAt][NB];
 #pragma unroll
-            for (int j = 0; j < NB / 4; ++j) part[i][j] = src[j];
+          for (int i = 0; i < kAt; ++i) {
+#pragma unroll
+            for (int r = 0; r < NB; ++r)
+              part[i][r] = c0 + i <= cl && r < p.R ? src[(i == 0 ? first_run : i * 2 * (16 * 128)) + r * 128] : -0.f;
           }
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            if (c0 + i > cl) break;
+          for (int i = 0; i < kAt; ++i) {
 #pragma unroll
-            for (int j = 0; j < NB / 4; ++j) {
-              const float v[4] = {__uint_as_float(part[i][j].x), __uint_as_float(part[i][j].y),
-                                  __uint_as_float(part[i][j].z), __uint_as_float(part[i][j].w)};
-#pragma unroll
-              for (int k = 0; k < 4; ++k) acc[4 * j + k] = c0 + i == cf ? v[k] : acc[4 * j + k] + v[k];
-            }
+            for (int r = 0; r < NB; ++r) acc[r] += part[i][r];
           }
         }
         store_rows<NB>(p, row, acc, ws, gsv);
@@ -667,6 +677,7 @@ int launch(const frt_hy_rows_umma_args* a, cudaStream_t s) {
   if (a->R < 1 || a->R > 16 || row_bytes % 128 || (fp4 && a->N % 128)) return 1;
   if (a->mode == FRT_HY_UMMA_NORM && a->K > 5120) return 1;
   if (fp4 && a->mode != FRT_HY_UMMA_Q && !a->gs) return 1;
+  if (a->mode == FRT_HY_UMMA_Q && ((uintptr_t)a->xsf & 15)) return 1;   // 16-byte loads of the scale factors
   if (a->mode != FRT_HY_UMMA_Q && (((uintptr_t)a->x & 15) || a->ldx % 8)) return 1;   // 16-byte loads of the rows
   Params p = {};
   p.mode = a->mode;
