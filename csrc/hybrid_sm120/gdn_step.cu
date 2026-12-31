@@ -540,11 +540,12 @@ cudaError_t launch_cluster(void (*kern)(Arg), dim3 grid, dim3 block, dim3 cluste
 // Shared memory a block asks for beyond its own, so that an SM holds one block at a time where the device has room for
 // all of them that way: launched behind a kernel that still holds the SMs, the blocks otherwise go in pairs to the SMs
 // it leaves first (170 SMs, 128 blocks: 58 SMs with two of them, 100 with none), and a row takes 1.4 times as long
-// where two share an SM. FRT_HY_GDN_STEP_PER_SM=0: no limit.
+// where two share an SM. A block then starts only once an SM is empty, its static loads no longer beside the kernel in
+// front, which costs a short call more than it gains: from FRT_HY_GDN_STEP_SPREAD_ROWS rows on (default 5; 17: never).
 template <typename Arg>
-size_t one_block_per_sm(void (*kern)(Arg), dim3 grid, dim3 cluster) {
-  static const int limit = getenv("FRT_HY_GDN_STEP_PER_SM") ? atoi(getenv("FRT_HY_GDN_STEP_PER_SM")) : 1;
-  if (!limit) return 0;
+size_t one_block_per_sm(void (*kern)(Arg), dim3 grid, dim3 cluster, int R) {
+  static const int from = getenv("FRT_HY_GDN_STEP_SPREAD_ROWS") ? atoi(getenv("FRT_HY_GDN_STEP_SPREAD_ROWS")) : 5;
+  if (R < from) return 0;
   struct Known { void* kern; unsigned clusters, size; size_t smem; };
   static std::mutex mu;
   static std::vector<Known> known;
@@ -616,7 +617,7 @@ extern "C" int frt_hy_gdn_step(const frt_hy_gdn_step_args* a, cudaStream_t s) {
 #endif
   const dim3 grid(4 * ratio, a->kh), cluster(4 * ratio, 1, 1);
   auto* kern = a->R <= 4 ? gdn_step_kernel<1> : a->R <= 8 ? gdn_step_kernel<2> : gdn_step_kernel<4>;
-  const size_t smem = one_block_per_sm(kern, grid, cluster);
+  const size_t smem = one_block_per_sm(kern, grid, cluster, a->R);
   return rc_of(launch_cluster<GdnStep>(kern, grid, dim3(kThr), cluster, smem, s, a->pdl, p));
 }
 
