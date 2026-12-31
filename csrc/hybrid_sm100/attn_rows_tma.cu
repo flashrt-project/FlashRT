@@ -23,7 +23,7 @@
 #include <cmath>
 
 #include "hybrid_sm100/attn_rows_tma.h"
-#include "hybrid_sm100/jitter.h"
+#include "hybrid_sm100/waits.h"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -728,7 +728,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
       }
     }
     jitter();
-    bar_n(__popc(last) >> 6);   // barrier 0, once the last loads of V's slot are back: the slot is free
+    bar_n(zero_after(last));   // barrier 0, once the last loads of V's slot are back: the slot is free
     issue(2 * m + 1 + NSL);
   }
 }

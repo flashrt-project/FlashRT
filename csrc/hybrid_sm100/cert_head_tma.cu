@@ -18,7 +18,7 @@
 #include <algorithm>
 
 #include "hybrid_sm100/cert_head_tma.h"
-#include "hybrid_sm100/jitter.h"
+#include "hybrid_sm100/waits.h"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/launch.cuh"
 
@@ -231,8 +231,8 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
           mma_f16_16816(c[i], a, u8x2_to_f16x2(b, 0x4140u), u8x2_to_f16x2(b, 0x4342u));
         }
       }
-      // the slot is free once these loads are back: the barrier's address hangs on their values (popc <= 32)
-      const uint32_t dep = __popc(seen) >> 6;
+      // the slot is free once these loads are back: the barrier's address hangs on their values
+      const uint32_t dep = zero_after(seen);
       if (lane == 0) mb_arrive(empty + 8 * slot + dep);
     }
     // bounds of the warp's 32 rows
