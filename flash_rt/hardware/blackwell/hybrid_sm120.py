@@ -830,6 +830,10 @@ class Linear:
         pw = self.parts[0].w
         _rows_fp4(pw, _fp4_scratch(pw.K, y.device), y, R, epi, s)
 
+    def swiglu_ok(self, down: "Linear", R: int) -> bool:
+        """This [gate | up] writes the operand down.call_quantized reads itself (call_swiglu: a target's kernel)."""
+        return False
+
     def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
         """The down projection of R > 16 rows straight from the gate|up product gu: the activation
         bf16(silu(g) * u * pqs) is quantized to the static NVFP4 operand in one kernel (never stored in BF16), then
