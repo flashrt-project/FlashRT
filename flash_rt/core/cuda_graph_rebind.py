@@ -32,6 +32,9 @@ class _KernelParams(C.Structure):                   # CUDA_KERNEL_NODE_PARAMS (v
 
 # CUDA_MEMCPY3D (v2): 25 fields of 8 bytes; the device addresses of the source and of the destination
 _COPY_BYTES, _COPY_SRC, _COPY_DST = 200, 48, 136
+# the largest functor of a PyTorch kernel a rebound graph may hold: the contiguous operators' are the data pointers
+# and a few scalars; a strided operator's holds its tensors' offset calculators (536 bytes for a copy)
+_FUNCTOR_BYTES = 64
 # cuLaunchKernel's `extra`: (CU_LAUNCH_PARAM_BUFFER_POINTER, buffer, CU_LAUNCH_PARAM_BUFFER_SIZE, &size, END)
 _BUFFER_POINTER, _BUFFER_SIZE = 1, 2
 
@@ -271,6 +274,11 @@ class GraphRebind:
           those kernels address is not seen here: the caller's list of buffers has to be complete). Their
           one-byte parameters are objects without members (a stateless functor, a trivial offset calculator):
           a byte nothing sets, not compared either.
+        A PyTorch kernel whose functor is larger than _FUNCTOR_BYTES is refused: that is a strided operator, whose
+        offset calculators hold 25 dimensions per tensor -- the bytes of the dimensions the tensors do not have are
+        stale host stack, and where they hold an address of these buffers it stands in both captures alike, as an
+        address the pass really reads from one fixed buffer would. The pass has to run that step on a kernel whose
+        parameters are all set.
         Returns the number of slot addresses."""
         theirs = _nodes(other.raw_cuda_graph())
         if len(theirs) != len(self.nodes):
@@ -295,6 +303,12 @@ class GraphRebind:
         mine, its = _own_memory(self.graph), _own_memory(other)
         within = lambda rng, v: bool(rng.find(np.array([v], dtype=np.uint64))[0][0])
         loose = [a[1] == _KERNEL and _name(a[2].func).startswith(b"_ZN2at") for a in self.nodes]   # at::...
+        for i, a in enumerate(self.nodes):
+            big = max((n for _, n in a[3]), default=0) if loose[i] else 0
+            if big > _FUNCTOR_BYTES:
+                raise RuntimeError(f"GraphRebind: node {i} is a PyTorch kernel with a {big}-byte functor (a strided "
+                                   f"operator: {_name(a[2].func).decode()[:120]}); its unset bytes cannot be told "
+                                   f"from addresses of the buffers")
         bad = []
         for i, (a, b) in enumerate(zip(self.nodes, theirs)):
             ma, mb = moved[i] if moved[i] is not None else a[4], b[4]
@@ -320,6 +334,7 @@ class GraphRebind:
                         bad.append((i, q, va, vb))
         if bad:
             i, q, va, vb = bad[0]
+            what = _name(self.nodes[i][2].func).decode()[:120] if self.nodes[i][1] == _KERNEL else "a copy"
             raise RuntimeError(f"GraphRebind: {len(bad)} parameters differ from a capture on other buffers (the "
-                               f"first: node {i}, parameter byte {q}: {va:#x} against {vb:#x})")
+                               f"first: node {i}, {what}, parameter byte {q}: {va:#x} against {vb:#x})")
         return int(self.inside.sum())

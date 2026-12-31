@@ -14,6 +14,7 @@ import os
 import torch
 
 from flash_rt.hardware.blackwell import hybrid_sm100
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.ora.pipeline_thor import OraThor, ora_thor_options
 from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
 
@@ -43,6 +44,15 @@ class HybridDecoderSm100(HybridDecoderThor):
     ROWS_FP4 = True
     linear_cls = hybrid_sm100.Linear
     dynamic_prefill = bool(int(os.environ.get("FRT_SM100_PREFILL_GRAPH", "1")))
+
+    def _tap(self, i: int, rows: int):
+        """The same rows on the library's copy (frt_hy_copy_rows): the shared passes' graphs are pointed at other
+        sessions before a replay (OraSm100.group_rebind), and a graph that is cannot hold PyTorch's strided copy --
+        the unused bytes of its functor are stale addresses off the host stack (GraphRebind.check refuses it)."""
+        h, t = self.h, self.taps_buf
+        dst = t[:, self.taps.index(i)]
+        hy.call("frt_hy_copy_rows", h.data_ptr(), h.stride(0), dst.data_ptr(), t.stride(0), rows, h.shape[1],
+                torch.cuda.current_stream().cuda_stream, 1)
 
 
 def ora_sm100_options():

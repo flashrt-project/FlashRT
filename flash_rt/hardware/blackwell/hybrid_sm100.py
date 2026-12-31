@@ -71,6 +71,8 @@ def _bind_sm100(lib):
     lib.frt_hy_rows_mx8_umma.restype = I
     lib.frt_hy_rows_umma.argtypes = [P, P]
     lib.frt_hy_rows_umma.restype = I
+    lib.frt_hy_copy_rows.argtypes = [P, I, P, I, I, I, P, I]   # csrc/hybrid_sm100/copy_rows.cu
+    lib.frt_hy_copy_rows.restype = I
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
     lib.frt_hy_graph_set_nodes.argtypes = [P, P, ctypes.c_size_t, P, P, ctypes.c_size_t]
     lib.frt_hy_graph_set_nodes.restype = I

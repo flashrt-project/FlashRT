@@ -666,7 +666,7 @@ class HybridDecoderRtx:
                     self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
                     if self._mlp_long(L, gm, R, s):     # gate|up, activation and down run by the target
                         if i in self.taps:
-                            self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
+                            self._tap(i, rr)
                         return
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
                 elif small_gu and o.gu_norm and rr <= 4:   # RMSNorm + gate|up + SiLU, one kernel
@@ -682,7 +682,7 @@ class HybridDecoderRtx:
                             _p(pd.act_scale), _p(qd.xq), _p(qd.xsf), _p(qd.xgs), sh, 1)
                     gm["down"].call_quantized(self.h, rr, hy.EPI_ADD, s)
                     if i in self.taps:
-                        self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
+                        self._tap(i, rr)
                     return
                 elif (o.gu_rows_norm and not small_gu and self.rms == "frt_hy_rmsnorm_strided"
                       and gm["gu"].norm_ok(rr)):
@@ -704,9 +704,13 @@ class HybridDecoderRtx:
                         hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
                     self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 if i in self.taps:
-                    self.taps_buf[:rr, self.taps.index(i)].copy_(self.h[:rr])
+                    self._tap(i, rr)
             calls.append(layer)
         return calls
+
+    def _tap(self, i: int, rows: int):
+        """Layer i's hidden rows into the taps buffer (the features a drafter reads)."""
+        self.taps_buf[:rows, self.taps.index(i)].copy_(self.h[:rows])
 
     def _recur_commit(self, L, j, qk, vb, ab, ab_lo, out, R, sh):
         """DeltaNet recurrence committing R rows: chunked (tensor cores) for long rows, else row by row."""

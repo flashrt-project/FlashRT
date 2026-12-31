@@ -215,3 +215,31 @@ def test_kernels_launched_with_their_parameters_in_one_buffer():
         g.replay()
     torch.cuda.synchronize()
     assert a.tolist() == [0, 1, 0.5, 0] and b.tolist() == [0, 2, 1, 0]
+
+
+def test_check_refuses_a_strided_pytorch_kernel():
+    """A strided assignment runs on a PyTorch kernel whose functor holds both tensors' offset calculators: mostly bytes
+    nothing sets -- stale host stack, with addresses of the buffers among them now and then, the same in every
+    capture. A graph with such a kernel is refused whatever those bytes hold at the time."""
+    from flash_rt.core.cuda_graph_rebind import GraphRebind
+    A, B = _set(4), _set(5)
+    st = torch.cuda.Stream()
+
+    def work(ts):
+        for x, y in zip(ts[:N], ts[N:]):
+            x.add_(1.0)
+            y[:, 1].copy_(x[:3])       # a column of y: strided
+
+    def capture(ts):
+        with torch.cuda.stream(st):
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(g, stream=st):
+                work(ts)
+            g.instantiate()
+        return g
+
+    work(_set(9))
+    torch.cuda.synchronize()
+    rb = GraphRebind(capture(A), A)
+    with pytest.raises(RuntimeError, match="functor"):
+        rb.check(capture(B), B)
