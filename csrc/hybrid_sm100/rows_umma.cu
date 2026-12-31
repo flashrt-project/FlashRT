@@ -129,15 +129,35 @@ __device__ __forceinline__ float wscale(const Params& p, int row) {
   return s;
 }
 
-// y[r][row] from the FP32 accumulator: the values of the rows kernels' epilogues (frt_hy_rows_fp4, frt_hy_rows_gemm)
-__device__ __forceinline__ void store(const Params& p, int r, int row, float acc, float ws, float gs) {
-  const float v = (p.xgs || p.gs) ? acc * ws * gs : acc * ws;
+// y[r][row] of every row r from the FP32 accumulators: the values of the rows kernels' epilogues (frt_hy_rows_fp4,
+// frt_hy_rows_gemm). A residual epilogue reads the row it adds to: the rows' loads are issued together and the stores
+// follow (a load after each store would wait for the one before it, once per row).
+template <int NB>
+__device__ __forceinline__ void store_rows(const Params& p, int row, const float* acc, float ws, float gsv) {
+  float v[NB];
+#pragma unroll
+  for (int r = 0; r < NB; ++r)
+    if (r < p.R) v[r] = (p.xgs || p.gs) ? acc[r] * ws * (p.xgs ? p.xgs[r] : gsv) : acc[r] * ws;
   if (p.epilogue == FRT_HY_EPI_F32) {
-    reinterpret_cast<float*>(p.y)[(size_t)r * p.ldy + row] = v;
+    float* y = reinterpret_cast<float*>(p.y) + row;
+#pragma unroll
+    for (int r = 0; r < NB; ++r)
+      if (r < p.R) y[(size_t)r * p.ldy] = v[r];
+    return;
+  }
+  __nv_bfloat16* y = reinterpret_cast<__nv_bfloat16*>(p.y) + row;
+  if (p.epilogue == FRT_HY_EPI_ADD) {
+    float old[NB];
+#pragma unroll
+    for (int r = 0; r < NB; ++r)
+      if (r < p.R) old[r] = __bfloat162float(y[(size_t)r * p.ldy]);
+#pragma unroll
+    for (int r = 0; r < NB; ++r)
+      if (r < p.R) y[(size_t)r * p.ldy] = __float2bfloat16_rn(old[r] + round_bf16(v[r]));
   } else {
-    __nv_bfloat16* y = reinterpret_cast<__nv_bfloat16*>(p.y) + (size_t)r * p.ldy + row;
-    if (p.epilogue == FRT_HY_EPI_ADD) *y = __float2bfloat16_rn(__bfloat162float(*y) + round_bf16(v));
-    else *y = __float2bfloat16_rn(v);
+#pragma unroll
+    for (int r = 0; r < NB; ++r)
+      if (r < p.R) y[(size_t)r * p.ldy] = __float2bfloat16_rn(v[r]);
   }
 }
 
@@ -461,10 +481,10 @@ __global__ void __launch_bounds__(128, 1) rows_umma_kernel(const __grid_constant
   if (whole) {
     const int row = tA * 128 + lrow;
     if (row < p.N) {
-      const float ws = wscale(p, row);
+      float acc[NB];
 #pragma unroll
-      for (int r = 0; r < NB; ++r)
-        if (r < p.R) store(p, r, row, __uint_as_float(d[0][r]), ws, p.xgs ? p.xgs[r] : gsv);
+      for (int r = 0; r < NB; ++r) acc[r] = __uint_as_float(d[0][r]);
+      store_rows<NB>(p, row, acc, wscale(p, row), gsv);
     }
     __syncthreads();
   } else {
@@ -495,21 +515,33 @@ __global__ void __launch_bounds__(128, 1) rows_umma_kernel(const __grid_constant
       const int row = t * 128 + lrow;
       if (row < p.N) {
         const float ws = wscale(p, row);
-        for (int r = 0; r < p.R; ++r) {
-          float acc = 0.f;
-          for (int c0 = cf; c0 <= cl; c0 += 8) {   // eight loads at a time (one after another they wait for each other)
-            float part[8];
+        // A block's partial sums of this output row are its NB rows side by side (64 B): every row's sum is taken
+        // from the same loads, four blocks' at a time -- one after another the loads wait for each other, and row by
+        // row a 16-row call paid that wait sixteen times. Each row's sum is still the blocks' in block order.
+        float acc[NB];
+        for (int c0 = cf; c0 <= cl; c0 += 4) {
+          uint4 part[4][NB / 4];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-              const int cc = min(c0 + i, cl);
-              part[i] = p.ws[(((size_t)cc * 2 + (cc == cf ? qf : 0)) * 128 + lrow) * 16 + r];
-            }
+          for (int i = 0; i < 4; ++i) {
+            const int cc = min(c0 + i, cl);
+            const uint4* src = reinterpret_cast<const uint4*>(
+                p.ws + (((size_t)cc * 2 + (cc == cf ? qf : 0)) * 128 + lrow) * 16);
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-              if (c0 + i <= cl) acc = c0 + i == cf ? part[i] : acc + part[i];
+            for (int j = 0; j < NB / 4; ++j) part[i][j] = src[j];
           }
-          store(p, r, row, acc, ws, p.xgs ? p.xgs[r] : gsv);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            if (c0 + i > cl) break;
+#pragma unroll
+            for (int j = 0; j < NB / 4; ++j) {
+              const float v[4] = {__uint_as_float(part[i][j].x), __uint_as_float(part[i][j].y),
+                                  __uint_as_float(part[i][j].z), __uint_as_float(part[i][j].w)};
+#pragma unroll
+              for (int k = 0; k < 4; ++k) acc[4 * j + k] = c0 + i == cf ? v[k] : acc[4 * j + k] + v[k];
+            }
+          }
         }
+        store_rows<NB>(p, row, acc, ws, gsv);
       }
       __syncthreads();
       if (threadIdx.x == 0) p.cnt[t] = 0;
