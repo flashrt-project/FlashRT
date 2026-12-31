@@ -968,8 +968,10 @@ class OraRtx:
         otherwise be made at a first use -- the tower over each group size's cameras and its graph, the long rows'
         plans at each size, the graph of every group and of every group's tails in one pass (as long as
         OBS_BATCH_GRAPHS allows: a further group is launched, its sessions' runs one after another; with
-        group_rebind one graph per group size, for every group), each session's tail graph. The sessions' state is
-        cleared afterwards."""
+        group_rebind one graph per group size, for every group), each session's tail graph. Every observation
+        launched here starts on cleared sessions -- the passes append to the sessions' caches, and a context that
+        holds one turn does not hold the turns of three group sizes -- and the sessions' state is cleared
+        afterwards."""
         import itertools
         self.deactivate()
         d, L = self.dec, self.L
@@ -998,6 +1000,9 @@ class OraRtx:
             for k in range(S):
                 d.ids[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.ids.astype(np.int32)))
                 d.pos3[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.pos3.astype(np.int32)))
+            self._room(R, 2 * (L.horizon - 1))     # a turn, its tail, and the tail launched once more for its graph
+            for s in sessions:
+                s.clear(self)
             self._observe_batch_rows(sessions[:S], R, tpl.image_rows, [0] * S)     # launched once: every plan
             warm.add((S, R))
             if "tail" in self.graphs and self.tail_batch_exact and self.tail_batch_ok(S):
@@ -1022,6 +1027,8 @@ class OraRtx:
             if not dyn:
                 continue
             if self.group_rebind:
+                for s in sessions:     # (the template's launch is another observation: on fresh sessions again)
+                    s.clear(self)
                 self._group_template(("obs", S, R, tuple(tpl.image_rows)), sessions, S,
                                      lambda grp: self._observe_batch_rows(grp, R, tpl.image_rows, [0] * len(grp)))
                 continue
