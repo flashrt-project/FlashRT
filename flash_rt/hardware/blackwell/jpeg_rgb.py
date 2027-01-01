@@ -73,6 +73,9 @@ def _bind(lib):
     lib.frt_hy_jpeg_rgb.argtypes = [P, P, P, P, P, P, P, P]
     for f in ("coefficients", "stream", "pieces", "scan", "write", "rgb"):
         getattr(lib, "frt_hy_jpeg_" + f).restype = I
+    if hasattr(lib, "frt_hy_cumsum_i32"):               # csrc/hybrid_sm100/cumsum_i32.cu
+        lib.frt_hy_cumsum_i32.argtypes = [P, P, I, P]
+        lib.frt_hy_cumsum_i32.restype = I
     lib._jpeg_bound = True
 
 
@@ -151,6 +154,16 @@ class JpegRgb:
             pool.append(t)
             return t
 
+    def reserve(self, shapes, frames: int = 3):
+        """Before serving: `frames` buffers for every (height, width) of shapes -- a camera's frames that are held at
+        one time: for a server the observation in its turn, the last one it compares the next with, and
+        one more under way. A decode of frames of these sizes then makes no device allocation however many are held, up
+        to that number."""
+        with self._frames_lock:
+            for h, w in shapes:
+                pool = self._frames.setdefault((h, w), [])
+                pool += [torch.empty(h, w, 3, dtype=torch.uint8, device=self.device) for _ in range(frames)]
+
     def _rgb(self, i: int, dcs=None, dc0=None, flag: int = 0):
         info = self.info[i]
         frame = self._frame(info.height, info.width)
@@ -193,11 +206,22 @@ class JpegRgb:
                 moved.append(int(self.changed.item()))
         self.state = [a, b]
         self.flags.zero_()
-        torch.cumsum(self.nblk[:pieces], 0, dtype=torch.int32, out=self.first[:pieces])
+        self._cumsum(self.nblk, self.first, pieces, s)
         lib.frt_hy_jpeg_write(jobs, k, w, t, a.data_ptr(), self.nblk.data_ptr(), self.first.data_ptr(),
                               self.dcdiff.data_ptr(), self.flags.data_ptr(), s)
-        torch.cumsum(self.dcdiff[:ndc], 0, dtype=torch.int32, out=self.dcs[:ndc])
+        self._cumsum(self.dcdiff, self.dcs, ndc, s)
         return moved
+
+    def _cumsum(self, src, dst, n: int, stream: int):
+        """dst[:n] = the prefix sums of src[:n], on the library's kernel: torch.cumsum takes its scratch from the
+        device's allocator at every call, and a frame's decode would then ask the driver for memory."""
+        if n < 1:
+            return
+        f = getattr(self.lib, "frt_hy_cumsum_i32", None)
+        if f is None:                                  # (a library built before that kernel)
+            torch.cumsum(src[:n], 0, dtype=torch.int32, out=dst[:n])
+        elif f(src.data_ptr(), dst.data_ptr(), n, stream):
+            raise RuntimeError("frt_hy_cumsum_i32 failed")
 
     # ---------------------------------------------------------------------------------------------------------- decode
     def decode(self, payloads, passes: int | None = None, count_changes: bool = False) -> list:

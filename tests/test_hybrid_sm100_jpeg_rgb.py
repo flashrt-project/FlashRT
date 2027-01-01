@@ -141,3 +141,20 @@ def test_a_request_makes_no_frame_allocation(dec, monkeypatch):
         assert not {f.data_ptr() for f in held[-1]} & kept
         assert all(torch.equal(f.cpu(), r) for fs in held for f, r in zip(fs, refs))
     assert calls == []
+
+
+def test_reserved_buffers_serve_a_fleets_first_frames(monkeypatch):
+    """reserve(): the frame buffers of several robots' held observations are there before the first decode."""
+    from flash_rt.hardware.blackwell import jpeg_rgb
+    d = jpeg_rgb.JpegRgb(images=3, max_pixels=1100 * 1100)
+    shapes = ((540, 960), (360, 640), (360, 640))
+    cams = [_jpeg(_picture(h, w, "scene", i), quality=85) for i, (h, w) in enumerate(shapes)]
+    refs = [_reference(c) for c in cams]
+    d.decode(cams)                                           # (the kernels' own first-use memory)
+    d.reserve(shapes, frames=8)
+    calls = []
+    real = jpeg_rgb.torch.empty
+    monkeypatch.setattr(jpeg_rgb.torch, "empty", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    held = [d.decode(cams) for _ in range(8)]                # sixteen 360 x 640 frames held: the two cameras of that size
+    assert calls == [] and len({f.data_ptr() for fs in held for f in fs}) == 24
+    assert all(torch.equal(f.cpu(), r) for fs in held for f, r in zip(fs, refs))
