@@ -21,6 +21,19 @@ for _k, _v in vars(_shared).items():
         globals()[_k] = _v
 
 
+def test_units_cover_text_and_actions(solo):
+    """The shared test, its last line (the repeat guard fires in the still episode) only on the numerics it was written
+    on: whether the guard fires follows from the tokens sampled, and a rows kernel that sums in another order
+    (FRT_SM100_UMMA_E4M3) samples others. The guard itself is the kernel tests' (frt_hy_topk_sample_guard,
+    frt_hy_route_guard), and the tests below compare its state across sessions bit for bit whether it fired or not."""
+    from flash_rt.hardware.blackwell import hybrid_sm100
+    kinds = [{r[0] for r in rec} for rec in solo]
+    assert all({"action", "round", "text", "state"} <= k for k in kinds)
+    assert len({tuple(rec) for rec in solo}) == _shared.N     # the episodes differ from each other
+    if not hybrid_sm100.UMMA_E4M3:
+        assert any(r[0] == "action" and r[4] for r in solo[0])
+
+
 @pytest.fixture(scope="module")
 def model():
     from flash_rt.models.ora.pipeline_sm100 import OraSm100
