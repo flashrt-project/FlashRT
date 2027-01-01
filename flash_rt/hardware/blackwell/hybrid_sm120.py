@@ -1110,6 +1110,7 @@ class CertHead:
     lowest id, -0 == +0): bitwise the masked argmax of bf16(frt_hy_rows_gemm logits), reading an int8 copy of the
     allowed rows plus the BF16 rows of the candidates its error bound cannot exclude (frt_hy_cert_argmax).
     The copy (1 byte per weight) and the per-row bound constants are made here once, in FP64, rounded up."""
+    entry = "frt_hy_cert_argmax"   # the C entry of a call (a target may name its own: hybrid_sm100.cert_head_tma)
     G_REF = 2.0 ** -10   # the reference rows GEMM's FP32 accumulation bound (see cert_head.cu)
 
     def __init__(self, pw: PackedWeight, n_text: int, extra_id: int, device="cuda", exact_blocks: int = 0,
@@ -1174,7 +1175,7 @@ class CertHead:
         self.cst = c32.contiguous()
         self.w = pw
         self.x16 = torch.zeros(16, K, dtype=torch.float16, device=device)
-        self.nrm = torch.zeros(48, dtype=torch.float32, device=device)
+        self.nrm = torch.zeros(64, dtype=torch.float32, device=device)
         self.ub = torch.zeros(16, ncp, dtype=torch.float16, device=device)
         self.list = torch.zeros(ncp, dtype=torch.int32, device=device)
         self.state = torch.zeros(lib().frt_hy_cert_state_ints(), dtype=torch.int32, device=device)
@@ -1202,6 +1203,6 @@ class CertHead:
 
     def __call__(self, x: torch.Tensor, R: int, am: torch.Tensor | None = None, stream=None) -> torch.Tensor:
         out = self.am if am is None else am
-        call("frt_hy_cert_argmax", ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
+        call(self.entry, ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
              stream_handle(stream), 1)
         return out[:R]

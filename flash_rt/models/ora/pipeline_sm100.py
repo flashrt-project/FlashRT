@@ -40,6 +40,37 @@ SEG_PARALLEL = int(os.environ.get("FRT_SM100_SEG_PARALLEL", "1"))
 BOUND_PARALLEL = int(os.environ.get("FRT_SM100_BOUND_PARALLEL", "1"))
 
 
+# the attention of decode calls of this many rows or more (1: all; 5: the verification rounds; 0: none), and of the
+# drafter's blocks, by frt_hy_attn_rows_tma: the new rows' queries and keys, the attention and its output gate in two
+# launches fed by TMA instead of three (the same values)
+ATTN_TMA = int(os.environ.get("FRT_SM100_ATTN_TMA", "0"))
+
+
+# the certified text head of the verify rounds with its int8 copy streamed by TMA (the same tokens): 1 FP16 products, 2
+# integer products
+CERT_TMA = int(os.environ.get("FRT_SM100_CERT_TMA", "0"))
+
+
+# the verify round's program (all the same values): SPEC_CTX the drafter's context beside the layers after the last tap
+# and the head; SPEC_PUT the round's result to the host by a kernel beside the drafter instead of a copy in front of it;
+# SPEC_AHEAD (with SPEC_PUT) the next round launched behind the running one; DRAFT_BEGIN a draft block's first rows and
+# their norm in one kernel instead of six launches
+SPEC_CTX = int(os.environ.get("FRT_SM100_SPEC_CTX", "0"))
+SPEC_PUT = int(os.environ.get("FRT_SM100_SPEC_PUT", "0"))
+SPEC_AHEAD = int(os.environ.get("FRT_SM100_SPEC_AHEAD", "0"))
+# a reasoning turn outside its rounds: TEXT_ENDS the work before the first round (steady observations) and the closing rows
+# from CUDA graphs instead of launched kernel by kernel; TEXT_AHEAD think_end() returns with the closing rows launched
+TEXT_ENDS = int(os.environ.get("FRT_SM100_TEXT_ENDS", "0"))
+CTX_EARLY = int(os.environ.get("FRT_SM100_CTX_EARLY", "0"))   # OraRtx.context_early (+0.2 GB: a second long-row scratch)
+TEXT_AHEAD = int(os.environ.get("FRT_SM100_TEXT_AHEAD", "0"))
+# the drafter's candidate selection by frt_hy_df_topk_v3 (the same drafts)
+DRAFT_SELECT = int(os.environ.get("FRT_SM100_DRAFT_SELECT", "0"))
+# the whole embedding table on the device (+1.9 GiB): a round's text rows, and the drafter's anchor row, otherwise come
+# from host memory
+EMBED_DEVICE = int(os.environ.get("FRT_SM100_EMBED_DEVICE", "0"))
+DRAFT_BEGIN = int(os.environ.get("FRT_SM100_DRAFT_BEGIN", "0"))
+
+
 class HybridDecoderSm100(HybridDecoderThor):
     ROWS_FP4 = True
     linear_cls = hybrid_sm100.Linear
@@ -55,13 +86,29 @@ class HybridDecoderSm100(HybridDecoderThor):
                 torch.cuda.current_stream().cuda_stream, 1)
 
 
+    def _attn_decode(self, L, j, seq, qkv, R, out, part, pos3, sh) -> bool:
+        if not 0 < self.opt.attn_tma <= R:
+            return False
+        g = self.g
+        chunk, splits, target = self._attn_split(R)
+        if target:
+            return False
+        hybrid_sm100.attn_rows_tma(
+            sh, qkv=qkv, ldq=self.big.stride(0), q_norm=L.q_norm.data_ptr(), k_norm=L.k_norm.data_ptr(),
+            k=seq.k_cache[j].data_ptr(), v=seq.v_cache[j].data_ptr(), slots=self.max_seq, base=seq.kv_len.data_ptr(),
+            pos3=pos3.data_ptr() if pos3 is not None else None, pos=seq.pos.data_ptr(), inv_freq=self.w.inv_freq.data_ptr(),
+            rot=g.rotary_dim, eps=g.eps, out=out, o_part=part[0].data_ptr(), ml_part=part[1].data_ptr(), R=R,
+            heads=g.heads, kv_heads=g.kv_heads, D=g.head_dim, chunk=chunk, max_splits=splits, scale=self.scale)
+        return True
+
+
 def ora_sm100_options():
     """The tcgen05 paths of the Thor program; FRT_SM100_OPT (JSON: DecoderOptions fields, "linear.<field>" for
     LinearOptions) overrides fields for experiments."""
     o = ora_thor_options()
     o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS),
                             seg_parallel=o.seg_parallel or bool(SEG_PARALLEL),
-                            bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL))
+                            bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL), attn_tma=ATTN_TMA)
     ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
     lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
     top = {k: (tuple(v) if isinstance(v, list) else v) for k, v in ov.items() if not k.startswith("linear.")}
@@ -79,6 +126,12 @@ class OraSm100(OraThor):
     vision_fa4 = {"q_stage": 2}
     # a verify round's fold in one launch beside the drafter (5.00 -> 4.78 ms a round, same bytes)
     spec_side_fold = bool(int(os.environ.get("FRT_SM100_SIDE_FOLD", "1")))
+    spec_side_context = bool(SPEC_CTX)
+    spec_put_host = bool(SPEC_PUT)
+    spec_ahead = bool(SPEC_PUT and SPEC_AHEAD)
+    text_ends_graph = bool(TEXT_ENDS)
+    text_end_ahead = bool(TEXT_AHEAD)
+    context_early = bool(CTX_EARLY)
     drafter_linear_cls = hybrid_sm100.Linear   # the drafter's 16-row calls keep the long-row path too
     # shared observations (OraRtx.observe_batch): the sessions' cameras through the tower in one pass (3.7 ms a
     # session alone, 2.75 ms each for four). Here a session's bits are those of its own observe(): the long-row GEMMs
@@ -100,7 +153,20 @@ class OraSm100(OraThor):
         # FA4's general SM100 forward kernel at head dim 256 too (the one Thor runs; its dedicated two-CTA kernel
         # for 256 is not part of the vendored subset's forward entry)
         os.environ.setdefault("FLASH_ATTENTION_ARCH", "sm_110a")
+        if EMBED_DEVICE:
+            kwargs.setdefault("embed_on_host", False)
         super().__init__(*args, **kwargs)
+        if self.drafter is not None and self.spec_ctx is not None and FP8_ROWS and any(
+                p.w.fmt == hy.FP8 for L in self.drafter.layers for p in L["kv"].parts):
+            self.spec_ctx = None      # the context's K / V projection would share its operand scratch with the decoder's
+        if self.opt.attn_tma and self.drafter is not None:
+            self.drafter.ring_attn = hybrid_sm100.attn_rows_tma
+        if DRAFT_SELECT and self.drafter is not None:
+            self.drafter.select_fn = "frt_hy_df_topk_v3"
+        if DRAFT_BEGIN and self.drafter is not None:
+            self.drafter.block_begin = hybrid_sm100.drafter_block_begin(self.drafter, self.embed_map, self.embed_cache)
+        if CERT_TMA:
+            hybrid_sm100.cert_head_tma(self.cert, int_products=CERT_TMA == 2)
 
     def _make_decoder(self, w, max_seq, device):
         dec = super()._make_decoder(w, max_seq, device)

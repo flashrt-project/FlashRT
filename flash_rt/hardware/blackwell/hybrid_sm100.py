@@ -85,6 +85,21 @@ def _bind_sm100(lib):
     hy.ROWS_FP4_PDL = UMMA_GIVEN_PDL
     lib.frt_hy_copy_rows.argtypes = [P, I, P, I, I, I, P, I]   # csrc/hybrid_sm100/copy_rows.cu
     lib.frt_hy_copy_rows.restype = I
+    lib.frt_hy_attn_rows_tma.argtypes = [P, P]                 # csrc/hybrid_sm100/attn_rows_tma.cu
+    lib.frt_hy_attn_rows_tma.restype = I
+    lib.frt_hy_sincos_bf16_mismatches.argtypes = [P, I, I, P, P]
+    lib.frt_hy_sincos_bf16_mismatches.restype = I
+    for name in ("frt_hy_cert_argmax_tma", "frt_hy_cert_argmax_i8"):   # csrc/hybrid_sm100/cert_head_tma.cu
+        getattr(lib, name).argtypes = [P, P, I, I, P, P, I]
+        getattr(lib, name).restype = I
+        hy._PDL_LAST.add(name)
+    lib.frt_hy_put_host_seq.argtypes = [P, P, I, P, P, I]          # csrc/hybrid_sm100/round_ops.cu
+    lib.frt_hy_put_host_seq.restype = I
+    lib.frt_hy_df_block_begin.argtypes = [P] * 8 + [ctypes.c_float, P, P, P, I, I, P, I]
+    lib.frt_hy_df_block_begin.restype = I
+    lib.frt_hy_df_topk_v3.argtypes = [P, I, I, I] + [P] * 8 + [I, ctypes.c_float, P, P, P, P, I]   # draft_select.cu
+    lib.frt_hy_df_topk_v3.restype = I
+    hy._PDL_LAST.update(("frt_hy_put_host_seq", "frt_hy_df_block_begin", "frt_hy_df_topk_v3"))
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
     lib.frt_hy_graph_set_nodes.argtypes = [P, P, ctypes.c_size_t, P, P, ctypes.c_size_t]
     lib.frt_hy_graph_set_nodes.restype = I
@@ -97,6 +112,54 @@ class RowsUmmaArgs(ctypes.Structure):
                 ("ldx", _I), ("norm_w", _P), ("eps", _F), ("offset", _F), ("xn", _P), ("ldn", _I), ("pqs", _P),
                 ("gs", _P), ("xq", _P), ("xsf", _P), ("xgs", _P), ("y", _P), ("ldy", _I), ("epilogue", _I),
                 ("seg_end", _I * 4), ("seg_scale", _F * 4), ("row_scale", _P), ("pdl", _I)]
+
+
+class AttnRowsTmaArgs(ctypes.Structure):
+    """frt_hy_attn_rows_tma_args (csrc/hybrid_sm100/attn_rows_tma.h)."""
+    _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    _fields_ = [("q", _P), ("qkv", _P), ("ldq", _I), ("k_off", _I), ("v_off", _I), ("q_norm", _P), ("k_norm", _P),
+                ("k", _P), ("v", _P), ("slots", _I), ("base", _P), ("pos3", _P), ("pos", _P), ("inv_freq", _P),
+                ("rot", _I), ("eps", _F), ("out", _P), ("gate", _P), ("ldg", _I), ("o_part", _P), ("ml_part", _P),
+                ("R", _I), ("heads", _I), ("kv_heads", _I), ("D", _I), ("chunk", _I), ("max_splits", _I), ("scale", _F),
+                ("window", _I), ("causal", _I), ("pdl", _I)]
+
+
+def cert_head_tma(cert, int_products: bool = False):
+    """hy.CertHead `cert` on this target's kernels (the int8 copy streamed by TMA; the same tokens): FP16 products
+    (frt_hy_cert_argmax_tma) or integer ones with x in two int8 terms (frt_hy_cert_argmax_i8). Returns cert; one with an
+    int4 stage keeps its own entry."""
+    if cert is not None and cert.q4 is None:
+        cert.entry = "frt_hy_cert_argmax_i8" if int_products else "frt_hy_cert_argmax_tma"
+    return cert
+
+
+def drafter_block_begin(D, embed_map=None, embed_cache=None):
+    """draft()'s first step (the block's rows, their first norm, the anchor's position) of an Ora DFlash 2 drafter D as
+    one kernel, frt_hy_df_block_begin: the same values. embed_map / embed_cache: the device copy of some embedding
+    rows (OraRtx._embed_hot)."""
+    B, H, dev = D.B, D.H, D.dev
+    w = D.layers[0]["in_norm"]
+    mask = D.mask_embedding.reshape(1, H).contiguous()
+    normed = torch.empty_like(mask)                       # the norm of the mask rows: always the same row
+    hy.call("frt_hy_rmsnorm_strided", mask.data_ptr(), H, w.data_ptr(), normed.data_ptr(), H, 1, H, D.eps, 0.0,
+            torch.cuda.current_stream(dev).cuda_stream, 0)
+
+    def begin():
+        hy.call("frt_hy_df_block_begin", D.anchor.data_ptr(), D.anchor_pos.data_ptr(),
+                embed_map.data_ptr() if embed_map is not None else None,
+                embed_cache.data_ptr() if embed_cache is not None else None, D.embed.data_ptr(), mask.data_ptr(),
+                normed.data_ptr(), w.data_ptr(), D.eps, D.x.data_ptr(), D.hb.data_ptr(), D.pos32.data_ptr(), B, H,
+                torch.cuda.current_stream().cuda_stream, 1)
+    return begin
+
+
+def attn_rows_tma(stream: int, window: int = -1, pdl: int = 1, **kw):
+    """frt_hy_attn_rows_tma: the rows attention of frt_hy_attn_prep + frt_hy_attn_rows_gated (qkv: the projection's
+    output) or of frt_hy_attn_ring(_causal) (window >= 0) with the same values. Fields as in AttnRowsTmaArgs."""
+    a = AttnRowsTmaArgs(window=window, pdl=pdl if hy.PDL else 0, **kw)
+    rc = hy.lib().frt_hy_attn_rows_tma(ctypes.byref(a), stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_attn_rows_tma failed ({rc})")
 
 
 # where frt_hy_rows_umma takes its activation operand from (FRT_HY_UMMA_*)

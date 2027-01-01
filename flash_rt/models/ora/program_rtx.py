@@ -121,6 +121,26 @@ class OraRtx:
     # verify rounds: the DeltaNet states of the kept rows in one launch on a second stream, beside the drafter's
     # context and next drafts (same bytes as the per-layer fold in line; joined before the round ends)
     spec_side_fold = False
+    # verify rounds: the drafter's context over the round's rows on a stream of its own from the last tapped layer on,
+    # beside the layers after it and the text head (it reads the tapped rows and the cache length the round began with,
+    # nothing the acceptance decides); joined before the next drafts
+    spec_side_context = False
+    # verify rounds: the round's result to the host by a kernel's plain stores (frt_hy_put_host_seq), on the side
+    # stream where there is one, instead of a copy between the acceptance and the next drafts
+    spec_put_host = False
+    # verify rounds from the graph (with spec_put_host): think_round() returns when the round's result is on the host,
+    # while the device still folds the states and drafts the next block; the next round is launched behind them
+    spec_ahead = False
+    # reasoning turns: the work before the first verify round (the steady observation's rows into the drafter's context,
+    # the first drafts) and after the last one (the closing rows and their context) from CUDA graphs
+    text_ends_graph = False
+    # think_end() returns once the closing rows are launched: the turn's text is complete, and the cache length and the
+    # rope position they leave are counted on the host instead of read back
+    text_end_ahead = False
+    # turns whose route is known to be text before their rows are appended (an episode's opening turn, an operator chat
+    # reply that reasons first): the rows go into the drafter's context on a stream of their own as soon as the last
+    # tapped layer has run, beside the layers after it, the route head and the host's read of the route
+    context_early = False
     drafter_linear_cls = None   # the drafter's Linear (None: hy.Linear); a target may route its rows calls
     batch_vision = bool(BATCH_VISION)    # observe_batch: the sessions' cameras through the tower in one pass
     # act_finish_batch gives each session the state its own tail leaves: the target's short-row kernels give a row
@@ -278,7 +298,7 @@ class OraRtx:
             hp = self.w.head[0]
             head_bf16 = hp.data.view(BF16).view(hp.N, hp.K)[: self.g.vocab]
             self.drafter = DFlash2DrafterRtx(drafter_dir, self.w.embed, None, self.g.vocab, device=device,
-                                             scratch=self.dec.scratch, max_ctx_rows=self.dec.Rm, max_seq=max_seq,
+                                             scratch=self._drafter_scratch(), max_ctx_rows=self.dec.Rm, max_seq=max_seq,
                                              target_head=head_bf16, lin_opt=self.opt.linear,
                                              fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm,
                                              linear_cls=self.drafter_linear_cls)
@@ -291,6 +311,11 @@ class OraRtx:
             self.ar = torch.arange(B, device=self.dev, dtype=I64)
             self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
             self.spec_side = torch.cuda.Stream(device=self.dev) if self.spec_side_fold else None
+            self.spec_ctx = torch.cuda.Stream(device=self.dev) if self.spec_side_context else None
+            self.ctx_early = torch.cuda.Stream(device=self.dev) if self.context_early else None
+            self.ctx_pos = torch.zeros(1, dtype=I64, device=self.dev)            # the context rows' first position
+            self.spec_seq = torch.zeros(1, dtype=I64, device=self.dev)           # rounds put on the host (spec_put_host)
+            self.spec_host_seq = torch.zeros(4 + B + 1, dtype=I64, pin_memory=True)   # spec_stat, then that count
             self.cert = (hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2,
                                      opt=self.opt.linear) if CERT_HEAD else None)
         self.reset()
@@ -350,6 +375,15 @@ class OraRtx:
         self.t_base = self.t_base0
         self.temp.fill_(self.t_base)
         ss.renew(self, self.active, seed)
+
+    def _drafter_scratch(self):
+        """The long-row scratch of the drafter's Linears: the decoder's, or its own where the context runs beside the
+        decoder's long rows."""
+        d = self.dec
+        if not self.context_early:
+            return d.scratch
+        return hy.PrefillScratch(max_rows=d.Rm, max_k=max(self.g.inter, max(len(self.taps), 1) * self.g.hidden),
+                                 max_rowscaled_n=max(self.g.inter * 2, 3 * self.g.hidden), device=self.dev)
 
     def _own_drafter(self):
         """The drafter's context (rings, anchor, drafts) belongs to the active session from here on."""
@@ -1249,13 +1283,15 @@ class OraRtx:
         if self.drafter is not None:
             self.capture_spec()
             self.capture_spec(sample=True)
+            if self.text_ends_graph:
+                self.capture_text_ends()
         if self.text_step_graph:
             self.capture_text_step()
             self.capture_text_step(sample=True)
         self._prefill_graphs = True       # the steady observation's rows: captured when that turn first comes
         torch.cuda.synchronize()
 
-    def _prefill_rows(self, R: int, image_rows):
+    def _prefill_rows(self, R: int, image_rows, early: bool = False):
         """The kernels of an observation's R rows: embeddings (dec.ids), the tower's tokens into the image rows, the
         committed rows, the cache length."""
         d = self.dec
@@ -1264,10 +1300,19 @@ class OraRtx:
         for row, n in image_rows:
             d.h[row:row + n].copy_(tok[o:o + n])
             o += n
-        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
+        layers = d.rows(R, hy.COMMIT, pos3=True, last_row_out=True)
+        if early:                                    # context_early: the tapped rows are complete here
+            k, st = max(d.taps) + 1, self.ctx_early
+            d.run(layers[:k])
+            layers = layers[k:]
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                self.ctx_pos.fill_(self.preserved_len)
+                self.drafter.context(self.feats, R, self.ctx_pos)
+        d.run(layers)
         d.kv_len.add_(R)
 
-    def _prefill(self, R: int, image_rows, steady: bool):
+    def _prefill(self, R: int, image_rows, steady: bool, early: bool = False):
         """_prefill_rows, as a CUDA graph for the steady robot turn (no prompt, no operator text: the same rows every
         observation) where the decoder's long rows do not depend on host values (dec.dynamic_prefill) and the
         program's graphs are in use (capture_all): captured at the turn's first occurrence, same values."""
@@ -1289,7 +1334,7 @@ class OraRtx:
         if g is not None:
             g.replay()
         else:
-            self._prefill_rows(R, image_rows)
+            self._prefill_rows(R, image_rows, early)
 
     def _snapshot(self):
         d = self.dec
@@ -1393,7 +1438,13 @@ class OraRtx:
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
         d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
         self._set_len(self.preserved_len)
-        self._prefill(R, tpl.image_rows, steady=prompt is None and text is None and reply is None)
+        steady = prompt is None and text is None and reply is None
+        early = (self.drafter is not None and self.ctx_early is not None and not steady
+                 and (reply == "think" or (reply is None and self.opening)))
+        if early:
+            self._own_drafter()
+        self._prefill(R, tpl.image_rows, steady, early)
+        self._ctx_rows = R if early else 0           # rows already on their way into the drafter's context
         d.host_len += R
         self.turn_rows = R
         self._turn_taps = None
@@ -1758,7 +1809,16 @@ class OraRtx:
             drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))  # \n forced after <|im_end|>
             d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
         self._embed(B)
-        d.run(d.rows(B, hy.PEEK))
+        layers, ctx = d.rows(B, hy.PEEK), self.spec_ctx if FUSED_ACCEPT else None
+        if ctx is not None:                                               # the taps are complete: the context beside the rest
+            k = max(d.taps) + 1
+            d.run(layers[:k])
+            layers = layers[k:]
+            ctx.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(ctx):
+                self.ctx_pos.copy_(d.kv_len)                              # (kv_len moves after the join below)
+                D.context(self.feats, B, self.ctx_pos)
+        d.run(layers)
         if sample:                                                        # [B]: target token after row i
             d.run(d.head_rows(B, argmax=False))
             am = self._text_tokens(B, drafts)
@@ -1775,13 +1835,21 @@ class OraRtx:
             if side is not None:
                 side.wait_stream(cur)
                 with torch.cuda.stream(side):
+                    if self.spec_put_host:
+                        self._put_round()
                     vh = d.g.lin_v_heads                     # two blocks a layer where the head count allows
                     d.run(d.fold_layers(self.n_commit, hpb=vh // 2 if vh % 2 == 0 else vh))
             else:
                 d.run(d.fold(self.n_commit))
-            D.context(self.feats, B, self.old_len)
+            if ctx is not None:
+                cur.wait_stream(ctx)
+            else:
+                D.context(self.feats, B, self.old_len)
             hy.call("frt_hy_df_round_advance", _p(d.kv_len), _p(d.pos), _p(self.n_commit), _p(D.anchor_pos), sh, 1)
-            self.spec_host.copy_(self.spec_stat, non_blocking=True)
+            if not self.spec_put_host:
+                self.spec_host.copy_(self.spec_stat, non_blocking=True)
+            elif side is None:
+                self._put_round()
             D.draft()
             if side is not None:
                 cur.wait_stream(side)
@@ -1819,6 +1887,10 @@ class OraRtx:
         self.spec_host.copy_(self.spec_stat, non_blocking=True)
         D.draft()
 
+    def _put_round(self):
+        hy.call("frt_hy_put_host_seq", _p(self.spec_stat), self.spec_host_seq.data_ptr(), self.spec_stat.numel(),
+                _p(self.spec_seq), torch.cuda.current_stream().cuda_stream, 1)
+
     def capture_spec(self, sample: bool = False):
         """Capture the verify round (state restored afterwards). sample: the round with the text sampler (graph
         "spec_s": text at a temperature, chat replies)."""
@@ -1832,6 +1904,8 @@ class OraRtx:
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             cycle()
+            if self.spec_ctx is not None:     # the capture takes the round's streams in: nothing may be in flight there
+                torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
                 cycle()
@@ -1857,6 +1931,51 @@ class OraRtx:
             self._ingest(rows, first)
         self._turn_taps = None
 
+    def _first_drafts(self):
+        """The first drafts of a text turn: the block after the route token, at the cache's end."""
+        d, D = self.dec, self.drafter
+        D.anchor.copy_(self.route_tok.view(1))
+        D.anchor_pos.copy_(d.kv_len.to(I64))
+        D.draft()
+
+    def _begin_rows(self, R: int):
+        """think_begin()'s device work for the R rows observe() appended (old_len: the first one's position)."""
+        self.drafter.context(self.feats, R, self.old_len)
+        self._first_drafts()
+
+    def _close_rows(self, n: int):
+        """think_end()'s: the last n of <|im_end|>, \\n appended, and their rows into the drafter's context."""
+        d = self.dec
+        d.ids[:n].copy_(self.tail_ids[2 - n:])
+        self.old_len.copy_(d.kv_len)
+        self._append_rows(n)
+        self.drafter.context(self.feats, n, self.old_len)
+
+    def capture_text_ends(self):
+        """Graphs "begin<R>" (R: the rows of the steady observation), "begin" (the first drafts alone: turns of other
+        lengths) and "close1" / "close2"; state restored after."""
+        D, L = self.drafter, self.L
+        R = len(L.turn(self.mgrids, None, True, None, None).ids)
+        bodies = {f"close{n}": (lambda n=n: self._close_rows(n)) for n in (1, 2)}
+        bodies["begin"] = self._first_drafts
+        if R <= self.dec.Rm:
+            bodies[f"begin{R}"] = lambda: self._begin_rows(R)
+        snap = self._snapshot() + [t.clone() for t in (D.anchor, D.anchor_pos, D.drafts)]
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for key, body in bodies.items():
+                self.old_len.zero_()
+                body()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s, capture_error_mode=LAZY_CAPTURE):
+                    body()
+                self.graphs[key] = g
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap[:9])
+        for dst, src in zip((D.anchor, D.anchor_pos, D.drafts), snap[9:]):
+            dst.copy_(src)
+
     @torch.no_grad()
     def think_begin(self, temperature: float | None = None, top_k: int | None = None, keep_done: bool = True):
         """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
@@ -1869,12 +1988,23 @@ class OraRtx:
         d, D = self.dec, self.drafter
         t0 = time.perf_counter()
         self._own_drafter()
-        self._ingest_turn()                                             # this turn's observation rows
-        D.anchor.copy_(self.route_tok.view(1))
-        D.anchor_pos.copy_(d.kv_len.to(I64))
-        D.draft()
-        # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation)
-        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0, mode=mode)
+        early = getattr(self, "_ctx_rows", 0) == self.turn_rows and self.ctx_early is not None
+        g = None if early or getattr(self, "_turn_taps", None) else self.graphs.get(f"begin{self.turn_rows}")
+        if g is not None:
+            self.old_len.fill_(self.preserved_len)
+            g.replay()
+        else:
+            if early:
+                torch.cuda.current_stream().wait_stream(self.ctx_early)
+            else:
+                self._ingest_turn()                                     # this turn's observation rows
+            if "begin" in self.graphs:
+                self.graphs["begin"].replay()
+            else:
+                self._first_drafts()
+        self._ctx_rows = 0
+        # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation; now)
+        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, n0=d.host_len, t0=t0, mode=mode)
 
     @torch.no_grad()
     def think_round(self) -> list:
@@ -1886,15 +2016,23 @@ class OraRtx:
         if mode is not None:             # the turn's sampler settings and this round's uniforms
             self._text_set(mode)
         key = "spec" if mode is None else "spec_s"
+        put = self.spec_put_host and FUSED_ACCEPT
+        ahead = put and self.spec_ahead and key in self.graphs and th["cycles"] > 0
+        if put and not ahead:            # the count of this round: every round before it is on the host
+            torch.cuda.current_stream().synchronize()
+        want = int(self.spec_host_seq[-1]) + 1
         if key in self.graphs:
             self.graphs[key].replay()
         elif mode is None:
             self._spec_cycle()
         else:
             self._spec_cycle(True)
-        torch.cuda.current_stream().synchronize()
+        if ahead:
+            self._await_round(want)
+        else:
+            torch.cuda.current_stream().synchronize()
         th["cycles"] += 1
-        h = self.spec_host.tolist()
+        h = (self.spec_host_seq[:-1] if put else self.spec_host).tolist()
         kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
         th["n"] += kept
         th["finish"] = finish
@@ -1910,6 +2048,17 @@ class OraRtx:
             raise RuntimeError("text turn exceeded max_text_tokens")
         return new
 
+    def _await_round(self, want: int):
+        """Until round number `want` is on the host (its last kernels may still run)."""
+        seen, t0, n = self.spec_host_seq.numpy(), time.perf_counter(), 0
+        while int(seen[-1]) != want:
+            n += 1
+            if n & 0x3FF == 0:
+                time.sleep(0)
+                if time.perf_counter() - t0 > 10.0:
+                    torch.cuda.current_stream().synchronize()     # raises what the device raised
+                    raise RuntimeError(f"verify round {want} did not report (count {int(seen[-1])})")
+
     def think_done(self) -> bool:
         return self._think["finish"] != 0
 
@@ -1923,11 +2072,23 @@ class OraRtx:
         tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
         if tail:                                                          # rows not committed by the round
             self._room(th["n"], len(tail))
-            n0 = int(d.kv_len.item())
-            d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
-            self._append_rows(len(tail))
-            self._ingest(len(tail), n0)
+            g = self.graphs.get(f"close{len(tail)}")
+            if g is not None:
+                g.replay()
+            else:
+                n0 = int(d.kv_len.item())
+                d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
+                self._append_rows(len(tail))
+                self._ingest(len(tail), n0)
             out.append(L.newline)
+        if self.text_end_ahead:
+            tm["text_ms"] = (time.perf_counter() - th["t0"]) * 1e3
+            tm["cycles"] = th["cycles"]
+            tm["tokens"] = len(out)
+            d.host_len = self.preserved_len = th["n"] + len(tail)
+            self.preserved_end = self.decode_start + d.host_len - th["n0"]
+            self._think = None
+            return TurnResult("done" if finish == 3 else "text", out, timing=tm)
         torch.cuda.current_stream().synchronize()
         tm["text_ms"] = (time.perf_counter() - th["t0"]) * 1e3
         tm["cycles"] = th["cycles"]
