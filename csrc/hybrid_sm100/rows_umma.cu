@@ -380,6 +380,9 @@ __global__ void __launch_bounds__(128, 1) rows_umma_kernel(const __grid_constant
       }
     }
   }
+  // this thread's plain stores to shared memory so far (the operand, the scale factors, the unit scales) are read by
+  // tcgen05.cp and tcgen05.mma, which do not see them in the order of the thread's own accesses without this
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   __syncthreads();
   PROBE(4);
   const uint32_t t0 = *tptr;
