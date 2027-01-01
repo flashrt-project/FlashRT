@@ -19,7 +19,8 @@ def sm100():
     return hybrid_sm100
 
 
-@pytest.fixture(scope="module", params=[(s, i) for s in SHAPES for i in (False, True)], ids=lambda p: f"{p[0]}-{'int8' if p[1] else 'fp16'}")
+@pytest.fixture(scope="module", params=[(s, i, b) for s in SHAPES for i, b in ((False, False), (True, False), (True, True))],
+                ids=lambda p: f"{p[0]}-{'int8' if p[1] else 'fp16'}{'-boxed' if p[2] else ''}")
 def head(request, sm100):
     hy = sm100.hy
     V, K, n_text, extra = SHAPES[request.param[0]]
@@ -35,7 +36,8 @@ def head(request, sm100):
     mask[:n_text] = False
     mask[extra] = False
     opt = hy.LinearOptions(kb=1)
-    cert = sm100.cert_head_tma(hy.CertHead(pw, n_text, extra, opt=opt), int_products=request.param[1])
+    cert = sm100.cert_head_tma(hy.CertHead(pw, n_text, extra, opt=opt), int_products=request.param[1],
+                               boxed=request.param[2], keep_rows=True)
     assert cert.entry in ("frt_hy_cert_argmax_tma", "frt_hy_cert_argmax_i8")
     yield hy, pw, w, mask, cert, opt, n_text, extra
     del pw, w, cert

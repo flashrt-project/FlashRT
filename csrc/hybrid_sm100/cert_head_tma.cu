@@ -239,6 +239,7 @@ struct Coarse {
   __half* ub;            // [ncp][16] upper bounds, rounded up
   State* st;
   int R, K, nc, ncp, tiles;
+  int boxed;             // the copy is stored box after box ([tile][stage][256 rows][128]) instead of row after row
 };
 
 template <bool INT>
@@ -261,7 +262,7 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
           const int slot = n % kNS;
           if (n >= kNS) mb_wait(empty + 8 * slot, (n / kNS - 1) & 1);
           mb_expect(full + 8 * slot, kBox);
-          tma_2d(sm + slot * kBox, &tq, s * 128, tile * kTile, full + 8 * slot);
+          tma_2d(sm + slot * kBox, &tq, p.boxed ? 0 : s * 128, (p.boxed ? tile * S + s : tile) * kTile, full + 8 * slot);
         }
     }
     pdl_wait();
@@ -613,7 +614,9 @@ static int cert_launch(const frt_hy_cert_head* h, const void* x, int ldx, int R,
   }();
   if (attr != cudaSuccess) return rc_of(attr);
   CUtensorMap tq;
-  if (!bytes_map(&tq, h->q, h->ncp, h->K)) return 2;
+  const int tiles = (h->ncp + kTile - 1) / kTile;
+  const bool boxed = h->s4 != nullptr && h->q4 == nullptr;
+  if (!(boxed ? bytes_map(&tq, h->s4, tiles * (h->K / 128) * kTile, 128) : bytes_map(&tq, h->q, h->ncp, h->K))) return 2;
   State* st = static_cast<State*>(h->state);
   __half* x16 = static_cast<__half*>(h->x16);
   float* nrm = static_cast<float*>(h->nrm);
@@ -621,9 +624,9 @@ static int cert_launch(const frt_hy_cert_head* h, const void* x, int ldx, int R,
   cudaError_t e = int_form ? launch_k(prep_i8_kernel, dim3(16), dim3(256), 0, s, pdl, xb, ldx, h->K, R, reinterpret_cast<int8_t*>(x16), nrm)
                            : launch_k(prep_kernel, dim3(16), dim3(256), 0, s, pdl, xb, ldx, h->K, R, x16, nrm);
   if (e != cudaSuccess) return rc_of(e);
-  const int tiles = (h->ncp + kTile - 1) / kTile;
-  Coarse cp{static_cast<const float4*>(h->cst), x16, nrm, static_cast<__half*>(h->ub), st, R, h->K, h->nc, h->ncp, tiles};
-  const dim3 grid(std::min(sms, tiles));
+  Coarse cp{static_cast<const float4*>(h->cst), x16, nrm, static_cast<__half*>(h->ub), st, R, h->K, h->nc, h->ncp, tiles, boxed};
+  const int each = (tiles + sms - 1) / sms;      // tiles of the busiest block; no more blocks than that takes
+  const dim3 grid((tiles + each - 1) / each);
   e = int_form ? launch_k(coarse_kernel<true>, grid, dim3(288), kSmemC, s, pdl, tq, cp)
                : launch_k(coarse_kernel<false>, grid, dim3(288), kSmemC, s, pdl, tq, cp);
   if (e != cudaSuccess) return rc_of(e);

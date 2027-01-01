@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+// Both entries: with h->q4 null and h->s4 set, s4 is the int8 copy stored as the kernel reads it, box after box --
+// [ceil(ncp / 256)][K / 128][256 rows][128 columns], rows past ncp zero -- and h->q is not read.
 // frt_hy_cert_argmax (one int8 stage: q4 is not read) with the same tokens, on the same head and scratch; K <= 4096 and
 // a multiple of 512. The two calls can follow one another on one frt_hy_cert_head: each leaves its state clean.
 int frt_hy_cert_argmax_tma(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);

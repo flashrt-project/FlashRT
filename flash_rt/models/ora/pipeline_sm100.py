@@ -47,8 +47,9 @@ ATTN_TMA = int(os.environ.get("FRT_SM100_ATTN_TMA", "0"))
 
 
 # the certified text head of the verify rounds with its int8 copy streamed by TMA (the same tokens): 1 FP16 products, 2
-# integer products
+# integer products; CERT_BOXED: the copy stored in the order it is streamed
 CERT_TMA = int(os.environ.get("FRT_SM100_CERT_TMA", "0"))
+CERT_BOXED = int(os.environ.get("FRT_SM100_CERT_BOXED", "0"))
 
 
 # the verify round's program (all the same values): SPEC_CTX the drafter's context beside the layers after the last tap
@@ -166,7 +167,7 @@ class OraSm100(OraThor):
         if DRAFT_BEGIN and self.drafter is not None:
             self.drafter.block_begin = hybrid_sm100.drafter_block_begin(self.drafter, self.embed_map, self.embed_cache)
         if CERT_TMA:
-            hybrid_sm100.cert_head_tma(self.cert, int_products=CERT_TMA == 2)
+            hybrid_sm100.cert_head_tma(self.cert, int_products=CERT_TMA == 2, boxed=bool(CERT_BOXED))
 
     def _make_decoder(self, w, max_seq, device):
         dec = super()._make_decoder(w, max_seq, device)

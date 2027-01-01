@@ -125,6 +125,9 @@ class OraRtx:
     # beside the layers after it and the text head (it reads the tapped rows and the cache length the round began with,
     # nothing the acceptance decides); joined before the next drafts
     spec_side_context = False
+    # where that stream is joined: before the text head (a head whose blocks take whole SMs and the context's last kernels
+    # would otherwise wait for each other), or only before the next drafts
+    spec_context_join_head = True
     # verify rounds: the round's result to the host by a kernel's plain stores (frt_hy_put_host_seq), on the side
     # stream where there is one, instead of a copy between the acceptance and the next drafts
     spec_put_host = False
@@ -1819,6 +1822,8 @@ class OraRtx:
                 self.ctx_pos.copy_(d.kv_len)                              # (kv_len moves after the join below)
                 D.context(self.feats, B, self.ctx_pos)
         d.run(layers)
+        if ctx is not None and self.spec_context_join_head:
+            torch.cuda.current_stream().wait_stream(ctx)
         if sample:                                                        # [B]: target token after row i
             d.run(d.head_rows(B, argmax=False))
             am = self._text_tokens(B, drafts)
@@ -1841,10 +1846,10 @@ class OraRtx:
                     d.run(d.fold_layers(self.n_commit, hpb=vh // 2 if vh % 2 == 0 else vh))
             else:
                 d.run(d.fold(self.n_commit))
-            if ctx is not None:
-                cur.wait_stream(ctx)
-            else:
+            if ctx is None:
                 D.context(self.feats, B, self.old_len)
+            elif not self.spec_context_join_head:
+                cur.wait_stream(ctx)
             hy.call("frt_hy_df_round_advance", _p(d.kv_len), _p(d.pos), _p(self.n_commit), _p(D.anchor_pos), sh, 1)
             if not self.spec_put_host:
                 self.spec_host.copy_(self.spec_stat, non_blocking=True)
