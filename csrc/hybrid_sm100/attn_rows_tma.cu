@@ -160,11 +160,10 @@ __device__ __forceinline__ void rms_inv(const float (*x)[8], float eps, float* i
 
 // The rope's (cos, sin) of the lane's frequency (of 32) at row r's position: packed BF16. sincosf is one argument
 // reduction for the values of cosf and sinf (tests/test_hybrid_sm100_attn_rows.py compares every position)
-__device__ __forceinline__ uint32_t rope_cs(const RowsTma& p, int r) {
-  const int lane = threadIdx.x & 31;
-  const int pos = p.pos3 ? p.pos3[r * 3 + lane % 3] : *p.pos + r;
+__device__ __forceinline__ uint32_t rope_cs(const RowsTma& p, int r, int pos0, float freq) {
+  const int pos = p.pos3 ? p.pos3[r * 3 + (threadIdx.x & 31) % 3] : pos0 + r;
   float c, s;
-  sincosf(__fmul_rn((float)pos, p.inv_freq[lane]), &s, &c);
+  sincosf(__fmul_rn((float)pos, freq), &s, &c);
   return pack_bf16x2(c, s);
 }
 
@@ -210,13 +209,13 @@ __device__ __forceinline__ void rotate(const uint32_t (&cs)[NCS], At at) {
 }
 // The drafter's rows (128 columns, 16 lanes a head, columns 8 (lane % 16) .. + 7; two heads a warp), as df_qk_kernel:
 // the mean square over four 32-column sums in order, bf16(bf16(x * inv) * w), every column rotated (halves 64 apart).
-__device__ __forceinline__ void ring_cs(const RowsTma& p, int pos, uint32_t cs[8]) {
+__device__ __forceinline__ void ring_cs(const float freq[2], int pos, uint32_t cs[8]) {
   const int lane = threadIdx.x & 31;
   uint32_t v[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {        // 64 frequencies, two a lane
     float c, s;
-    sincosf(__fmul_rn((float)pos, p.inv_freq[lane + 32 * h]), &s, &c);
+    sincosf(__fmul_rn((float)pos, freq[h]), &s, &c);
     v[h] = pack_bf16x2(c, s);
   }
   const int j0 = 8 * (lane & 7);
@@ -304,8 +303,10 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int gq = blockIdx.x % (p.kv_heads * p.nqh), lane0 = blockIdx.x / (p.kv_heads * p.nqh);
   const int g = gq / p.nqh, qh = gq % p.nqh;
-  float wq[8], wk[8];
+  float wq[8], wk[8], freq[2];
   if (PREP) {
+    freq[0] = p.inv_freq[lane];
+    if (MODE != 0) freq[1] = p.inv_freq[lane + 32];
     const int c = 8 * (lane & (D / 8 - 1));
     const uint4 a = *reinterpret_cast<const uint4*>(p.q_norm + c), b = *reinterpret_cast<const uint4*>(p.k_norm + c);
     unpack8(a, wq);
@@ -322,6 +323,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
   __syncthreads();
   pdl_wait();
   const int base = *p.base;
+  const int pos0 = PREP && MODE == 0 && !p.pos3 ? *p.pos : 0;
   const int lo = MODE == 0 ? 0 : max(0, base - p.window), T = base + p.R;
   if (lo + lane0 * kUnit >= T) return;
   auto unit_of = [&](int m) { return lane0 + (m >> 1) * p.lanes; };                          // batch m's 256-key unit
@@ -363,7 +365,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
     float x[8];
     uint32_t cs[8];
     if (have) {
-      ring_cs(p, base + r, cs);
+      ring_cs(freq, base + r, cs);
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         unpack8(raw[i], x);
@@ -377,7 +379,7 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int rr = min(warp + 8 * i, p.R - 1);
-        ring_cs(p, base + rr, cs);
+        ring_cs(freq, base + rr, cs);
         unpack8(kraw[i], x);
         const uint4 kn = ring_row(x, wk, cs, p.eps);
         if (hb == 0) {
@@ -411,10 +413,10 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
       }
     }
     uint32_t cq[1] = {0}, ck[2] = {0, 0};   // while those loads are on their way
-    if (have) cq[0] = rope_cs(p, r);
+    if (have) cq[0] = rope_cs(p, r, pos0, freq[0]);
     if (own) {
-      ck[0] = rope_cs(p, min(warp, p.R - 1));
-      ck[1] = rope_cs(p, min(warp + 8, p.R - 1));
+      ck[0] = rope_cs(p, min(warp, p.R - 1), pos0, freq[0]);
+      ck[1] = rope_cs(p, min(warp + 8, p.R - 1), pos0, freq[0]);
     }
     if (have) {
       float x[kGroup][8], inv[kGroup];
@@ -734,8 +736,9 @@ __global__ void __launch_bounds__(kWorkers, 1) attn_rows_tma_kernel(const __grid
 }
 
 // ------------------------------------------------------------------------------------------------ merge
-// attn_rows_combine_kernel's values (WIDE: attn_rows_combine_wide_kernel's): a warp takes 128 columns of one (row, head)
-// -- WIDE: and every eighth split -- and all the splits' weights; the partials are loaded before the weights are known.
+// attn_rows_combine_kernel's values (GROUPS 8: attn_rows_combine_wide_kernel's, which adds eight sums of every eighth
+// split): a warp takes 128 columns of one (row, head) -- WIDE: and one of the eight sums, for the hundreds of short
+// splits of a decode call -- and all the splits' weights; the partials are loaded before the weights are known.
 struct Merge {
   const float* o_part;
   const float* ml_part;
@@ -746,7 +749,7 @@ struct Merge {
   int R, heads, chunk, window, ring;     // window < 0: cache
 };
 
-template <int D, bool WIDE>
+template <int D, int GROUPS, bool WIDE>
 __global__ void __launch_bounds__(WIDE ? 256 : 128) attn_rows_merge_kernel(const __grid_constant__ Merge p) {
   constexpr int NW = WIDE ? 8 : 4, HALF = D / 128, ST = WIDE ? 8 : 1;
   __shared__ float sw[NW][512];
@@ -780,18 +783,32 @@ __global__ void __launch_bounds__(WIDE ? 256 : 128) attn_rows_merge_kernel(const
   }
   L = warp_sum(L);
   __syncwarp();
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  constexpr int NA = WIDE ? 1 : GROUPS;
+  float sum[NA][4];
+#pragma unroll
+  for (int i = 0; i < NA; ++i) sum[i][0] = sum[i][1] = sum[i][2] = sum[i][3] = 0.f;
   for (int s = s0; s < ns;) {
 #pragma unroll
     for (int k = 0; k < U; ++k)
       if (s + k * ST < ns) {
         const float w = sw[warp][s + k * ST];
+        float* acc = sum[k % NA];              // (U is a multiple of 8: split s belongs to sum s % 8)
         acc[0] = fmaf(w, v[k].x, acc[0]); acc[1] = fmaf(w, v[k].y, acc[1]);
         acc[2] = fmaf(w, v[k].z, acc[2]); acc[3] = fmaf(w, v[k].w, acc[3]);
       }
     s += U * ST;
 #pragma unroll
     for (int k = 0; k < U; ++k) if (s + k * ST < ns) v[k] = *reinterpret_cast<const float4*>(op + (size_t)(s + k * ST) * items * D);
+  }
+  float* acc = sum[0];
+  if (!WIDE && NA > 1) {
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < NA; ++i)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) a[e] += sum[i][e];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[e] = a[e];
   }
   if (WIDE) {
     part[warp % (WIDE ? 8 : 1)][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
@@ -926,9 +943,12 @@ extern "C" int frt_hy_attn_rows_tma(const frt_hy_attn_rows_tma_args* a, cudaStre
   mp.R = R; mp.heads = a->heads; mp.chunk = a->chunk; mp.window = ring ? a->window : -1;
   // the summation order is the one attn_rows_launch takes (attn_rows.cu: the wide merge from 128 splits)
   const int tasks = R * a->heads * (D / 128);
-  if (a->max_splits >= 128)
-    return rc_of(D == 256 ? launch_k(attn_rows_merge_kernel<256, true>, dim3(tasks), dim3(256), 0, s, a->pdl, mp)
-                          : launch_k(attn_rows_merge_kernel<128, true>, dim3(tasks), dim3(256), 0, s, a->pdl, mp));
-  return rc_of(D == 256 ? launch_k(attn_rows_merge_kernel<256, false>, dim3((tasks + 3) / 4), dim3(128), 0, s, a->pdl, mp)
-                        : launch_k(attn_rows_merge_kernel<128, false>, dim3((tasks + 3) / 4), dim3(128), 0, s, a->pdl, mp));
+  const bool eight = a->max_splits >= 128;
+  if (eight && TS < 16)
+    return rc_of(launch_k(attn_rows_merge_kernel<256, 8, true>, dim3(tasks), dim3(256), 0, s, a->pdl, mp));
+  const dim3 grid((tasks + 3) / 4), four(128);
+  if (eight) return rc_of(D == 256 ? launch_k(attn_rows_merge_kernel<256, 8, false>, grid, four, 0, s, a->pdl, mp)
+                                   : launch_k(attn_rows_merge_kernel<128, 8, false>, grid, four, 0, s, a->pdl, mp));
+  return rc_of(D == 256 ? launch_k(attn_rows_merge_kernel<256, 1, false>, grid, four, 0, s, a->pdl, mp)
+                        : launch_k(attn_rows_merge_kernel<128, 1, false>, grid, four, 0, s, a->pdl, mp));
 }

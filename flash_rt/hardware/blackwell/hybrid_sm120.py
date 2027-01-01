@@ -1109,7 +1109,7 @@ class CertHead:
         self.cst = c32.contiguous()
         self.w = pw
         self.x16 = torch.zeros(16, K, dtype=torch.float16, device=device)
-        self.nrm = torch.zeros(48, dtype=torch.float32, device=device)
+        self.nrm = torch.zeros(64, dtype=torch.float32, device=device)
         self.ub = torch.zeros(16, ncp, dtype=torch.float16, device=device)
         self.list = torch.zeros(ncp, dtype=torch.int32, device=device)
         self.state = torch.zeros(lib().frt_hy_cert_state_ints(), dtype=torch.int32, device=device)

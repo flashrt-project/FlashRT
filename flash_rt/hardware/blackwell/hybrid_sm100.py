@@ -77,9 +77,10 @@ def _bind_sm100(lib):
     lib.frt_hy_attn_rows_tma.restype = I
     lib.frt_hy_sincos_bf16_mismatches.argtypes = [P, I, I, P, P]
     lib.frt_hy_sincos_bf16_mismatches.restype = I
-    lib.frt_hy_cert_argmax_tma.argtypes = [P, P, I, I, P, P, I]   # csrc/hybrid_sm100/cert_head_tma.cu
-    lib.frt_hy_cert_argmax_tma.restype = I
-    hy._PDL_LAST.add("frt_hy_cert_argmax_tma")
+    for name in ("frt_hy_cert_argmax_tma", "frt_hy_cert_argmax_i8"):   # csrc/hybrid_sm100/cert_head_tma.cu
+        getattr(lib, name).argtypes = [P, P, I, I, P, P, I]
+        getattr(lib, name).restype = I
+        hy._PDL_LAST.add(name)
     lib.frt_hy_put_host_seq.argtypes = [P, P, I, P, P, I]          # csrc/hybrid_sm100/round_ops.cu
     lib.frt_hy_put_host_seq.restype = I
     lib.frt_hy_df_block_begin.argtypes = [P] * 8 + [ctypes.c_float, P, P, P, I, I, P, I]
@@ -111,11 +112,12 @@ class AttnRowsTmaArgs(ctypes.Structure):
                 ("window", _I), ("causal", _I), ("pdl", _I)]
 
 
-def cert_head_tma(cert):
-    """hy.CertHead `cert` on this target's kernels (frt_hy_cert_argmax_tma: the int8 copy streamed by TMA; the same
-    tokens). Returns cert; one with an int4 stage keeps its own entry."""
+def cert_head_tma(cert, int_products: bool = False):
+    """hy.CertHead `cert` on this target's kernels (the int8 copy streamed by TMA; the same tokens): FP16 products
+    (frt_hy_cert_argmax_tma) or integer ones with x in two int8 terms (frt_hy_cert_argmax_i8). Returns cert; one with an
+    int4 stage keeps its own entry."""
     if cert is not None and cert.q4 is None:
-        cert.entry = "frt_hy_cert_argmax_tma"
+        cert.entry = "frt_hy_cert_argmax_i8" if int_products else "frt_hy_cert_argmax_tma"
     return cert
 
 

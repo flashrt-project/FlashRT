@@ -10,6 +10,8 @@
 //   select   the rows whose upper bound reaches a row's threshold;
 //   exact    their BF16 rows with the reference head's arithmetic (rows_gemm_kernel<BF16, NT, 4>: lanes, chunk ranges, mma
 //            order, merge, scale), 16 rows a block from shared memory; a (value, -id) maximum picks the token.
+// INT form (frt_hy_cert_argmax_i8): x as a fixed-point row sx (128 xh + xl), two int8 rows, on mma.m16n8k32: no weight is
+// converted, and the coarse sum is exact, so its error constant is zero and only |x - sx X| and the copy's own error stay.
 // The bounds differ from cert_head.cu's in rounding only (another summation order inside the same error constant), so the
 // candidate lists may differ by borderline rows; the tokens cannot.
 #include <cuda.h>
@@ -90,6 +92,12 @@ __device__ __forceinline__ uint32_t u8x2_to_f16x2(uint32_t biased, uint32_t sel)
   return *reinterpret_cast<uint32_t*>(&v);
 }
 
+__device__ __forceinline__ void mma_i8_16832(int c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 // ------------------------------------------------------------------------------------------------ prep
 // x16 [16][K] as the coarse stage's A operand wants it: a thread's B fragment holds four consecutive weights (one 32-bit
 // word of int8), which mma places at products 2t, 2t + 1, 8 + 2t, 9 + 2t of its 16; x's columns 4t .. 4t + 3 go there.
@@ -138,6 +146,83 @@ __global__ void __launch_bounds__(256) prep_kernel(const __nv_bfloat16* __restri
   }
 }
 
+// INT form: X = round(x / sx), |X| <= 16256, X = 128 xh + xl; xh [16][K] then xl [16][K] in x16's bytes, sx in nrm[48 + row]
+// (the buffer holds 64), dx = |x - sx X| rounded up
+__global__ void __launch_bounds__(256) prep_i8_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int K, int R,
+                                                      int8_t* __restrict__ xq, float* __restrict__ nrm) {
+  __shared__ float s_a[8], s_b[8];
+  __shared__ int s_bad;
+  const int tid = threadIdx.x, row = blockIdx.x;
+  if (tid == 0) s_bad = 0;
+  __syncthreads();
+  pdl_wait();
+  const int r = min(row, R - 1), n = K / 8;                         // 16-byte units, at most two a thread
+  float v[2][8], mx = 0.f, ss = 0.f;
+  int bad = 0;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int u = tid + 256 * i;
+    uint4 raw = make_uint4(0, 0, 0, 0);
+    if (u < n) raw = *reinterpret_cast<const uint4*>(x + (size_t)r * ldx + 8 * u);
+    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) { v[i][2 * k] = bf16lo(w[k]); v[i][2 * k + 1] = bf16hi(w[k]); }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      if (!isfinite(v[i][k])) bad = 1;
+      mx = fmaxf(mx, fabsf(v[i][k]));
+      ss = __fmaf_ru(v[i][k], v[i][k], ss);
+    }
+  }
+  mx = warp_max(mx);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss = __fadd_ru(ss, __shfl_xor_sync(0xffffffffu, ss, o));
+  if (bad) s_bad = 1;
+  if ((tid & 31) == 0) { s_a[tid >> 5] = mx; s_b[tid >> 5] = ss; }
+  __syncthreads();
+  float t2 = 0.f;
+  mx = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) { mx = fmaxf(mx, s_a[w]); t2 = __fadd_ru(t2, s_b[w]); }
+  const bool ok = !s_bad && isfinite(t2);
+  // a normal scale, so that sx X below is within 2^-24 of the product: rows of tiny values keep |X| small instead
+  const float sx = fmaxf(mx / 16256.f, 0x1p-100f);
+  float dd = 0.f;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int u = tid + 256 * i;
+    uint32_t hi[2] = {0, 0}, lo[2] = {0, 0};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int X = ok ? max(-16256, min(16256, (int)rintf(v[i][k] / sx))) : 0;
+      const int l = ((X + 64) & 127) - 64, h = (X - l) >> 7;
+      hi[k >> 2] |= (uint32_t)(h & 255) << (8 * (k & 3));
+      lo[k >> 2] |= (uint32_t)(l & 255) << (8 * (k & 3));
+      const float p = sx * (float)X;                                  // the difference, and the product's own rounding
+      const float d = __fadd_ru(fabsf(v[i][k] - p), __fmul_ru(fabsf(p) + fabsf(v[i][k]), 0x1p-23f));
+      dd = __fmaf_ru(d, d, dd);
+    }
+    if (u < n) {
+      *reinterpret_cast<uint2*>(xq + (size_t)row * K + 8 * u) = make_uint2(hi[0], hi[1]);
+      *reinterpret_cast<uint2*>(xq + (size_t)(16 + row) * K + 8 * u) = make_uint2(lo[0], lo[1]);
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) dd = __fadd_ru(dd, __shfl_xor_sync(0xffffffffu, dd, o));
+  __syncthreads();
+  if ((tid & 31) == 0) s_a[tid >> 5] = dd;
+  __syncthreads();
+  if (tid == 0) {
+    float b = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) b = __fadd_ru(b, s_a[w]);
+    nrm[row] = __fsqrt_ru(t2);
+    nrm[16 + row] = __fsqrt_ru(b);
+    nrm[32 + row] = ok ? 0.f : 1.f;
+    nrm[48 + row] = sx;
+  }
+}
+
 // ------------------------------------------------------------------------------------------------ coarse
 constexpr int kTile = 256;                     // weight rows of a tile
 constexpr int kBox = 32768;                    // a stage: 256 rows x 128 int8
@@ -156,6 +241,7 @@ struct Coarse {
   int R, K, nc, ncp, tiles;
 };
 
+template <bool INT>
 __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ CUtensorMap tq, const __grid_constant__ Coarse p) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   const uint32_t sm = sa(smem_raw), full = sm + kBarsC, empty = full + 8 * kNS;
@@ -182,8 +268,16 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
     return;
   }
   pdl_wait();
-  // x into shared memory: unit c (8 columns) of row r
-  {
+  // x into shared memory: unit c (8 columns; INT: 16 columns of xh, the rows of xl behind all of xh's columns) of row r
+  if (INT) {
+    const int nu = p.K / 16, units = 32 * nu;
+#pragma unroll 8
+    for (int i = tid; i < units; i += 256) {
+      const int r = i / nu, c = i % nu, rr = r & 15;
+      const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(p.x16) + (size_t)r * p.K + 16 * c);
+      *reinterpret_cast<uint4*>(smem_raw + kXat + (r >> 4) * (kXmax / 2) + (c >> 3) * 2048 + rr * 128 + (((c & 7) ^ (rr & 7)) << 4)) = v;
+    }
+  } else {
     const int units = 16 * (p.K / 8);
 #pragma unroll 8
     for (int i = tid; i < units; i += 256) {
@@ -202,13 +296,14 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
   int n = 0;
   for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {
     float c[4][4], h[4][4];
+    int ih[4][4], il[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
-      for (int e = 0; e < 4; ++e) c[i][e] = h[i][e] = 0.f;
+      for (int e = 0; e < 4; ++e) { c[i][e] = h[i][e] = 0.f; ih[i][e] = il[i][e] = 0; }
     for (int s = 0; s < S; ++s, ++n) {
       const int slot = n % kNS;
-      if (s == S / 2) {                        // two sums of half the columns each
+      if (!INT && s == S / 2) {                // two sums of half the columns each
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -218,8 +313,26 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
       mb_wait(full + 8 * slot, (n / kNS) & 1);
       const uint32_t wat = sm + slot * kBox + wrow * 128, xat = xr + s * 4096;
       uint32_t seen = 0;
+      if (INT) {
+        const uint32_t xi = xr + s * 2048;
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 4; ++k) {          // 32 columns
+          uint32_t ah[4], al[4], q0[4], q1[4];
+          ldm_x4(ah, xi + (((k * 2) ^ xs) << 4));
+          ldm_x4(al, xi + kXmax / 2 + (((k * 2) ^ xs) << 4));
+          ldm_x4(q0, wat + (((2 * k) ^ (wrow & 7)) << 4));
+          ldm_x4(q1, wat + (((2 * k + 1) ^ (wrow & 7)) << 4));
+          if (k == 3) jitter();
+          seen |= q0[0] | q0[1] | q0[2] | q0[3] | q1[0] | q1[1] | q1[2] | q1[3] | ah[3] | al[3];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            mma_i8_16832(ih[i], ah, q0[i], q1[i]);
+            mma_i8_16832(il[i], al, q0[i], q1[i]);
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < (INT ? 0 : 8); ++k) {
         uint32_t a[4], q[4];
         ldm_x4(a, xat + (k >> 2) * 2048 + ((((k & 3) * 2) ^ xs) << 4));
         ldm_x4(q, wat + ((k ^ (wrow & 7)) << 4));
@@ -246,10 +359,16 @@ __global__ void __launch_bounds__(288, 1) coarse_kernel(const __grid_constant__ 
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
           const float nx = j ? nx1 : nx0, dx = j ? dx1 : dx0;
-          const float v = (0.f + h[i][2 * j + e]) + c[i][2 * j + e];
-          const float sc = __fmul_rn(v, cs.x);
-          const float err = __fmaf_ru(nx, cs.y, __fmaf_ru(__fmaf_ru(kGc, __fadd_ru(nx, dx), dx), cs.z,
-                                                          __fmul_ru(fabsf(sc), 0x1p-22f)));
+          float sc, own = dx;                  // the score; the bound's factor of |sc q|: |x - x^| and the sum's own error
+          if (INT) {                           // exact in 64 bits, three roundings to FP32
+            const long long v = 128ll * ih[i][2 * j + e] + il[i][2 * j + e];
+            sc = __fmul_rn(__fmul_rn((float)v, p.nrm[48 + g + 8 * j]), cs.x);
+          } else {
+            const float v = (0.f + h[i][2 * j + e]) + c[i][2 * j + e];
+            sc = __fmul_rn(v, cs.x);
+            own = __fmaf_ru(kGc, __fadd_ru(nx, dx), dx);
+          }
+          const float err = __fmaf_ru(nx, cs.y, __fmaf_ru(own, cs.z, __fmul_ru(fabsf(sc), 0x1p-22f)));
           const float lo = __fsub_rd(sc, err), hi = __fadd_ru(sc, err);
           const bool on = valid && g + 8 * j < p.R;
           if (on && (!isfinite(lo) || !isfinite(hi))) bad = true;
@@ -481,14 +600,15 @@ bool bytes_map(CUtensorMap* m, const void* p, int rows, int K) {
 
 using namespace frt_hybrid;
 
-extern "C" int frt_hy_cert_argmax_tma(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am,
-                                      cudaStream_t s, int pdl) {
+static int cert_launch(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl,
+                       bool int_form) {
   using namespace frt_hybrid::cert;
   if (R < 1 || R > 16 || h->K % 512 || h->K > 4096 || ldx % 8 || h->ncp % 64 || h->nc > h->ncp) return 1;
   static const int sms = [] { int d = 0, c = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, d);
                               return c; }();
   static const cudaError_t attr = [] {
-    const cudaError_t e = cudaFuncSetAttribute(coarse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemC);
+    cudaError_t e = cudaFuncSetAttribute(coarse_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemC);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(coarse_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemC);
     return e != cudaSuccess ? e : cudaFuncSetAttribute(exact_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 24 * (8192 + 16));
   }();
   if (attr != cudaSuccess) return rc_of(attr);
@@ -497,11 +617,15 @@ extern "C" int frt_hy_cert_argmax_tma(const frt_hy_cert_head* h, const void* x, 
   State* st = static_cast<State*>(h->state);
   __half* x16 = static_cast<__half*>(h->x16);
   float* nrm = static_cast<float*>(h->nrm);
-  cudaError_t e = launch_k(prep_kernel, dim3(16), dim3(256), 0, s, pdl, static_cast<const __nv_bfloat16*>(x), ldx, h->K, R, x16, nrm);
+  const __nv_bfloat16* xb = static_cast<const __nv_bfloat16*>(x);
+  cudaError_t e = int_form ? launch_k(prep_i8_kernel, dim3(16), dim3(256), 0, s, pdl, xb, ldx, h->K, R, reinterpret_cast<int8_t*>(x16), nrm)
+                           : launch_k(prep_kernel, dim3(16), dim3(256), 0, s, pdl, xb, ldx, h->K, R, x16, nrm);
   if (e != cudaSuccess) return rc_of(e);
   const int tiles = (h->ncp + kTile - 1) / kTile;
   Coarse cp{static_cast<const float4*>(h->cst), x16, nrm, static_cast<__half*>(h->ub), st, R, h->K, h->nc, h->ncp, tiles};
-  e = launch_k(coarse_kernel, dim3(std::min(sms, tiles)), dim3(288), kSmemC, s, pdl, tq, cp);
+  const dim3 grid(std::min(sms, tiles));
+  e = int_form ? launch_k(coarse_kernel<true>, grid, dim3(288), kSmemC, s, pdl, tq, cp)
+               : launch_k(coarse_kernel<false>, grid, dim3(288), kSmemC, s, pdl, tq, cp);
   if (e != cudaSuccess) return rc_of(e);
   Select sp{static_cast<const __half*>(h->ub), nrm, st, static_cast<int*>(h->list), R, h->nc, h->n_text, h->extra_id};
   e = launch_k(select_kernel, dim3((h->nc + 511) / 512), dim3(256), 0, s, pdl, sp);
@@ -510,4 +634,13 @@ extern "C" int frt_hy_cert_argmax_tma(const frt_hy_cert_head* h, const void* x, 
            static_cast<const int*>(h->list), st, am};
   const int pitch = h->K * 2 + 16;
   return rc_of(launch_k(exact_kernel, dim3(std::max(2, sms / 2 * 2)), dim3(64), (size_t)24 * pitch, s, pdl, ep));
+}
+
+extern "C" int frt_hy_cert_argmax_tma(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am,
+                                      cudaStream_t s, int pdl) {
+  return cert_launch(h, x, ldx, R, am, s, pdl, false);
+}
+extern "C" int frt_hy_cert_argmax_i8(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am,
+                                     cudaStream_t s, int pdl) {
+  return cert_launch(h, x, ldx, R, am, s, pdl, true);
 }

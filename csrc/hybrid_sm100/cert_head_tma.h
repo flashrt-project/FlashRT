@@ -13,6 +13,10 @@ extern "C" {
 // a multiple of 512. The two calls can follow one another on one frt_hy_cert_head: each leaves its state clean.
 int frt_hy_cert_argmax_tma(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);
 
+// The same with x in two int8 terms and integer products: no conversion of the weights, an exact coarse sum. h->nrm holds
+// 64 floats here.
+int frt_hy_cert_argmax_i8(const frt_hy_cert_head* h, const void* x, int ldx, int R, int64_t* am, cudaStream_t s, int pdl);
+
 #ifdef __cplusplus
 }
 #endif

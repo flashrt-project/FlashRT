@@ -19,10 +19,10 @@ def sm100():
     return hybrid_sm100
 
 
-@pytest.fixture(scope="module", params=list(SHAPES))
+@pytest.fixture(scope="module", params=[(s, i) for s in SHAPES for i in (False, True)], ids=lambda p: f"{p[0]}-{'int8' if p[1] else 'fp16'}")
 def head(request, sm100):
     hy = sm100.hy
-    V, K, n_text, extra = SHAPES[request.param]
+    V, K, n_text, extra = SHAPES[request.param[0]]
     g = torch.Generator(device="cuda").manual_seed(5)
     w = torch.empty(V, K, dtype=BF16, device="cuda")
     for a in range(0, V, 16384):
@@ -35,8 +35,8 @@ def head(request, sm100):
     mask[:n_text] = False
     mask[extra] = False
     opt = hy.LinearOptions(kb=1)
-    cert = sm100.cert_head_tma(hy.CertHead(pw, n_text, extra, opt=opt))
-    assert cert.entry == "frt_hy_cert_argmax_tma"
+    cert = sm100.cert_head_tma(hy.CertHead(pw, n_text, extra, opt=opt), int_products=request.param[1])
+    assert cert.entry in ("frt_hy_cert_argmax_tma", "frt_hy_cert_argmax_i8")
     yield hy, pw, w, mask, cert, opt, n_text, extra
     del pw, w, cert
     torch.cuda.empty_cache()
@@ -62,7 +62,7 @@ def _cases(w, K):
 
 def test_tokens_equal_the_full_head(head):
     hy, pw, w, mask, cert, opt, n_text, extra = head
-    old = hy.CertHead.entry
+    old, new = hy.CertHead.entry, cert.entry
     for x in _cases(w, pw.K):
         for R in (1, 3, 7, 8, 9, 15, 16):
             ref = _logits(hy, pw, opt, x, R).to(BF16).float().masked_fill(mask, float("-inf")).argmax(-1)
@@ -73,7 +73,7 @@ def test_tokens_equal_the_full_head(head):
             assert 1 <= n <= n_text + 1 and cert.last_count == n
             cert.entry = old                            # the other kernels on the same scratch, then these again
             c = cert(x, R).clone()
-            cert.entry = "frt_hy_cert_argmax_tma"
+            cert.entry = new
             assert torch.equal(c, ref) and torch.equal(cert(x, R), ref)
     assert cert.last_count == n_text + 1                # the zero rows: every allowed id is a candidate
 
