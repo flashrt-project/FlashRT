@@ -490,9 +490,9 @@ def test_one_graph_for_every_group(model, sessions, solo, kind):
             assert reported >= 4             # the DeltaNet states, the K / V rows, the lengths: every pass's
             del mine, other, chk
             # ... and with the host stack under every launch of the library filled with a device address, another one
-            # for each capture: what a launch leaves unset in its parameters then reads as an address that differs.
-            # The library's own launches leave nothing unset (the passes without a vendor kernel: compared as
-            # they are); a vendor kernel's do, and are the bytes in which two captures of one group differ (`unset`)
+            # for each capture: what a launch of this library left unset in its parameters would read as an address
+            # that differs (they leave nothing: compared as they are). With `unset`, the bytes in which two
+            # captures of one group differ are left out besides
             from flash_rt.hardware.blackwell import hybrid_sm120 as hy_
             words = [t.data_ptr() + 64 for t in (torch.zeros(4096, dtype=torch.uint8, device=m.dev) for _ in range(2))]
             with hy_.stack_filled(words[0]) as filled:
@@ -500,8 +500,7 @@ def test_one_graph_for_every_group(model, sessions, solo, kind):
             if filled:
                 with hy_.stack_filled(words[1]):
                     again, other = capture(every[:S]), capture(every[-S:])
-                if kind != "obs":
-                    assert GraphRebind(mine, bufs(every[:S])).check(other, bufs(every[-S:])) == rb.n_addresses
+                assert GraphRebind(mine, bufs(every[:S])).check(other, bufs(every[-S:])) == rb.n_addresses
                 chk = GraphRebind(mine, bufs(every[:S]), unset=again)
                 assert chk.check(other, bufs(every[-S:])) == chk.n_addresses <= rb.n_addresses
                 with pytest.raises(RuntimeError, match="parameters differ"):

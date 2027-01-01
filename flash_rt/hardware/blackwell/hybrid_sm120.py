@@ -87,10 +87,11 @@ class _StackFilled:
         f = getattr(_LIB, name)
         if _FILL is None or not name.startswith("frt_hy_") or name == "frt_hy_stack_fill":
             return f
-        fill, (word, kb) = _LIB.frt_hy_stack_fill, _FILL
+        fill = _LIB.frt_hy_stack_fill
 
         def entry(*a):
-            fill(word, kb)
+            if _FILL is not None:       # (an entry kept beyond stack_filled() is the plain one again)
+                fill(*_FILL)
             return f(*a)
         return entry
 

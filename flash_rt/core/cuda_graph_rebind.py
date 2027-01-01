@@ -294,7 +294,9 @@ class GraphRebind:
           kernel does not read hold whatever the host stack held, stale device addresses among them (a buffer only
           those kernels address is not seen here: the caller's list of buffers has to be complete). Their
           one-byte parameters are objects without members (a stateless functor, a trivial offset calculator):
-          a byte nothing sets, not compared either.
+          a byte nothing sets, not compared either;
+        - the parameter buffers of a vendor library's kernels (not PyTorch's, not this package's: cuBLASLt's): as
+          PyTorch's functors, by the slot addresses alone. They are kilobytes of which the kernel sets a part.
         A PyTorch kernel whose functor is larger than _FUNCTOR_BYTES is refused: that is a strided operator, whose
         offset calculators hold 25 dimensions per tensor -- the bytes of the dimensions the tensors do not have are
         stale host stack, and where they hold an address of these buffers it stands in both captures alike, as an
@@ -325,6 +327,11 @@ class GraphRebind:
         mine, its = _own_memory(self.graph), _own_memory(other)
         within = lambda rng, v: bool(rng.find(np.array([v], dtype=np.uint64))[0][0])
         loose = [a[1] == _KERNEL and _name(a[2].func).startswith(b"_ZN2at") for a in self.nodes]   # at::...
+        # a vendor library's kernels (cuBLASLt's): their parameter buffers hold fields nothing sets, some of them
+        # other at every capture whatever the host stack held -- compared like PyTorch's functors, by the slot
+        # addresses alone
+        vendor = [a[1] == _KERNEL and not loose[i] and b"frt_hybrid" not in _name(a[2].func)
+                  for i, a in enumerate(self.nodes)]
         for i, a in enumerate(self.nodes):
             big = max((n for _, n in a[3]), default=0) if loose[i] else 0
             if big > _FUNCTOR_BYTES:
@@ -346,7 +353,7 @@ class GraphRebind:
                     if va == vb or self._unset(i, q, min(n, 8)):
                         continue
                     private = _on_device(va) and _on_device(vb) and within(mine, va) and within(its, vb)
-                    if n > 8 and loose[i]:
+                    if n > 8 and (loose[i] or vendor[i]):
                         if (i, q) in sites and within(theirs_or_mine, vb):
                             bad.append((i, q, va, vb))
                     elif n > 8:
