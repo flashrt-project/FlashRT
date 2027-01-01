@@ -368,50 +368,6 @@ def test_tails_of_a_group_beyond_the_graph_table(model, sessions, solo, group, m
         _back(m, sessions, solo, group)
 
 
-class _StackFilled:
-    """The library's entries called with the host stack below them filled with a device address (frt_hy_stack_fill):
-    one of two scratch buffers' while under(i)."""
-
-    def __init__(self, hy, fill, dev):
-        self.hy, self.fill = hy, fill
-        self.scratch = [torch.zeros(4096, dtype=torch.uint8, device=dev) for _ in range(2)]
-
-    @classmethod
-    def of(cls, dev):
-        import ctypes
-        from flash_rt.hardware.blackwell import hybrid_sm120 as hy
-        fill = getattr(hy.lib(), "frt_hy_stack_fill", None)
-        if fill is None:
-            return None
-        fill.argtypes, fill.restype = [ctypes.c_uint64, ctypes.c_int], ctypes.c_int
-        return cls(hy, fill, dev)
-
-    def under(self, i: int):
-        import contextlib
-        word, real, fill = self.scratch[i].data_ptr() + 64, self.hy.lib, self.fill
-
-        class Lib:
-            def __getattr__(_, name):
-                f = getattr(real(), name)
-                if not name.startswith("frt_hy_"):
-                    return f
-
-                def entry(*a):
-                    fill(word, 64)
-                    return f(*a)
-                return entry
-
-        @contextlib.contextmanager
-        def cm():
-            lib = Lib()
-            self.hy.lib = lambda: lib
-            try:
-                yield
-            finally:
-                self.hy.lib = real
-        return cm()
-
-
 @pytest.mark.parametrize("kind", ["slots", "tail", "obs"])
 def test_one_graph_for_every_group(model, sessions, solo, kind):
     """OraRtx.group_rebind: the graph of a shared pass captured once per group size and pointed at a group's session
@@ -533,18 +489,25 @@ def test_one_graph_for_every_group(model, sessions, solo, kind):
                     reported += 1
             assert reported >= 4             # the DeltaNet states, the K / V rows, the lengths: every pass's
             del mine, other, chk
-            # ... and the same check with the host stack under every launch of the library filled with a device
-            # address, another one for each capture: a launch that leaves host stack in its parameters (the padding
-            # of a structure passed by value) then differs between the two captures in what reads as an address
-            filled = _StackFilled.of(m.dev)
-            if filled is not None:
-                with filled.under(0):
-                    mine = capture(every[:S])
-                with filled.under(1):
-                    other = capture(every[-S:])
-                chk = GraphRebind(mine, bufs(every[:S]))
-                assert chk.check(other, bufs(every[-S:])) == rb.n_addresses
-                del mine, other, chk
+            # ... and with the host stack under every launch of the library filled with a device address, another one
+            # for each capture: what a launch leaves unset in its parameters then reads as an address that differs.
+            # The library's own launches leave nothing unset (the passes without a vendor kernel: compared as
+            # they are); a vendor kernel's do, and are the bytes in which two captures of one group differ (`unset`)
+            from flash_rt.hardware.blackwell import hybrid_sm120 as hy_
+            words = [t.data_ptr() + 64 for t in (torch.zeros(4096, dtype=torch.uint8, device=m.dev) for _ in range(2))]
+            with hy_.stack_filled(words[0]) as filled:
+                mine = capture(every[:S])
+            if filled:
+                with hy_.stack_filled(words[1]):
+                    again, other = capture(every[:S]), capture(every[-S:])
+                if kind != "obs":
+                    assert GraphRebind(mine, bufs(every[:S])).check(other, bufs(every[-S:])) == rb.n_addresses
+                chk = GraphRebind(mine, bufs(every[:S]), unset=again)
+                assert chk.check(other, bufs(every[-S:])) == chk.n_addresses <= rb.n_addresses
+                with pytest.raises(RuntimeError, match="parameters differ"):
+                    chk.check(other, bufs(every[:S]))
+                del again, other, chk
+            del mine
             del m._group_g[key]
     finally:
         restore()

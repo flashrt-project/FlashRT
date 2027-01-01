@@ -1125,9 +1125,17 @@ class OraRtx:
             return g
 
         first = sessions[:S]
-        g = capture(first)
+        # what a launch leaves unset in its parameters (padding; a vendor kernel's unused fields) is host stack:
+        # captured twice under two fills, those bytes are the ones that differ (GraphRebind's `unset`)
+        with hy.stack_filled(0xA5A5A5A5A5A5A5A5) as filled:
+            g = capture(first)
+        unset = None
+        if filled:
+            with hy.stack_filled(0x5A5A5A5A5A5A5A5A):
+                unset = capture(first)
         rb = GraphRebind(g, [t for s in first for t in s.buffers()],
-                         set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None))
+                         set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None), unset=unset)
+        del unset
         only = None
         if len(sessions) > S:
             rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])

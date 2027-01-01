@@ -5,6 +5,7 @@ the weight packing helpers and the scratch classes.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import ctypes
 import os
@@ -73,7 +74,48 @@ def claim(backend: str = "sm120"):
 def lib() -> ctypes.CDLL:
     if _LIB is None:
         load(library_path())
-    return _LIB
+    return _LIB if _FILL is None else _FILLED
+
+
+_FILL = None        # stack_filled(): (word, kilobytes)
+
+
+class _StackFilled:
+    """The bound library, every entry called with the host stack below it filled first (stack_filled)."""
+
+    def __getattr__(self, name):
+        f = getattr(_LIB, name)
+        if _FILL is None or not name.startswith("frt_hy_") or name == "frt_hy_stack_fill":
+            return f
+        fill, (word, kb) = _LIB.frt_hy_stack_fill, _FILL
+
+        def entry(*a):
+            fill(word, kb)
+            return f(*a)
+        return entry
+
+
+_FILLED = _StackFilled()
+
+
+@contextlib.contextmanager
+def stack_filled(word: int, kilobytes: int = 64):
+    """While inside, every entry of the library reached through lib() runs with `kilobytes` of the host stack below
+    it holding `word` (frt_hy_stack_fill): what a launch leaves unset in its parameters -- the padding of a structure,
+    a vendor kernel's unused fields -- is then that word instead of whatever the stack held. Two captures of the same
+    work under two words differ exactly in those bytes (GraphRebind's `unset`). Yields whether the library has the
+    entry (False: nothing is filled)."""
+    global _FILL
+    fill = getattr(lib(), "frt_hy_stack_fill", None)
+    if fill is None:
+        yield False
+        return
+    fill.argtypes, fill.restype = [ctypes.c_uint64, ctypes.c_int], ctypes.c_int
+    prev, _FILL = _FILL, (int(word), int(kilobytes))
+    try:
+        yield True
+    finally:
+        _FILL = prev
 
 
 def load(path: str, backend: str = "sm120") -> ctypes.CDLL:

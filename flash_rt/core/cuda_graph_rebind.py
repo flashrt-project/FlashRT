@@ -181,15 +181,31 @@ class GraphRebind:
     same shapes, in that order; its next replay runs on them.
 
     set_nodes: frt_hy_graph_set_nodes of a kernel library that has it (the node updates in one call); without it
-    they are one call each from Python (0.7 us a node against 0.1)."""
+    they are one call each from Python (0.7 us a node against 0.1).
+    unset: the same work captured once more on the same slots with other contents of the host stack (the kernel
+    library's stack_filled): a launch leaves some parameter bytes as the stack had them -- the padding of a structure
+    passed by value, fields a vendor kernel does not use -- and where those are the remains of a device address two
+    captures differ in them at random. The bytes in which `graph` and `unset` differ are taken for such."""
 
-    def __init__(self, graph: torch.cuda.CUDAGraph, slots, set_nodes=None):
+    def __init__(self, graph: torch.cuda.CUDAGraph, slots, set_nodes=None, unset: torch.cuda.CUDAGraph | None = None):
         self.graph, self.cu = graph, _driver()
         self.g, self.e = graph.raw_cuda_graph(), graph.raw_cuda_graph_exec()
         self.shapes = [(tuple(t.shape), t.dtype) for t in slots]
         self.span = _spans(slots)
         self.nodes = _nodes(self.g)
+        # the bytes nothing sets, per node: where `unset` -- the same work captured on the same slots with other
+        # contents of the host stack -- holds something else. They are no address and are not compared.
+        self.unset = [None] * len(self.nodes)
+        if unset is not None:
+            again = _nodes(unset.raw_cuda_graph())
+            if len(again) != len(self.nodes) or any(len(a[4]) != len(b[4]) for a, b in zip(self.nodes, again)):
+                raise RuntimeError("GraphRebind: a second capture of the same work has other nodes")
+            for i, (a, b) in enumerate(zip(self.nodes, again)):
+                if a[4] != b[4]:
+                    self.unset[i] = np.frombuffer(bytes(a[4]), np.uint8) != np.frombuffer(bytes(b[4]), np.uint8)
         at, off, self.val = _addresses(self.nodes)
+        set_ = np.array([not self._unset(i, q, 8) for i, q in zip(at.tolist(), off.tolist())], dtype=bool)
+        at, off, self.val = at[set_], off[set_], self.val[set_]
         self.inside, slot, rel = _Ranges(*self.span).find(self.val)
         at, off, self.slot, self.rel = at[self.inside], off[self.inside], slot[self.inside], rel[self.inside]
         self.site_node, self.site_off = at, off
@@ -233,6 +249,11 @@ class GraphRebind:
         self.set_nodes = set_nodes
         self._set = C.cast(self.cu.cuGraphExecKernelNodeSetParams_v2, C.c_void_p)
         self.current = self.span[0].copy()   # the buffers the executable graph addresses now
+
+    def _unset(self, node: int, at: int, n: int) -> bool:
+        """Does any of the n bytes of a node's parameters from `at` hold what nothing set?"""
+        m = self.unset[node]
+        return m is not None and bool(m[at:at + n].any())
 
     def bases(self, tensors) -> np.ndarray:
         if len(tensors) != len(self.shapes) or any((tuple(t.shape), t.dtype) != s
@@ -279,6 +300,7 @@ class GraphRebind:
         stale host stack, and where they hold an address of these buffers it stands in both captures alike, as an
         address the pass really reads from one fixed buffer would. The pass has to run that step on a kernel whose
         parameters are all set.
+        Bytes nothing sets (the constructor's `unset`) are not compared at all.
         Returns the number of slot addresses."""
         theirs = _nodes(other.raw_cuda_graph())
         if len(theirs) != len(self.nodes):
@@ -321,7 +343,7 @@ class GraphRebind:
                 for q in ([o] if n <= 8 else range((o + 7) // 8 * 8, o + n - 7, 8)):
                     va = int.from_bytes(ma[q:q + min(n, 8)], "little")
                     vb = int.from_bytes(mb[q:q + min(n, 8)], "little")
-                    if va == vb:
+                    if va == vb or self._unset(i, q, min(n, 8)):
                         continue
                     private = _on_device(va) and _on_device(vb) and within(mine, va) and within(its, vb)
                     if n > 8 and loose[i]:
