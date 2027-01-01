@@ -183,6 +183,10 @@ def ora_sm100_options():
                             bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL), attn_tma=ATTN_TMA,
                             long_umma=LONG_ROWS,
                             gdn_step=int(os.environ.get("FRT_ORA_GDN_STEP", "2")))   # (the same values; 0: the old kernels)
+    # the FP8 x BF16 kernel at every row count takes the action passes too, on the checkpoint's own FP8 weights: no NVFP4
+    # images of them are made (FRT_ORA_DECODE_FP4, when it is set, decides)
+    if hybrid_sm100.UMMA_E4M3 and hybrid_sm100.UMMA_E4M3_MIN_ROWS <= 1 and "FRT_ORA_DECODE_FP4" not in os.environ:
+        o = dataclasses.replace(o, decode_fp4=())
     ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
     lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
     top = {k: (tuple(v) if isinstance(v, list) else v) for k, v in ov.items() if not k.startswith("linear.")}

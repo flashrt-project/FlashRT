@@ -378,13 +378,14 @@ CERT_PDL = int(os.environ.get("FRT_SM100_CERT_PDL", "0"))
 # (PackedWeight.rows_copy: the action passes) keeps it; FRT_ORA_DECODE_FP4=0 makes no images, and those calls run here
 # on the checkpoint's own FP8 weights
 UMMA_E4M3 = bool(int(os.environ.get("FRT_SM100_UMMA_E4M3", "1")))
-# ... from this many rows on. 13 (the default): the verification rounds and the drafter's 16-row calls; against the tree
-# without it, teacher-forced on 48 held-out turns, the routes and the action slots are the same bits and the text rows'
-# top-1 agrees on 0.951 (a 2^-9 perturbation of the tower's output: 0.948). 1: every row count, which with
-# FRT_ORA_DECODE_FP4=0 includes the action passes (an action turn 8.11 -> 7.51 ms; the action slots' top-1 then agrees
-# on 0.651, the perturbation's on 0.547). A value in between would put a session's own tail and a shared one on two
-# kernels
-UMMA_E4M3_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_E4M3_MIN_ROWS", "13"))
+# ... from this many rows on. 1 (the default): every row count, and with it the action passes, which then run on the
+# checkpoint's own FP8 weights (ora_sm100_options makes no NVFP4 images of them): an action turn 8.11 -> 7.51 ms with
+# the NVFP4 pair, 13.6 -> 9.1 ms with the FP8 pair. Against the tree without the kernel, teacher-forced on 48 held-out
+# turns, the action slots' top-1 agrees on 0.651 (a 2^-9 perturbation of the tower's output: 0.547) and the text rows'
+# on 0.952 (0.948); in the official closed loop, three tasks x ten seeds, 24 of 30 episodes succeed against 22 of 30.
+# 13: the verification rounds and the drafter's 16-row calls alone (routes and action slots keep their bits). A value
+# in between would put a session's own tail and a shared one on two kernels
+UMMA_E4M3_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_E4M3_MIN_ROWS", "1"))
 # ... with the RMSNorm before it inside the kernel up to this many rows (at most E4M3_NORM_ROWS; the same values)
 UMMA_E4M3_NORM = int(os.environ.get("FRT_SM100_UMMA_E4M3_NORM", "4"))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as

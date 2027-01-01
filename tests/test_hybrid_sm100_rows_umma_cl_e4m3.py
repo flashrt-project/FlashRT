@@ -476,3 +476,23 @@ def test_linear_takes_the_kernel_by_the_switch(hy, monkeypatch):
     with hy.rows_copy_scope(False):
         call(lin, 2)
     assert [c[1] for c in calls] == [9, 2]
+
+
+def test_every_row_count_leaves_the_action_passes_without_nvfp4_images(monkeypatch):
+    """ora_sm100_options: with the kernel at every row count the action passes read the FP8 weights themselves, so no
+    NVFP4 images of them are made; from 13 rows on, or without the kernel, the Thor program's images stay; and
+    FRT_ORA_DECODE_FP4, when it is set, decides."""
+    from flash_rt.models.ora import pipeline_sm100 as program, pipeline_thor as thor
+    s100 = _s100()
+    monkeypatch.delenv("FRT_ORA_DECODE_FP4", raising=False)
+    monkeypatch.setattr(s100, "UMMA_E4M3", True)
+    monkeypatch.setattr(s100, "UMMA_E4M3_MIN_ROWS", 1)
+    assert program.ora_sm100_options().decode_fp4 == ()
+    monkeypatch.setattr(s100, "UMMA_E4M3_MIN_ROWS", 13)
+    assert program.ora_sm100_options().decode_fp4 == thor.DECODE_FP4
+    monkeypatch.setattr(s100, "UMMA_E4M3_MIN_ROWS", 1)
+    monkeypatch.setattr(s100, "UMMA_E4M3", False)
+    assert program.ora_sm100_options().decode_fp4 == thor.DECODE_FP4
+    monkeypatch.setattr(s100, "UMMA_E4M3", True)
+    monkeypatch.setenv("FRT_ORA_DECODE_FP4", "1")
+    assert program.ora_sm100_options().decode_fp4 == thor.DECODE_FP4
