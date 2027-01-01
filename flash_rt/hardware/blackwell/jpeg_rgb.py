@@ -17,6 +17,7 @@ are still needed and returns the frames, possibly on another thread. ``decode`` 
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 
 import torch
@@ -130,12 +131,29 @@ class JpegRgb:
         self.stream = torch.cuda.Stream(dev)
         self.counts = {"device": 0, "host": 0, "reference": 0}
         self.lock = threading.RLock()        # one batch at a time in the buffers; begin() and finish() on any thread
+        self._frames, self._frames_lock = {}, threading.Lock()   # frame buffers by (height, width), see _frame
         self._open = None                    # ... this one
 
     # ---------------------------------------------------------------------------------------------- pieces of a decode
+    def _frame(self, height: int, width: int):
+        """The buffer of a frame [height, width, 3]: one made for an earlier frame that no one holds any more, else a new
+        one. Whoever was given a frame holds the tensor itself (a server: the frames of its last observations), so a
+        buffer is taken again when the tensor would have been freed -- and a request makes no device allocation. A
+        torch.empty here, on this decoder's stream, goes to the device's allocator whenever the stream's pool has no
+        free block of the size, and in a serving process that call was seen to take 3.5 to 4 s, with every client
+        waiting behind it."""
+        with self._frames_lock:
+            pool = self._frames.setdefault((height, width), [])
+            for t in pool:
+                if sys.getrefcount(t) == 3:          # the pool, this name, the call's argument: no holder
+                    return t
+            t = torch.empty(height, width, 3, dtype=torch.uint8, device=self.device)
+            pool.append(t)
+            return t
+
     def _rgb(self, i: int, dcs=None, dc0=None, flag: int = 0):
         info = self.info[i]
-        frame = torch.empty(info.height, info.width, 3, dtype=torch.uint8, device=self.device)
+        frame = self._frame(info.height, info.width)
         rc = self.lib.frt_hy_jpeg_rgb(ctypes.byref(info), self.coef[i].data_ptr(), self.planes[i].data_ptr(),
                                       frame.data_ptr(), dcs, dc0, flag, self.stream.cuda_stream)
         if rc:

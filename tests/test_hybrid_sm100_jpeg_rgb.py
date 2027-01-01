@@ -121,3 +121,23 @@ def test_a_decode_launched_on_one_thread_and_finished_on_another(dec):
                     assert (g is None) == (refs[d] is None) and (g is None or torch.equal(g.cpu(), refs[d])), rep
             one = dec.begin(batches[rep % 2])
             assert all(torch.equal(g.cpu(), refs[d]) for g, d in zip(ex.submit(one.finish).result(), batches[rep % 2]))
+
+
+def test_a_request_makes_no_frame_allocation(dec, monkeypatch):
+    """A frame's buffer is the decoder's: frames that are held stay apart, a frame that was let go gives its buffer to
+    a later one of its size, and once a server's few observations have been decoded no decode calls torch.empty."""
+    from flash_rt.hardware.blackwell import jpeg_rgb
+    cams = [_jpeg(_picture(h, w, "scene", i), quality=85) for i, (h, w) in enumerate(((540, 960), (360, 640), (360, 640)))]
+    refs = [_reference(d) for d in cams]
+    held = [dec.decode(cams) for _ in range(3)]            # the observations a server holds at a time
+    assert len({f.data_ptr() for fs in held for f in fs}) == 9
+    calls = []
+    real = jpeg_rgb.torch.empty
+    monkeypatch.setattr(jpeg_rgb.torch, "empty", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    for _ in range(20):
+        held.pop(0)                                        # the oldest one is let go ...
+        kept = {f.data_ptr() for fs in held for f in fs}
+        held.append(dec.decode(cams))                      # ... and the next one has its buffers
+        assert not {f.data_ptr() for f in held[-1]} & kept
+        assert all(torch.equal(f.cpu(), r) for fs in held for f, r in zip(fs, refs))
+    assert calls == []
