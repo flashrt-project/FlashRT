@@ -17,14 +17,16 @@ pytestmark = pytest.mark.skipif(
 
 from test_ora_rtx_model import PROMPT, _frames, _state  # noqa: E402
 
-OPTIONS = ("attn", "cert", "context", "put", "ahead", "begin", "select", "ends", "end_ahead")
+OPTIONS = ("attn", "cert", "cert_int", "context", "put", "ahead", "begin", "select", "ends", "end_ahead", "early")
 
 
 @pytest.fixture(scope="module")
 def model():
     from flash_rt.models.ora.pipeline_sm100 import OraSm100
+    OraSm100.context_early = True                        # (the drafter's own long-row scratch; switched per arm below)
     m = OraSm100(POLICY, DRAFTER, max_seq=8192, camera_shapes=((450, 600),) * 3)
     m.capture_all()
+    m.early_stream = m.ctx_early
     return m
 
 
@@ -33,10 +35,12 @@ def _set(m, on):
     from flash_rt.hardware.blackwell import hybrid_sm100
     D, d = m.drafter, m.dec
     torch.cuda.synchronize()
-    d.opt = dataclasses.replace(d.opt, attn_tma="attn" in on)
+    d.opt = dataclasses.replace(d.opt, attn_tma=int("attn" in on))
     D.ring_attn = hybrid_sm100.attn_rows_tma if "attn" in on else None
-    m.cert.entry = "frt_hy_cert_argmax_tma" if "cert" in on else "frt_hy_cert_argmax"
+    m.cert.entry = ("frt_hy_cert_argmax_i8" if "cert_int" in on else "frt_hy_cert_argmax_tma" if "cert" in on
+                    else "frt_hy_cert_argmax")
     m.spec_ctx = torch.cuda.Stream() if "context" in on else None
+    m.ctx_early = m.early_stream if "early" in on else None
     m.spec_put_host = "put" in on
     m.spec_ahead = "put" in on and "ahead" in on
     D.block_begin = hybrid_sm100.drafter_block_begin(D, m.embed_map, m.embed_cache) if "begin" in on else None

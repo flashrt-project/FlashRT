@@ -96,9 +96,9 @@ class DecoderOptions:
     # long-row gated norms take their FP32 SiLU of a BF16 z from a 65536-entry table where the target has it (Thor:
     # the values of the expression), one lookup instead of expf + an IEEE division
     silu_table: bool = False
-    # decode and verification rows' attention, the queries, keys and values made in it, fed by TMA where the target has
-    # the kernel (SM 10.0: frt_hy_attn_rows_tma, two launches instead of four; the same values)
-    attn_tma: bool = False
+    # decode calls of this many rows or more (0: none): the attention with the queries, keys and values made in it, fed by
+    # TMA where the target has the kernel (SM 10.0: frt_hy_attn_rows_tma, two launches instead of three; the same values)
+    attn_tma: int = 0
 
 
 def _rp(t: torch.Tensor, r: int) -> int:
