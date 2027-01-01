@@ -371,14 +371,20 @@ UMMA_SWIGLU_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_SWIGLU_MAX_ROWS", "16"
 # placement it gets: 347 to 479 us by what runs before it, 340 when it waits. With the epilogue above at 16 rows a round
 # takes 3.61 -> 3.51 ms
 CERT_PDL = int(os.environ.get("FRT_SM100_CERT_PDL", "0"))
-# VALUE-CHANGING (the order of the FP32 sums), off by default: the FP8 weights of the rows calls that keep BF16
-# activations (the projections of the NVFP4 pair, every weight of the FP8 pair) on tcgen05 with a CTA cluster per output
-# tile (csrc/hybrid_sm100/rows_umma_cl_e4m3.cu) in place of the shared rows GEMM. A call that streams a weight's NVFP4
-# image (PackedWeight.rows_copy: the action passes) keeps it; FRT_ORA_DECODE_FP4=0 makes no images, and those calls run
-# here on the checkpoint's own FP8 weights
-UMMA_E4M3 = bool(int(os.environ.get("FRT_SM100_UMMA_E4M3", "0")))
-# ... from this many rows on (13: the verification rounds only; a shared tail and a session's own must be on one side)
-UMMA_E4M3_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_E4M3_MIN_ROWS", "1"))
+# VALUE-CHANGING (the order of the FP32 sums): the FP8 weights of the rows calls that keep BF16 activations (the
+# projections of the NVFP4 pair, every weight of the FP8 pair) on tcgen05 with a CTA cluster per output tile
+# (csrc/hybrid_sm100/rows_umma_cl_e4m3.cu) in place of the shared rows GEMM; 0: that GEMM. On a B200 a qkvz product of 16
+# rows 20.9 -> 13.2 us, a verification round 3.61 -> 3.44 ms. A call that streams a weight's NVFP4 image
+# (PackedWeight.rows_copy: the action passes) keeps it; FRT_ORA_DECODE_FP4=0 makes no images, and those calls run here
+# on the checkpoint's own FP8 weights
+UMMA_E4M3 = bool(int(os.environ.get("FRT_SM100_UMMA_E4M3", "1")))
+# ... from this many rows on. 13 (the default): the verification rounds and the drafter's 16-row calls; against the tree
+# without it, teacher-forced on 48 held-out turns, the routes and the action slots are the same bits and the text rows'
+# top-1 agrees on 0.951 (a 2^-9 perturbation of the tower's output: 0.948). 1: every row count, which with
+# FRT_ORA_DECODE_FP4=0 includes the action passes (an action turn 8.11 -> 7.51 ms; the action slots' top-1 then agrees
+# on 0.651, the perturbation's on 0.547). A value in between would put a session's own tail and a shared one on two
+# kernels
+UMMA_E4M3_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_E4M3_MIN_ROWS", "13"))
 # ... with the RMSNorm before it inside the kernel up to this many rows (at most E4M3_NORM_ROWS; the same values)
 UMMA_E4M3_NORM = int(os.environ.get("FRT_SM100_UMMA_E4M3_NORM", "4"))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
