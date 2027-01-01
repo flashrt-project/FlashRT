@@ -71,6 +71,9 @@ def _bind_sm100(lib):
     lib.frt_hy_rows_mx8_umma.restype = I
     lib.frt_hy_rows_umma.argtypes = [P, P]
     lib.frt_hy_rows_umma.restype = I
+    if UMMA_CLUSTER_ELECT:   # the same kernels issued the other way, under the names the calls below use
+        for name in ("frt_hy_rows_umma_cl", "frt_hy_rows_umma_cl_knob", "frt_hy_rows_fp4_umma_cl", "frt_hy_rows_mx8_umma_cl"):
+            setattr(lib, name, getattr(lib, name + "_elect"))
     lib.frt_hy_rows_umma_cl.argtypes = [P, P]                  # csrc/hybrid_sm100/rows_umma_cl.cu
     lib.frt_hy_rows_umma_cl.restype = I
     lib.frt_hy_rows_umma_cl_knob.argtypes = [I, I]
@@ -348,6 +351,10 @@ def rows_umma_cl_e4m3(pw, x: int, ldx: int, y: int, ldy: int, R: int, epi: int, 
 UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "1"))
 # ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0
 UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1"))
+# the cluster kernel's copies and MMAs issued by an elected lane of a warp that walks as a whole, without the loops over the
+# lanes the compiler wraps them in otherwise (csrc/hybrid_sm100/rows_umma_cl_elect.cu; the same values). Read when the
+# library is bound
+UMMA_CLUSTER_ELECT = bool(int(os.environ.get("FRT_SM100_UMMA_CLUSTER_ELECT", "0")))
 # frt_hy_rows_umma on a given NVFP4 operand as a dependent launch (same values; 0: as the shared layer launches its own
 # rows kernel, after the operand's kernel has finished)
 UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))

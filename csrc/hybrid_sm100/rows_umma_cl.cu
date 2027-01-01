@@ -84,6 +84,29 @@ __device__ __forceinline__ void sf_to_tmem(uint32_t tmem, uint32_t smem) {
   asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(tmem), "l"(desc_rows16(smem)));
 }
 
+// How a block's copies, MMAs and commits are issued. By one lane (the default): they take uniform registers, and the
+// compiler wraps each of them in a loop over the lanes. FRT_HY_UMMA_CL_ELECT (rows_umma_cl_elect.cu, the same kernels under
+// other names): the issuing warp walks the code as a whole and elects a lane around them, which needs no such loop. The
+// instructions and their order, and so the values, are the same.
+#ifdef FRT_HY_UMMA_CL_ELECT
+__device__ __forceinline__ bool elect() {
+  uint32_t r;
+  asm volatile("{\n .reg .pred p;\n .reg .b32 l;\n elect.sync l|p, 0xffffffff;\n selp.u32 %0, 1, 0, p;\n}\n" : "=r"(r));
+  return r != 0;
+}
+#define ISSUING_LANE(w) (warp == (w))     // the lanes that walk: the warp's
+#define ISSUERS_LANE true
+#define ONE_LANE if (elect())
+#define DIV_S(it) (((it) * by_s) >> 16)   // the stage's round of the S buffers and its buffer, without a division (some 300
+#define MOD_S(it) ((it) - DIV_S(it) * S)  // clocks of an issuing warp a stage): exact for it * S < 65536
+#else
+#define ISSUING_LANE(w) (tid == 32 * (w))
+#define ISSUERS_LANE lane == 0
+#define ONE_LANE
+#define DIV_S(it) ((it) / S)
+#define MOD_S(it) ((it) % S)
+#endif
+
 // shared memory of a block (bytes from its 1024-aligned base) and its TMEM columns: the same in every block of a call
 struct Layout {
   int S;                        // stages in flight: a weight box (with an NVFP4 weight's scales) and the activation's codes
@@ -225,19 +248,25 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
   }
   JITTER(1);
   if (P > 1) asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");   // this block's barriers are ready
+#ifdef FRT_HY_UMMA_CL_ELECT
+  const int by_s = 65536 / S + 1;
+#endif
   // stage `it` of this block into its buffer: the weight, which can start before the wait, and the activation's codes
   auto weight = [&](int it) {
-    const int slot = it % S;
+    const int slot = MOD_S(it);
     const uint32_t st = sbase + slot * Sh::stage;
     mbar_expect_tx(BAR_FULL(slot), Sh::stage);
     tma_2d(st, &tmW, (s0 + it) * 128, tile * 128, BAR_FULL(slot));
     if constexpr (Sh::fp4) tma_2d(st + 16384, &tmSW, (s0 + it) * 256, tile, BAR_FULL(slot));
   };
   auto codes = [&](int it) {
-    const int slot = it % S;
+    const int slot = MOD_S(it);
     tma_2d(sbase + slot * Sh::stage + Sh::weight, &tmX, (s0 + it) * 128, 0, BAR_FULL(slot));
   };
-  if ((p.early & 1) && tid == 0)
+#ifdef FRT_HY_UMMA_CL_ELECT
+  if (warp == 0) __syncwarp();     // the barriers are lane 0's: behind them for every lane
+#endif
+  if ((p.early & 1) && ISSUING_LANE(0)) ONE_LANE
     for (int it = 0; it < min(n, S); ++it) weight(it);
   auto tmem_alloc = [&] {
     if (warp == 0) {
@@ -270,7 +299,7 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
 
   // ------------------------------------------------------------------ the activation operand of this block's stages
   JITTER(2);
-  if (tid == 0) {
+  if (ISSUING_LANE(0)) ONE_LANE {
     if (!(p.early & 1))
       for (int it = 0; it < min(n, S); ++it) weight(it);
     for (int it = 0; it < min(n, S); ++it) codes(it);
@@ -347,27 +376,30 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
   const uint32_t t0 = *tptr;
 
   // ------------------------------------------------------------------ the weight stream and the MMAs
-  if (tid == 0) {                                        // producer: the weight stages past the first S
+  if (ISSUING_LANE(0)) {                                 // producer: the weight stages past the first S
     for (int it = S; it < n; ++it) {
-      mbar_wait(BAR_EMPTY(it % S), (it / S - 1) & 1);
+      mbar_wait(BAR_EMPTY(MOD_S(it)), (DIV_S(it) - 1) & 1);
       JITTER(3);
-      weight(it);
-      codes(it);
+      ONE_LANE {
+        weight(it);
+        codes(it);
+      }
     }
-  } else if (lane == 0 && warp <= Q) {
+  } else if (ISSUERS_LANE && warp <= Q) {
     // Issuer q: the stages q, q + Q, ... into its own accumulator. S is a multiple of Q, so a buffer is one issuer's: a
     // wait for a barrier's phase says nothing to a thread that did not wait for the phase before (the parity it waits
     // for is also that of the phase two back).
     const int q = warp - 1;
     const uint32_t tD = t0 + 16 * q;
     const uint32_t tUnit = t0 + 32;
-    if constexpr (Sh::fp8) sf_to_tmem(tUnit, sUnit);    // (two issuers: the same bytes twice)
+    if constexpr (Sh::fp8) { ONE_LANE sf_to_tmem(tUnit, sUnit); }   // (two issuers: the same bytes twice)
     for (int it = q; it < n; it += Q) {
-      const int slot = it % S;
+      const int slot = MOD_S(it);
       const uint32_t st = sbase + slot * Sh::stage;
       JITTER(4);
-      mbar_wait(BAR_FULL(slot), (it / S) & 1);
+      mbar_wait(BAR_FULL(slot), DIV_S(it) & 1);
       const uint32_t tSFA = t0 + 36 + Sh::sf_cols * slot, tSFB = tSFA + 16;
+      ONE_LANE {
       if constexpr (Sh::fp4) {
 #pragma unroll
         for (int b = 0; b < 4; ++b) sf_to_tmem(tSFA + 4 * b, st + 16384 + 512 * b);
@@ -396,8 +428,9 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
       }
       if (p.commit == 0 || it + S < n)
         asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_EMPTY(slot)) : "memory");
+      }
     }
-    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_DONE(q)) : "memory");
+    ONE_LANE asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_DONE(q)) : "memory");
   }
   PROBE(5);
   mbar_wait(BAR_DONE(0), 0);    // every MMA of this block is done
@@ -545,6 +578,11 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     }
   }
   PROBE(8); PROBE(9);
+#undef ISSUING_LANE
+#undef ISSUERS_LANE
+#undef ONE_LANE
+#undef DIV_S
+#undef MOD_S
 #undef BAR_FULL
 #undef BAR_EMPTY
 #undef BAR_DONE
