@@ -283,6 +283,9 @@ UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))
 # with UMMA_CLUSTER's NVFP4 bit: gate|up's epilogue writes down's NVFP4 operand (the values of the SwiGLU + quantization
 # kernel between the two, which is then not launched)
 UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "1")))
+# ... up to this many rows: an action turn gains (8.76 -> 8.48 ms), a 16-row verification round is slower by it (4.38 ->
+# 4.49 ms, measured twice)
+UMMA_SWIGLU_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_SWIGLU_MAX_ROWS", "12"))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
@@ -356,7 +359,8 @@ class Linear(hy.Linear):
     def swiglu_fp4_ok(self, down, R: int) -> bool:
         """call_swiglu_fp4 applies: this is [gate | up] and `down` reads its activation, both W4A4 at R rows on their
         static scales, with the cluster kernel and UMMA_SWIGLU on."""
-        return (UMMA_SWIGLU and bool(UMMA_CLUSTER & 1) and R >= UMMA_CLUSTER_MIN_ROWS and self.fp4_static_ok(R) and down.fp4_static_ok(R)
+        return (UMMA_SWIGLU and bool(UMMA_CLUSTER & 1) and UMMA_CLUSTER_MIN_ROWS <= R <= UMMA_SWIGLU_MAX_ROWS
+                and self.fp4_static_ok(R) and down.fp4_static_ok(R)
                 and self.parts[0].w.N == 2 * down.parts[0].w.K)
 
     def call_swiglu_fp4(self, down, pqs, R: int, stream=None):
