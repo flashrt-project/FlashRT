@@ -42,7 +42,7 @@ def _same(a, b):
 class Layer:
     """R rows as a layer's input projection leaves them, [q | k | v | z | a b (| a b)] with its column scales, and the states."""
 
-    def __init__(self, R, seed=0, scales=True, ab_terms=1):
+    def __init__(self, R, seed=0, scales=True, ab_terms=1, own_ab=False):
         g = torch.Generator(device="cuda").manual_seed(1000 * seed + R)
         rn = lambda *s: torch.randn(*s, device="cuda", generator=g)
         self.R, self.C = R, (2 * KH + VH) * D
@@ -51,11 +51,16 @@ class Layer:
         self.ab_lo = 2 * VH if ab_terms == 2 else 0
         self.x = (rn(R, self.N) * 1.3).to(BF16)
         self.rs = (torch.rand(self.N, device="cuda", generator=g) + 0.5) if scales else None
+        # (the unquantized pair's a and b are a projection of their own)
+        self.ab = (rn(R, 2 * VH * ab_terms) * 1.3).to(BF16) if own_ab else None
         self.conv_w = (rn(self.C, 4) * 0.5).to(BF16)
         self.nea = -torch.exp(torch.rand(VH, device="cuda", generator=g) * 2).to(F32)
         self.dtb = (torch.rand(VH, device="cuda", generator=g) * 4 - 6).to(F32)
         self.conv0, self.rec0 = rn(3, self.C).to(BF16), (rn(VH, D, D) * 0.1).to(F32)
         torch.cuda.synchronize()
+
+    def _ab(self):
+        return (self.ab.data_ptr(), self.ab.stride(0)) if self.ab is not None else (self.x.data_ptr() + 2 * self.abo, self.N)
 
     def _rs(self, col=0):
         return self.rs.data_ptr() + 4 * col if self.rs is not None else None
@@ -72,7 +77,7 @@ class Layer:
         torch.cuda.synchronize()
         hy.call("frt_hy_gdn_conv_run_rs", self.x.data_ptr(), self.N, self._rs(), self.conv_w.data_ptr(), conv.data_ptr(),
                 qk.data_ptr(), v.data_ptr(), VH * D, self.R, self.C, KH, _stream(), 0)
-        hy.call("frt_hy_gdn_recur_wyf", qk.data_ptr(), v.data_ptr(), VH * D, self.x.data_ptr() + 2 * self.abo, self.N, self.ab_lo,
+        hy.call("frt_hy_gdn_recur_wyf", qk.data_ptr(), v.data_ptr(), VH * D, *self._ab(), self.ab_lo,
                 self.nea.data_ptr(), self.dtb.data_ptr(), rec.data_ptr(), out.data_ptr(), self.R, KH, VH, ws.data_ptr(),
                 self._rs(self.abo), _stream(), 0)
         torch.cuda.synchronize()
@@ -85,7 +90,7 @@ class Layer:
 
     def launch(self, sm100, conv, rec, out, ws, vb=0, pdl=1):
         sm100.gdn_long_umma(_stream(), pdl=pdl, x=self.x.data_ptr(), ldx=self.N, rs=self._rs(), conv_w=self.conv_w.data_ptr(),
-                            conv_state=conv.data_ptr(), ab=self.x.data_ptr() + 2 * self.abo, ldab=self.N, ab_lo=self.ab_lo,
+                            conv_state=conv.data_ptr(), ab=self._ab()[0], ldab=self._ab()[1], ab_lo=self.ab_lo,
                             ab_rs=self._rs(self.abo), neg_exp_a=self.nea.data_ptr(), dt_bias=self.dtb.data_ptr(),
                             rec_state=rec.data_ptr(), out=out.data_ptr(), ws=ws.data_ptr(), R=self.R, kh=KH, vh=VH, vb=vb)
 
@@ -109,8 +114,8 @@ def test_gdn_equals_the_kernels_it_replaces(hy, sm100, R, vb):
 
 @pytest.mark.parametrize("R", [1, 2, 3, 17, 63, 64, 65, 66, 127, 128, 200])
 def test_gdn_chunk_tails(hy, sm100, R):
-    for ab_terms, scales in ((1, True), (2, True), (1, False), (2, False)):
-        layer = Layer(R, seed=ab_terms, scales=scales, ab_terms=ab_terms)
+    for ab_terms, scales, own_ab in ((1, True, False), (2, True, False), (1, False, True), (2, False, False)):
+        layer = Layer(R, seed=ab_terms, scales=scales, ab_terms=ab_terms, own_ab=own_ab)
         ref = layer.old(hy)
         for vb in (32, 64):
             _check(layer, sm100, ref, vb)
