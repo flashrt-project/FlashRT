@@ -339,6 +339,9 @@ __global__ void __launch_bounds__(128, 1) rows_umma_cl_kernel(const __grid_const
     }
   }
   if (tid < 16) xgs[tid] = xg;
+  // this thread's plain stores to shared memory so far (the scale factors, the unit scales) are read by tcgen05.cp,
+  // which does not see them in the order of the thread's own accesses without this
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   __syncthreads();
   PROBE(4);
   const uint32_t t0 = *tptr;
