@@ -352,22 +352,25 @@ UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "1"))
 # ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0
 UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1"))
 # the cluster kernel's copies and MMAs issued by an elected lane of a warp that walks as a whole, without the loops over the
-# lanes the compiler wraps them in otherwise (csrc/hybrid_sm100/rows_umma_cl_elect.cu; the same values). Read when the
-# library is bound
-UMMA_CLUSTER_ELECT = bool(int(os.environ.get("FRT_SM100_UMMA_CLUSTER_ELECT", "0")))
+# lanes the compiler wraps them in otherwise (csrc/hybrid_sm100/rows_umma_cl_elect.cu; the same values): every NVFP4
+# product 0.4 to 0.7 us shorter on a B200 (gate|up 12.2 -> 11.5 us, out 5.5 -> 4.9 at one row), an action turn 8.11 -> 7.97
+# ms. 0: issued by lane 0. Read when the library is bound
+UMMA_CLUSTER_ELECT = bool(int(os.environ.get("FRT_SM100_UMMA_CLUSTER_ELECT", "1")))
 # frt_hy_rows_umma on a given NVFP4 operand as a dependent launch (same values; 0: as the shared layer launches its own
 # rows kernel, after the operand's kernel has finished)
 UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))
 # with UMMA_CLUSTER's NVFP4 bit: gate|up's epilogue writes down's NVFP4 operand (the values of the SwiGLU + quantization
 # kernel between the two, which is then not launched)
 UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "1")))
-# ... up to this many rows: an action turn gains (8.76 -> 8.48 ms), a 16-row verification round is slower by it (4.38 ->
-# 4.49 ms) unless CERT_PDL = 0: what it saves is less than what the certificate head then loses
-UMMA_SWIGLU_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_SWIGLU_MAX_ROWS", "12"))
-# A verification round's certificate head as dependent launches (1) or after the kernel before it has finished (0; same
-# values). Its long kernel starts while the last layer's product still holds SMs and keeps the placement it gets: 347 to
-# 479 us by what runs before it, 340 when it waits
-CERT_PDL = int(os.environ.get("FRT_SM100_CERT_PDL", "1"))
+# ... up to this many rows: an action turn gains (8.76 -> 8.48 ms); at 16 rows a verification round gains too once the
+# certificate head waits for the kernel before it (CERT_PDL = 0; with the head as dependent launches the round loses
+# what the epilogue saves: 4.38 -> 4.49 ms)
+UMMA_SWIGLU_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_SWIGLU_MAX_ROWS", "16"))
+# A verification round's certificate head after the kernel before it has finished (0) or as dependent launches (1; same
+# values). As dependent launches its long kernel starts while the last layer's product still holds SMs and keeps the
+# placement it gets: 347 to 479 us by what runs before it, 340 when it waits. With the epilogue above at 16 rows a round
+# takes 3.61 -> 3.51 ms
+CERT_PDL = int(os.environ.get("FRT_SM100_CERT_PDL", "0"))
 # VALUE-CHANGING (the order of the FP32 sums), off by default: the FP8 weights of the rows calls that keep BF16
 # activations (the projections of the NVFP4 pair, every weight of the FP8 pair) on tcgen05 with a CTA cluster per output
 # tile (csrc/hybrid_sm100/rows_umma_cl_e4m3.cu) in place of the shared rows GEMM. A call that streams a weight's NVFP4

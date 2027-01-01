@@ -73,9 +73,11 @@ DRAFT_BEGIN = int(os.environ.get("FRT_SM100_DRAFT_BEGIN", "1"))
 
 
 # the long rows' state kernels made for this card's 148 SMs (DecoderOptions.long_umma; the same values): 1 all of them, or
-# a comma list of gdn, attn, gated; 0: Thor's
+# a comma list of gdn, attn, gated; 0: Thor's. On a B200, a 1069-row observation's prefill: 9.81 ms with Thor's, 7.78 with
+# gdn (the DeltaNet in two launches on tcgen05), 9.66 with attn, 9.81 with gated (no gain: not in the default), 7.62 with
+# gdn and attn
 LONG_KINDS = ("gdn", "attn", "gated")
-_LR = os.environ.get("FRT_SM100_LONG_ROWS", "0").strip()
+_LR = os.environ.get("FRT_SM100_LONG_ROWS", "gdn,attn").strip()
 LONG_ROWS = (LONG_KINDS if _LR == "1" else ()) if _LR in ("", "0", "1") else tuple(_LR.split(","))
 if set(LONG_ROWS) - set(LONG_KINDS):
     raise ValueError(f"FRT_SM100_LONG_ROWS={_LR}: 0, 1 or a comma list of {', '.join(LONG_KINDS)}")
