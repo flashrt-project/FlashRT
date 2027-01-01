@@ -157,6 +157,11 @@ class OraRtx:
     # group's session buffers before a replay (core/cuda_graph_rebind.py), instead of one per group of sessions.
     # Same values; every group has a graph, whatever the number of sessions. Off: one graph per group
     group_rebind = bool(int(os.environ.get("FRT_ORA_GROUP_REBIND", "0")))
+    # the host's part of a robot turn while the device works, not between its stages: observe(act=True) launches the
+    # action program as soon as it has read an action route; act() launches the sampling state's update and the eviction
+    # behind the tail instead of after its wait, and the sampling state it reports comes with them (act_sampling). The
+    # same kernels in the same stream order: same values
+    host_ahead = bool(int(os.environ.get("FRT_ORA_HOST_AHEAD", "0")))
 
     @property
     def observe_batch_exact(self) -> bool:
@@ -279,6 +284,8 @@ class OraRtx:
         self.host_tok = torch.zeros(L.horizon + 2, dtype=I64, pin_memory=True)
         self.host_chunk = torch.zeros(L.horizon, 20, dtype=F32, pin_memory=True)
         self.host_trig = torch.zeros((), dtype=torch.bool, pin_memory=True)
+        self.host_samp = (torch.zeros(2, dtype=F32, pin_memory=True), torch.zeros(2, dtype=I64, pin_memory=True))
+        self._act_begun = self._samp_ev = None     # host_ahead: an action turn launched by observe(); act_sampling's event
         self.max_text = max_text_tokens
         # text sampling: greedy unless set_text_sampling / a turn's options say otherwise; the device side of
         # frt_hy_text_sample is made on first use (_text_sampler)
@@ -337,6 +344,7 @@ class OraRtx:
         self.triggered.zero_()
         self._think = None
         self._taps_fresh = False
+        self._act_begun = None
 
     # ------------------------------------------------------------------------------------------ sessions
     def new_session(self, seed: int | None = None):
@@ -414,6 +422,13 @@ class OraRtx:
     def sampling_state(self) -> tuple:
         """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""
         return float(self.temp.item()), int(self.repeat_slot.item())
+
+    def act_sampling(self) -> tuple:
+        """After act() with host_ahead: (the sampling state the turn used, the one it left), each as sampling_state();
+        waits for the turn's last rows."""
+        self._samp_ev.synchronize()
+        t, s = self.host_samp
+        return (float(t[0]), int(s[0])), (float(t[1]), int(s[1]))
 
     # ------------------------------------------------------------------------------------------ text sampling
     TEXT_ROWS = 16      # rows of one frt_hy_text_sample call (a verify block)
@@ -504,6 +519,7 @@ class OraRtx:
             getattr(d, k).copy_(c[k])
         for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
             getattr(self, k).copy_(c[k])
+        self._act_begun = None
         (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,
          self.t_base) = c["host"]
         if c.get("rng") is not None:
@@ -1387,10 +1403,35 @@ class OraRtx:
             self.tokens[0] = self.route_tok
 
     # ------------------------------------------------------------------------------------------ turn
+    def _encode(self, images):
+        """The checked frames into the tower's buffers, and the tower."""
+        for i, im in enumerate(images):
+            if torch.is_tensor(im):
+                self.prep.frames[i].copy_(im, non_blocking=True)
+            else:
+                self.frames_host[i].numpy()[...] = im
+                self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
+        if "vision" in self.graphs:
+            self.graphs["vision"].replay()
+        else:
+            self._vision()
+
+    @torch.no_grad()
+    def encode_ahead(self, images) -> tuple:
+        """The cameras of the next observe() through the vision tower now, before the rest of that turn is prepared.
+        Touches nothing of the episode but the tower's output. -> what observe(ahead=) takes; an observation that does
+        not take it encodes its own frames (reuse_vision: these)."""
+        images = self.prep.check(images)
+        ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        ev[0].record()
+        self._encode(images)
+        ev[1].record()
+        return ev
+
     @torch.no_grad()
     def observe(self, images, state: np.ndarray | None, prompt: str | None = None, timing: dict | None = None,
                 reuse_vision: bool = False, text: str | None = None, reply: str | None = None,
-                other_cameras: bool = False):
+                other_cameras: bool = False, ahead: tuple | None = None, act: bool = False):
         """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
         camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
         frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
@@ -1403,6 +1444,9 @@ class OraRtx:
         text alone. reply "think": the text route is forced (the reply reasons first); "direct": the assistant turn
         opens with the template's empty reasoning block, whose last token is the route. reply None is a robot turn:
         the model's route, the opening turn reasoning first.
+        ahead: encode_ahead()'s of these same frames, the last ones given to the tower (they are not read here).
+        act: on an action route of a robot turn act() follows with the model's top-k: its device work is launched from
+        here, before this returns.
         Returns the route token id (host int)."""
         cams = images is not None
         if not cams and (state is not None or text is None or reuse_vision):
@@ -1411,7 +1455,7 @@ class OraRtx:
             raise ValueError(f"reply {reply!r}")
         if cams and other_cameras and self._other_cameras(images):
             return self._observe_other(images, state, prompt, timing, text, reply)
-        if cams and not reuse_vision:
+        if cams and not reuse_vision and ahead is None:
             images = self.prep.check(images)
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
@@ -1421,19 +1465,13 @@ class OraRtx:
         ids = L.turn_ids(tpl, state)
         R = len(ids)
         self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
-        ev[0].record()
-        if cams and not reuse_vision:
-            for i, im in enumerate(images):
-                if torch.is_tensor(im):
-                    self.prep.frames[i].copy_(im, non_blocking=True)
-                else:
-                    self.frames_host[i].numpy()[...] = im
-                    self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
-            if "vision" in self.graphs:
-                self.graphs["vision"].replay()
-            else:
-                self._vision()
-        ev[1].record()
+        if ahead is not None:
+            ev[:2] = ahead                    # the tower is on its way, or done
+        else:
+            ev[0].record()
+            if cams and not reuse_vision:
+                self._encode(images)
+            ev[1].record()
         if R > d.Rm:
             # more rows than the prefill buffer holds (a long task prompt or chat message): the turn is appended in
             # chunks (observe_prefix) with the tower's tokens; a larger max_turn_rows keeps such turns in one chunk
@@ -1467,10 +1505,12 @@ class OraRtx:
         ev[3].record()
         self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
         torch.cuda.current_stream().synchronize()
+        t = int(self.host_tok[0])
+        if act and self.host_ahead and steady and not self.opening and L.is_action(t):
+            self._act_begun = self._act_launch(self.k_action)
         tm["vision_ms"] = ev[0].elapsed_time(ev[1])
         tm["prefill_ms"] = ev[1].elapsed_time(ev[2])
         tm["route_ms"] = ev[2].elapsed_time(ev[3])
-        t = int(self.host_tok[0])
         if reply is not None:                       # operator chat: the text route, whatever the scores say
             t = L.think if reply == "think" else int(tpl.forced)
             self.route_tok.fill_(t)
@@ -1481,17 +1521,11 @@ class OraRtx:
         self._taps_fresh = True
         return t
 
-    @torch.no_grad()
-    def act(self, timing: dict | None = None, top_k: int | None = None) -> TurnResult:
-        """After an action route: the remaining slots, FSQ decode, eviction. top_k: this turn's action top-k when it
-        is not the model's (0: the whole action vocabulary): the slots then run eagerly instead of from the captured
-        graph, which holds the model's top-k."""
-        tm = timing if timing is not None else {}
+    def _act_launch(self, k: int) -> list:
+        """act()'s device work: the slots, the FSQ decode, the copies to the host, the turn's tail rows; with host_ahead
+        what follows them on the device too. -> the events before, between and after the parts act() waits for."""
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         ev[0].record()
-        k = self.k_action if top_k is None else int(top_k)
-        if k < 0:
-            raise ValueError(f"action top-k {top_k!r}")
         if k != self.k_action:
             keep, self.k_action = self.k_action, k
             try:
@@ -1505,29 +1539,56 @@ class OraRtx:
         ev[1].record()
         chunk = self.fsq.decode()
         self.host_tok[: self.L.horizon].copy_(self.tokens, non_blocking=True)
-        host_chunk = self.host_chunk
-        host_chunk.copy_(chunk, non_blocking=True)
-        trig = self.host_trig
-        trig.copy_(self.triggered, non_blocking=True)
+        self.host_chunk.copy_(chunk, non_blocking=True)
+        self.host_trig.copy_(self.triggered, non_blocking=True)
         ev[2].record()
         # the turn's tail rows run while the action is published (stream order keeps the next turn after them)
         if "tail" in self.graphs:
             self.graphs["tail"].replay()
         else:
             self._action_tail()
-        ev[2].synchronize()
-        tm["action_ms"] = ev[0].elapsed_time(ev[1])
-        tm["fsq_ms"] = ev[1].elapsed_time(ev[2])
-        toks = self.host_tok[: self.L.horizon].tolist()
-        actions = self.L.action_unnormalize(host_chunk.numpy())
-        repeated = bool(trig)
-        # adaptive temperature and guard slot for the next action turn; previous tokens
+        if self.host_ahead:
+            t, s = self.host_samp
+            t[0:1].copy_(self.temp.view(1), non_blocking=True)
+            s[0:1].copy_(self.repeat_slot.view(1), non_blocking=True)
+            self._act_close()
+            t[1:2].copy_(self.temp.view(1), non_blocking=True)
+            s[1:2].copy_(self.repeat_slot.view(1), non_blocking=True)
+            self._samp_ev = torch.cuda.Event()
+            self._samp_ev.record()
+        return ev
+
+    def _act_close(self):
+        """Adaptive temperature and guard slot for the next action turn, its previous tokens, eviction."""
         self.temp.copy_(torch.where(self.triggered, (self.temp + 0.1).clamp(max=1.0),
                                     (self.temp - 0.1).clamp(min=self.t_base)))
         self.repeat_slot.copy_(torch.where(self.triggered, (self.repeat_slot - 1).clamp(min=0),
                                            (self.repeat_slot + 1).clamp(max=self.L.horizon - 1)))
         self.prev.copy_(self.tokens)
         self._finish(preserve=False)
+
+    @torch.no_grad()
+    def act(self, timing: dict | None = None, top_k: int | None = None) -> TurnResult:
+        """After an action route: the remaining slots, FSQ decode, eviction. top_k: this turn's action top-k when it
+        is not the model's (0: the whole action vocabulary): the slots then run eagerly instead of from the captured
+        graph, which holds the model's top-k."""
+        tm = timing if timing is not None else {}
+        k = self.k_action if top_k is None else int(top_k)
+        if k < 0:
+            raise ValueError(f"action top-k {top_k!r}")
+        ev, self._act_begun = self._act_begun, None
+        if ev is None:
+            ev = self._act_launch(k)
+        elif k != self.k_action:
+            raise ValueError(f"this turn's slots were launched with top-k {self.k_action} (observe(act=True)), not {k}")
+        ev[2].synchronize()
+        tm["action_ms"] = ev[0].elapsed_time(ev[1])
+        tm["fsq_ms"] = ev[1].elapsed_time(ev[2])
+        toks = self.host_tok[: self.L.horizon].tolist()
+        actions = self.L.action_unnormalize(self.host_chunk.numpy())
+        repeated = bool(self.host_trig)
+        if not self.host_ahead:
+            self._act_close()
         return TurnResult("action", toks, actions, tm, repeated)
 
     # ------------------------------------------------------------------------------------------ uploaded media

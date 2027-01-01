@@ -10,10 +10,14 @@ about 7; a large flat area makes the code stream periodic and takes more), then 
 and color conversion. The host removes the stuffed bytes and builds the code tables. A scan with restart markers, a
 small one (SMALL_BITS), or one whose pieces still disagree after ``rounds`` rounds of ``passes`` is entropy-decoded
 on the host (same result).
+
+``JpegRgb.begin`` launches the first round of a decode and returns; ``Batch.finish`` waits for it, runs the rounds that
+are still needed and returns the frames, possibly on another thread. ``decode`` is the two in one.
 """
 from __future__ import annotations
 
 import ctypes
+import threading
 
 import torch
 
@@ -71,6 +75,21 @@ def _bind(lib):
     lib._jpeg_bound = True
 
 
+class Batch:
+    """A decode JpegRgb.begin() launched: finish() -> what decode() returns for its payloads (the same list every time)."""
+
+    def __init__(self, dec, payloads):
+        self.dec, self.payloads = dec, payloads
+        self.out = [None] * len(payloads)
+        self.open = True                     # the decoder's buffers are this batch's
+
+    def finish(self) -> list:
+        with self.dec.lock:
+            if self.open:
+                self.dec._finish(self)
+        return self.out
+
+
 class JpegRgb:
     """Decoder for up to `images` (<= 4) JPEGs at a time of at most max_pixels (height x width) each.
 
@@ -110,6 +129,8 @@ class JpegRgb:
         self.info = [JpegInfo() for _ in range(images)]
         self.stream = torch.cuda.Stream(dev)
         self.counts = {"device": 0, "host": 0, "reference": 0}
+        self.lock = threading.RLock()        # one batch at a time in the buffers; begin() and finish() on any thread
+        self._open = None                    # ... this one
 
     # ---------------------------------------------------------------------------------------------- pieces of a decode
     def _rgb(self, i: int, dcs=None, dc0=None, flag: int = 0):
@@ -164,17 +185,34 @@ class JpegRgb:
     def decode(self, payloads, passes: int | None = None, count_changes: bool = False) -> list:
         """One entry per payload: the frame [H, W, 3] uint8 on the device, or None (not taken). Returns after the
         frames are written."""
+        with self.lock:
+            return self.begin(payloads, passes, count_changes).finish()
+
+    def begin(self, payloads, passes: int | None = None, count_changes: bool = False) -> Batch:
+        """decode() up to the launch of its first round on the device. A batch that is still open is finished first."""
         n = len(payloads)
         if n > self.n:
             raise ValueError(f"JpegRgb was built for {self.n} images at a time")
+        with self.lock:
+            if self._open is not None:
+                self._open.finish()
+            b = self._open = Batch(self, payloads)
+            try:
+                self._begin(b, self.passes if passes is None else passes, count_changes)
+            except BaseException:
+                b.open, self._open = False, None
+                raise
+            return b
+
+    def _begin(self, b: Batch, passes: int, count_changes: bool):
         lib = self.lib
-        out = [None] * n
-        jobs = (JpegJob * 4)()
-        dev_imgs, host_imgs = [], []
+        b.passes, b.count_changes = passes, count_changes
+        b.jobs = jobs = (JpegJob * 4)()
+        b.dev_imgs, b.host_imgs = dev_imgs, host_imgs = [], []
         nwords = ndc = 0
         nbits = ctypes.c_int()
         hw, ht = self.h_words.data_ptr(), self.h_tabs.data_ptr()
-        for i, data in enumerate(payloads):
+        for i, data in enumerate(b.payloads):
             k = len(dev_imgs)
             rc = lib.frt_hy_jpeg_stream(data, len(data), ctypes.byref(self.info[i]), hw + 4 * nwords, self.wcap,
                                         ctypes.byref(nbits), ht + k * 6 * TAB_BYTES)
@@ -191,45 +229,56 @@ class JpegRgb:
                     ndc += cnt
                 nwords += (nbits.value + 31) // 32 + 2
                 dev_imgs.append(i)
+        b.ndc, b.rnd = ndc, 0
+        b.todo = list(range(len(dev_imgs)))             # batch positions whose frame is not there yet
         self.moved = []
         if dev_imgs:
             k = len(dev_imgs)
-            passes = self.passes if passes is None else passes
-            todo = list(range(k))                       # batch positions whose frame is not there yet
             with torch.cuda.stream(self.stream):
                 self.d_words[:nwords].copy_(self.h_words[:nwords], non_blocking=True)
                 self.d_tabs[: k * 6 * TAB_BYTES].copy_(self.h_tabs[: k * 6 * TAB_BYTES], non_blocking=True)
-            for rnd in range(self.rounds):
-                with torch.cuda.stream(self.stream):
-                    for q in todo:
-                        i = dev_imgs[q]
-                        self.coef[i][: self.info[i].ncoef].zero_()
-                    self.moved += self._entropy(jobs, k, ndc, passes, rnd == 0, count_changes)
-                    dcs, flags = self.dcs.data_ptr(), self.flags.data_ptr()
-                    for q in todo:
-                        out[dev_imgs[q]] = self._rgb(dev_imgs[q], dcs, jobs[q].dc0, flags + 4 * (4 + q))
-                    # read back on this decoder's stream: on the caller's (the default stream, where a model's graphs
-                    # may be running) the copy would wait for whatever is in flight there
-                    self.h_flags.copy_(self.flags, non_blocking=True)
+            if self.rounds > 0:
+                self._round(b)
+
+    def _round(self, b: Batch):
+        """A round of entropy passes, and the frames of the images that had none yet; launched."""
+        with torch.cuda.stream(self.stream):
+            for q in b.todo:
+                i = b.dev_imgs[q]
+                self.coef[i][: self.info[i].ncoef].zero_()
+            self.moved += self._entropy(b.jobs, len(b.dev_imgs), b.ndc, b.passes, b.rnd == 0, b.count_changes)
+            dcs, flags = self.dcs.data_ptr(), self.flags.data_ptr()
+            for q in b.todo:
+                b.out[b.dev_imgs[q]] = self._rgb(b.dev_imgs[q], dcs, b.jobs[q].dc0, flags + 4 * (4 + q))
+            # read back on this decoder's stream: on the caller's (the default stream, where a model's graphs
+            # may be running) the copy would wait for whatever is in flight there
+            self.h_flags.copy_(self.flags, non_blocking=True)
+        b.rnd += 1
+
+    def _finish(self, b: Batch):
+        try:
+            while b.todo and b.rnd:
                 self.stream.synchronize()
                 f = self.h_flags.tolist()
                 again = []
-                for q in todo:
-                    i = dev_imgs[q]
+                for q in b.todo:
+                    i = b.dev_imgs[q]
                     if f[q]:                            # its pieces do not agree yet (its coefficients mean nothing)
-                        out[i] = None
+                        b.out[i] = None
                         again.append(q)
                     elif f[4 + q]:                      # outside the bounds within which the pixels are libjpeg's
-                        out[i] = None
+                        b.out[i] = None
                     else:
                         self.counts["device"] += 1
-                self.rounds_used = rnd + 1
-                todo = again
-                if not todo:
+                self.rounds_used = b.rnd
+                b.todo = again
+                if b.rnd >= self.rounds:
                     break
-            host_imgs += [dev_imgs[q] for q in todo]
-        for i in host_imgs:
-            out[i] = self._host(i, payloads[i])
-            self.counts["host"] += out[i] is not None
-        self.counts["reference"] += sum(o is None for o in out)
-        return out
+                if again:
+                    self._round(b)
+            for i in b.host_imgs + [b.dev_imgs[q] for q in b.todo]:
+                b.out[i] = self._host(i, b.payloads[i])
+                self.counts["host"] += b.out[i] is not None
+            self.counts["reference"] += sum(o is None for o in b.out)
+        finally:
+            b.open, self._open = False, None

@@ -97,3 +97,27 @@ def test_streams_outside_the_plain_case_are_not_taken(dec):
     cut = _jpeg(big, quality=85)
     assert dec.decode([cut[: len(cut) * 2 // 3]])[0] is None                # truncated, a scan the device takes
     assert dec.decode([plain])[0] is not None
+
+
+def test_a_decode_launched_on_one_thread_and_finished_on_another(dec):
+    """begin() + finish(): decode()'s frames whoever finishes the batch and however many rounds it needs (a noise
+    picture takes more than one), with host-decoded and refused images among them. A batch begun while the last one is
+    open finishes it first: both keep their frames."""
+    from concurrent.futures import ThreadPoolExecutor
+    noise = _picture(540, 960, "noise", 7)
+    cams = [_jpeg(_picture(h, w, kind, i), quality=85)
+            for i, ((h, w), kind) in enumerate((((540, 960), "scene"), ((360, 640), "blocks"), ((360, 640), "scene")))]
+    batches = [cams, [_jpeg(noise, quality=85)] * 2, cams[::-1],
+               [cams[0], _jpeg(noise, quality=85, restart_marker_rows=1), _jpeg(noise, quality=85, progressive=True)]]
+    refs = {d: None if b == 3 and i == 2 else _reference(d) for b, ds in enumerate(batches) for i, d in enumerate(ds)}
+    with ThreadPoolExecutor(1) as ex:
+        for rep in range(25):
+            opened = [dec.begin(ds) for ds in batches]
+            assert [b.open for b in opened] == [False, False, False, True]
+            for ds, b in zip(batches, opened):
+                got = ex.submit(b.finish).result()
+                assert b.finish() is got and len(got) == len(ds)
+                for g, d in zip(got, ds):
+                    assert (g is None) == (refs[d] is None) and (g is None or torch.equal(g.cpu(), refs[d])), rep
+            one = dec.begin(batches[rep % 2])
+            assert all(torch.equal(g.cpu(), refs[d]) for g, d in zip(ex.submit(one.finish).result(), batches[rep % 2]))
