@@ -9,9 +9,9 @@
 //
 //   int frt_hy_gdn_step(const frt_hy_gdn_step_args* a, cudaStream_t s)      (the struct below)
 //
-// How the work lies: a cluster holds one key head: 4 blocks per value head, 32 state columns each (at 16 / 32 heads 128
-// blocks, one per SM of a B200), 256 threads: a thread keeps 16 of a column's 128 state entries in registers for the
-// whole call.
+// How the work lies: a cluster holds one key head, or one value head where the rows are only peeked: 4 blocks per value
+// head, 32 state columns each (at 16 / 32 heads 128 blocks, one per SM of a B200), 256 threads: a thread keeps 16 of a
+// column's 128 state entries in registers for the whole call.
 //   - before the wait for the kernel in front: the convolution weights and, when the caller says that kernel does not
 //     write it (state_early), the recurrent state;
 //   - every block makes the q and k of its key head for itself (convolution, SiLU, l2 norm: 256 channels a row) and the
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(kThr) gdn_step_kernel(const __grid_constant__ 
   }
   if (on)
 #pragma unroll
-    for (int t = 0; t < 4; ++t) st_cluster(&sm.ss[cb][ro][g4], sub * 4 + t, sq4);
+    for (int t = 0; t < 4; ++t) st_cluster(&sm.ss[cb][ro][g4], p.commit ? sub * 4 + t : t, sq4);
   PROBE(8);
   JITTER(4);
   cluster_sync();
@@ -615,7 +615,9 @@ extern "C" int frt_hy_gdn_step(const frt_hy_gdn_step_args* a, cudaStream_t s) {
 #ifdef FRT_HY_GDN_STEP_PROBE
   p.probe = (unsigned long long*)a->probe;
 #endif
-  const dim3 grid(4 * ratio, a->kh), cluster(4 * ratio, 1, 1);
+  // A cluster is a key head's blocks where the convolution state is written (they all read it first), else a value head's:
+  // the smaller ones find room at one block per SM where the larger do not (a B200: 33 of 4, 15 of 8; 32 and 16 needed)
+  const dim3 grid(4 * ratio, a->kh), cluster(p.commit ? 4 * ratio : 4, 1, 1);
   auto* kern = a->R <= 4 ? gdn_step_kernel<1> : a->R <= 8 ? gdn_step_kernel<2> : gdn_step_kernel<4>;
   const size_t smem = one_block_per_sm(kern, grid, cluster, a->R);
   return rc_of(launch_cluster<GdnStep>(kern, grid, dim3(kThr), cluster, smem, s, a->pdl, p));
