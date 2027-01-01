@@ -73,6 +73,17 @@ LAZY_CAPTURE = "thread_local"
 BATCH_VISION = int(os.environ.get("FRT_ORA_BATCH_VISION", "0"))
 
 
+LONG_STATE = ("norm", "silu", "gated", "conv")
+
+
+def long_state(v: str) -> tuple:
+    """FRT_ORA_LONG_STATE: "0" none, "1" every one, or a comma list of DecoderOptions.long_state's names."""
+    names = LONG_STATE if v.strip() == "1" else tuple(k.strip() for k in v.split(",") if k.strip() not in ("", "0"))
+    if set(names) - set(LONG_STATE):
+        raise ValueError(f"FRT_ORA_LONG_STATE={v!r}: a comma list of {', '.join(LONG_STATE)}, 0 or 1")
+    return names
+
+
 def ora_options() -> DecoderOptions:
     """The decoder / Linear paths Ora runs: the official runtime's numerics (W4A4 with the checkpoint's calibrated
     activation scales on 9..16-row and long NVFP4 calls, MXFP8 W8A8 on long FP8 calls, the BF16-input WY DeltaNet on
@@ -83,13 +94,15 @@ def ora_options() -> DecoderOptions:
     lin = hy.LinearOptions(
         fp4_rows=9 if on("FRT_ORA_FP4_UNITS") else 0, lt_nvfp4_from=16, nvfp4_act=env("FRT_ORA_NVFP4_ACT", "static"),
         fp8_long=env("FRT_ORA_FP8_LONG", "w8a8"), rowscale_bf16=True, lt_split_k=True, rows_gu=on("FRT_ORA_ROWS_GU"),
-        rows_norm=on("FRT_ORA_ROWS_NORM"), tpb_short=True, kb=1, gemm_pdl_rows=int(env("FRT_ORA_GEMM_PDL_ROWS", "1")))
+        rows_norm=on("FRT_ORA_ROWS_NORM"), tpb_short=True, kb=1, gemm_pdl_rows=int(env("FRT_ORA_GEMM_PDL_ROWS", "1")),
+        rows_silu=int(env("FRT_ORA_ROWS_SILU", "0")), rows_swiglu=int(env("FRT_ORA_ROWS_SWIGLU", "0")))
     return DecoderOptions(
         linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
         prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,
         fp4_fused_ops=on("FRT_ORA_FP4_FUSED_OPS"), gu_norm=on("FRT_ORA_GU_NORM"), prefetch=False, rmsnorm="strided",
         scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"), gdn_step=int(env("FRT_ORA_GDN_STEP", "0")),
-        seg_parallel=bool(int(env("FRT_ORA_SEG_PARALLEL", "0"))), bound_parallel=bool(int(env("FRT_ORA_BOUND_PARALLEL", "0"))))
+        seg_parallel=bool(int(env("FRT_ORA_SEG_PARALLEL", "0"))), bound_parallel=bool(int(env("FRT_ORA_BOUND_PARALLEL", "0"))),
+        long_state=long_state(env("FRT_ORA_LONG_STATE", "0")))
 
 
 @dataclass
@@ -119,6 +132,9 @@ class OraRtx:
     # the hardware parts: a program for another target subclasses OraRtx and makes its own (models/ora/pipeline_thor.py)
     options = staticmethod(ora_options)
     backend = "sm120"       # the hybrid library its kernels are bound to (one architecture per process: hy.claim)
+    # the unquantized release's a | b projections inside the qkv | z weight (weights_rtx.bf16_ab_packed: other partial
+    # sums in a and b); None: FRT_ORA_BF16_AB_PACKED, off
+    bf16_ab_packed = None
     # verify rounds: the DeltaNet states of the kept rows in one launch on a second stream, beside the drafter's
     # context and next drafts (same bytes as the per-layer fold in line; joined before the round ends)
     spec_side_fold = False
@@ -147,6 +163,9 @@ class OraRtx:
     context_early = False
     drafter_linear_cls = None   # the drafter's Linear (None: hy.Linear); a target may route its rows calls
     batch_vision = bool(BATCH_VISION)    # observe_batch: the sessions' cameras through the tower in one pass
+    # the unquantized release (config.json: ora_precision bf16) runs the tower in BF16 as well, the numerics of the
+    # official BF16 runtime; 0: the card's own tower for it too, as for the quantized pairs
+    bf16_tower = bool(int(os.environ.get("FRT_ORA_BF16_TOWER", "1")))
     # act_finish_batch gives each session the state its own tail leaves: the target's short-row kernels give a row
     # the same bits in a call of 3 rows and in one of 3 rows per session. A target that has measured it says so
     # (FRT_ORA_TAIL_BATCH=1: declared for an experiment)
@@ -170,8 +189,10 @@ class OraRtx:
         state kernel runs per session on its own state); what remains is whether the long-row GEMMs and the tower
         give a row the same bits whatever the row count. Here: only where the long rows take cuBLASLt's plain result
         (lt_split_k 0: split-K's split follows the rows, and the other settings have not been measured) and the
-        tower runs per session. A target that has measured its own build says so on its class (OraSm100)."""
-        return not self.opt.linear.lt_split_k and not self.batch_vision
+        tower runs per session. A target that has measured its own build says so on its class (OraSm100).
+        Not with the unquantized release: its long rows are the vendor's dense BF16 GEMM, and a row's bits there
+        follow the row count (measured on SM 12.0: two sessions' rows in one call are not each session's own)."""
+        return not self.opt.linear.lt_split_k and not self.batch_vision and not self.unquantized(self.dir)
 
     def _make_decoder(self, w, max_seq: int, device):
         return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
@@ -190,8 +211,24 @@ class OraRtx:
             image += (hh // L.patch) * (ww // L.patch) // L.merge ** 2
         return max(1024, -(-(image + 224) // 64) * 64)
 
+    @staticmethod
+    def unquantized(policy_dir) -> bool:
+        """Is this the unquantized release (config.json: ora_precision bf16)?"""
+        return json.loads((Path(policy_dir) / "config.json").read_text()).get("ora_precision") == "bf16"
+
+    def _bf16_tower(self, policy_dir) -> bool:
+        """Does this checkpoint take the BF16 tower? (the unquantized release, unless bf16_tower is off)"""
+        return self.bf16_tower and self.unquantized(policy_dir)
+
     def _make_vision(self, policy_dir, device):
-        return VisionTowerRtx(policy_dir, self.prep.grids, device)
+        return VisionTowerRtx(policy_dir, self.prep.grids, device, fp8=False if self._bf16_tower(policy_dir) else None)
+
+    def _same_tower(self, grids):
+        """A tower of the model's own kind over other grids."""
+        v = self.vision
+        if type(v) is VisionTowerRtx:
+            return VisionTowerRtx(self.dir, grids, self.dev, fp8=v.use_fp8)
+        return type(v)(self.dir, grids, self.dev)     # (the target's tower class)
 
     def _make_vision_batch(self, sessions: int):
         """(camera preprocessing, tower, run()) for the cameras of `sessions` observations in one pass: the same
@@ -199,7 +236,7 @@ class OraRtx:
         L = self.L
         prep = CameraPrep([tuple(f.shape[:2]) for f in self.prep.frames] * sessions, L.patch, L.merge, L.tpatch,
                           self.dev)
-        tower = type(self.vision)(self.dir, prep.grids, self.dev)     # (the target's tower class)
+        tower = self._same_tower(prep.grids)
         tower.inp = prep.patches
 
         def run():
@@ -221,7 +258,7 @@ class OraRtx:
         if drafter_dir is not None:
             self.taps = tuple(json.loads((Path(drafter_dir) / "config.json").read_text())["dflash_config"]
                               ["target_layer_ids"])
-        w = load_decoder(policy_dir, device)
+        w = load_decoder(policy_dir, device, ab_packed=self.bf16_ab_packed)
         if embed_on_host:
             # the token embedding table (2 GB BF16) lives in page-locked host memory: kernels gather rows through
             # UVA (a turn embeds ~120 text rows, decode rows 1-16), freeing device memory for weight units

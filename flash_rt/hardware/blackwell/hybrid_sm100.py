@@ -10,6 +10,7 @@ The ctypes layer is shared: :func:`bind` loads this build into :mod:`flash_rt.ha
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import os
 from pathlib import Path
 
@@ -53,7 +54,24 @@ def bind(device=None):
         hybrid_sm110._bind_thor(hy._LIB)      # the tcgen05 entries of csrc/hybrid_sm110, built here for sm_100a
         hy._LIB._thor_bound = True
         _bind_sm100(hy._LIB)
+        if LT_TABLE and not hy.LT_TABLE:      # (a file named in FRT_HY_LT_TABLE takes its place)
+            builtin_lt_table(device)
     return hy
+
+
+def builtin_lt_table(device=None) -> int:
+    """The long rows' cuBLASLt algorithms recorded on this card with the installed cuBLASLt version (lt_tables.py: the
+    fastest of those with the heuristic's output bits), when there is such a table. Returns the entries set."""
+    from flash_rt.hardware.blackwell import lt_tables
+
+    try:
+        version = hy._LIB.cublasLtGetVersion      # (found through the library's own dependency)
+    except AttributeError:
+        return 0
+    version.restype = ctypes.c_size_t
+    d = torch.cuda.get_device_properties(torch.cuda.current_device() if device is None else device)
+    text = lt_tables.table_for((d.major, d.minor), d.multi_processor_count, version())
+    return hy._LIB.frt_hy_lt_table(text.encode()) if text else 0
 
 
 def _bind_sm100(lib):
@@ -342,14 +360,21 @@ def rows_umma_cl_e4m3(pw, x: int, ldx: int, y: int, ldy: int, R: int, epi: int, 
         raise RuntimeError(f"frt_hy_rows_umma_cl_e4m3 failed ({rc})")
 
 
+# the long rows' cuBLASLt products: 1: the algorithms recorded on this card with the installed cuBLASLt version, when
+# lt_tables.py has them (the values of the vendor heuristic's choice, a B200's 1069-row observation of the unquantized
+# release 11.6 -> 10.9 ms of products); 0: the heuristic's choice. FRT_HY_LT_TABLE (a file) takes its place
+LT_TABLE = int(os.environ.get("FRT_SM100_LT_TABLE", "1"))
 # On for NVFP4 weights (1) by default; against frt_hy_rows_umma another split of a tile's K, so another order of the
 # FP32 sums (on the W4A4 products of the checkpoint the two gave the same bits): the tcgen05 rows
 # calls of NVFP4 weights (1) and of FP8 weights (2) take their operand from the quantization kernels and run with a CTA
 # cluster per output tile (csrc/hybrid_sm100/rows_umma_cl.cu); which calls are tcgen05 rows calls stays with
 # LinearOptions.fp4_rows / fp8_rows and UMMA_MAX_ROWS. 4: so do the calls of up to 16 rows of BF16 weights, on the BF16
-# rows as they are, in place of the shared rows GEMM. The bits add up. Read when the library is bound
+# rows as they are, in place of the shared rows GEMM; without this bit a model asks for them from a number of rows on
+# (LinearOptions.bf16_cluster_rows). The bits add up. Read when the library is bound
 UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "1"))
-# ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0
+# ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0. 1 (every call) or
+# 13 and more (a verification round's): a limit in between splits the row counts of the shared passes (1..4 in an action
+# turn, 3, 6, 9 or 12 in a tail) over two kernels, and a session's rows then have other bits in company than alone
 UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1"))
 # the cluster kernel's copies and MMAs issued by an elected lane of a warp that walks as a whole, without the loops over the
 # lanes the compiler wraps them in otherwise (csrc/hybrid_sm100/rows_umma_cl_elect.cu; the same values): every NVFP4
@@ -401,6 +426,13 @@ UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "16"))
 INLINE_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_INLINE_MAX_ROWS", "8"))
 
 
+# The rows GEMMs over BF16 weights (the unquantized release: the shared kernel, weight and activation as stored) are
+# not dependent launches on this card. Launched while the kernel before them still runs, their blocks take the SMs'
+# slots early and an action turn of four one-row passes over the 13.8 GB of decoder weights takes 23.3 ms; launched
+# after it, 15.3 ms (the kernels alone: 2.7 ms a pass either way). 1: dependent launches, as LinearOptions says
+BF16_ROWS_PDL = int(os.environ.get("FRT_SM100_BF16_ROWS_PDL", "0"))
+
+
 class RowsE4m3(hy.RowsGemm):
     """hy.RowsGemm of an FP8 weight with the calls UMMA_E4M3 names on frt_hy_rows_umma_cl_e4m3."""
 
@@ -427,6 +459,10 @@ class Linear(hy.Linear):
     def __init__(self, packed: list, *args, **kwargs):
         super().__init__(packed, *args, **kwargs)
         self.parts = [RowsE4m3(g.w, g.opt) if g.w.fmt == hy.FP8 else g for g in self.parts]
+        if not BF16_ROWS_PDL:
+            for gm in self.parts:
+                if gm.w.fmt == hy.BF16:
+                    gm.opt = dataclasses.replace(gm.opt, gemm_pdl_rows=0)
 
     def _fp4_rows(self, pw, R: int) -> bool:
         return R <= UMMA_MAX_ROWS and super()._fp4_rows(pw, R)
@@ -448,8 +484,8 @@ class Linear(hy.Linear):
             col += gm.w.N
 
     def _bf16_cluster(self, R: int) -> bool:
-        return bool(UMMA_CLUSTER & 4) and UMMA_CLUSTER_MIN_ROWS <= R <= self.ROWS_MAX and all(
-            p.w.fmt == hy.BF16 and p.w.K % 64 == 0 for p in self.parts)
+        lo = UMMA_CLUSTER_MIN_ROWS if UMMA_CLUSTER & 4 else self.opt.bf16_cluster_rows   # (0: the model did not ask)
+        return 0 < lo <= R <= self.ROWS_MAX and all(p.w.fmt == hy.BF16 and p.w.K % 64 == 0 for p in self.parts)
 
     def __call__(self, x, y, R, epi=hy.EPI_BF16, stream=None):
         if self._bf16_cluster(R) and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0:
@@ -471,6 +507,26 @@ class Linear(hy.Linear):
             return self.opt.rows_norm and R <= min(UMMA_E4M3_NORM, E4M3_NORM_ROWS) and all(
                 p.w.K <= 5120 for p in self.parts)
         return super().norm_ok(R)
+
+    # The activation inside a product (LinearOptions.rows_swiglu, rows_silu) is a form of the shared rows GEMM, up to a
+    # number of rows. Where the cluster kernel takes this weight's products those forms would put a session's three tail
+    # rows on the one kernel and the six to twelve of a shared tail on the other, whose sums run in another order: the
+    # cluster kernel's own epilogue takes rows_swiglu's place (the bits of its product and the activation kernel, so the
+    # limit is a choice of speed alone), and the activation in front of down stays the activation kernel's.
+    def swiglu_ok(self, R: int) -> bool:
+        if self._bf16_cluster(R):
+            return R <= self.opt.rows_swiglu and len(self.parts) == 1 and self.parts[0].w.N % 256 == 0
+        return super().swiglu_ok(R)
+
+    def call_swiglu(self, x, pqs, act, R, norm=None, stream=None):
+        if not self._bf16_cluster(R):
+            return super().call_swiglu(x, pqs, act, R, norm, stream)
+        if norm is not None:
+            raise ValueError("call_swiglu: the cluster kernel takes normed rows (norm_ok)")
+        rows_umma_cl(self.parts[0].w, x, None, R, 0, stream or torch.cuda.current_stream(), swiglu=(pqs, None, act))
+
+    def silu_ok(self, R: int) -> bool:
+        return not self._bf16_cluster(R) and super().silu_ok(R)
 
     def call_norm(self, h, y, R, norm, epi=hy.EPI_BF16, stream=None):
         if not self._inline(R):

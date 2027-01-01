@@ -7,6 +7,7 @@ attention q + k + v, MLP gate + up. Every quantized linear is repacked into rows
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -114,7 +115,16 @@ def fused(ck: Checkpoint, names: list, dev) -> list:
     return out
 
 
-def qkvz_ab(ck: Checkpoint, a: str, dev) -> tuple:
+def bf16_ab_packed() -> bool:
+    """FRT_ORA_BF16_AB_PACKED=1: a BF16 checkpoint's four DeltaNet input projections are one weight [q k v | z | a | b], as
+    the quantized ones are, instead of [q k v | z] and [a | b]: one product a layer instead of two (B200, kernels alone:
+    9 us a layer on decode rows, 8 in a prefill). VALUE-CHANGING in a and b alone, off by default: their 64 columns take
+    the partial sums of the wide product (two tiles a block on the rows path, no split of K on the long rows); q, k, v
+    and z keep their bits."""
+    return bool(int(os.environ.get("FRT_ORA_BF16_AB_PACKED", "0")))
+
+
+def qkvz_ab(ck: Checkpoint, a: str, dev, bf16_packed: bool | None = None) -> tuple:
     """DeltaNet input projections as one FP8 weight. Returns (packed list, number of a / b terms).
     Checkpoint with every projection FP8 per row (Ora): [q k v (C) | z (Vd) | a (vh) | b (vh)], one term.
     Else qkv | z (FP8, per-tensor scales) | a, b as two-term FP8 (hi rows then lo rows, per-row scales; a = hi + lo to
@@ -123,6 +133,8 @@ def qkvz_ab(ck: Checkpoint, a: str, dev) -> tuple:
     if all(p[3] == hy.FP8 and isinstance(p[2], torch.Tensor) for p in four):
         return [hy.pack_segments(hy.FP8, [(w, sf, sc) for w, sf, sc, _ in four])], 1
     parts = four[:2]
+    if all(p[3] == hy.BF16 for p in four) and (bf16_ab_packed() if bf16_packed is None else bf16_packed):
+        return [hy.pack_segments(hy.BF16, [(w, sf, sc) for w, sf, sc, _ in four])], 1
     if any(p[3] != hy.FP8 for p in parts):
         return fused(ck, [a + "in_proj_qkv", a + "in_proj_z"], dev) + fused(ck, [a + "in_proj_a", a + "in_proj_b"], dev), 1
     ab = torch.cat([ck.get(a + "in_proj_a.weight", dev), ck.get(a + "in_proj_b.weight", dev)], 0).to(BF16)
@@ -190,9 +202,11 @@ class DecoderWeights:
         return n + sum(p.nbytes for p in self.head)
 
 
-def load_decoder(ckpt_dir, device="cuda", progress=None, fp4_proj_src=None) -> DecoderWeights:
+def load_decoder(ckpt_dir, device="cuda", progress=None, fp4_proj_src=None, ab_packed=None) -> DecoderWeights:
     """fp4_proj_src: an unquantized (BF16) checkpoint of the same model: the DeltaNet and attention projections
-    (FP8 in the mixed checkpoint) are quantized from it to NVFP4 instead (a / b stay BF16)."""
+    (FP8 in the mixed checkpoint) are quantized from it to NVFP4 instead (a / b stay BF16).
+    ab_packed: a BF16 checkpoint's a | b projections in the qkv | z weight (bf16_ab_packed; None: its environment
+    variable)."""
     geo = Geometry.from_dir(ckpt_dir)
     ck = Checkpoint(ckpt_dir)
     dev = torch.device(device)
@@ -224,7 +238,7 @@ def load_decoder(ckpt_dir, device="cuda", progress=None, fp4_proj_src=None) -> D
             L.out = fp4([a + "out_proj"])
         elif L.kind == "linear_attention":
             a = lp + "linear_attn."
-            L.qkvz, L.ab_terms = qkvz_ab(ck, a, dev)
+            L.qkvz, L.ab_terms = qkvz_ab(ck, a, dev, ab_packed)
             L.ab = []
             L.conv_w = ck.get(a + "conv1d.weight", dev).reshape(geo.lin_qkv, geo.conv_k).contiguous()
             nw = ck.get(a + "norm.weight", dev)          # kernels read BF16; Ora stores FP32 (BF16-exact values)

@@ -171,19 +171,13 @@ class DFlash2DrafterRtx:
     def _init_ora(self, t, lin, scratch, max_ctx_rows, max_seq, target_head, d):
         from safetensors import safe_open
 
-        def fp8_rows(name):
-            w = t[name + ".weight"]
-            if w.dtype != torch.float8_e4m3fn:
-                raise ValueError(f"{name}: expected FP8 rows")
-            return hy.PackedWeight(hy.FP8, hy._flat(w.view(torch.uint8)), None, w.shape[0], w.shape[1],
-                                   [(w.shape[0], None)], row_scale=t[name + ".row_scale"].float().contiguous())
-
         def bf16(w):
             return hy.PackedWeight(hy.BF16, hy._flat(w.to(BF16)), None, w.shape[0], w.shape[1], [(w.shape[0], 1.0)])
 
         def rows(*names):
             """The linears `names` stacked along their outputs as one weight, as the export stores them: FP8 with a
-            scale per output row (the FP8 export) or BF16 (the mixed export keeps these in BF16)."""
+            scale per output row (the FP8 export; the mixed export for some of them) or BF16 (the mixed export for
+            the others; every linear of the unquantized export)."""
             ws = [t[n + ".weight"] for n in names]
             if all(w.dtype == torch.float8_e4m3fn for w in ws):
                 w = torch.cat([w.view(torch.uint8) for w in ws], 0)
@@ -209,7 +203,10 @@ class DFlash2DrafterRtx:
             return (lin(rows(f"layers.{l}.mlp.gate_proj", f"layers.{l}.mlp.up_proj")),
                     lin(rows(f"layers.{l}.mlp.down_proj")))
 
-        self.fc = lin(fp8_rows("fc"))
+        # the unquantized export: every linear in BF16, and the draft head then too
+        unquantized = (all(w.dtype != torch.float8_e4m3fn for w in t.values())
+                       and not any(k.endswith(".packed_weight") for k in t))
+        self.fc = lin(rows("fc"))
         self.hidden_norm, self.norm = t["hidden_norm.weight"], t["norm.weight"]
         self.mask_embedding = t["mask_embedding"].to(BF16).reshape(1, -1)
         self.sel_proj = lin(rows("candidate_selector.hidden_projection"))
@@ -222,18 +219,20 @@ class DFlash2DrafterRtx:
             gu, down = mlp(l)
             self.layers.append(dict(
                 in_norm=g("input_layernorm.weight"), post_norm=g("post_attention_layernorm.weight"),
-                qkv=lin(fp8_rows(f"layers.{l}.self_attn.q_proj"), kv), kv=lin(kv),
-                o=lin(fp8_rows(f"layers.{l}.self_attn.o_proj")), q_norm=g("self_attn.q_norm.weight"),
+                qkv=lin(rows(f"layers.{l}.self_attn.q_proj"), kv), kv=lin(kv),
+                o=lin(rows(f"layers.{l}.self_attn.o_proj")), q_norm=g("self_attn.q_norm.weight"),
                 k_norm=g("self_attn.k_norm.weight"), gu=gu, down=down,
                 ac_base=g("attention_conv.base_kernel"), ac_proj=lin(bf16(g("attention_conv.kernel_projection.weight"))),
                 mc_base=g("mlp_conv.base_kernel"), mc_proj=lin(bf16(g("mlp_conv.kernel_projection.weight")))))
         del t
-        # draft head: the target head's rows at the draft vocabulary, FP8 per row; logit column -> token id
+        # draft head: the target head's rows at the draft vocabulary, FP8 per row (the unquantized export: as they
+        # are, BF16); logit column -> token id
         with safe_open(str(d / "draft_vocab.safetensors"), "pt", device=str(self.dev)) as f:
             ids = f.get_tensor("ids").to(torch.int64)
         if target_head is None:
             raise ValueError("Ora drafter: pass the target's BF16 head (target_head)")
-        self.head = lin(hy.pack_fp8_rows(target_head.index_select(0, ids)))
+        head = target_head.index_select(0, ids)
+        self.head = lin(bf16(head) if unquantized else hy.pack_fp8_rows(head))
         self.vmap = ids.to(I32).contiguous()
         self.head_fn = lambda x, y, R: self.head(x, y, R, hy.EPI_F32)
         p2 = lambda n: 1 << (n - 1).bit_length()

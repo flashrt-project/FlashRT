@@ -146,6 +146,8 @@ def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
         "frt_hy_rmsnorm_strided": [P, I, P, P, I, I, I, F, F, P, I],
         "frt_hy_silu_mul": [P, I, P, I, I, I, P, I],
         "frt_hy_silu_mul_scaled": [P, I, P, P, I, I, I, P, I],
+        "frt_hy_rmsnorm_rows": [P, I, P, P, I, I, I, F, F, P, I],
+        "frt_hy_silu_mul_rows": [P, I, P, P, I, I, I, P, I],
         "frt_hy_layernorm_res": [P, I, P, I, P, P, P, I, I, I, F, P, I],
         "frt_hy_rope2d_qk": [P, I, I, I, P, P, P, I],
         "frt_hy_gdn_recur_wy16": [P, P, I, P, I, I, P, P, P, P, I, I, I, P, P, I],
@@ -200,6 +202,10 @@ def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
     _LIB.frt_hy_rows_gemm_norm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float,
                                            ctypes.c_void_p]
     _LIB.frt_hy_rows_gemm_norm.restype = ctypes.c_int
+    _LIB.frt_hy_rows_gemm_silu.argtypes = [ctypes.c_void_p] * 3
+    _LIB.frt_hy_rows_gemm_silu.restype = ctypes.c_int
+    _LIB.frt_hy_rows_gemm_swiglu.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_float, ctypes.c_float, ctypes.c_void_p]
+    _LIB.frt_hy_rows_gemm_swiglu.restype = ctypes.c_int
     _LIB.frt_hy_rows_fp4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_rows_fp4.restype = ctypes.c_int
     _LIB.frt_hy_repack_fp4.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -213,6 +219,12 @@ def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
     _LIB.frt_hy_gdn_chunked_scratch.restype = ctypes.c_longlong
     _LIB.frt_hy_lt_gemm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _LIB.frt_hy_lt_gemm.restype = ctypes.c_int
+    _LIB.frt_hy_lt_table.argtypes = [ctypes.c_char_p]
+    _LIB.frt_hy_lt_table.restype = ctypes.c_int
+    _LIB.frt_hy_lt_table_use.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_lt_table_use.restype = None
+    _LIB.frt_hy_lt_candidates.argtypes = [ctypes.c_void_p, I, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.frt_hy_lt_candidates.restype = ctypes.c_int
     _LIB.frt_hy_gdn_wy_ws_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
     _LIB.frt_hy_gdn_wy_ws_bytes.restype = ctypes.c_size_t
     for name, args in sig.items():
@@ -220,7 +232,54 @@ def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
         f.argtypes = args
         f.restype = ctypes.c_int
         _PDL_LAST.add(name)
+    if LT_TABLE:
+        set_lt_table(LT_TABLE)
     return _LIB
+
+
+# the algorithms of the long rows' cuBLASLt products, by shape (set_lt_table): the file this names is read when the
+# library is bound; empty: the vendor heuristic's choice, as without a table
+LT_TABLE = os.environ.get("FRT_HY_LT_TABLE", "")
+
+
+def set_lt_table(path) -> int:
+    """frt_hy_lt_gemm takes the algorithms the file at path names per (format, N, K, output kind, rows) instead of the
+    heuristic's first one; None: no table. A file, not a measurement at start: every process that reads it runs the
+    same algorithms. An entry the installed cuBLASLt does not take is reported on stderr and that product keeps the
+    heuristic's choice (lt_table_use counts them). Returns the entries read. Set it before CUDA graphs are captured:
+    a graph keeps the kernels it was captured with."""
+    text = Path(path).read_text() if path else ""
+    n = lib().frt_hy_lt_table(text.encode())
+    if n < 0:
+        raise ValueError(f"{path}: line {-n} is not an algorithm table entry")
+    if path and not n:
+        raise ValueError(f"{path}: no algorithm table entries")
+    return n
+
+
+def lt_table_use() -> tuple:
+    """(products planned with the table's algorithm, products whose entry was refused) since the table was set."""
+    used, refused = ctypes.c_longlong(), ctypes.c_longlong()
+    lib().frt_hy_lt_table_use(ctypes.byref(used), ctypes.byref(refused))
+    return used.value, refused.value
+
+
+LT_ATTRS = ("algo", "tile", "stages", "splitk", "reduction", "swizzle", "inner", "cluster")
+
+
+def lt_candidates(a: "LtGemmArgs", most: int = 32) -> tuple:
+    """(cuBLASLt version, [(descriptor words, attributes)]): the heuristic's list for the product a describes."""
+    words, attrs, ver = (ctypes.c_ulonglong * (8 * most))(), (ctypes.c_int * (8 * most))(), ctypes.c_longlong()
+    n = lib().frt_hy_lt_candidates(ctypes.byref(a), most, words, attrs, ctypes.byref(ver))
+    if n < 0:
+        raise RuntimeError(f"frt_hy_lt_candidates failed ({-n})")
+    return ver.value, [(tuple(words[8 * i:8 * i + 8]), dict(zip(LT_ATTRS, attrs[8 * i:8 * i + 8]))) for i in range(n)]
+
+
+def lt_table_line(fmt: int, N: int, K: int, kind: int, lo: int, hi: int, version: int, words, note: str = "") -> str:
+    """One entry of an algorithm table. kind: 1 FP32 output + 2 accumulate + 4 bias (8: bias and GELU)."""
+    return " ".join(["algo", *map(str, (fmt, N, K, kind, lo, hi, version)), *(f"{w:016x}" for w in words)]
+                    + ([f"| {note}"] if note else []))
 
 
 
@@ -578,6 +637,16 @@ class LinearOptions:
     gemm_pdl_rows: int = 0
     # rows calls of at most this many rows stream a weight's rows_copy when it has one (PackedWeight.rows_copy)
     rows_copy_max_rows: int = 16
+    # MLP down projections over BF16 weights at this many rows or fewer (<= 16) make their SwiGLU activation inside
+    # the rows GEMM (frt_hy_rows_gemm_silu: the values of the activation kernel + the GEMM); 0: the activation kernel
+    rows_silu: int = 0
+    # MLP gate|up projections over BF16 weights at this many rows or fewer (<= 16) write the activation from their
+    # epilogue (frt_hy_rows_gemm_swiglu: the values of the rows GEMM + the activation kernel); 0: the activation kernel
+    rows_swiglu: int = 0
+    # BF16 weights at this many rows or more, up to the rows limit: the bound target's rows kernel with a CTA cluster
+    # per output tile where it has one (SM 10.0, hybrid_sm100.Linear; another order of the FP32 sums than the shared
+    # rows GEMM's); 0: the shared rows GEMM
+    bf16_cluster_rows: int = 0
 
 
 KB = int(os.environ.get("FRT_HY_KB", "0"))   # rows GEMM: K split across blocks (1: off; 0: by shape)
@@ -659,6 +728,35 @@ class RowsGemm:
                                          stream_handle(stream))
         if rc:
             raise RuntimeError(f"frt_hy_rows_gemm_norm failed ({rc})")
+
+    def call_silu(self, gu: int, ldg: int, pqs, y: int, ldy: int, R: int, epilogue=EPI_BF16, stream=None, pdl=1):
+        """frt_hy_silu_mul (pqs: _scaled) of gu [R][2 K] = [gate | up] + this GEMM with K in one block, one kernel."""
+        a = self._args(gu, ldg, y, ldy, R, epilogue, pdl)
+        a.kb = 1
+        rc = lib().frt_hy_rows_gemm_silu(ctypes.byref(a), pqs.data_ptr() if pqs is not None else None,
+                                         stream_handle(stream))
+        if rc:
+            raise RuntimeError(f"frt_hy_rows_gemm_silu failed ({rc})")
+
+    def swiglu_tpb(self, R: int) -> int:
+        """Tiles per block of an R-row call with K in one block (frt_hy_rows_gemm's rule)."""
+        t0 = TPB or self._tpb(R)
+        if t0 in (1, 2, 4):
+            return t0
+        w = self.w
+        tiles, chunks = w.N // 16, w.rowbytes // 128
+        return next((t for t in (4, 2) if tiles // t >= 256 and chunks // (8 // t) >= 5), 1)
+
+    def call_swiglu(self, x: int, ldx: int, pqs, act: int, lda: int, R: int, norm=None, stream=None, pdl=1):
+        """This gate|up GEMM (norm = (weight, eps, offset): of the normed rows) with K in one block + frt_hy_silu_mul
+        (pqs: _scaled) of its BF16 output into act [R][I], one kernel."""
+        a = self._args(x, ldx, act, lda, R, EPI_BF16, pdl)
+        a.kb = 1
+        nw, eps, offset = norm if norm is not None else (None, 0.0, 0.0)
+        rc = lib().frt_hy_rows_gemm_swiglu(ctypes.byref(a), pqs.data_ptr() if pqs is not None else None,
+                                           nw.data_ptr() if nw is not None else None, eps, offset, stream_handle(stream))
+        if rc:
+            raise RuntimeError(f"frt_hy_rows_gemm_swiglu failed ({rc})")
 
     def _w(self, R: int) -> PackedWeight:
         # the weight an R-row call streams: rows_copy up to opt.rows_copy_max_rows rows (while rows copies are on,
@@ -859,6 +957,37 @@ class Linear:
         for gm in self.parts:
             yy = y[:, col:col + gm.w.N]
             gm.call_norm(h.data_ptr(), h.stride(0), yy.data_ptr(), yy.stride(0), R, norm, epi, stream=s)
+            col += gm.w.N
+
+    def swiglu_ok(self, R: int) -> bool:
+        """call_swiglu applies (opt.rows_swiglu): one BF16 weight [gate | up] whose rows GEMM keeps K in one block and
+        has more than one tile per block."""
+        o = self.opt
+        if R > min(o.rows_swiglu, self.ROWS_MAX) or len(self.parts) != 1 or (KB if o.kb is None else o.kb) != 1:
+            return False
+        pw = self.parts[0].w
+        return pw.fmt == BF16 and pw.K % 64 == 0 and pw.N % 32 == 0 and self.parts[0].swiglu_tpb(R) > 1
+
+    def call_swiglu(self, x: torch.Tensor, pqs, act: torch.Tensor, R: int, norm=None, stream=None):
+        """act = the SwiGLU activation (times pqs per column) of this gate|up linear of x; norm = (weight, eps, offset):
+        of rmsnorm(x), where norm_ok(R). Requires swiglu_ok(R)."""
+        self.parts[0].call_swiglu(x.data_ptr(), x.stride(0), pqs, act.data_ptr(), act.stride(0), R, norm,
+                                  stream or torch.cuda.current_stream())
+
+    def silu_ok(self, R: int) -> bool:
+        """call_silu applies (opt.rows_silu): BF16 weights whose rows GEMM keeps K in one block."""
+        o = self.opt
+        return R <= min(o.rows_silu, self.ROWS_MAX) and (KB if o.kb is None else o.kb) == 1 and all(
+            p.w.fmt == BF16 and p.w.K % 64 == 0 for p in self.parts)
+
+    def call_silu(self, gu: torch.Tensor, pqs, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
+        """y = this linear of bf16(bf16(silu(gate)) * up) (times pqs per column) of gu [R, 2 K] = [gate | up], the
+        activation inside each part's kernel; requires silu_ok(R)."""
+        s = stream or torch.cuda.current_stream()
+        col = 0
+        for gm in self.parts:
+            yy = y[:, col:col + gm.w.N]
+            gm.call_silu(gu.data_ptr(), gu.stride(0), pqs, yy.data_ptr(), yy.stride(0), R, epi, stream=s)
             col += gm.w.N
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):

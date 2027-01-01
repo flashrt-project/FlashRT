@@ -101,6 +101,11 @@ class DecoderOptions:
     # long-row gated norms take their FP32 SiLU of a BF16 z from a 65536-entry table where the target has it (Thor:
     # the values of the expression), one lookup instead of expf + an IEEE division
     silu_table: bool = False
+    # long rows whose operations are stored in BF16 (weights that take BF16 activations: nothing to fuse them into):
+    # the kernels written for a thousand rows, same values. Any of "norm" (frt_hy_rmsnorm_rows for the strided
+    # RMSNorm), "silu" (frt_hy_silu_mul_rows) and, where the target has them (csrc/hybrid_sm110), "gated" (the gated
+    # norm) and "conv" (the DeltaNet conv run)
+    long_state: tuple = ()
     # decode calls of this many rows or more (0: none): the attention with the queries, keys and values made in it, fed by
     # TMA where the target has the kernel (SM 10.0: frt_hy_attn_rows_tma, two launches instead of three; the same values)
     attn_tma: int = 0
@@ -348,6 +353,28 @@ class HybridDecoderRtx:
         for st in side:
             s.wait_stream(st)
 
+    def _long_state(self, kind: str, R: int) -> bool:
+        """An R-row call of this operation takes its long-row kernel (DecoderOptions.long_state)."""
+        return R > VERIFY_ROWS and kind in self.opt.long_state
+
+    def _rmsnorm(self, x, w_norm, out, R, sh):
+        """RMSNorm of the rows x [R, H] into out."""
+        H = self.g.hidden
+        long = self._long_state("norm", R) and self.rms == "frt_hy_rmsnorm_strided"
+        hy.call("frt_hy_rmsnorm_rows" if long else self.rms, _p(x), H, _p(w_norm), _p(out), H, R, H, self.g.eps, 1.0,
+                sh, 1)
+
+    def _silu_mul(self, gu, pqs, out, R, sh):
+        """bf16(bf16(silu(gate)) * up) of gu [R, 2 I] into out [R, I], times pqs per column when given."""
+        I = self.g.inter
+        if self._long_state("silu", R):
+            hy.call("frt_hy_silu_mul_rows", _p(gu), gu.stride(0), _p(pqs) if pqs is not None else None, _p(out), I, R,
+                    I, sh, 1)
+        elif pqs is not None:
+            hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(pqs), _p(out), I, R, I, sh, 1)
+        else:
+            hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(out), I, R, I, sh, 1)
+
     def _attn_prep(self, lin, R, *args):
         hy.call("frt_hy_attn_prep", *args, 1)
 
@@ -503,7 +530,7 @@ class HybridDecoderRtx:
                 if pre_in:
                     self._norm_quant(op_in, lin_in, L.in_norm, R, sh)
                 elif not in_norm:
-                    hy.call(self.rms, _p(self.h), H, _p(L.in_norm), _p(self.xn), H, R, H, g.eps, 1.0, sh, 1)
+                    self._rmsnorm(self.h, L.in_norm, self.xn, R, sh)
 
                 def project_in(y):
                     if pre_in:
@@ -719,7 +746,8 @@ class HybridDecoderRtx:
                         self.h[si:si + 1].copy_(self.h[(si + 1) * Rs - 1:(si + 1) * Rs])
                     rr = R // Rs
                 gu = self.big[:, : 2 * g.inter]
-                small_gu = not fuse_mid and gm["gu"].rows_gu_ok(rr)
+                swiglu = not fuse_mid and gm["gu"].swiglu_ok(rr)      # gate|up writes the activation (BF16 weights)
+                small_gu = swiglu or (not fuse_mid and gm["gu"].rows_gu_ok(rr))
                 if fuse_mid:
                     self._norm_quant(op_gu, gm["gu"], L.post_norm, R, sh, acc=acc_rs[0], rs=acc_rs[1])
                     if self._mlp_long(L, gm, R, s):     # gate|up, activation and down run by the target
@@ -727,6 +755,12 @@ class HybridDecoderRtx:
                             self._tap(i, rr)
                         return
                     gm["gu"].long_prequant(gu, R, hy.EPI_BF16, s)
+                elif swiglu:
+                    if o.gu_rows_norm and self.rms == "frt_hy_rmsnorm_strided" and gm["gu"].norm_ok(rr):
+                        gm["gu"].call_swiglu(self.h, L.down_pqs, self.act, rr, (L.post_norm, g.eps, 1.0), s)
+                    else:
+                        self._rmsnorm(self.h, L.post_norm, self.xn, rr, sh)
+                        gm["gu"].call_swiglu(self.xn, L.down_pqs, self.act, rr, None, s)
                 elif small_gu and o.gu_norm and rr <= 4:   # RMSNorm + gate|up + SiLU, one kernel
                     gm["gu"].rows_gu(self.h, rr, L.down_pqs, self.act, s, norm=(L.post_norm, g.eps, 1.0))
                 elif (o.fp4_fused_ops and gm["gu"].fp4_static_ok(rr) and L.down_pqs is not None
@@ -749,7 +783,7 @@ class HybridDecoderRtx:
                       and gm["gu"].norm_ok(rr)):
                     gm["gu"].call_norm(self.h, gu, rr, (L.post_norm, g.eps, 1.0), hy.EPI_BF16, s)
                 else:
-                    hy.call(self.rms, _p(self.h), H, _p(L.post_norm), _p(self.xn), H, rr, H, g.eps, 1.0, sh, 1)
+                    self._rmsnorm(self.h, L.post_norm, self.xn, rr, sh)
                     if small_gu:   # gate|up straight into the activation (rows_gu.cu)
                         gm["gu"].rows_gu(self.xn, rr, L.down_pqs, self.act, s)
                     else:
@@ -758,12 +792,11 @@ class HybridDecoderRtx:
                     self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 elif not (o.mlp_fused_quant and L.down_pqs is not None
                           and gm["down"].mlp_down(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)):
-                    if L.down_pqs is not None:
-                        hy.call("frt_hy_silu_mul_scaled", _p(gu), gu.stride(0), _p(L.down_pqs), _p(self.act),
-                                g.inter, rr, g.inter, sh, 1)
+                    if gm["down"].silu_ok(rr):   # the activation inside the down projection's kernel
+                        gm["down"].call_silu(gu, L.down_pqs, self.h, rr, hy.EPI_ADD, s)
                     else:
-                        hy.call("frt_hy_silu_mul", _p(gu), gu.stride(0), _p(self.act), g.inter, rr, g.inter, sh, 1)
-                    self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
+                        self._silu_mul(gu, L.down_pqs, self.act, rr, sh)
+                        self._gemm(gm["down"], self.act, self.h, rr, hy.EPI_ADD, s)
                 if i in self.taps:
                     self._tap(i, rr)
             calls.append(layer)

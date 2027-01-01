@@ -11,7 +11,8 @@
 //   weights keep their per-tensor scale (alpha) and run as MXFP8 with unit block scales (UE8M0 127).
 // frt_hy_lt_gemm: y[M, N] = alpha * (x . w^T) (+ y), FP32 accumulate, BF16 or FP32 out (alpha: device scalar).
 //   Plans (descriptors and the heuristic's first algorithm) are cached per shape; the heuristic is deterministic,
-//   so is the algorithm.
+//   so is the algorithm. frt_hy_lt_table names other algorithms per shape: a file's text, not a measurement made at
+//   start, so every process runs the same ones.
 // frt_hy_rowscale_out: y = acc[m][n] * rs[n] (BF16, BF16 added to y, or FP32): per-row weight scales after an
 //   FP32-output GEMM.
 #include <cublasLt.h>
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
@@ -292,7 +294,24 @@ struct Plan {
   cublasLtMatmulAlgo_t algo;
 };
 
+// One line of an algorithm table (frt_hy_lt_table): the algorithm of the products of this format, N, K and output kind
+// at rows lo .. hi. The library's own descriptor is its identity: 64 bytes the library documents as storable for use
+// with the same library version (an index into the heuristic's list is not: the list follows the row count).
+struct TableEntry {
+  int format, N, K, kind, lo, hi;
+  size_t version;
+  cublasLtMatmulAlgo_t algo;
+  bool told = false;   // its refusal has been reported
+};
+
+// output kind of a call: bit 0 FP32 output, bit 1 accumulate, bits 2.. bias (1) / bias + GELU (2)
+int kind_of(const frt_hy_lt_gemm_args& a) {
+  return (a.out_f32 ? 1 : 0) | (a.accumulate ? 2 : 0) | ((a.bias ? 1 + (a.gelu ? 1 : 0) : 0) << 2);
+}
+
 struct Lt {
+  std::vector<TableEntry> table;
+  long long table_plans = 0, table_refused = 0;
   std::mutex mu;
   cublasLtHandle_t h = nullptr;
   void* ws = nullptr;
@@ -329,13 +348,66 @@ cudaDataType_t dtype_of(int fmt) {
       return nullptr;                \
   } while (0)
 
-Plan* plan_for(const frt_hy_lt_gemm_args& a) {
+// The attributes a reader can tell an algorithm by: id, tile, stages, split K, reduction, CTA swizzling, inner shape,
+// cluster shape (-1: the library does not say)
+void algo_attrs(const cublasLtMatmulAlgo_t& algo, int out[8]) {
+  static const cublasLtMatmulAlgoConfigAttributes_t at[8] = {
+      CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+      CUBLASLT_ALGO_CONFIG_SPLITK_NUM, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+      (cublasLtMatmulAlgoConfigAttributes_t)7, (cublasLtMatmulAlgoConfigAttributes_t)8};   // (newer headers name these)
+  for (int i = 0; i < 8; ++i) {
+    size_t w;
+    out[i] = 0;   // (some attributes are 2 bytes wide)
+    if (cublasLtMatmulAlgoConfigGetAttribute(&algo, at[i], &out[i], sizeof(int), &w) != CUBLAS_STATUS_SUCCESS) {
+      out[i] = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&algo, at[i], &out[i], sizeof(uint16_t), &w) != CUBLAS_STATUS_SUCCESS)
+        out[i] = -1;
+    }
+  }
+}
+
+// The table's algorithm for this problem, when it names one that this library runs here; an entry the library does not
+// take is reported on stderr (once) and counted, and the caller keeps its own algorithm.
+void take_table(const frt_hy_lt_gemm_args& a, Plan& p) {
+  Lt& L = lt();
+  for (TableEntry& e : L.table) {
+    if (e.format != a.format || e.N != a.N || e.K != a.K || e.kind != kind_of(a) || a.M < e.lo || a.M > e.hi) continue;
+    char why[96] = "";
+    cublasLtMatmulHeuristicResult_t chk = {};
+    int at[8];
+    algo_attrs(e.algo, at);
+    if (e.version != cublasLtGetVersion()) {
+      snprintf(why, sizeof why, "recorded with cuBLASLt %zu, this is %zu", e.version, cublasLtGetVersion());
+    } else if (a.split_k < 0 && at[3] != 1) {
+      snprintf(why, sizeof why, "it splits K %d ways, the call asks for one accumulator", at[3]);
+    } else {
+      const cublasStatus_t st = cublasLtMatmulAlgoCheck(L.h, p.op, p.la, p.lb, p.lc, p.lc, &e.algo, &chk);
+      if (st != CUBLAS_STATUS_SUCCESS || chk.state != CUBLAS_STATUS_SUCCESS)
+        snprintf(why, sizeof why, "the library does not take it (status %d, state %d)", (int)st, (int)chk.state);
+      else if (chk.workspaceSize > L.ws_bytes)
+        snprintf(why, sizeof why, "it needs %zu bytes of workspace", chk.workspaceSize);
+    }
+    if (why[0]) {
+      ++L.table_refused;
+      if (!e.told)
+        fprintf(stderr, "frt_hy_lt_gemm: the algorithm table's entry for format %d N %d K %d kind %d rows %d..%d is not "
+                "used, the library's own choice runs: %s\n", e.format, e.N, e.K, e.kind, e.lo, e.hi, why);
+      e.told = true;
+      return;
+    }
+    p.algo = e.algo;
+    ++L.table_plans;
+    return;
+  }
+}
+
+Plan* plan_for(const frt_hy_lt_gemm_args& a, std::vector<cublasLtMatmulHeuristicResult_t>* offered = nullptr) {
   Lt& L = lt();
   char key[160];
   snprintf(key, sizeof key, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", a.format, a.M, a.N, a.K, a.ldx, a.ldy, a.out_f32,
            a.accumulate, a.alpha_vec ? 1 : 0, a.bias ? 1 + (a.gelu ? 1 : 0) : 0, a.split_k);
   auto it = L.plans.find(key);
-  if (it != L.plans.end()) return &it->second;
+  if (it != L.plans.end() && !offered) return &it->second;
   Plan p;
   LT_OK(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
   const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
@@ -373,6 +445,16 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
   LT_OK(cublasLtMatmulPreferenceCreate(&pref));
   LT_OK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &L.ws_bytes,
                                              sizeof L.ws_bytes));
+  if (offered) {   // frt_hy_lt_candidates: the heuristic's list, nothing planned
+    int m = 0;
+    const cublasStatus_t so = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref,
+                                                             (int)offered->size(), offered->data(), &m);
+    offered->resize(so == CUBLAS_STATUS_SUCCESS ? m : 0);
+    cublasLtMatmulPreferenceDestroy(pref);
+    cublasLtMatmulDescDestroy(p.op);
+    for (auto l : {p.la, p.lb, p.lc}) cublasLtMatrixLayoutDestroy(l);
+    return nullptr;
+  }
   cublasLtMatmulHeuristicResult_t res[16];
   int n = 0;
   const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(L.h, p.op, p.la, p.lb, p.lc, p.lc, pref, 16, res, &n);
@@ -416,7 +498,19 @@ Plan* plan_for(const frt_hy_lt_gemm_args& a) {
     }
     if (!found) return nullptr;
   }
+  if (!L.table.empty()) take_table(a, p);
   return &(L.plans[key] = p);
+}
+
+// the library's handle, workspace and constants, on the first call (L.mu held)
+int open_lt(Lt& L) {
+  if (L.h) return 0;
+  if (cublasLtCreate(&L.h) != CUBLAS_STATUS_SUCCESS) return 20;
+  if (cudaMalloc(&L.ws, L.ws_bytes) != cudaSuccess) return 21;
+  const float c[2] = {0.f, 1.f};
+  if (cudaMalloc(&L.consts, sizeof c) != cudaSuccess) return 21;
+  if (cudaMemcpy(L.consts, c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess) return 21;
+  return 0;
 }
 
 }  // namespace
@@ -481,13 +575,7 @@ int frt_hy_quant_mx8(const void* x, int ldx, int M, int K, void* xq, void* xsf, 
 int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
   Lt& L = lt();
   std::lock_guard<std::mutex> g(L.mu);
-  if (!L.h) {
-    if (cublasLtCreate(&L.h) != CUBLAS_STATUS_SUCCESS) return 20;
-    if (cudaMalloc(&L.ws, L.ws_bytes) != cudaSuccess) return 21;
-    const float c[2] = {0.f, 1.f};
-    if (cudaMalloc(&L.consts, sizeof c) != cudaSuccess) return 21;
-    if (cudaMemcpy(L.consts, c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess) return 21;
-  }
+  if (const int rc = open_lt(L)) return rc;
   if (a->bias && a->out_f32) return 25;
   if (!FRT_LT_BLOCK_SCALED && a->format != FRT_HY_BF16) return 27;
   Plan* p = plan_for(*a);
@@ -513,6 +601,72 @@ int frt_hy_lt_gemm(const frt_hy_lt_gemm_args* a, cudaStream_t s) {
   const cublasStatus_t st = cublasLtMatmul(L.h, p->op, a->alpha_vec ? a->alpha_vec : a->alpha, a->w, p->la, a->x,
                                            p->lb, beta, a->y, p->lc, a->y, p->lc, &p->algo, ws, L.ws_bytes, s);
   return st == CUBLAS_STATUS_SUCCESS ? 0 : 30 + (int)st;
+}
+
+// The algorithm table of frt_hy_lt_gemm: text, one product a line,
+//   algo <format> <N> <K> <kind> <rows lo> <rows hi> <cuBLASLt version> <8 hexadecimal words of the descriptor> [...]
+// (kind: kind_of above; what follows the descriptor and lines starting with # are for the reader). The first line that
+// covers a call names its algorithm. Null or an empty text: no table. Returns the entries read, or -(line) of the first
+// malformed one (the table is then empty). Plans made before are made again.
+int frt_hy_lt_table(const char* text) {
+  Lt& L = lt();
+  std::lock_guard<std::mutex> g(L.mu);
+  for (auto& kv : L.plans) {
+    cublasLtMatmulDescDestroy(kv.second.op);
+    for (auto l : {kv.second.la, kv.second.lb, kv.second.lc}) cublasLtMatrixLayoutDestroy(l);
+  }
+  L.plans.clear();
+  L.table.clear();
+  L.table_plans = L.table_refused = 0;
+  int line = 0;
+  for (const char* s = text; s && *s;) {
+    const char* end = strchr(s, '\n');
+    std::string t(s, end ? (size_t)(end - s) : strlen(s));
+    s = end ? end + 1 : s + t.size();
+    ++line;
+    const size_t b = t.find_first_not_of(" \t\r");
+    if (b == std::string::npos || t[b] == '#') continue;
+    TableEntry e;
+    unsigned long long w[8];
+    if (sscanf(t.c_str() + b, "algo %d %d %d %d %d %d %zu %llx %llx %llx %llx %llx %llx %llx %llx", &e.format, &e.N, &e.K,
+               &e.kind, &e.lo, &e.hi, &e.version, w, w + 1, w + 2, w + 3, w + 4, w + 5, w + 6, w + 7) != 15 ||
+        e.format < 0 || e.format > 2 || e.N < 1 || e.K < 1 || e.lo < 1 || e.hi < e.lo) {
+      L.table.clear();
+      return -line;
+    }
+    for (int i = 0; i < 8; ++i) e.algo.data[i] = w[i];
+    L.table.push_back(e);
+  }
+  return (int)L.table.size();
+}
+
+// plans made with the table's algorithm, and calls' shapes whose entry was refused, since the table was set
+void frt_hy_lt_table_use(long long* used, long long* refused) {
+  Lt& L = lt();
+  std::lock_guard<std::mutex> g(L.mu);
+  *used = L.table_plans;
+  *refused = L.table_refused;
+}
+
+// The heuristic's list for the product a describes: up to max descriptors (8 words each) and their attributes (8 ints
+// each: algo_attrs), in its order. Returns their number, or -(code).
+int frt_hy_lt_candidates(const frt_hy_lt_gemm_args* a, int max, unsigned long long* algos, int* attrs,
+                         long long* version) {
+  Lt& L = lt();
+  std::lock_guard<std::mutex> g(L.mu);
+  if (const int rc = open_lt(L)) return -rc;
+  if (max < 1 || (!FRT_LT_BLOCK_SCALED && a->format != FRT_HY_BF16)) return -27;
+  std::vector<cublasLtMatmulHeuristicResult_t> res((size_t)max);
+  plan_for(*a, &res);
+  int n = 0;
+  for (const auto& r : res) {
+    if (r.workspaceSize > L.ws_bytes) continue;
+    for (int i = 0; i < 8; ++i) algos[8 * n + i] = r.algo.data[i];
+    algo_attrs(r.algo, attrs + 8 * n);
+    ++n;
+  }
+  *version = (long long)cublasLtGetVersion();
+  return n;
 }
 
 int frt_hy_rowscale_bf16(void* y, int ldy, int M, int N, const float* rs, cudaStream_t s, int pdl) {

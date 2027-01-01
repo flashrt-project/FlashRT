@@ -42,8 +42,11 @@ def _fits(group):
 
 def _program():
     if CAP == (10, 0):
-        from flash_rt.models.ora.pipeline_sm100 import OraSm100 as Program
-        return Program
+        from flash_rt.models.ora.pipeline_sm100 import OraSm100
+
+        class Shared(OraSm100):      # the unquantized release: its fleets leave shared observations off for now
+            bf16_obs_batch = True    # (OraSm100.observe_batch_ok); what this file measures is the passes themselves
+        return Shared
     if CAP == (11, 0):               # the SM 10.0 program's kernels, built for sm_110a: what this file measures here
         from flash_rt.models.ora.pipeline_thor import OraThor
 
