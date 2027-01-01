@@ -11,6 +11,8 @@
 // Every value is bitwise that of the unfused chain (rowscale_out ->) rmsnorm -> lt_quant / lt_quant_static /
 // quant_mx8: the sum of squares runs in rmsnorm_kernel's order (thread t: columns t + 256 i, then the block sum),
 // the normalised values go through shared memory to the block quantizers.
+#include <cstring>
+
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -185,9 +187,14 @@ extern "C" int frt_hy_norm_quant(int format, const float* acc, const float* rs, 
   if (H > 256 * kPer || H % 32 || ldh % 8 || M < 1 || !alpha) return 1;
   if (format == FRT_HY_NVFP4 && !gscale) return 1;
   if ((acc == nullptr) != (add_mode == 0) || (acc && !rs)) return 1;
-  NormQuant p{acc, rs, (__nv_bfloat16*)h, ldh, (const __nv_bfloat16*)w, eps, offset, M, H, gscale, (uint8_t*)xq,
-              (uint8_t*)xsf, format == FRT_HY_NVFP4 ? (H / 16 + 3) / 4 : (H / 32 + 3) / 4, xscale,
-              make_float4(1.f, 1.f, 1.f, 1.f), alpha};
+  // (every byte set, the padding after ldh and kb_tiles too: a captured launch's parameters are compared byte for
+  // byte when a graph is pointed at other buffers, and padding left as the stack had it differs between captures)
+  NormQuant p;
+  std::memset(&p, 0, sizeof p);
+  p.acc = acc, p.rs = rs, p.h = (__nv_bfloat16*)h, p.ldh = ldh, p.w = (const __nv_bfloat16*)w, p.eps = eps;
+  p.offset = offset, p.M = M, p.H = H, p.gscale = gscale, p.xq = (uint8_t*)xq, p.xsf = (uint8_t*)xsf;
+  p.kb_tiles = format == FRT_HY_NVFP4 ? (H / 16 + 3) / 4 : (H / 32 + 3) / 4;
+  p.xscale = xscale, p.seg = make_float4(1.f, 1.f, 1.f, 1.f), p.alpha = alpha;
   if (seg_scale) p.seg = make_float4(seg_scale[0], seg_scale[1], seg_scale[2], seg_scale[3]);
   if (format == FRT_HY_FP8) {
     if (add_mode == 0) return launch_nq<FRT_HY_FP8, 0>(p, s, pdl);
