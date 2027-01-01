@@ -75,6 +75,10 @@ def _bind_sm100(lib):
     lib.frt_hy_rows_umma_cl.restype = I
     lib.frt_hy_rows_umma_cl_knob.argtypes = [I, I]
     lib.frt_hy_rows_umma_cl_knob.restype = I
+    lib.frt_hy_rows_umma_cl_e4m3.argtypes = [P, P]             # csrc/hybrid_sm100/rows_umma_cl_e4m3.cu
+    lib.frt_hy_rows_umma_cl_e4m3.restype = I
+    lib.frt_hy_rows_umma_cl_e4m3_knob.argtypes = [I, I]
+    lib.frt_hy_rows_umma_cl_e4m3_knob.restype = I
     for bit, name, cl in ((1, "frt_hy_rows_fp4", "frt_hy_rows_fp4_umma_cl"),
                           (2, "frt_hy_rows_mx8_umma", "frt_hy_rows_mx8_umma_cl")):
         if UMMA_CLUSTER & bit:   # this format's calls take the kernel with a cluster per tile
@@ -305,6 +309,36 @@ def rows_umma_cl(pw, q, y, R: int, epi: int, stream, ctas: int = 0, swiglu=None,
         raise RuntimeError(f"frt_hy_rows_umma_cl failed ({rc})")
 
 
+class RowsUmmaClE4m3Args(ctypes.Structure):
+    """frt_hy_rows_umma_cl_e4m3_args (csrc/hybrid_sm100/rows_umma_cl_e4m3.h)."""
+    _P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    _fields_ = [("w", _P), ("x", _P), ("ldx", _I), ("R", _I), ("N", _I), ("K", _I), ("norm_w", _P), ("eps", _F),
+                ("offset", _F), ("y", _P), ("ldy", _I), ("epilogue", _I), ("seg_end", _I * 4), ("seg_scale", _F * 4),
+                ("row_scale", _P), ("ctas", _I), ("pdl", _I)]
+
+
+E4M3_NORM_ROWS = 4   # FRT_HY_UMMA_E4M3_NORM_ROWS
+
+
+def rows_umma_cl_e4m3(pw, x: int, ldx: int, y: int, ldy: int, R: int, epi: int, stream, ctas: int = 0, norm=None,
+                      pdl: int = 1):
+    """One tcgen05 rows GEMM of an FP8 weight pw with BF16 rows (frt_hy_rows_umma_cl_e4m3): the product of the shared
+    rows GEMM, its FP32 sums in another order. x [R, ldx], y [R, ldy]: device addresses, as hy.RowsGemm takes them;
+    ctas: blocks per output tile (0: by the shape); norm = (weight, eps, offset): of the rows' RMSNorm
+    (frt_hy_rmsnorm_strided's values, R <= E4M3_NORM_ROWS)."""
+    a = RowsUmmaClE4m3Args()
+    a.w, a.x, a.ldx, a.R, a.N, a.K = pw.data.data_ptr(), x, ldx, R, pw.N, pw.K
+    if norm is not None:
+        a.norm_w, a.eps, a.offset = norm[0].data_ptr(), norm[1], norm[2]
+    a.y, a.ldy, a.epilogue, a.ctas, a.pdl = y, ldy, epi, ctas, pdl
+    for i, (e, sc) in enumerate(zip(pw.seg_end, pw.seg_scale)):
+        a.seg_end[i], a.seg_scale[i] = e, sc
+    a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
+    rc = hy.lib().frt_hy_rows_umma_cl_e4m3(ctypes.byref(a), hy.stream_handle(stream))
+    if rc:
+        raise RuntimeError(f"frt_hy_rows_umma_cl_e4m3 failed ({rc})")
+
+
 # On for NVFP4 weights (1) by default; against frt_hy_rows_umma another split of a tile's K, so another order of the
 # FP32 sums (on the W4A4 products of the checkpoint the two gave the same bits): the tcgen05 rows
 # calls of NVFP4 weights (1) and of FP8 weights (2) take their operand from the quantization kernels and run with a CTA
@@ -327,6 +361,16 @@ UMMA_SWIGLU_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_SWIGLU_MAX_ROWS", "12"
 # values). Its long kernel starts while the last layer's product still holds SMs and keeps the placement it gets: 347 to
 # 479 us by what runs before it, 340 when it waits
 CERT_PDL = int(os.environ.get("FRT_SM100_CERT_PDL", "1"))
+# VALUE-CHANGING (the order of the FP32 sums), off by default: the FP8 weights of the rows calls that keep BF16
+# activations (the projections of the NVFP4 pair, every weight of the FP8 pair) on tcgen05 with a CTA cluster per output
+# tile (csrc/hybrid_sm100/rows_umma_cl_e4m3.cu) in place of the shared rows GEMM. A call that streams a weight's NVFP4
+# image (PackedWeight.rows_copy: the action passes) keeps it; FRT_ORA_DECODE_FP4=0 makes no images, and those calls run
+# here on the checkpoint's own FP8 weights
+UMMA_E4M3 = bool(int(os.environ.get("FRT_SM100_UMMA_E4M3", "0")))
+# ... from this many rows on (13: the verification rounds only; a shared tail and a session's own must be on one side)
+UMMA_E4M3_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_E4M3_MIN_ROWS", "1"))
+# ... with the RMSNorm before it inside the kernel up to this many rows (at most E4M3_NORM_ROWS; the same values)
+UMMA_E4M3_NORM = int(os.environ.get("FRT_SM100_UMMA_E4M3_NORM", "4"))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
@@ -340,10 +384,32 @@ UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "16"))
 INLINE_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_INLINE_MAX_ROWS", "8"))
 
 
+class RowsE4m3(hy.RowsGemm):
+    """hy.RowsGemm of an FP8 weight with the calls UMMA_E4M3 names on frt_hy_rows_umma_cl_e4m3."""
+
+    def takes(self, R: int) -> bool:
+        return (UMMA_E4M3 and UMMA_E4M3_MIN_ROWS <= R <= hy.Linear.ROWS_MAX and self.w.K % 128 == 0
+                and not hy._use_copy(self.w, R, self.opt))
+
+    def __call__(self, x, ldx, y, ldy, R, epilogue=hy.EPI_BF16, stream=None, pdl=1):
+        if not self.takes(R) or x % 16 or ldx % 8:
+            return super().__call__(x, ldx, y, ldy, R, epilogue, stream, pdl)
+        rows_umma_cl_e4m3(self.w, x, ldx, y, ldy, R, epilogue, stream, pdl=pdl if hy.PDL else 0)
+
+    def call_norm(self, x, ldx, y, ldy, R, norm, epilogue=hy.EPI_BF16, stream=None, pdl=1):
+        if not self.takes(R) or R > E4M3_NORM_ROWS or x % 16 or ldx % 8 or norm[0].data_ptr() % 16:
+            return super().call_norm(x, ldx, y, ldy, R, norm, epilogue, stream, pdl)
+        rows_umma_cl_e4m3(self.w, x, ldx, y, ldy, R, epilogue, stream, norm=norm, pdl=pdl if hy.PDL else 0)
+
+
 class Linear(hy.Linear):
     """hy.Linear on SM 10.0: the rows calls that quantize their activations (LinearOptions.fp4_rows with the
     checkpoint's static scales, LinearOptions.fp8_rows) are one kernel each, with the operand -- and the RMSNorm or
     SwiGLU before it -- made by the GEMM's blocks for the columns they multiply (frt_hy_rows_umma)."""
+
+    def __init__(self, packed: list, *args, **kwargs):
+        super().__init__(packed, *args, **kwargs)
+        self.parts = [RowsE4m3(g.w, g.opt) if g.w.fmt == hy.FP8 else g for g in self.parts]
 
     def _fp4_rows(self, pw, R: int) -> bool:
         return R <= UMMA_MAX_ROWS and super()._fp4_rows(pw, R)
@@ -384,6 +450,9 @@ class Linear(hy.Linear):
             return False
         if self._inline(R):
             return all(p.w.K <= 5120 for p in self.parts)
+        if all(isinstance(p, RowsE4m3) and p.takes(R) and not self._fp8_rows(p.w, R) for p in self.parts):
+            return self.opt.rows_norm and R <= min(UMMA_E4M3_NORM, E4M3_NORM_ROWS) and all(
+                p.w.K <= 5120 for p in self.parts)
         return super().norm_ok(R)
 
     def call_norm(self, h, y, R, norm, epi=hy.EPI_BF16, stream=None):
