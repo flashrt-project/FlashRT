@@ -37,9 +37,14 @@ __device__ __forceinline__ void unpack8(uint4 v, float x[8]) {
   x[0] = bf16lo(v.x); x[1] = bf16hi(v.x); x[2] = bf16lo(v.y); x[3] = bf16hi(v.y);
   x[4] = bf16lo(v.z); x[5] = bf16hi(v.z); x[6] = bf16lo(v.w); x[7] = bf16hi(v.w);
 }
+// bf16(x rs), rounded two values at a time (the packed conversion: the bits of round_bf16 at a fraction of its cost)
 __device__ __forceinline__ void scale8(float x[8], const float rs[8]) {
 #pragma unroll
-  for (int k = 0; k < 8; ++k) x[k] = round_bf16(x[k] * rs[k]);
+  for (int k = 0; k < 8; k += 2) {
+    const uint32_t p = pack_bf16x2(x[k] * rs[k], x[k + 1] * rs[k + 1]);
+    x[k] = bf16lo(p);
+    x[k + 1] = bf16hi(p);
+  }
 }
 
 // 1 / rms of kNR rows, a lane holding columns 8 lane .. + 7: block_sum8 of a thread a column, bit for bit

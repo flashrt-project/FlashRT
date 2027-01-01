@@ -79,6 +79,9 @@ _LR = os.environ.get("FRT_SM100_LONG_ROWS", "0").strip()
 LONG_ROWS = (LONG_KINDS if _LR == "1" else ()) if _LR in ("", "0", "1") else tuple(_LR.split(","))
 if set(LONG_ROWS) - set(LONG_KINDS):
     raise ValueError(f"FRT_SM100_LONG_ROWS={_LR}: 0, 1 or a comma list of {', '.join(LONG_KINDS)}")
+# "gdn": the state rows a block of the scan owns, 32 or 64 (speed only): for one session's run alone (128 blocks on the 148
+# SMs), and for the runs of several sessions side by side (64 blocks each)
+LONG_VB = tuple(int(v) for v in os.environ.get("FRT_SM100_LONG_VB", "32,64").split(","))
 
 
 class HybridDecoderSm100(HybridDecoderThor):
@@ -105,6 +108,15 @@ class HybridDecoderSm100(HybridDecoderThor):
         return (self._long("gdn", R) and self.gdn_wy_fn == "frt_hy_gdn_recur_wyf" and g.lin_v_heads == 2 * g.lin_k_heads
                 and g.lin_k_dim == g.lin_v_dim == 128)
 
+    _side_runs = 1      # sessions whose state kernels run side by side with the one being launched
+
+    def _fork_runs(self, s, n: int, body):
+        self._side_runs = n
+        try:
+            super()._fork_runs(s, n, body)
+        finally:
+            self._side_runs = 1
+
     def _wy_run_bytes(self, R: int) -> int:
         n = super()._wy_run_bytes(R)
         if "gdn" in self.opt.long_umma and self.g.lin_v_heads == 2 * self.g.lin_k_heads:
@@ -124,7 +136,8 @@ class HybridDecoderSm100(HybridDecoderThor):
             return super()._gdn_wy(lin, R, ab_col, *args)
         _, _, _, ab, lda, ab_lo, nea, dtb, rec, out, R_, kh, vh, ws, sh = args
         hybrid_sm100.gdn_long_umma(sh, **conv, ab=ab, ldab=lda, ab_lo=ab_lo, neg_exp_a=nea, dt_bias=dtb, rec_state=rec,
-                                   ab_rs=self._rs(lin, R, ab_col) if self.ab_fused else None, out=out, ws=ws, R=R_, kh=kh, vh=vh)
+                                   ab_rs=self._rs(lin, R, ab_col) if self.ab_fused else None, out=out, ws=ws, R=R_, kh=kh, vh=vh,
+                                   vb=LONG_VB[self._side_runs > 1])
 
     def _attn_prep(self, lin, R, *args):
         if not self._long("attn", R) or (self.g.head_dim, self.g.rotary_dim) != (256, 64):

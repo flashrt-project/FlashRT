@@ -12,15 +12,18 @@
 //
 // Operands come by TMA into slots that are laid out as tcgen05 reads them: rows of 128 bytes in the 128-byte swizzle
 // (16-byte unit u of row r at u ^ (r & 7)), a matrix of 128 columns as two such halves. The workspace between the two
-// kernels is stored in that order, so a plain bulk copy brings it.
+// kernels is stored in that order, so a plain bulk copy brings it. What a block writes leaves by TMA too.
+//
+// Neither kernel waits for another block. Inside a block warps do different things at the same time and hand over through
+// mbarriers (the scan) or barriers of some of its warps (the chunk operands); -DFRT_HY_JITTER=<cycles> puts random pauses
+// at those places, -DFRT_HY_WY_PROBE records the clocks of the phases, -DFRT_HY_WAIT_LIMIT=<cycles> makes a wait that does
+// not end a fault.
 #include <cuda.h>
 
 #include <algorithm>
-#include <cstdlib>
 
 #include "hybrid_sm100/long_rows.h"
 #include "hybrid_sm100/waits.h"
-#include "hybrid_sm110/fast_silu.cuh"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/hybrid_sm120.h"
 #include "hybrid_sm120/launch.cuh"
@@ -72,9 +75,14 @@ __device__ __forceinline__ void tma_1d(uint32_t dst, const void* src, uint32_t b
   asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                ::"r"(dst), "l"(src), "r"(bytes), "r"(bar) : "memory");
 }
-// shared memory -> global; its source may be written again after tma_store_read()
+// shared memory -> global; its source may be written again after tma_store_read(). Everything the two kernels write goes this
+// way: a lane owns a row of these matrices, so a warp's store would touch as many lines as it has lanes, and while the
+// memory unit works those off every other warp waits for its shared-memory accesses.
 __device__ __forceinline__ void tma_store(void* dst, uint32_t src, uint32_t bytes) {
   asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" ::"l"(dst), "r"(src), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void tma_store_3d(const CUtensorMap* map, int x, int y, int z, uint32_t src) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%1, %2, %3}], [%4];" ::"l"(map), "r"(x), "r"(y), "r"(z), "r"(src) : "memory");
 }
 __device__ __forceinline__ void tma_store_commit() { asm volatile("cp.async.bulk.commit_group;" ::: "memory"); }
 __device__ __forceinline__ void tma_store_read() { asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory"); }
@@ -86,8 +94,24 @@ __device__ __forceinline__ uint32_t lds4(uint32_t a) {
 __device__ __forceinline__ void sts4(uint32_t a, uint32_t v) {
   asm volatile("st.shared.u32 [%0], %1;" ::"r"(a), "r"(v) : "memory");
 }
-// __syncthreads() of the first 128 threads
-__device__ __forceinline__ void bar_state() { asm volatile("bar.sync 1, 128;" ::: "memory"); }
+// Rounding to BF16 goes two values at a time: the packed conversion is an ordinary instruction (about one clock a value), the
+// conversion of a single value (round_bf16) runs on the conversion unit, eight clocks. The same bits.
+__device__ __forceinline__ void round2(float& a, float& b) {
+  const uint32_t p = pack_bf16x2(a, b);
+  a = bf16lo(p);
+  b = bf16hi(p);
+}
+// BF16 pair hi = bf16(x), lo = bf16(x - hi)
+__device__ __forceinline__ void split2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
+  hi = pack_bf16x2(x0, x1);
+  lo = pack_bf16x2(x0 - bf16lo(hi), x1 - bf16hi(hi));
+}
+// __syncthreads() of the 128 threads of one of two halves
+// (two fixed barriers: with the number in a register the compiler sets all sixteen aside, and an SM then holds one block)
+__device__ __forceinline__ void bar_half(int which) {
+  if (which) asm volatile("bar.sync 2, 128;" ::: "memory");
+  else asm volatile("bar.sync 1, 128;" ::: "memory");
+}
 __device__ __forceinline__ uint4 lds16(uint32_t a) {
   uint4 r;
   asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(a));
@@ -117,6 +141,15 @@ constexpr uint32_t kAmn = 1u << 15, kBmn = 1u << 16;   // instruction descriptor
 constexpr uint32_t umma_bf16(int M, int N) {
   return (1u << 4) | (1u << 7) | (1u << 10) | ((uint32_t)(N / 8) << 17) | ((uint32_t)(M / 16) << 24);
 }
+// One lane of a warp that reached this line together. Chains of tcgen05 instructions go inside `if (elect_one())`, with the
+// whole warp walking the code around them: the compiler then knows that one lane issues and that the operands are the
+// warp's, and keeps them in uniform registers. Under `if (threadIdx.x == 0)` it wraps every instruction in a loop over the
+// lanes instead (54 clocks an instruction of 64 x 32 x 16 against 31, measured on SM 11.0; the 31 are its operands' 3 KB).
+__device__ __forceinline__ bool elect_one() {
+  uint32_t r;
+  asm volatile("{\n .reg .pred p;\n .reg .b32 l;\n elect.sync l|p, 0xffffffff;\n selp.u32 %0, 1, 0, p;\n}\n" : "=r"(r));
+  return r != 0;
+}
 // 16 elements of K: D += A B^T (acc 0: D = A B^T)
 __device__ __forceinline__ void umma(uint32_t d, uint64_t a, uint64_t b, uint32_t idesc, uint32_t acc) {
   asm volatile("{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}\n"
@@ -126,6 +159,16 @@ __device__ __forceinline__ void umma_commit(uint32_t bar) {
   asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(bar) : "memory");
 }
 __device__ __forceinline__ void tm_after() { asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory"); }
+// g / (1 + e^-g) before its rounding to BF16, as silu_bf16 (csrc/hybrid_sm110/fast_silu.cuh: after the rounding, the value
+// of the accurate expression on every BF16 g). Both approximations in their flushing forms, without the scaling the
+// others add to every call for subnormal values: a subnormal e^-g adds nothing to 1, and the reciprocal of 1 + e^-g (up
+// to 2^127) is taken at a quarter of it, where it is normal.
+__device__ __forceinline__ float silu_raw(float g) {
+  float e, r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-g * 1.4426950408889634f));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(fmaf(e, 0.25f, 0.25f)));
+  return g * (r * 0.25f);
+}
 // what this thread wrote to shared memory / TMEM becomes an operand of products another thread issues after a barrier
 __device__ __forceinline__ void to_tensor() {
   asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
@@ -157,8 +200,11 @@ __device__ __forceinline__ uint8_t* align1024(uint8_t* p) {
 #ifdef FRT_HY_WY_PROBE
 // clock64 at the phases of a chunk: [block][chunk (the first 24)][12]
 __device__ long long g_wy_probe[512][24][12];
+__device__ long long g_wy_prep_probe[1024][24];
+#define PREP_PROBE(k) do { if (threadIdx.x == 0 && blockIdx.y * gridDim.x + blockIdx.x < 1024) g_wy_prep_probe[blockIdx.y * gridDim.x + blockIdx.x][k] = clock64(); } while (0)
 #define WY_PROBE(c, k) do { if ((c) < 24 && blockIdx.y * gridDim.x + blockIdx.x < 512) g_wy_probe[blockIdx.y * gridDim.x + blockIdx.x][c][k] = clock64(); } while (0)
 #else
+#define PREP_PROBE(k)
 #define WY_PROBE(c, k)
 #endif
 
@@ -192,68 +238,106 @@ __device__ __forceinline__ void ld4_a(float v[4], uint32_t at, int t, int i) {
   const uint4 w = lds16(at_a(at, t, i));
   v[0] = __uint_as_float(w.x); v[1] = __uint_as_float(w.y); v[2] = __uint_as_float(w.z); v[3] = __uint_as_float(w.w);
 }
-__device__ __forceinline__ void ld4_t(float v[4], uint32_t at, int t, int i) {   // T[t][i .. i + 3], i a multiple of 4
+// T[t][i + 3], .. T[t][i] (i a multiple of 4): fours of T's columns go right to left, in registers too
+__device__ __forceinline__ void ld4_t(float v[4], uint32_t at, int t, int i) {
   const uint4 w = lds16(at_t(at, t, i + 3));
-  v[3] = __uint_as_float(w.x); v[2] = __uint_as_float(w.y); v[1] = __uint_as_float(w.z); v[0] = __uint_as_float(w.w);
+  v[0] = __uint_as_float(w.x); v[1] = __uint_as_float(w.y); v[2] = __uint_as_float(w.z); v[3] = __uint_as_float(w.w);
 }
 __device__ __forceinline__ void st4_t(uint32_t at, int t, int i, const float v[4]) {
-  sts16(at_t(at, t, i + 3), make_uint4(__float_as_uint(v[3]), __float_as_uint(v[2]), __float_as_uint(v[1]), __float_as_uint(v[0])));
+  sts16(at_t(at, t, i + 3), make_uint4(__float_as_uint(v[0]), __float_as_uint(v[1]), __float_as_uint(v[2]), __float_as_uint(v[3])));
 }
 
-// The block of T at block row I, block column J, 64 lanes: a lane takes row r and four columns cc .. cc + 3.
-// x: X_J = sum_{m = 16 J}^{16 I - 1} A_Im T_mJ, m ascending; left where T_IJ goes
-template <int I, int J>
-__device__ __forceinline__ void tile_x(uint32_t at, int r, int cc) {
-  float x[4] = {0.f, 0.f, 0.f, 0.f};
+// The diagonal blocks of T once more, whole 16 x 16 blocks with their zeros: the sums below then need no masks. Fours of
+// columns right to left as above; rows `kLdD` floats apart (eight rows' sixteen bytes in different banks).
+constexpr int kLdD = 20;
+__device__ __forceinline__ uint32_t at_d(uint32_t dt, int I, int t, int i4) { return dt + ((I * 16 + t) * kLdD + i4) * 4; }
+
+// The block of T at block row I, block column J: a lane takes NR rows r .. and the four columns cc .. cc + 3. (What a lane
+// loads is what these sums cost, 128 bytes a clock for the whole SM: with four rows every value loaded serves four sums.)
+// x: X_J = sum_{m = 16 J}^{16 I - 1} A_Im T_mJ, m ascending; left where T_IJ goes. (Loops, not unrolled: the kernel's code
+// has to stay small, every layer fetches it again.)
+template <int NR>
+__device__ __forceinline__ void tile_x(uint32_t at, uint32_t dt, int I, int J, int r, int cc) {
+  float x[NR][4] = {};
+  auto load = [&](int m4, float (&a)[NR][4], float (&tv)[4][4]) {
+    const bool whole = m4 < 16 * (J + 1);          // T_JJ, from the whole blocks
+    const uint32_t from = whole ? at_d(dt, J, m4 - 16 * J, cc) : at_t(at, m4, 16 * J + cc + 3);
+    const int step = whole ? kLdD * 4 : -kLdT * 4;
 #pragma unroll
-  for (int m4 = 16 * J; m4 < 16 * I; m4 += 4) {
-    float a[4];
-    ld4_a(a, at, 16 * I + r, m4);
+    for (int i = 0; i < NR; ++i) ld4_a(a[i], at, 16 * I + r + i, m4);
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      float tv[4];
-      ld4_t(tv, at, m4 + m, 16 * J + cc);
+    for (int m = 0; m < 4; ++m) *reinterpret_cast<uint4*>(tv[m]) = lds16(from + m * step);
+  };
+  auto add = [&](const float (&a)[NR][4], const float (&tv)[4][4]) {
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        // (T is zero above its diagonal, where this array holds A)
-        const float t_ = (m4 + m >= 16 * (J + 1) || 16 * J + cc + e <= m4 + m) ? tv[e] : 0.f;
-        x[e] = fmaf(a[m], t_, x[e]);
-      }
-    }
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+      for (int i = 0; i < NR; ++i)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) x[i][e] = fmaf(a[i][m], tv[m][e], x[i][e]);
+  };
+  float a0[NR][4], t0[4][4], a1[NR][4], t1[4][4];
+  load(16 * J, a0, t0);
+#pragma unroll 1
+  for (int m4 = 16 * J; m4 < 16 * I; m4 += 8) {       // (the next operands are on their way while these are summed)
+    load(m4 + 4, a1, t1);
+    add(a0, t0);
+    if (m4 + 8 < 16 * I) load(m4 + 8, a0, t0);
+    add(a1, t1);
   }
-  st4_t(at, 16 * I + r, 16 * J + cc, x);
+#pragma unroll
+  for (int i = 0; i < NR; ++i) st4_t(at, 16 * I + r + i, 16 * J + cc, x[i]);
 }
-// y: T_IJ = -(T_II X_J), T_II's columns ascending
-template <int I, int J>
-__device__ __forceinline__ void tile_y(uint32_t at, int r, int cc, float y[4]) {
+// y: T_IJ = -(T_II X_J), T_II's columns ascending (it is zero right of its diagonal)
+template <int NR>
+__device__ __forceinline__ void tile_y(uint32_t at, uint32_t dt, int I, int J, int r, int cc, float (&y)[4][4]) {
 #pragma unroll
-  for (int e = 0; e < 4; ++e) y[e] = 0.f;
+  for (int i = 0; i < NR; ++i)
 #pragma unroll
-  for (int m4 = 0; m4 < 16; m4 += 4) {
-    float ti[4];
-    ld4_t(ti, at, 16 * I + r, 16 * I + m4);
+    for (int e = 0; e < 4; ++e) y[i][e] = 0.f;
+#pragma unroll 1
+  for (int m8 = 0; m8 <= r; m8 += 8) {
+    float ti[2][NR][4], x[2][4][4];
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      float x[4];
-      ld4_t(x, at, 16 * I + m4 + m, 16 * J + cc);
-      const float t_ = m4 + m <= r ? ti[m] : 0.f;
+    for (int q = 0; q < 2; ++q) {
 #pragma unroll
-      for (int e = 0; e < 4; ++e) y[e] = fmaf(t_, x[e], y[e]);
+      for (int i = 0; i < NR; ++i) *reinterpret_cast<uint4*>(ti[q][i]) = lds16(at_d(dt, I, r + i, m8 + 4 * q));
+#pragma unroll
+      for (int m = 0; m < 4; ++m) ld4_t(x[q][m], at, 16 * I + m8 + 4 * q + m, 16 * J + cc);
     }
+#pragma unroll
+    for (int m = 0; m < 8; ++m)
+#pragma unroll
+      for (int i = 0; i < NR; ++i)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) y[i][e] = fmaf(ti[m >> 2][i][3 - (m & 3)], x[m >> 2][m & 3][e], y[i][e]);
   }
 }
-template <int I, int J>
-__device__ __forceinline__ void tile_put(uint32_t at, int r, int cc, const float y[4]) {
-  const float v[4] = {-y[0], -y[1], -y[2], -y[3]};
-  st4_t(at, 16 * I + r, 16 * J + cc, v);
+template <int NR>
+__device__ __forceinline__ void tile_put(uint32_t at, int I, int J, int r, int cc, const float (&y)[4][4]) {
+#pragma unroll
+  for (int i = 0; i < NR; ++i) {
+    const float v[4] = {-y[i][0], -y[i][1], -y[i][2], -y[i][3]};
+    st4_t(at, 16 * I + r + i, 16 * J + cc, v);
+  }
 }
+
+struct Gates {
+  uint32_t a;
+  __device__ __forceinline__ float gamma(int t) const { return __uint_as_float(lds4(a + 4 * t)); }
+  __device__ __forceinline__ float beta(int t) const { return __uint_as_float(lds4(a + 4 * (kC + t))); }
+  __device__ __forceinline__ float beta_eg(int t) const { return __uint_as_float(lds4(a + 4 * (2 * kC + t))); }
+  __device__ __forceinline__ void set(int which, int t, float v) const { sts4(a + 4 * (which * kC + t), __float_as_uint(v)); }
+};
 
 struct Prep {
   static constexpr int oQK = 0;                 // per half of the 128 columns: q rows (8 KB), k rows (8 KB)
   static constexpr int oV = 32768;              // v rows of the two value heads, 16 KB each
   static constexpr int oT = oV + 32768;         // A and T of each, then T in BF16
   static constexpr int szT = kC * kLdT * 4;     // 17408
-  static constexpr int oG = oT + 2 * szT;       // gamma, beta, beta e^gamma of each
+  static constexpr int oD = oT + 2 * szT;       // the diagonal blocks of T of each
+  static constexpr int szD = kC * kLdD * 4;     // 5120
+  static constexpr int oG = oD + 2 * szD;       // gamma, beta, beta e^gamma of each
   static constexpr int oBar = oG + 2 * 3 * kC * 4, smem = oBar + 64 + 1024;
 };
 
@@ -263,46 +347,54 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
   extern __shared__ uint8_t raw[];
   uint8_t* base = align1024(raw);
   const uint32_t sm = sa(base);
-  uint32_t* tptr = reinterpret_cast<uint32_t*>(base + L::oBar + 48);
+  uint32_t* tptr = reinterpret_cast<uint32_t*>(base + L::oBar + 56);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int vh_ = tid >> 7;                                // the value head this warp works for: 0 or 1
   const int w4 = warp & 3;
   const int khead = blockIdx.x, c = blockIdx.y, h = 2 * khead + vh_;
   const int r0 = c * kC, n = min(kC, p.R - r0);
-  const uint32_t bLoad = sm + L::oBar, bK = bLoad + 8, bW = bLoad + 16, bU = bLoad + 24;
+  const uint32_t bLoad = sm + L::oBar, bK = bLoad + 8, bW = bLoad + 16, bU = bLoad + 24;   // W, U: one a value head, 16 on
   if (tid == 0) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) mb_init(bLoad + 8 * i, 1);
+    for (int i = 0; i < 6; ++i) mb_init(bLoad + 8 * i, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   if (warp == 0) tm_alloc(sa(tptr), 256);
-  float* sg = reinterpret_cast<float*>(base + L::oG) + vh_ * 3 * kC;      // gamma
-  float *sb = sg + kC, *sc = sb + kC;                                     // beta, beta e^gamma
+  // gamma, beta, beta e^gamma of a value head, by their shared-memory addresses (through pointers the compiler takes
+  // generic loads, several times as slow as loads of shared memory)
+  const Gates g0{sm + L::oG}, g1{sm + L::oG + 3 * kC * 4}, gm{sm + L::oG + vh_ * 3 * kC * 4};
   const float dtb = p.dt_bias[h], nea = p.neg_exp_a[h];
-  uint8_t* ws = p.ws + ws_head(p.nchunks, h, c);
-  // the conv: a warp takes 32 rows of a channel group (q, k, v of the first and of the second value head); a lane the
-  // columns 2 lane, 2 lane + 1 and those 64 on
-  const int gi = warp >> 1, part = warp & 1;
-  const int grp = gi == 0 ? khead : gi == 1 ? p.kh + khead : 2 * p.kh + 2 * khead + gi - 2;
-  const int ca = grp * 128 + lane * 2, cb = ca + 64;
-  float wv[4][4], rsv[4] = {1.f, 1.f, 1.f, 1.f};
-  {
-    const uint4 ua = *reinterpret_cast<const uint4*>(p.conv_w + (size_t)ca * 4);
-    const uint4 ub = *reinterpret_cast<const uint4*>(p.conv_w + (size_t)cb * 4);
-    const uint32_t u[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+  auto gate_col = [&](int i) { return (i < 2 ? 0 : p.ab_lo) + (i & 1 ? p.vh : 0) + h; };     // a, b, their low parts
+  float ab_scale[4] = {1.f, 1.f, 1.f, 1.f};
+  if (p.ab_rs) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      wv[j][0] = bf16lo(u[2 * j]); wv[j][1] = bf16hi(u[2 * j]);
-      wv[j][2] = bf16lo(u[2 * j + 1]); wv[j][3] = bf16hi(u[2 * j + 1]);
-    }
+    for (int i = 0; i < 4; ++i)
+      if (i < 2 || p.ab_lo) ab_scale[i] = p.ab_rs[gate_col(i)];
+  }
+  uint8_t* ws = p.ws + ws_head(p.nchunks, h, c);
+  // the conv: a warp takes 32 rows of a channel group (q, k, v of the first and of the second value head); sixteen lanes
+  // take sixteen rows, eight of them one half of the group's 128 columns: lane m of the eight holds the columns 2 w, 2 w + 1
+  // of the words w = m, m + 8, m + 16, m + 24. The norm's sum over 32 words in the order of a butterfly (words 16 apart,
+  // 8, 4, 2, 1) then takes its first two steps inside a lane.
+  const int gi = warp >> 1, seg = (warp & 1) * 2 + (lane >> 4), cm = lane & 7, chalf = (lane >> 3) & 1;
+  const int grp = gi == 0 ? khead : gi == 1 ? p.kh + khead : 2 * p.kh + 2 * khead + gi - 2;
+  const int c0 = grp * 128 + chalf * 64 + 2 * cm;        // columns c0 + 16 q, + 1
+  float wv[8][4], rsv[8];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const uint4 u = *reinterpret_cast<const uint4*>(p.conv_w + (size_t)(c0 + 16 * q) * 4);
+    wv[2 * q][0] = bf16lo(u.x); wv[2 * q][1] = bf16hi(u.x); wv[2 * q][2] = bf16lo(u.y); wv[2 * q][3] = bf16hi(u.y);
+    wv[2 * q + 1][0] = bf16lo(u.z); wv[2 * q + 1][1] = bf16hi(u.z); wv[2 * q + 1][2] = bf16lo(u.w); wv[2 * q + 1][3] = bf16hi(u.w);
     if (p.rs) {
-      rsv[0] = p.rs[ca]; rsv[1] = p.rs[ca + 1]; rsv[2] = p.rs[cb]; rsv[3] = p.rs[cb + 1];
+      rsv[2 * q] = p.rs[c0 + 16 * q];
+      rsv[2 * q + 1] = p.rs[c0 + 16 * q + 1];
     }
   }
   __syncthreads();
   const uint32_t t0 = *tptr, mine = t0 + ((uint32_t)(w4 * 32) << 16);
   pdl_wait();
-  if (tid == 0) {
+  PREP_PROBE(0);
+  if (warp == 0 && elect_one()) {
     mb_expect(bLoad, 65536);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {   // (rows past R come as zeros)
@@ -312,111 +404,133 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
       tma_3d(sm + L::oV + 16384 + i * 8192, &tmX, 64 * i, 2 * p.kh + 2 * khead + 1, r0, bLoad);
     }
   }
-  // (the scale of a column applied on load: bf16(x rs))
-  auto scaled = [&](uint32_t a, uint32_t b, float v[4]) {
-    v[0] = bf16lo(a); v[1] = bf16hi(a); v[2] = bf16lo(b); v[3] = bf16hi(b);
-    if (p.rs) {
+  auto unpack = [&](const uint32_t w[4], float v[8], bool scale) {   // (the scale of a column applied on load: bf16(x rs))
 #pragma unroll
-      for (int j = 0; j < 4; ++j) v[j] = round_bf16(v[j] * rsv[j]);
+    for (int q = 0; q < 4; ++q) {
+      v[2 * q] = bf16lo(w[q]);
+      v[2 * q + 1] = bf16hi(w[q]);
+      if (scale) {
+        v[2 * q] *= rsv[2 * q];
+        v[2 * q + 1] *= rsv[2 * q + 1];
+        round2(v[2 * q], v[2 * q + 1]);
+      }
     }
   };
-  float hist[3][4];   // the three rows in front of the warp's first
-  if (part == 0) {
+  float hist[3][8];   // the three rows in front of the lane's first
+  if (seg == 0) {
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-      const int rr = r0 - 3 + i;
-      const __nv_bfloat16* src = rr < 0 ? p.conv_state + (size_t)(3 + rr) * p.C : p.x + (size_t)rr * p.ldx;
-      const uint32_t a = *reinterpret_cast<const uint32_t*>(src + ca), b = *reinterpret_cast<const uint32_t*>(src + cb);
-      if (rr < 0) {   // (rows of the state carry their scale)
-        hist[i][0] = bf16lo(a); hist[i][1] = bf16hi(a); hist[i][2] = bf16lo(b); hist[i][3] = bf16hi(b);
-      } else {
-        scaled(a, b, hist[i]);
-      }
+      const int rr = r0 - 3 + i;       // (rows of the state carry their scale)
+      const __nv_bfloat16* src = (rr < 0 ? p.conv_state + (size_t)(3 + rr) * p.C : p.x + (size_t)rr * p.ldx) + c0;
+      uint32_t w[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) w[q] = *reinterpret_cast<const uint32_t*>(src + 16 * q);
+      unpack(w, hist[i], p.rs && rr >= 0);
     }
   }
   const int tg = tid & 127;
-  if (tg < kC) {   // ---- gates: gamma's increments and beta, a row a thread
-    float gl = 0.f, b = 0.f;
+  if (tg < kC) {   // the gates' inputs a and b, a row a thread (their arithmetic waits until the conv is done)
+    float a = 0.f, bb = 0.f;
     if (tg < n) {
       const __nv_bfloat16* abr = p.ab + (size_t)(r0 + tg) * p.lda;
-      auto ld = [&](int col) {
-        const float x = bf2f(abr[col]);
-        return p.ab_rs ? round_bf16(x * p.ab_rs[col]) : x;
-      };
-      float a = ld(h), bb = ld(p.vh + h);
-      if (p.ab_lo) { a += ld(p.ab_lo + h); bb += ld(p.ab_lo + p.vh + h); }
-      const float xa = a + dtb;
-      const float sp = xa > 20.f ? xa : log1pf(expf(xa));
-      gl = nea * sp;
-      b = round_bf16(1.f / (1.f + expf(-bb)));
-    }
-    sg[tg] = gl;
-    sb[tg] = b;
-  }
-  __syncthreads();
-  if (w4 == 0) {
-    float a0 = sg[2 * lane], a1 = sg[2 * lane + 1], sum = a0 + a1;
+      float v[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-      const float y = __shfl_up_sync(0xffffffffu, sum, o);
-      if (lane >= o) sum += y;
+      for (int i = 0; i < 4; ++i)
+        if (i < 2 || p.ab_lo) v[i] = bf2f(abr[gate_col(i)]) * ab_scale[i];
+      if (p.ab_rs) {
+        round2(v[0], v[1]);
+        round2(v[2], v[3]);
+      }
+      a = v[0];
+      bb = v[1];
+      if (p.ab_lo) { a += v[2]; bb += v[3]; }
     }
-    const float prev = sum - (a0 + a1);
-    sg[2 * lane] = prev + a0;
-    sg[2 * lane + 1] = prev + a0 + a1;
-    sc[2 * lane] = sb[2 * lane] * expf(prev + a0);
-    sc[2 * lane + 1] = sb[2 * lane + 1] * expf(prev + a0 + a1);
+    gm.set(0, tg, a);
+    gm.set(1, tg, bb);
   }
+  PREP_PROBE(1);
   mb_wait(bLoad, 0);
+  PREP_PROBE(2);
   {
-    const uint32_t op = sm + (gi < 2 ? L::oQK + gi * 8192 : L::oV + (gi - 2) * 16384), next = gi < 2 ? 16384 : 8192;
-    auto at2 = [&](int r) { return op + unit_at(r, lane >> 2) + (lane & 3) * 4; };
-    if (part == 1) {
+    const uint32_t op = sm + (gi < 2 ? L::oQK + gi * 8192 + chalf * 16384 : L::oV + (gi - 2) * 16384 + chalf * 8192);
+    auto word = [&](int r, int q) { return op + unit_at(r, 2 * q + (cm >> 2)) + (cm & 3) * 4; };
+    if (seg > 0) {
 #pragma unroll
-      for (int i = 0; i < 3; ++i) scaled(lds4(at2(29 + i)), lds4(at2(29 + i) + next), hist[i]);
+      for (int i = 0; i < 3; ++i) {
+        uint32_t w[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) w[q] = lds4(word(16 * seg - 3 + i, q));
+        unpack(w, hist[i], p.rs != nullptr);
+      }
     }
     __syncthreads();   // (the rows above are overwritten from here on)
-    float s0[4], s1[4], s2[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) { s0[j] = hist[0][j]; s1[j] = hist[1][j]; s2[j] = hist[2][j]; }
     const float qn = gi == 0 ? rsqrtf(128.f) : 1.f;
-#pragma unroll 4
-    for (int i = 0; i < 32; ++i) {
-      const int r = 32 * part + i;
-      const uint32_t a = at2(r);
-      float s3[4], o[4];
-      scaled(lds4(a), lds4(a + next), s3);
+    float s0[8], s1[8], s2[8];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float acc = wv[j][0] * s0[j];
-        acc = fmaf(wv[j][1], s1[j], acc);
-        acc = fmaf(wv[j][2], s2[j], acc);
-        acc = fmaf(wv[j][3], s3[j], acc);
-        o[j] = silu_bf16(round_bf16(acc));
+    for (int j = 0; j < 8; ++j) { s0[j] = hist[0][j]; s1[j] = hist[1][j]; s2[j] = hist[2][j]; }
+#pragma unroll 1
+    for (int i4 = 0; i4 < 16; i4 += 4) {
+      // word q of row r lies in unit (2 q + b) ^ (r & 7): over four rows r & 4 stays, and swaps the row's two 64-byte halves
+      const uint32_t b = cm >> 2, rb = op + (16 * seg + i4) * 128 + (cm & 3) * 4, half0 = rb + (i4 & 4) * 16, half1 = rb + ((i4 & 4) ^ 4) * 16;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = 16 * seg + i4 + i;
+        uint32_t at_[4], w[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) at_[q] = (q < 2 ? half0 : half1) + i * 128 + (((2 * (q & 1)) ^ (i & 2)) + (b ^ (i & 1))) * 16;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) w[q] = lds4(at_[q]);
+        float s3[8], o[8];
+        unpack(w, s3, p.rs != nullptr);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float acc = wv[j][0] * s0[j];
+          acc = fmaf(wv[j][1], s1[j], acc);
+          acc = fmaf(wv[j][2], s2[j], acc);
+          o[j] = fmaf(wv[j][3], s3[j], acc);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) round2(o[2 * q], o[2 * q + 1]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = silu_raw(o[j]);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) w[q] = pack_bf16x2(o[2 * q], o[2 * q + 1]);
+        if (gi < 2) {
+          float v[4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            o[2 * q] = bf16lo(w[q]);
+            o[2 * q + 1] = bf16hi(w[q]);
+            v[q] = o[2 * q] * o[2 * q] + o[2 * q + 1] * o[2 * q + 1];
+          }
+          float h_ = (v[0] + v[2]) + (v[1] + v[3]);
+#pragma unroll
+          for (int d = 4; d > 0; d >>= 1) h_ += __shfl_xor_sync(0xffffffffu, h_, d);
+          h_ += __shfl_xor_sync(0xffffffffu, h_, 8);                     // the two halves
+          const float inv = rsqrtf(h_ + 1e-6f) * qn;
+#pragma unroll
+          for (int q = 0; q < 4; ++q) w[q] = pack_bf16x2(o[2 * q] * inv, o[2 * q + 1] * inv);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) sts4(at_[q], r < n ? w[q] : 0u);      // (rows past R stay zero)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { s0[j] = s1[j]; s1[j] = s2[j]; s2[j] = s3[j]; }
       }
-      if (gi < 2) {
-        const float h0 = warp_sum(o[0] * o[0] + o[1] * o[1]);
-        const float h1 = warp_sum(o[2] * o[2] + o[3] * o[3]);
-        const float inv = rsqrtf(h0 + h1 + 1e-6f) * qn;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) o[j] = o[j] * inv;
-      }
-      sts4(a, r < n ? pack_bf16x2(o[0], o[1]) : 0u);      // (rows past R stay zero)
-      sts4(a + next, r < n ? pack_bf16x2(o[2], o[3]) : 0u);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) { s0[j] = s1[j]; s1[j] = s2[j]; s2[j] = s3[j]; }
     }
   }
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   __syncthreads();
+  PREP_PROBE(3);
   // ---- Q K^T (rows 0 .. 63) and K K^T (rows 64 .. 127): 16 key columns an instruction
-  if (tid == 0) {
+  if (warp == 2 && elect_one()) {
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
       const uint32_t o = sm + L::oQK + (ks >> 2) * 16384 + 32 * (ks & 3);
       umma(t0, op_k(o), op_k(o + 8192), umma_bf16(128, 64), ks > 0);
     }
     umma_commit(bK);
+  }
+  if (warp == 4 && elect_one()) {
     uint8_t* d = p.ws + ws_qk(p.nchunks, p.vh, khead, c);      // q and k for the scan
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -425,138 +539,214 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
     }
     tma_store_commit();
   }
-  if (tg < kC) {   // what the scan reads of the gates
-    const float gC = sg[n - 1];
+  if (tg < kC) {   // ---- gates: gamma's increments and beta, then gamma's sums over the rows
+    const float a = gm.gamma(tg), bb = gm.beta(tg);
+    const float xa = a + dtb;
+    const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+    float gl = nea * sp, b = 1.f / (1.f + expf(-bb));
+    { float none = 0.f; round2(b, none); }
+    if (tg >= n) gl = b = 0.f;
+    gm.set(0, tg, gl);
+    gm.set(1, tg, b);
+  }
+  __syncthreads();
+  if (w4 == 0) {
+    float a0 = gm.gamma(2 * lane), a1 = gm.gamma(2 * lane + 1), sum = a0 + a1;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const float y = __shfl_up_sync(0xffffffffu, sum, o);
+      if (lane >= o) sum += y;
+    }
+    const float prev = sum - (a0 + a1);
+    gm.set(0, 2 * lane, prev + a0);
+    gm.set(0, 2 * lane + 1, prev + a0 + a1);
+    gm.set(2, 2 * lane, gm.beta(2 * lane) * expf(prev + a0));
+    gm.set(2, 2 * lane + 1, gm.beta(2 * lane + 1) * expf(prev + a0 + a1));
+  }
+  __syncthreads();
+  if (tg < kC) {   // what the scan reads of them
+    const float gC = gm.gamma(n - 1), gr = gm.gamma(tg);
     float* G = reinterpret_cast<float*>(ws + kWsG);
-    G[tg] = tg < n ? expf(gC - sg[tg]) : 0.f;
-    G[kC + tg] = expf(sg[tg]);
+    G[tg] = tg < n ? expf(gC - gr) : 0.f;
+    G[kC + tg] = expf(gr);
     if (tg == 0) G[2 * kC] = expf(gC);
   }
-  // beta v over the raw v rows
-  const uint32_t sv = sm + L::oV + vh_ * 16384;
-#pragma unroll
-  for (int i = 0; i < kC * (kD / 8) / 128; ++i) {
-    const int e = tg + 128 * i, half = e >> 9, t = (e >> 3) & 63;
-    const uint32_t at = sv + half * 8192 + unit_at(t, e & 7);
-    const uint4 x = lds16(at);
-    const float bi = sb[t];
-    sts16(at, make_uint4(pack_bf16x2(bi * bf16lo(x.x), bi * bf16hi(x.x)), pack_bf16x2(bi * bf16lo(x.y), bi * bf16hi(x.y)),
-                         pack_bf16x2(bi * bf16lo(x.z), bi * bf16hi(x.z)), pack_bf16x2(bi * bf16lo(x.w), bi * bf16hi(x.w))));
-  }
+  PREP_PROBE(4);
   mb_wait(bK, 0);
   tm_after();
-  const uint32_t at = sm + L::oT + vh_ * L::szT;
-  {
-    const int t = tg & 63;
-    const float gt = sg[t];
-    // a row of the product, 16 columns at a time
+  PREP_PROBE(5);
+  const uint32_t at = sm + L::oT + vh_ * L::szT, sv = sm + L::oV + vh_ * 16384;
+  // sixteen columns from 16 q of a row of the product and e^(gamma_t - gamma_i) of them. (The exponentials are kept away from
+  // the conditions on their use: a branch around each would take them one after another.)
+  auto load_acc = [&](int q, float acc[16]) { tm_ld16(acc, mine + 16 * q); tm_ld_wait(); };
+  auto decays = [&](const Gates& g, int t, int q, float ex[16]) {
+    const float gt = g.gamma(t);
 #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint4 w = lds16(g.a + (16 * q + 4 * i) * 4);
+      ex[4 * i] = __uint_as_float(w.x); ex[4 * i + 1] = __uint_as_float(w.y);
+      ex[4 * i + 2] = __uint_as_float(w.z); ex[4 * i + 3] = __uint_as_float(w.w);
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      ex[i] = expf(gt - ex[i]);
+      asm volatile("" : "+f"(ex[i]));
+    }
+  };
+  auto scale = [&](uint4 x, float c) {
+    return make_uint4(pack_bf16x2(c * bf16lo(x.x), c * bf16hi(x.x)), pack_bf16x2(c * bf16lo(x.y), c * bf16hi(x.y)),
+                      pack_bf16x2(c * bf16lo(x.z), c * bf16hi(x.z)), pack_bf16x2(c * bf16lo(x.w), c * bf16hi(x.w)));
+  };
+  // units first + lanes * i of the two v operands, eight loads in flight (one at a time, a load's way through the shared
+  // memory is all a warp waits for)
+  auto scale_v = [&](int first, int lanes, int from, int count) {
+#pragma unroll 1
+    for (int i8 = from; i8 < from + count; i8 += 8) {
+      uint32_t a[8];
+      uint4 x[8];
+      float b[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int e = first + lanes * (i8 + i), v = e >> 10, half = (e >> 9) & 1, t = (e >> 3) & 63;
+        a[i] = sm + L::oV + v * 16384 + half * 8192 + unit_at(t, e & 7);
+        x[i] = lds16(a[i]);
+        b[i] = (v ? g1 : g0).beta(t);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sts16(a[i], scale(x[i], b[i]));
+    }
+  };
+  if (warp == 4 || warp == 5) {
+    // ---- P of both value heads (their products are the same): rows 0 .. 31 and 32 .. 63, staged where the q rows were
+    const int t = tid & 63;
+    if (warp == 4) tma_store_read();   // q and k have left
+    asm volatile("bar.sync 4, 64;" ::: "memory");
+#pragma unroll 1
     for (int q = 0; q < 4; ++q) {
-      float acc[16], g[16];
-      tm_ld16(acc, mine + 16 * q);
+      float acc[16];
+      load_acc(q, acc);
+#pragma unroll 1
+      for (int v = 0; v < 2; ++v) {
+        uint32_t w[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (q < 2 || warp == 5) {     // (rows 0 .. 31 have nothing in columns 32 .. 63)
+          float ex[16];
+          decays(v ? g1 : g0, t, q, ex);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const uint4 w = lds16(sa(sg) + (16 * q + 4 * i) * 4);
-        g[4 * i] = __uint_as_float(w.x); g[4 * i + 1] = __uint_as_float(w.y);
-        g[4 * i + 2] = __uint_as_float(w.z); g[4 * i + 3] = __uint_as_float(w.w);
-      }
-      tm_ld_wait();
-      if (w4 < 2) {     // P
-#pragma unroll
-        for (int u = 0; u < 2; ++u) {
-          uint32_t w[4];
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const int e = 8 * u + 2 * i, col = 16 * q + e;
-            const float m0 = (col <= t) ? expf(gt - g[e]) : 0.f, m1 = (col + 1 <= t) ? expf(gt - g[e + 1]) : 0.f;
-            w[i] = pack_bf16x2(m0 * acc[e], m1 * acc[e + 1]);
+          for (int i = 0; i < 8; ++i) {
+            const int col = 16 * q + 2 * i;
+            w[i] = pack_bf16x2((col <= t ? ex[2 * i] : 0.f) * acc[2 * i], (col + 1 <= t ? ex[2 * i + 1] : 0.f) * acc[2 * i + 1]);
           }
-          *reinterpret_cast<uint4*>(ws + kWsP + unit_at(t, 2 * q + u)) = make_uint4(w[0], w[1], w[2], w[3]);
         }
-      } else {          // A
-        const float bt = sb[t];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          float a[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const int e = 4 * i + j, col = 16 * q + e;
-            a[j] = (col < t && t < n) ? bt * expf(gt - g[e]) * acc[e] : 0.f;
-          }
-          // (zeros on and above the diagonal: T takes that half below)
-          sts16(at_a(at, t, 16 * q + 4 * i), make_uint4(__float_as_uint(a[0]), __float_as_uint(a[1]), __float_as_uint(a[2]), __float_as_uint(a[3])));
-        }
+        const uint32_t o = sm + L::oQK + v * 16384;
+        sts16(o + unit_at(t, 2 * q), make_uint4(w[0], w[1], w[2], w[3]));
+        sts16(o + unit_at(t, 2 * q + 1), make_uint4(w[4], w[5], w[6], w[7]));
       }
     }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    asm volatile("bar.sync 4, 64;" ::: "memory");
+    if (warp == 4) {
+      if (elect_one()) {
+#pragma unroll
+        for (int v = 0; v < 2; ++v) tma_store(p.ws + ws_head(p.nchunks, 2 * khead + v, c) + kWsP, sm + L::oQK + v * 16384, 8192);
+        tma_store_commit();
+      }
+      tma_store_read();
+    }
+  } else if (w4 >= 2) {
+    // ---- A: a row a lane (below the diagonal: what lands on and above it is T's, written later; rows past R have beta 0)
+    const int t = tid & 63;
+    const float bt = gm.beta(t);
+#pragma unroll 1
+    for (int q = 0; q < (w4 == 2 ? 2 : 4); ++q) {
+      float acc[16], ex[16];
+      load_acc(q, acc);
+      decays(gm, t, q, ex);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) ex[i] = bt * ex[i] * acc[i];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        sts16(at_a(at, t, 16 * q + 4 * i), make_uint4(__float_as_uint(ex[4 * i]), __float_as_uint(ex[4 * i + 1]), __float_as_uint(ex[4 * i + 2]), __float_as_uint(ex[4 * i + 3])));
+    }
+  } else {
+    // ---- warps 0, 1: beta v of the first value head over the raw v rows (the second's: warps 6, 7, beside the inverse)
+    scale_v(tid, 64, 0, kC * (kD / 8) / 64);
   }
-  if (tid == 0) tma_store_read();   // q and k have left
+  PREP_PROBE(6);
+  if (warp != 4 && warp != 5) asm volatile("bar.sync 3, 192;" ::: "memory");      // A is whole
+  if (warp >= 4) {
+    if (warp >= 6) scale_v(1024 + (tid & 63), 64, 0, kC * (kD / 8) / 64);
+    bar_half(1);                       // P has left
+    // ---- beta e^gamma k of both value heads, the second's where the q rows were, then the first's in place
+    uint32_t a[8];
+    uint4 x[8];
+    float c0[8], c1[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int e = (tid & 127) + 128 * i, half = e >> 9, t = (e >> 3) & 63;
+      a[i] = sm + L::oQK + half * 16384 + 8192 + unit_at(t, e & 7);
+      x[i] = lds16(a[i]);
+      c0[i] = g0.beta_eg(t);
+      c1[i] = g1.beta_eg(t);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      sts16(a[i] - 8192, scale(x[i], c1[i]));
+      sts16(a[i], scale(x[i], c0[i]));
+    }
+  } else if (warp < 4) {
+    // ---- warps 0-3: T = (I + A)^-1, lanes 0-15 for the first value head, 16-31 for the second
+    PREP_PROBE(7);
+    const int hh = lane >> 4, cl = lane & 15;
+    const uint32_t ah = sm + L::oT + hh * L::szT, dh = sm + L::oD + hh * L::szD;
+    {
+      // diagonal blocks, a warp each, lane -> column: T[t][j] = -sum_{i = j}^{t - 1} A[t][i] T[i][j], i ascending, row i's value
+      // in the lane when step i needs it
+      const int b0 = 16 * w4;
+      float s_[16];
+#pragma unroll
+      for (int t = 0; t < 16; ++t) s_[t] = 0.f;
+#pragma unroll
+      for (int i4 = 0; i4 < 16; i4 += 4) {
+        float a[16][4];
+#pragma unroll
+        for (int t = i4 + 1; t < 16; ++t) ld4_a(a[t], ah, b0 + t, b0 + i4);
+#pragma unroll
+        for (int i = i4; i < (i4 == 12 ? 15 : i4 + 4); ++i) {
+          const float tij = i == cl ? 1.f : -s_[i];           // (columns right of the diagonal: s_ is still 0)
+#pragma unroll
+          for (int t = i + 1; t < 16; ++t) s_[t] = fmaf(a[t][i - i4], tij, s_[t]);
+        }
+      }
+      bar_half(0);
+#pragma unroll
+      for (int t = 0; t < 16; ++t) {
+        const uint32_t v = __float_as_uint(t < cl ? 0.f : t == cl ? 1.f : -s_[t]);
+        if (t >= cl) sts4(at_t(ah, b0 + t, b0 + cl), v);
+        sts4(at_d(dh, w4, t, cl ^ 3), v);
+      }
+      bar_half(0);
+    }
+    // block rows 1, 2, 3: block column 0 by warps 0 and 1 (two rows a lane), 1 by warp 2, 2 by warp 3 (four)
+    const int cc = (cl & 3) * 4, r = w4 < 2 ? 8 * w4 + 2 * (cl >> 2) : cl & 12, J = w4 < 2 ? 0 : w4 - 1;
+    float y[4][4];
+    PREP_PROBE(16);
+#pragma unroll 1
+    for (int I = 1; I < 4; ++I) {
+      if (w4 < 2) tile_x<2>(ah, dh, I, 0, r, cc); else if (J < I) tile_x<4>(ah, dh, I, J, r, cc);
+      if (I == 3) PREP_PROBE(17);
+      bar_half(0);
+      if (I == 3) PREP_PROBE(18);
+      if (w4 < 2) tile_y<2>(ah, dh, I, 0, r, cc, y); else if (J < I) tile_y<4>(ah, dh, I, J, r, cc, y);
+      bar_half(0);
+      if (w4 < 2) tile_put<2>(ah, I, 0, r, cc, y); else if (J < I) tile_put<4>(ah, I, J, r, cc, y);
+      bar_half(0);
+      if (I < 3) PREP_PROBE(18 + I);
+    }
+  }
   __syncthreads();
-  // beta e^gamma k of both value heads: the second's where the q rows were, then the first's in place
-#pragma unroll
-  for (int i = 0; i < kC * (kD / 8) / 256; ++i) {
-    const int e = tid + 256 * i, half = e >> 9, t = (e >> 3) & 63;
-    const uint32_t a = sm + L::oQK + half * 16384 + 8192 + unit_at(t, e & 7);
-    const uint4 x = lds16(a);
-    const float* sc0 = reinterpret_cast<const float*>(base + L::oG) + 2 * kC;
-    const float c0 = sc0[t], c1 = sc0[3 * kC + t];
-    sts16(a - 8192, make_uint4(pack_bf16x2(c1 * bf16lo(x.x), c1 * bf16hi(x.x)), pack_bf16x2(c1 * bf16lo(x.y), c1 * bf16hi(x.y)),
-                               pack_bf16x2(c1 * bf16lo(x.z), c1 * bf16hi(x.z)), pack_bf16x2(c1 * bf16lo(x.w), c1 * bf16hi(x.w))));
-    sts16(a, make_uint4(pack_bf16x2(c0 * bf16lo(x.x), c0 * bf16hi(x.x)), pack_bf16x2(c0 * bf16lo(x.y), c0 * bf16hi(x.y)),
-                        pack_bf16x2(c0 * bf16lo(x.z), c0 * bf16hi(x.z)), pack_bf16x2(c0 * bf16lo(x.w), c0 * bf16hi(x.w))));
-  }
-  // ---- T = (I + A)^-1. Diagonal blocks, a warp each, lane -> column: T[t][j] = -sum_{i = j}^{t - 1} A[t][i] T[i][j], i
-  // ascending, row i's value in the lane when step i needs it
-  {
-    const int b0 = 16 * w4, jl = lane & 15;
-    float s_[16];
-#pragma unroll
-    for (int t = 0; t < 16; ++t) s_[t] = 0.f;
-#pragma unroll
-    for (int il = 0; il < 15; ++il) {
-      const float tij = il == jl ? 1.f : -s_[il];
-      const bool on = il >= jl;
-#pragma unroll
-      for (int t = il + 1; t < 16; ++t) {
-        const float upd = fmaf(*reinterpret_cast<const float*>(base + L::oT + vh_ * L::szT + ((b0 + t) * kLdT + b0 + il) * 4), tij, s_[t]);
-        s_[t] = on ? upd : s_[t];
-      }
-    }
-    __syncthreads();
-    if (lane < 16) {
-      float* T = reinterpret_cast<float*>(base + L::oT + vh_ * L::szT);
-#pragma unroll
-      for (int t = 0; t < 16; ++t)
-        if (t >= jl) T[(63 - (b0 + t)) * kLdT + 63 - (b0 + jl)] = t == jl ? 1.f : -s_[t];
-    }
-    __syncthreads();
-  }
-  {
-    const int r = (tid & 63) >> 2, cc = (tid & 3) * 4;
-    const bool lo = w4 < 2;
-    float y[4], z[4];
-    if (lo) tile_x<1, 0>(at, r, cc);
-    __syncthreads();
-    if (lo) tile_y<1, 0>(at, r, cc, y);
-    __syncthreads();
-    if (lo) tile_put<1, 0>(at, r, cc, y);
-    __syncthreads();
-    if (lo) tile_x<2, 0>(at, r, cc); else tile_x<2, 1>(at, r, cc);
-    __syncthreads();
-    if (lo) tile_y<2, 0>(at, r, cc, y); else tile_y<2, 1>(at, r, cc, y);
-    __syncthreads();
-    if (lo) tile_put<2, 0>(at, r, cc, y); else tile_put<2, 1>(at, r, cc, y);
-    __syncthreads();
-    if (lo) tile_x<3, 0>(at, r, cc);
-    else { tile_x<3, 1>(at, r, cc); tile_x<3, 2>(at, r, cc); }
-    __syncthreads();
-    if (lo) tile_y<3, 0>(at, r, cc, y);
-    else { tile_y<3, 1>(at, r, cc, y); tile_y<3, 2>(at, r, cc, z); }
-    __syncthreads();
-    if (lo) tile_put<3, 0>(at, r, cc, y);
-    else { tile_put<3, 1>(at, r, cc, y); tile_put<3, 2>(at, r, cc, z); }
-    __syncthreads();
-  }
+  PREP_PROBE(8);
   // ---- T in BF16 over A / T (through registers), K-contiguous rows
+  const uint32_t sT = at;
   {
     uint4 w[4];
 #pragma unroll
@@ -566,75 +756,98 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
 #pragma unroll
       for (int q = 0; q < 2; ++q) ld4_t(a + 4 * q, at, t, 8 * u + 4 * q);
 #pragma unroll
-      for (int q = 0; q < 8; ++q) a[q] = 8 * u + q <= t ? a[q] : 0.f;
-      w[i] = make_uint4(pack_bf16x2(a[0], a[1]), pack_bf16x2(a[2], a[3]), pack_bf16x2(a[4], a[5]), pack_bf16x2(a[6], a[7]));
+      for (int q = 0; q < 8; ++q) a[q] = 8 * u + (q ^ 3) <= t ? a[q] : 0.f;       // (a[q]: column 8 u + (q ^ 3))
+      w[i] = make_uint4(pack_bf16x2(a[3], a[2]), pack_bf16x2(a[1], a[0]), pack_bf16x2(a[7], a[6]), pack_bf16x2(a[5], a[4]));
     }
-    __syncthreads();
+    bar_half(vh_);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int e = tg + 128 * i;
-      sts16(sm + L::oT + vh_ * 8192 + unit_at(e >> 3, e & 7), w[i]);
+      sts16(sT + unit_at(e >> 3, e & 7), w[i]);
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    __syncthreads();
+    bar_half(vh_);
   }
-  // ---- W = T (beta e^gamma K), then U = T (beta V), both value heads side by side (128 columns each)
+  PREP_PROBE(9);
+  // ---- W = T (beta e^gamma K), then U = T (beta V): each value head its products, in 128 columns of its own
   const int t = w4 * 16 + lane;      // the chunk row of lanes 0-15
   const uint32_t acc = mine + 128 * vh_;
   constexpr uint32_t i2 = umma_bf16(64, 128) | kBmn;
-  if (tid == 0) {
-    tm_after();
-#pragma unroll
-    for (int v = 0; v < 2; ++v)
-#pragma unroll
-      for (int ks = 0; ks < 4; ++ks)
-        umma(t0 + 128 * v, op_k(sm + L::oT + v * 8192 + 32 * ks),
-             op_mn(sm + L::oQK + (v ? 0 : 8192) + ks * 2048, 16384), i2, ks > 0);
-    umma_commit(bW);
-  }
-  mb_wait(bW, 0);
   tm_after();
-  {
-    uint4 w[16];
+  if (w4 == 0 && elect_one()) {
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-      float x[16];
-      tm_ld16(x, acc + 16 * q);
-      tm_ld_wait();
-#pragma unroll
-      for (int u = 0; u < 2; ++u)
-        w[2 * q + u] = make_uint4(pack_bf16x2(x[8 * u], x[8 * u + 1]), pack_bf16x2(x[8 * u + 2], x[8 * u + 3]),
-                                  pack_bf16x2(x[8 * u + 4], x[8 * u + 5]), pack_bf16x2(x[8 * u + 6], x[8 * u + 7]));
-    }
-    __syncthreads();      // the accumulators are read: U takes them
-    if (tid == 0) {
-      tm_after();
-#pragma unroll
-      for (int v = 0; v < 2; ++v)
-#pragma unroll
-        for (int ks = 0; ks < 4; ++ks)
-          umma(t0 + 128 * v, op_k(sm + L::oT + v * 8192 + 32 * ks), op_mn(sm + L::oV + v * 16384 + ks * 2048, 8192), i2, ks > 0);
-      umma_commit(bU);
-    }
-    if (lane < 16) {
-#pragma unroll
-      for (int u = 0; u < 16; ++u) *reinterpret_cast<uint4*>(ws + kWsW + (u >> 3) * 8192 + unit_at(t, u & 7)) = w[u];
-    }
+    for (int ks = 0; ks < 4; ++ks)
+      umma(t0 + 128 * vh_, op_k(sT + 32 * ks), op_mn(sm + L::oQK + (vh_ ? 0 : 8192) + ks * 2048, 16384), i2, ks > 0);
+    umma_commit(bW + 16 * vh_);
   }
-  mb_wait(bU, 0);
+  jitter();
+  mb_wait(bW + 16 * vh_, 0);
   tm_after();
+  PREP_PROBE(10);
+  // W to where its operand beta e^gamma k was; once the accumulators are read, U takes them
+  const uint32_t sk = sm + L::oQK + (vh_ ? 0 : 8192);
+#pragma unroll 1
+  for (int q2 = 0; q2 < 8; q2 += 2) {
+    float x[2][16];
 #pragma unroll
-  for (int q = 0; q < 8; ++q) {
-    float a[16];
-    tm_ld16(a, acc + 16 * q);
+    for (int i = 0; i < 2; ++i) tm_ld16(x[i], acc + 16 * (q2 + i));
     tm_ld_wait();
     if (lane < 16) {
 #pragma unroll
-      for (int u = 0; u < 4; ++u)
-        *reinterpret_cast<float4*>(ws + kWsU + (q >> 1) * 8192 + unit_at(t, (4 * q + u) & 7)) =
-            make_float4(a[4 * u], a[4 * u + 1], a[4 * u + 2], a[4 * u + 3]);
+      for (int u = 0; u < 4; ++u) {
+        const float* v = x[u >> 1] + 8 * (u & 1);
+        sts16(sk + (q2 >> 2) * 16384 + unit_at(t, (2 * q2 + u) & 7),
+              make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]), pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7])));
+      }
     }
   }
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  bar_half(vh_);
+  if (w4 == 0) {
+    tm_after();
+    if (elect_one()) {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) umma(t0 + 128 * vh_, op_k(sT + 32 * ks), op_mn(sv + ks * 2048, 8192), i2, ks > 0);
+      umma_commit(bU + 16 * vh_);
+      tma_store(ws + kWsW, sk, 8192);
+      tma_store(ws + kWsW + 8192, sk + 16384, 8192);
+      tma_store_commit();
+    }
+    tma_store_read();
+  }
+  PREP_PROBE(11);
+  jitter();
+  mb_wait(bU + 16 * vh_, 0);
+  tm_after();
+  bar_half(vh_);                        // W has left, and U's operand beta v is done with
+  PREP_PROBE(12);
+#pragma unroll 1
+  for (int q2 = 0; q2 < 8; q2 += 2) {
+    float a[2][16];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) tm_ld16(a[i], acc + 16 * (q2 + i));
+    tm_ld_wait();
+    if (lane < 16) {
+      const uint32_t o = q2 < 4 ? sv + (q2 >> 1) * 8192 : sk + ((q2 >> 1) & 1) * 16384;
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const float* v = a[u >> 2] + 4 * (u & 3);
+        sts16(o + unit_at(t, u), make_uint4(__float_as_uint(v[0]), __float_as_uint(v[1]), __float_as_uint(v[2]), __float_as_uint(v[3])));
+      }
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  bar_half(vh_);
+  if (w4 == 0) {
+    if (elect_one()) {
+      tma_store(ws + kWsU, sv, 16384);
+      tma_store(ws + kWsU + 16384, sk, 8192);
+      tma_store(ws + kWsU + 24576, sk + 16384, 8192);
+      tma_store_commit();
+    }
+    tma_store_read();
+  }
+  PREP_PROBE(13);
   __syncthreads();
   if (warp == 0) tm_dealloc(t0, 256);
 }
@@ -642,12 +855,15 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
 // ------------------------------------------------------------------------------------------------- scan + output
 // A block owns VB rows of one head's state for the whole run (rows of S do not depend on each other) and steps through
 // the chunks: S0 = S in BF16 pairs hi + lo; V = U - W S0^T; O = e^gamma (Q S0^T) + P V; S = e^gamma_last S0 + (D V)^T K.
-// N of every product is the block's VB state rows; M is the chunk's rows (64), for S^T the 128 key columns.
+// Only S0 -> V -> S is a chain; the output hangs beside it. Warps 0-3 carry the state; warps 4-7 write the output behind
+// them (two chunks' accumulators, so they do not hold the state up). Warp 8 issues every product, in the order the chain
+// wants them: W S0^T; Q S0^T while V is made; the update of S; P V while the next S0 is made -- a product's operands cross
+// the shared memory's port at some 110 bytes a clock, so two products at a time would only slow each other down. It also
+// brings the operands of the chunk after the next. No block waits for another.
 //
-// Accumulators: an M = 128 product leaves its row m in TMEM row m, an M = 64 product its rows 16 w .. 16 w + 15 in the
-// first 16 of warp w's 32 TMEM rows. So a lane of warps 0-3 holds a key column of S, then (lanes 0-15) a row of V.
-// Warps 0-3 carry the state from chunk to chunk; warps 4-7 write the output behind them (two chunks' accumulators, so
-// they do not hold the state up), and a lane of theirs brings the operands of the chunk after the next.
+// N of every product is the block's VB state rows; M is the chunk's rows (64), for S^T the 128 key columns. An M = 128
+// product leaves its row m in TMEM row m, an M = 64 product its rows 16 w .. 16 w + 15 in the first 16 of warp w's 32 TMEM
+// rows. So a lane of warps 0-3 holds a key column of S, then (lanes 0-15) a row of V.
 struct ScanArgs {
   float* state;           // [vh][D][D]
   __nv_bfloat16* out;     // [R][vh][D]
@@ -668,24 +884,27 @@ struct Scan {
   static constexpr int slot = oG + 1024;
   static constexpr int oHi = 2 * slot, oLo = oHi + kD * RB;          // S0 [D][VB]
   static constexpr int oDh = oLo + kD * RB, oDl = oDh + kC * RB, oV = oDl + kC * RB;   // D V hi, lo, V [C][VB]
-  static constexpr int oBar = oV + kC * RB, smem = oBar + 128 + 1024;
-  static constexpr int tS = 0, tW = VB, tQ = 2 * VB, tP = 4 * VB;    // accumulators, VB columns each: S^T, W S0^T, Q S0^T x 2, P V x 2
+  static constexpr int oO = oV + kC * RB;                            // a chunk's output on its way out [C][VB]
+  static constexpr int oBar = oO + kC * RB, smem = oBar + 128 + 1024;
+  static constexpr int tS = 0, tQ = VB, tP = 3 * VB, tW = 5 * VB;    // accumulators, VB columns each: S^T, Q S0^T x 2, P V x 2, W S0^T
   static constexpr int cols = VB == 64 ? 512 : 256;
+  static constexpr int threads = 9 * 32;
 };
 
 template <int VB>
-__global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_constant__ ScanArgs p) {
+__global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(const __grid_constant__ CUtensorMap tmO,
+                                                                            const __grid_constant__ ScanArgs p) {
   using L = Scan<VB>;
   constexpr int RB = L::RB, UN = RB / 16, NG = VB / 16;
   extern __shared__ uint8_t raw[];
   uint8_t* base = align1024(raw);
   const uint32_t sm = sa(base);
-  uint32_t* tptr = reinterpret_cast<uint32_t*>(base + L::oBar + 96);
+  uint32_t* tptr = reinterpret_cast<uint32_t*>(base + L::oBar + 120);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int h = blockIdx.y, vb = blockIdx.x * VB, khead = h / (p.vh / p.kh);
   // a barrier per slot where a waiter may fall behind: a phase cannot pass before its waiters have seen the one before
-  const uint32_t full = sm + L::oBar, doneQ = full + 16, doneP = doneQ + 16, outFree = doneP + 16, doneA = outFree + 16,
-                 doneS = doneA + 8;
+  const uint32_t full = sm + L::oBar, doneQ = full + 16, doneP = doneQ + 16, outFree = doneP + 16, readyS0 = outFree + 16,
+                 readyV = readyS0 + 8, doneW = readyV + 8, doneS = doneW + 8;
   if (tid == 0) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -694,7 +913,9 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
       mb_init(doneP + 8 * i, 1);
       mb_init(outFree + 8 * i, 4);
     }
-    mb_init(doneA, 1);
+    mb_init(readyS0, 128);
+    mb_init(readyV, 128);
+    mb_init(doneW, 1);
     mb_init(doneS, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
@@ -702,11 +923,10 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
   __syncthreads();
   const uint32_t t0 = *tptr;
   const uint32_t mine = t0 + ((uint32_t)((warp & 3) * 32) << 16);     // a warp reads and writes its own 32 rows
-  const int t = (warp & 3) * 16 + lane;                               // the chunk row of lanes 0-15
+  const int w4 = warp & 3, t = w4 * 16 + lane;                        // the chunk row of lanes 0-15
   pdl_wait();
   const int nc = p.nchunks;
   const uint8_t* wsh = p.ws + ws_head(nc, h, 0);
-  const uint8_t* wqk = p.ws + ws_qk(nc, p.vh, khead, 0);
   if (warp < 4) {   // ------------------------------------------------------------------------------ the state
     float* st = p.state + ((size_t)h * kD + vb) * kD + tid;
     float S[NG][16];
@@ -714,28 +934,21 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
     for (int g = 0; g < NG; ++g)
 #pragma unroll
       for (int i = 0; i < 16; ++i) S[g][i] = st[(16 * g + i) * kD];
+#pragma unroll 1
     for (int c = 0; c < nc; ++c) {
-      const int s = c & 1, n = min(kC, p.R - c * kC);
+      const int s = c & 1;
       const uint32_t slot = sm + s * L::slot;
       if (tid == 0) WY_PROBE(c, 0);
       jitter();
       mb_wait(full + 8 * s, (c >> 1) & 1);
       if (tid == 0) WY_PROBE(c, 1);
-      const float eC = *reinterpret_cast<const float*>(base + s * L::slot + L::oG + 512);
+      const float eC = __uint_as_float(lds4(slot + L::oG + 512));
       // S0 in BF16 pairs, a row of shared memory per key column; e^gamma_last S0 is where the update starts
 #pragma unroll
       for (int g = 0; g < NG; ++g) {
         uint32_t hi[8], lo[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const float x0 = S[g][2 * i], x1 = S[g][2 * i + 1];
-          const __nv_bfloat16 h0 = __float2bfloat16_rn(x0), h1 = __float2bfloat16_rn(x1);
-          __nv_bfloat162 hh;
-          hh.x = h0;
-          hh.y = h1;
-          hi[i] = *reinterpret_cast<uint32_t*>(&hh);
-          lo[i] = pack_bf16x2(x0 - __bfloat162float(h0), x1 - __bfloat162float(h1));
-        }
+        for (int i = 0; i < 8; ++i) split2(S[g][2 * i], S[g][2 * i + 1], hi[i], lo[i]);
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
           const uint32_t at = unit_at<UN>(tid, 2 * g + u);
@@ -747,58 +960,36 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
         tm_st16(mine + L::tS + 16 * g, S[g]);
       }
       to_tensor();
-      bar_state();
-      constexpr uint32_t i64 = umma_bf16(64, VB) | kBmn;
-      if (tid == 0) {
-        tm_after();
-        WY_PROBE(c, 2);
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {   // W S0^T: hi then lo of every 16 key columns
-          const uint64_t a = op_k(slot + L::oW + (ks >> 2) * 8192 + 32 * (ks & 3));
-          umma(t0 + L::tW, a, op_mn<RB>(sm + L::oHi + ks * 16 * RB), i64, ks > 0);
-          umma(t0 + L::tW, a, op_mn<RB>(sm + L::oLo + ks * 16 * RB), i64, 1);
-        }
-        umma_commit(doneA);
-        if (c >= 2) mb_wait(outFree + 8 * s, ((c >> 1) - 1) & 1);
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks)     // Q S0^T: hi
-          umma(t0 + L::tQ + s * VB, op_k(slot + L::oQ + (ks >> 2) * 8192 + 32 * (ks & 3)),
-               op_mn<RB>(sm + L::oHi + ks * 16 * RB), i64, ks > 0);
-        umma_commit(doneQ + 8 * s);
-        WY_PROBE(c, 3);
-      }
-      mb_wait(doneA, c & 1);
+      mb_arrive(readyS0);
+      if (tid == 0) WY_PROBE(c, 2);
+      jitter();
+      mb_wait(doneW, c & 1);
       tm_after();
-      if (tid == 0) WY_PROBE(c, 4);
+      if (tid == 0) WY_PROBE(c, 3);
+      // V = U - W S0^T (row t), D V in BF16 pairs, V in BF16. (Rows past R: the decay is 0, and no row of P reads them.)
       float acc[NG][16];
 #pragma unroll
       for (int g = 0; g < NG; ++g) tm_ld16(acc[g], mine + L::tW + 16 * g);   // (whole warps execute TMEM loads)
       tm_ld_wait();
-      if (lane < 16) {   // V = U - W S0^T (row t), D V in BF16 pairs, V in BF16
-        const bool on = t < n;
-        const float dec = *reinterpret_cast<const float*>(base + s * L::slot + L::oG + 4 * t);
-        uint4 uu[NG][4];
-#pragma unroll
-        for (int g = 0; g < NG; ++g)
-#pragma unroll
-          for (int q = 0; q < 4; ++q) uu[g][q] = lds16(slot + L::oU + (g >> 1) * 8192 + unit_at(t, (g & 1) * 4 + q));
+      if (lane < 16) {
+        const float dec = __uint_as_float(lds4(slot + L::oG + 4 * t));
 #pragma unroll
         for (int g = 0; g < NG; ++g) {
+          float u[16];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const uint4 w = lds16(slot + L::oU + (g >> 1) * 8192 + unit_at(t, (g & 1) * 4 + q));
+            u[4 * q] = __uint_as_float(w.x); u[4 * q + 1] = __uint_as_float(w.y);
+            u[4 * q + 2] = __uint_as_float(w.z); u[4 * q + 3] = __uint_as_float(w.w);
+          }
 #pragma unroll
           for (int un = 0; un < 2; ++un) {
             uint32_t dh[4], dl[4], vn[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-              const uint4 w = uu[g][2 * un + (i >> 1)];
-              const float u0 = __uint_as_float(i & 1 ? w.z : w.x), u1 = __uint_as_float(i & 1 ? w.w : w.y);
-              const float x0 = on ? u0 - acc[g][8 * un + 2 * i] : 0.f, x1 = on ? u1 - acc[g][8 * un + 2 * i + 1] : 0.f;
-              const float d0 = on ? __fmul_rn(x0, dec) : 0.f, d1 = on ? __fmul_rn(x1, dec) : 0.f;
-              const __nv_bfloat16 h0 = __float2bfloat16_rn(d0), h1 = __float2bfloat16_rn(d1);
-              __nv_bfloat162 hh;
-              hh.x = h0;
-              hh.y = h1;
-              dh[i] = *reinterpret_cast<uint32_t*>(&hh);
-              dl[i] = pack_bf16x2(d0 - __bfloat162float(h0), d1 - __bfloat162float(h1));
+              const int e = 8 * un + 2 * i;
+              const float x0 = u[e] - acc[g][e], x1 = u[e + 1] - acc[g][e + 1];
+              split2(__fmul_rn(x0, dec), __fmul_rn(x1, dec), dh[i], dl[i]);
               vn[i] = pack_bf16x2(x0, x1);
             }
             const uint32_t at = unit_at<UN>(t, 2 * g + un);
@@ -809,11 +1000,64 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
         }
       }
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-      bar_state();
-      if (tid == 0) {
-        WY_PROBE(c, 5);
-        tm_after();
-        constexpr uint32_t iS = umma_bf16(128, VB) | kAmn | kBmn;
+      mb_arrive(readyV);
+      if (tid == 0) WY_PROBE(c, 4);
+      jitter();
+      mb_wait(doneS, c & 1);
+      tm_after();
+      if (tid == 0) WY_PROBE(c, 5);
+#pragma unroll
+      for (int g = 0; g < NG; ++g) tm_ld16(S[g], mine + L::tS + 16 * g);
+      tm_ld_wait();
+    }
+#pragma unroll
+    for (int g = 0; g < NG; ++g)
+#pragma unroll
+      for (int i = 0; i < 16; ++i) st[(16 * g + i) * kD] = S[g][i];
+  } else if (warp == 8) {   // ------------------------------------------------------- the operands and the products
+    const uint8_t* wqk = p.ws + ws_qk(nc, p.vh, khead, 0);
+    constexpr uint32_t i64 = umma_bf16(64, VB) | kBmn, iS = umma_bf16(128, VB) | kAmn | kBmn;
+    auto fetch = [&](int c) {
+      const uint32_t slot = sm + (c & 1) * L::slot, bar = full + 8 * (c & 1);
+      const uint8_t* w = wsh + (size_t)c * kWsChunk;
+      mb_expect(bar, L::slot);
+      tma_1d(slot + L::oG, w + kWsG, 1024, bar);
+      tma_1d(slot + L::oW, w + kWsW, 16384, bar);
+      tma_1d(slot + L::oQ, wqk + (size_t)c * kWsQK, 32768, bar);      // q, then k
+      tma_1d(slot + L::oU, w + kWsU + vb / 32 * 8192, VB / 32 * 8192, bar);
+      tma_1d(slot + L::oP, w + kWsP, 8192, bar);
+    };
+    if (elect_one()) {
+      fetch(0);
+      if (nc > 1) fetch(1);
+    }
+#pragma unroll 1
+    for (int c = 0; c < nc; ++c) {
+      const int s = c & 1;
+      const uint32_t slot = sm + s * L::slot;
+      mb_wait(full + 8 * s, (c >> 1) & 1);
+      mb_wait(readyS0, c & 1);
+      tm_after();
+      if (elect_one()) {
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {   // W S0^T: hi then lo of every 16 key columns
+          const uint64_t a = op_k(slot + L::oW + (ks >> 2) * 8192 + 32 * (ks & 3));
+          umma(t0 + L::tW, a, op_mn<RB>(sm + L::oHi + ks * 16 * RB), i64, ks > 0);
+          umma(t0 + L::tW, a, op_mn<RB>(sm + L::oLo + ks * 16 * RB), i64, 1);
+        }
+        umma_commit(doneW);
+      }
+      if (c >= 2) mb_wait(outFree + 8 * s, ((c >> 1) - 1) & 1);
+      if (elect_one()) {
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks)     // Q S0^T: hi
+          umma(t0 + L::tQ + s * VB, op_k(slot + L::oQ + (ks >> 2) * 8192 + 32 * (ks & 3)), op_mn<RB>(sm + L::oHi + ks * 16 * RB), i64, ks > 0);
+        umma_commit(doneQ + 8 * s);
+      }
+      jitter();
+      mb_wait(readyV, c & 1);
+      tm_after();
+      if (elect_one()) {
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {   // S^T += K^T (D V)
           const uint64_t a = op_mn(slot + L::oK + ks * 2048, 8192);
@@ -825,35 +1069,11 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
         for (int ks = 0; ks < 4; ++ks)     // P V
           umma(t0 + L::tP + s * VB, op_k(slot + L::oP + 32 * ks), op_mn<RB>(sm + L::oV + ks * 16 * RB), i64, ks > 0);
         umma_commit(doneP + 8 * s);
-        WY_PROBE(c, 6);
       }
-      jitter();
-      mb_wait(doneS, c & 1);
-      tm_after();
-      if (tid == 0) WY_PROBE(c, 7);
-#pragma unroll
-      for (int g = 0; g < NG; ++g) tm_ld16(S[g], mine + L::tS + 16 * g);
-      tm_ld_wait();
+      mb_wait(doneP + 8 * s, (c >> 1) & 1);      // every product of this chunk is done: its slot is free
+      if (c + 2 < nc && elect_one()) fetch(c + 2);
     }
-#pragma unroll
-    for (int g = 0; g < NG; ++g)
-#pragma unroll
-      for (int i = 0; i < 16; ++i) st[(16 * g + i) * kD] = S[g][i];
-  } else {   // ------------------------------------------------------------------------- the output and the operands
-    auto fetch = [&](int c) {
-      const uint32_t slot = sm + (c & 1) * L::slot, bar = full + 8 * (c & 1);
-      const uint8_t* w = wsh + (size_t)c * kWsChunk;
-      mb_expect(bar, L::slot);
-      tma_1d(slot + L::oG, w + kWsG, 1024, bar);
-      tma_1d(slot + L::oW, w + kWsW, 16384, bar);
-      tma_1d(slot + L::oQ, wqk + (size_t)c * kWsQK, 32768, bar);      // q, then k
-      tma_1d(slot + L::oU, w + kWsU + vb / 32 * 8192, VB / 32 * 8192, bar);
-      tma_1d(slot + L::oP, w + kWsP, 8192, bar);
-    };
-    if (tid == 128) {
-      fetch(0);
-      if (nc > 1) fetch(1);
-    }
+  } else if (warp < 8) {   // ------------------------------------------------------------------------- the output
     if (p.conv_state) {
       const int per = p.C / (gridDim.x * gridDim.y), i = tid - 128, col = (blockIdx.y * gridDim.x + blockIdx.x) * per + i;
       if (i < per) {
@@ -872,8 +1092,9 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
         for (int j = 0; j < 3; ++j) p.conv_state[(size_t)j * p.C + col] = v[j];
       }
     }
+#pragma unroll 1
     for (int c = 0; c < nc; ++c) {
-      const int s = c & 1, n = min(kC, p.R - c * kC);
+      const int s = c & 1;
       float aq[NG][16], ap[NG][16], e_ = 0.f;
       if (lane < 16) e_ = *reinterpret_cast<const float*>(wsh + (size_t)c * kWsChunk + kWsG + 256 + 4 * t);
       mb_wait(doneQ + 8 * s, (c >> 1) & 1);
@@ -881,16 +1102,16 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
 #pragma unroll
       for (int g = 0; g < NG; ++g) tm_ld16(aq[g], mine + L::tQ + s * VB + 16 * g);
       mb_wait(doneP + 8 * s, (c >> 1) & 1);
-      jitter();
-      if (tid == 128 && c + 2 < nc) fetch(c + 2);   // every product of this chunk is done: its slot is free
       tm_after();
 #pragma unroll
       for (int g = 0; g < NG; ++g) tm_ld16(ap[g], mine + L::tP + s * VB + 16 * g);
       tm_ld_wait();
       jitter();
       if (lane == 0) mb_arrive(outFree + 8 * s);
-      if (lane < 16 && t < n) {
-        __nv_bfloat16* o = p.out + ((size_t)(c * kC + t) * p.vh + h) * kD + vb;
+      // a warp's sixteen rows (those past R are cut off by the tensor's bounds), when the last chunk's have left
+      tma_store_read();
+      const uint32_t so = sm + L::oO + w4 * 16 * RB;
+      if (lane < 16) {
 #pragma unroll
         for (int g = 0; g < NG; ++g)
 #pragma unroll
@@ -901,10 +1122,15 @@ __global__ void __launch_bounds__(256, 1) wy_scan_umma_kernel(const __grid_const
               const int e = 8 * un + 2 * i;
               w[i] = pack_bf16x2(e_ * aq[g][e] + ap[g][e], e_ * aq[g][e + 1] + ap[g][e + 1]);
             }
-            *reinterpret_cast<uint4*>(o + 16 * g + 8 * un) = make_uint4(w[0], w[1], w[2], w[3]);
+            sts16(so + unit_at<UN>(lane, 2 * g + un), make_uint4(w[0], w[1], w[2], w[3]));
           }
       }
+      __syncwarp();
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      if (c * kC + w4 * 16 < p.R && elect_one()) tma_store_3d(&tmO, vb, h, c * kC + w4 * 16, so);
+      tma_store_commit();
     }
+    tma_store_read();
   }
   __syncthreads();
   if (warp == 0) tm_dealloc(t0, L::cols);
@@ -914,9 +1140,9 @@ typedef CUresult (*EncodeTiled)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, v
                                 const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                                 CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 
-// boxes of 64 columns x 1 head x 64 rows of [R][heads][128] BF16 (a row every `row` elements), 128-byte swizzle; rows
-// past R come as zeros
-bool rows_map(CUtensorMap* m, const void* p, int R, int heads, int row) {
+// boxes of `cols` columns x 1 head x `rows` rows of [R][heads][128] BF16 (a row every `row` elements), swizzled over their 64 or
+// 128 bytes; rows past R are read as zeros and not written
+bool rows_map(CUtensorMap* m, const void* p, int R, int heads, int row, int cols, int rows) {
   static EncodeTiled fn = [] {
     void* fp = nullptr;
     cudaDriverEntryPointQueryResult q;
@@ -926,18 +1152,20 @@ bool rows_map(CUtensorMap* m, const void* p, int R, int heads, int row) {
   if (!fn) return false;
   const cuuint64_t dims[3] = {(cuuint64_t)kD, (cuuint64_t)heads, (cuuint64_t)R};
   const cuuint64_t strides[2] = {(cuuint64_t)kD * 2, (cuuint64_t)row * 2};
-  const cuuint32_t box[3] = {64, 1, (cuuint32_t)kC}, es[3] = {1, 1, 1};
+  const cuuint32_t box[3] = {(cuuint32_t)cols, 1, (cuuint32_t)rows}, es[3] = {1, 1, 1};
   return fn(m, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 3, const_cast<void*>(p), dims, strides, box, es,
-            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+            CU_TENSOR_MAP_INTERLEAVE_NONE, cols == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
 template <int VB>
 int launch_scan(const ScanArgs& p, cudaStream_t s, int pdl) {
   static const bool attr = cudaFuncSetAttribute(wy_scan_umma_kernel<VB>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 Scan<VB>::smem) == cudaSuccess;
+  CUtensorMap mo;
   if (!attr) return 3;
-  return rc_of(launch_k(wy_scan_umma_kernel<VB>, dim3(kD / VB, p.vh), dim3(256), Scan<VB>::smem, s, pdl, p));
+  if (!rows_map(&mo, p.out, p.R, p.vh, p.vh * kD, VB, 16)) return 4;
+  return rc_of(launch_k(wy_scan_umma_kernel<VB>, dim3(kD / VB, p.vh), dim3(Scan<VB>::threads), Scan<VB>::smem, s, pdl, mo, p));
 }
 
 }  // namespace
@@ -954,12 +1182,11 @@ extern "C" int frt_hy_gdn_long_umma(const frt_hy_gdn_long_umma_args* a, cudaStre
   static const bool attr = cudaFuncSetAttribute(wy_prep_umma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 Prep::smem) == cudaSuccess;
   if (!attr) return 3;
-  static const int env = [] { const char* e = std::getenv("FRT_HY_GDN_LONG_VB"); return e ? std::atoi(e) : 0; }();
-  const int vb = a->vb ? a->vb : env ? env : 32, nc = (R + kC - 1) / kC;
+  const int vb = a->vb ? a->vb : 32, nc = (R + kC - 1) / kC;
   const __nv_bfloat16* x = (const __nv_bfloat16*)a->x;
   if (a->stage != 2) {
     CUtensorMap mx;
-    if (!rows_map(&mx, x, R, C / kD, a->ldx)) return 4;
+    if (!rows_map(&mx, x, R, C / kD, a->ldx, 64, kC)) return 4;
     const PrepArgs p{x, a->ldx, a->rs, (const __nv_bfloat16*)a->conv_w, (const __nv_bfloat16*)a->conv_state,
                      (const __nv_bfloat16*)a->ab, a->ldab, a->ab_lo, a->neg_exp_a, a->dt_bias, a->ab_rs, (uint8_t*)a->ws,
                      R, kh, vh, nc, C};
@@ -974,5 +1201,14 @@ extern "C" int frt_hy_gdn_long_umma(const frt_hy_gdn_long_umma_args* a, cudaStre
 }
 
 #ifdef FRT_HY_WY_PROBE
+extern "C" int frt_hy_wy_blocks_per_sm(int which) {
+  int n = -1;
+  if (which == 0) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, wy_prep_umma_kernel, 256, Prep::smem);
+  if (which == 1) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, wy_scan_umma_kernel<32>, 288, Scan<32>::smem);
+  if (which == 2) cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+  if (which == 3) n = Prep::smem;
+  return n;
+}
 extern "C" int frt_hy_wy_probe(void* host, int bytes) { return (int)cudaMemcpyFromSymbol(host, g_wy_probe, bytes); }
+extern "C" int frt_hy_wy_prep_probe(void* host, int bytes) { return (int)cudaMemcpyFromSymbol(host, g_wy_prep_probe, bytes); }
 #endif

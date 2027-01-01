@@ -3,8 +3,9 @@
 // The DeltaNet's gated norm over long runs, out = bf16(rmsnorm(o) * w) * silu(z), as BF16 rows or as the next product's
 // MXFP8 operand: the values of gated_norm_rs_kernel (csrc/hybrid_sm110/rowscale_consumers.cu). What differs is what a warp
 // waits for: a block keeps to one head, so the head's scales and weights are loaded once, before the previous kernel has
-// finished; 16-byte accesses, two rows a warp and four in flight; the FP32 SiLU by its expression with the division's
-// fast path written out (the shared table costs four scattered loads of the L2 for every sixteen bytes of output).
+// finished; 16-byte accesses, two rows a warp and four in flight; roundings to BF16 in pairs; the FP32 SiLU by its
+// expression with the division's fast path written out (the shared table costs four scattered loads of the L2 for every
+// sixteen bytes of output).
 #include "hybrid_sm100/long_rows.h"
 #include "hybrid_sm120/common.cuh"
 #include "hybrid_sm120/launch.cuh"
@@ -33,7 +34,7 @@ struct GatedLong {
 // a / b, correctly rounded: the fast path of the IEEE division, for |a| in [2^-60, 2^60], b in [1, 2^60]
 __device__ __forceinline__ float div_in_range(float a, float b) {
   float r;
-  asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(b));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(b));   // (1 / b is far from subnormal)
   r = fmaf(r, fmaf(-b, r, 1.f), r);
   float q = a * r;
   q = fmaf(fmaf(-b, q, a), r, q);
@@ -43,6 +44,16 @@ __device__ __forceinline__ bool silu_in_range(float z) { return fabsf(z) >= 0x1p
 __device__ __forceinline__ float silu_exact(float z) { return z / (1.f + expf(-z)); }
 __device__ __forceinline__ float silu_fast(float z) { return div_in_range(z, 1.f + expf(-z)); }
 
+// Rounding to BF16 two values at a time: the packed conversion is an ordinary instruction, the conversion of a single
+// value (round_bf16) runs on the conversion unit at an eighth of its rate. The same bits.
+__device__ __forceinline__ void round8(float x[8]) {
+#pragma unroll
+  for (int k = 0; k < 8; k += 2) {
+    const uint32_t p = pack_bf16x2(x[k], x[k + 1]);
+    x[k] = bf16lo(p);
+    x[k + 1] = bf16hi(p);
+  }
+}
 __device__ __forceinline__ void unpack8(uint4 v, float x[8]) {
   x[0] = bf16lo(v.x); x[1] = bf16hi(v.x); x[2] = bf16lo(v.y); x[3] = bf16hi(v.y);
   x[4] = bf16lo(v.z); x[5] = bf16hi(v.z); x[6] = bf16lo(v.w); x[7] = bf16hi(v.w);
@@ -116,7 +127,8 @@ __global__ void __launch_bounds__(256) gated_norm_long_kernel(const __grid_const
     bool in = true;
     if (p.rs_z) {
 #pragma unroll
-      for (int k = 0; k < 8; ++k) z[k] = round_bf16(z[k] * rs[k]);
+      for (int k = 0; k < 8; ++k) z[k] *= rs[k];
+      round8(z);
     }
     float sz[8];
 #pragma unroll
@@ -130,7 +142,14 @@ __global__ void __launch_bounds__(256) gated_norm_long_kernel(const __grid_const
     }
     float y[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) y[k] = round_bf16(__fmul_rn(round_bf16(__fmul_rn(wv[k], round_bf16(__fmul_rn(v[k], inv)))), sz[k]));
+    for (int k = 0; k < 8; ++k) y[k] = __fmul_rn(v[k], inv);
+    round8(y);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) y[k] = __fmul_rn(wv[k], y[k]);
+    round8(y);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) y[k] = __fmul_rn(y[k], sz[k]);
+    round8(y);
     const int r = row[i];
     if constexpr (MX8) {
       float bm = fabsf(y[0]);
