@@ -265,12 +265,13 @@ def rows_umma_cl(pw, q, y, R: int, epi: int, stream, ctas: int = 0, swiglu=None,
         raise RuntimeError(f"frt_hy_rows_umma_cl failed ({rc})")
 
 
-# VALUE-CHANGING (another split of a tile's K, so another order of the FP32 sums), off by default: the tcgen05 rows
+# On for NVFP4 weights (1) by default; against frt_hy_rows_umma another split of a tile's K, so another order of the
+# FP32 sums (on the W4A4 products of the checkpoint the two gave the same bits): the tcgen05 rows
 # calls of NVFP4 weights (1) and of FP8 weights (2) take their operand from the quantization kernels and run with a CTA
 # cluster per output tile (csrc/hybrid_sm100/rows_umma_cl.cu); which calls are tcgen05 rows calls stays with
 # LinearOptions.fp4_rows / fp8_rows and UMMA_MAX_ROWS. 4: so do the calls of up to 16 rows of BF16 weights, on the BF16
 # rows as they are, in place of the shared rows GEMM. The bits add up. Read when the library is bound
-UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "0"))
+UMMA_CLUSTER = int(os.environ.get("FRT_SM100_UMMA_CLUSTER", "1"))
 # ... from this many rows on; the calls of fewer rows keep the kernels they have with UMMA_CLUSTER = 0
 UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1"))
 # frt_hy_rows_umma on a given NVFP4 operand as a dependent launch (same values; 0: as the shared layer launches its own
@@ -278,15 +279,15 @@ UMMA_CLUSTER_MIN_ROWS = int(os.environ.get("FRT_SM100_UMMA_CLUSTER_MIN_ROWS", "1
 UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))
 # with UMMA_CLUSTER's NVFP4 bit: gate|up's epilogue writes down's NVFP4 operand (the values of the SwiGLU + quantization
 # kernel between the two, which is then not launched)
-UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "0")))
+UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "1")))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))
 # The tcgen05 rows GEMMs take calls of at most this many rows: the action turn's (one row; 2..4 when sessions share
 # it) and the tail's (3 rows; 6, 9 or 12 when sessions share it -- a row has the bits of its own 3-row call only
-# from the same kernel, and the official isolation test fails where the shared tails take another). Above (a
-# verification round's 16), the calls keep the long-row path (cuBLASLt W4A4).
-UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "12"))
+# from the same kernel, and the official isolation test fails where the shared tails take another) and a verification
+# round's 16 (12: the round keeps the long-row path, cuBLASLt W4A4).
+UMMA_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_MAX_ROWS", "16"))
 # ... and make the operand inside the kernel up to this many rows: with more, a block spends more on the rows'
 # operand than the kernel before it would (a 16-row verification round: 9.2 ms against 5.0 ms on the long-row path)
 INLINE_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_INLINE_MAX_ROWS", "8"))

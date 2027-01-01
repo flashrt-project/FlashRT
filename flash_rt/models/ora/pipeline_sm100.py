@@ -43,13 +43,13 @@ BOUND_PARALLEL = int(os.environ.get("FRT_SM100_BOUND_PARALLEL", "1"))
 # the attention of decode calls of this many rows or more (1: all; 5: the verification rounds; 0: none), and of the
 # drafter's blocks, by frt_hy_attn_rows_tma: the new rows' queries and keys, the attention and its output gate in two
 # launches fed by TMA instead of three (the same values)
-ATTN_TMA = int(os.environ.get("FRT_SM100_ATTN_TMA", "0"))
+ATTN_TMA = int(os.environ.get("FRT_SM100_ATTN_TMA", "5"))
 
 
 # the certified text head of the verify rounds with its int8 copy streamed by TMA (the same tokens): 1 FP16 products, 2
 # integer products; CERT_BOXED: the copy stored in the order it is streamed
-CERT_TMA = int(os.environ.get("FRT_SM100_CERT_TMA", "0"))
-CERT_BOXED = int(os.environ.get("FRT_SM100_CERT_BOXED", "0"))
+CERT_TMA = int(os.environ.get("FRT_SM100_CERT_TMA", "2"))
+CERT_BOXED = int(os.environ.get("FRT_SM100_CERT_BOXED", "1"))
 
 
 # the verify round's program (all the same values): SPEC_CTX the drafter's context beside the layers after the last tap
@@ -57,19 +57,19 @@ CERT_BOXED = int(os.environ.get("FRT_SM100_CERT_BOXED", "0"))
 # SPEC_AHEAD (with SPEC_PUT) the next round launched behind the running one; DRAFT_BEGIN a draft block's first rows and
 # their norm in one kernel instead of six launches
 SPEC_CTX = int(os.environ.get("FRT_SM100_SPEC_CTX", "0"))
-SPEC_PUT = int(os.environ.get("FRT_SM100_SPEC_PUT", "0"))
+SPEC_PUT = int(os.environ.get("FRT_SM100_SPEC_PUT", "1"))
 SPEC_AHEAD = int(os.environ.get("FRT_SM100_SPEC_AHEAD", "0"))
 # a reasoning turn outside its rounds: TEXT_ENDS the work before the first round (steady observations) and the closing rows
 # from CUDA graphs instead of launched kernel by kernel; TEXT_AHEAD think_end() returns with the closing rows launched
-TEXT_ENDS = int(os.environ.get("FRT_SM100_TEXT_ENDS", "0"))
+TEXT_ENDS = int(os.environ.get("FRT_SM100_TEXT_ENDS", "1"))
 CTX_EARLY = int(os.environ.get("FRT_SM100_CTX_EARLY", "0"))   # OraRtx.context_early (+0.2 GB: a second long-row scratch)
 TEXT_AHEAD = int(os.environ.get("FRT_SM100_TEXT_AHEAD", "0"))
 # the drafter's candidate selection by frt_hy_df_topk_v3 (the same drafts)
-DRAFT_SELECT = int(os.environ.get("FRT_SM100_DRAFT_SELECT", "0"))
+DRAFT_SELECT = int(os.environ.get("FRT_SM100_DRAFT_SELECT", "1"))
 # the whole embedding table on the device (+1.9 GiB): a round's text rows, and the drafter's anchor row, otherwise come
 # from host memory
 EMBED_DEVICE = int(os.environ.get("FRT_SM100_EMBED_DEVICE", "0"))
-DRAFT_BEGIN = int(os.environ.get("FRT_SM100_DRAFT_BEGIN", "0"))
+DRAFT_BEGIN = int(os.environ.get("FRT_SM100_DRAFT_BEGIN", "1"))
 
 
 class HybridDecoderSm100(HybridDecoderThor):
@@ -109,7 +109,8 @@ def ora_sm100_options():
     o = ora_thor_options()
     o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS),
                             seg_parallel=o.seg_parallel or bool(SEG_PARALLEL),
-                            bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL), attn_tma=ATTN_TMA)
+                            bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL), attn_tma=ATTN_TMA,
+                            gdn_step=int(os.environ.get("FRT_ORA_GDN_STEP", "2")))   # (the same values; 0: the old kernels)
     ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
     lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
     top = {k: (tuple(v) if isinstance(v, list) else v) for k, v in ov.items() if not k.startswith("linear.")}
