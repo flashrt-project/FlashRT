@@ -262,6 +262,7 @@ def _mlp_chain(hy, R, gen, layers=6):
     nw = (torch.randn(H, device="cuda", generator=gen) * 0.2).to(BF16)
     h0 = (torch.randn(16, H, device="cuda", generator=gen) * 2).to(BF16)
     h, xn, qa, qd = h0.clone(), torch.zeros(16, H, dtype=BF16, device="cuda"), _Operand(H), _Operand(I)
+    torch.cuda.synchronize()   # made on the default stream; the callers run the chain on a stream of their own
 
     def run(s, h=h):
         for _ in range(layers):
@@ -303,6 +304,7 @@ def test_a_graph_of_cluster_launches_runs_on_other_buffers(hy):
     R = 4
     h, h0, run = _mlp_chain(hy, R, torch.Generator(device="cuda").manual_seed(17), layers=3)
     others = [h0.flip(0).clone(), (h0 * 0.5).clone()]
+    torch.cuda.synchronize()
     s = torch.cuda.Stream()
 
     def capture(buf):
