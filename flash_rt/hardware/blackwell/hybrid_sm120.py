@@ -1203,6 +1203,8 @@ class CertHead:
 
     def __call__(self, x: torch.Tensor, R: int, am: torch.Tensor | None = None, stream=None) -> torch.Tensor:
         out = self.am if am is None else am
+        if not self.args.q and self.entry == CertHead.entry:
+            raise RuntimeError("CertHead: the row-major copy this entry reads was released (hybrid_sm100.cert_head_tma)")
         call(self.entry, ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
              stream_handle(stream), 1)
         return out[:R]
