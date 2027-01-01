@@ -213,10 +213,12 @@ def _sources(hy, R, K, gen):
 
 @pytest.mark.parametrize("N,K", [(128, 256), (4096, 4096), (24576, 4096), (4096, 12288), (384, 5120)])
 @pytest.mark.parametrize("R", [1, 3, 8, 9, 16])
-def test_fp4_operand_in_kernel_is_the_quantization_kernel(hy, N, K, R):
+def test_fp4_operand_in_kernel_is_the_quantization_kernel(hy, N, K, R, monkeypatch):
     """W4A4 on the static scale: the kernel's own operand (plain, normed, SwiGLU) gives the bits of the norm / SwiGLU
-    kernel, frt_hy_quant_rows_fp4_static and the GEMM on that operand."""
+    kernel, frt_hy_quant_rows_fp4_static and the GEMM on that operand (this kernel's, frt_hy_rows_fp4_umma: the
+    program's given-operand calls take the cluster kernel by default, which sums a tile's K in another order)."""
     from flash_rt.hardware.blackwell import hybrid_sm100 as s100
+    monkeypatch.setattr(hy.lib(), "frt_hy_rows_fp4", hy.lib().frt_hy_rows_fp4_umma)
     gen = torch.Generator(device="cuda").manual_seed(N + K + R + 1)
     pw, q, _, _ = _case(hy, N, K, R, gen, row_scale=True)
     pw.act_scale = torch.tensor([0.0113], dtype=F32, device="cuda")
