@@ -185,7 +185,10 @@ class GraphRebind:
     unset: the same work captured once more on the same slots with other contents of the host stack (the kernel
     library's stack_filled): a launch leaves some parameter bytes as the stack had them -- the padding of a structure
     passed by value, fields a vendor kernel does not use -- and where those are the remains of a device address two
-    captures differ in them at random. The bytes in which `graph` and `unset` differ are taken for such."""
+    captures differ in them at random. The bytes in which `graph` and `unset` differ are taken for such.
+
+    An address of a slot is a value that falls on one of its elements; a value inside a slot between two elements is
+    left as it is (an integer beside stale padding can read as one)."""
 
     def __init__(self, graph: torch.cuda.CUDAGraph, slots, set_nodes=None, unset: torch.cuda.CUDAGraph | None = None):
         self.graph, self.cu = graph, _driver()
@@ -207,6 +210,14 @@ class GraphRebind:
         set_ = np.array([not self._unset(i, q, 8) for i, q in zip(at.tolist(), off.tolist())], dtype=bool)
         at, off, self.val = at[set_], off[set_], self.val[set_]
         self.inside, slot, rel = _Ranges(*self.span).find(self.val)
+        # A value inside a slot that does not fall on one of its elements is no address of it. A kernel that takes a
+        # one-dimensional tensor by value is passed {pointer, int32 length, four bytes of padding}, and the padding
+        # keeps the upper half of a pointer the launcher had there before: read as one word, "length 1, then that
+        # half" is the byte after a 4 GiB boundary -- inside a buffer that starts on that boundary. (FA4's seqused
+        # tensor beside a session's 512 MiB caches, which the driver places on multiples of 512 MiB: taken for an
+        # address, the word was moved, and the check refused the graph in eight starts of eighteen.)
+        item = np.array([t.element_size() for t in slots], dtype=np.uint64)
+        self.inside &= rel % item[slot] == 0
         at, off, self.slot, self.rel = at[self.inside], off[self.inside], slot[self.inside], rel[self.inside]
         self.site_node, self.site_off = at, off
         # the parameters of the nodes that hold an address, in one buffer (8-byte aligned blocks)

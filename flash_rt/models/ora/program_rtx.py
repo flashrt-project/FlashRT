@@ -499,7 +499,6 @@ class OraRtx:
         self._finish(preserve=True)
 
     # ------------------------------------------------------------------------------------------ capsules
-    group_template_tries = 3     # _group_template: captures of a group-size graph before its check's refusal is final
     _CAPSULE_DEVICE = ("conv_state", "rec_state", "kv_len", "pos")
     _CAPSULE_MODEL = ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok")
 
@@ -1179,33 +1178,22 @@ class OraRtx:
             return g
 
         first = sessions[:S]
-        for attempt in range(self.group_template_tries):
-            # what a launch leaves unset in its parameters (padding; a vendor kernel's unused fields) is host stack:
-            # captured twice under two fills, those bytes are the ones that differ (GraphRebind's `unset`)
-            with hy.stack_filled(0xA5A5A5A5A5A5A5A5) as filled:
-                g = capture(first)
-            unset = None
-            if filled:
-                with hy.stack_filled(0x5A5A5A5A5A5A5A5A):
-                    unset = capture(first)
-            rb = GraphRebind(g, [t for s in first for t in s.buffers()],
-                             set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None), unset=unset)
-            del unset
-            only = None
-            if len(sessions) <= S:                   # nothing to check it against: it stays its own group's graph
-                only = tuple(s.index for s in first)
-                break
-            try:
-                rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])
-                break
-            except RuntimeError as e:
-                # A capture can carry, in a parameter the launch did not set this time, what an earlier launch left
-                # there: a B200 saw an attention kernel's key / value words of the check's capture hold the template
-                # sessions' addresses in two starts of five, and the same program pass the next start. Both graphs
-                # are made again; a difference that is the program's shows every time and is raised.
-                if "parameters differ" not in str(e) or attempt + 1 == self.group_template_tries:
-                    raise
-                print(f"ORA_GROUP_TEMPLATE {key[0]} of {S}: captured again ({str(e)[:160]})", flush=True)
+        # what a launch leaves unset in its parameters (padding; a vendor kernel's unused fields) is host stack:
+        # captured twice under two fills, those bytes are the ones that differ (GraphRebind's `unset`)
+        with hy.stack_filled(0xA5A5A5A5A5A5A5A5) as filled:
+            g = capture(first)
+        unset = None
+        if filled:
+            with hy.stack_filled(0x5A5A5A5A5A5A5A5A):
+                unset = capture(first)
+        rb = GraphRebind(g, [t for s in first for t in s.buffers()],
+                         set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None), unset=unset)
+        del unset
+        only = None
+        if len(sessions) > S:
+            rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])
+        else:                                        # nothing to check it against: it stays its own group's graph
+            only = tuple(s.index for s in first)
         self.__dict__.setdefault("_group_g", {})[key] = (g, rb, only)
 
     def _group_replay(self, key, sessions) -> bool:

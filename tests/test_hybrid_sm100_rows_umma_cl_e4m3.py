@@ -469,12 +469,13 @@ def test_linear_takes_the_kernel_by_the_switch(hy, monkeypatch):
     y = call(both, 16)
     assert len(calls) == 1 and torch.equal(y[:, :N], call(lin, 16)) and torch.equal(y[:, N:], call(hy.Linear([bf], opt=opt), 16))
     pw.rows_copy = hy.nvfp4_rows_copy(pw)
-    image = call(shared, 2)
-    calls.clear()
-    assert torch.equal(call(lin, 2), image) and not calls and not lin.norm_ok(2)
-    call(lin, 9)                                   # past the image's rows: the weight itself
-    with hy.rows_copy_scope(False):
-        call(lin, 2)
+    with hy.rows_copy_scope(True):                     # (a program made earlier in the process turns the default off)
+        image = call(shared, 2)
+        calls.clear()
+        assert torch.equal(call(lin, 2), image) and not calls and not lin.norm_ok(2)
+        call(lin, 9)                                   # past the image's rows: the weight itself
+        with hy.rows_copy_scope(False):
+            call(lin, 2)
     assert [c[1] for c in calls] == [9, 2]
 
 

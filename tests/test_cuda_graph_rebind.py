@@ -148,6 +148,33 @@ def test_check_leaves_out_the_bytes_nothing_sets(made):
             a[4][off] ^= flip
 
 
+def test_a_word_between_two_elements_of_a_buffer_is_no_address(made, monkeypatch):
+    """A kernel that takes a one-dimensional tensor by value is passed {pointer, int32 length, padding}; the padding
+    keeps half of an older pointer, and "length 1" in front of it reads as the byte after a 4 GiB boundary, which is
+    inside a buffer that starts there. Such a word is not an address of the buffer: it is not moved (and so not
+    expected to have moved in a capture on other buffers). A word on an element is."""
+    from flash_rt.core import cuda_graph_rebind as R
+    A, g, rb = made["A"], made["g"], made["rb"]
+    taken = set(zip(rb.site_node.tolist(), rb.site_off.tolist()))
+    free = [(i, q) for i, a in enumerate(rb.nodes) if a[1] == R._KERNEL for q in a[5] if (i, q) not in taken]
+    if not free:
+        pytest.skip("every word of this build's kernels' parameters is an address of the test's buffers")
+    i, q = free[0]
+    real, x = R._nodes, A[0]                       # float32: an element every 4 bytes
+
+    def holding(value):
+        def nodes(graph):
+            out = real(graph)
+            out[i][4][q:q + 8] = int(value).to_bytes(8, "little")
+            return out
+        return nodes
+    for value, more in ((x.data_ptr() + 1, 0), (x.data_ptr() + 2, 0), (x.data_ptr() + 4, 1), (x.data_ptr(), 1)):
+        monkeypatch.setattr(R, "_nodes", holding(value))
+        other = R.GraphRebind(g, A)
+        assert other.n_addresses == rb.n_addresses + more
+        assert ((i, q) in set(zip(other.site_node.tolist(), other.site_off.tolist()))) == bool(more)
+
+
 def test_buffers_of_other_shapes_are_refused(made):
     with pytest.raises(ValueError):
         made["rb"].apply(made["B"][:-1])
