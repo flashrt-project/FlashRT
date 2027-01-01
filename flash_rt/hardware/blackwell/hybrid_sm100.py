@@ -83,6 +83,7 @@ def _bind_sm100(lib):
             setattr(lib, name, f)
     lib.frt_hy_rows_umma_cl_knob(6, UMMA_CLUSTER_MIN_ROWS)   # FRT_HY_UMMA_CL_MIN_ROWS
     hy.ROWS_FP4_PDL = UMMA_GIVEN_PDL
+    hy.CERT_PDL = CERT_PDL
     lib.frt_hy_copy_rows.argtypes = [P, I, P, I, I, I, P, I]   # csrc/hybrid_sm100/copy_rows.cu
     lib.frt_hy_copy_rows.restype = I
     lib.frt_hy_attn_rows_tma.argtypes = [P, P]                 # csrc/hybrid_sm100/attn_rows_tma.cu
@@ -284,8 +285,12 @@ UMMA_GIVEN_PDL = int(os.environ.get("FRT_SM100_UMMA_GIVEN_PDL", "0"))
 # kernel between the two, which is then not launched)
 UMMA_SWIGLU = bool(int(os.environ.get("FRT_SM100_UMMA_SWIGLU", "1")))
 # ... up to this many rows: an action turn gains (8.76 -> 8.48 ms), a 16-row verification round is slower by it (4.38 ->
-# 4.49 ms, measured twice)
+# 4.49 ms) unless CERT_PDL = 0: what it saves is less than what the certificate head then loses
 UMMA_SWIGLU_MAX_ROWS = int(os.environ.get("FRT_SM100_UMMA_SWIGLU_MAX_ROWS", "12"))
+# A verification round's certificate head as dependent launches (1) or after the kernel before it has finished (0; same
+# values). Its long kernel starts while the last layer's product still holds SMs and keeps the placement it gets: 347 to
+# 479 us by what runs before it, 340 when it waits
+CERT_PDL = int(os.environ.get("FRT_SM100_CERT_PDL", "1"))
 # the activation operand of the W4A4 (static scale) and W8A8 rows calls is made inside the GEMM kernel (same values as
 # the quantization kernels before it); 0: those kernels, then the GEMM on their operand
 INLINE = bool(int(os.environ.get("FRT_SM100_UMMA_INLINE", "1")))

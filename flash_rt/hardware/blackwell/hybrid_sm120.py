@@ -1102,6 +1102,8 @@ def _rows_mx8(pw: PackedWeight, q: _Mx8Scratch, y: torch.Tensor, R: int, epi: in
         raise RuntimeError(f"frt_hy_rows_mx8_umma failed ({rc})")
 
 
+# the certificate head's kernels as dependent launches (0: they start when the kernel before them has finished)
+CERT_PDL = 1
 # rows FP4 GEMMs on a given operand as dependent launches; a target whose kernel gains by it sets this when it binds
 ROWS_FP4_PDL = 0
 
@@ -1249,5 +1251,5 @@ class CertHead:
         if not self.args.q and self.entry == CertHead.entry:
             raise RuntimeError("CertHead: the row-major copy this entry reads was released (hybrid_sm100.cert_head_tma)")
         call(self.entry, ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
-             stream_handle(stream), 1)
+             stream_handle(stream), CERT_PDL)
         return out[:R]
