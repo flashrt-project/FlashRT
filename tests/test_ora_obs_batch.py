@@ -630,3 +630,41 @@ def test_a_new_session_holds_no_junk_past_its_rows(model):
     del junk                                 # the allocator hands these blocks to the next request of their size
     s = m.new_session(seed=1)
     assert not bool(s.k.any()) and not bool(s.v.any())
+
+
+def test_a_group_template_is_captured_again_when_its_check_is_refused_once(model, sessions, monkeypatch):
+    """OraRtx._group_template: a check that refuses with "parameters differ" -- a capture that carried, in a parameter
+    its launch did not set, what an earlier launch left there -- has both graphs made again, up to
+    group_template_tries times; a difference that stays is raised as before."""
+    m = model
+    if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
+        pytest.skip("this torch's CUDAGraph does not keep its cudaGraph_t (keep_graph)")
+    from flash_rt.core.cuda_graph_rebind import GraphRebind
+    from flash_rt.models.qwen3_5.pipeline_rtx import HybridDecoderRtx
+    if type(m.dec)._tap is HybridDecoderRtx._tap:
+        pytest.skip("this program's graphs are not pointed at other sessions")
+    m.deactivate()
+    real, calls = GraphRebind.check, []
+
+    def once(self, *a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("GraphRebind: 16 parameters differ from a capture on other buffers (the test's)")
+        return real(self, *a, **k)
+    monkeypatch.setattr(GraphRebind, "check", once)
+    key = ("test", 2)
+    try:
+        m._group_template(key, list(sessions), 2, m._act_batch_slots)
+        assert len(calls) == 2 and key in m._group_g
+
+        def always(self, *a, **k):
+            calls.append(1)
+            raise RuntimeError("GraphRebind: 1 parameters differ from a capture on other buffers (the test's)")
+        monkeypatch.setattr(GraphRebind, "check", always)
+        del m._group_g[key]
+        calls.clear()
+        with pytest.raises(RuntimeError, match="parameters differ"):
+            m._group_template(key, list(sessions), 2, m._act_batch_slots)
+        assert len(calls) == m.group_template_tries and key not in m._group_g
+    finally:
+        m.__dict__.get("_group_g", {}).pop(key, None)

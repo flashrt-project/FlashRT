@@ -499,6 +499,7 @@ class OraRtx:
         self._finish(preserve=True)
 
     # ------------------------------------------------------------------------------------------ capsules
+    group_template_tries = 3     # _group_template: captures of a group-size graph before its check's refusal is final
     _CAPSULE_DEVICE = ("conv_state", "rec_state", "kv_len", "pos")
     _CAPSULE_MODEL = ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok")
 
@@ -843,6 +844,17 @@ class OraRtx:
             held[sessions] = dict(prep=prep, tower=tower, run=run, graph=None, warm=False)
         return held[sessions]
 
+    def _taps_of(self, s, R: int, k: int | None = None):
+        """s's own buffer for the features of a turn of R rows (made once; capture_observe_batches makes it before
+        serving), filled with batch position k's rows when k is given: a turn on a text route keeps its rows'
+        features until think_begin(), and a clone per such turn was a device allocation in a request."""
+        buf = getattr(s, "taps_rows", None)
+        if buf is None or buf.shape[0] != R:
+            buf = s.taps_rows = torch.empty_like(self.feats[:R])
+        if k is not None:
+            buf.copy_(self.feats[k * R:(k + 1) * R])
+        return buf
+
     def _batch_frames(self, k: int):
         """Pinned staging buffers of batch position k's cameras (position 0: the solo turn's)."""
         held = self.__dict__.setdefault("_frames_host_b", {0: self.frames_host})
@@ -1032,7 +1044,7 @@ class OraRtx:
                           preserved_len=s.host["preserved_len"], turn_rows=R, t_base=s.host["t_base"])
             s.turn_taps = None
             if not L.is_action(t) and self.drafter is not None:      # a text turn: its rows' features, kept for it
-                s.turn_taps = [(self.feats[k * R:(k + 1) * R].clone(), R, s.host["preserved_len"])]
+                s.turn_taps = [(self._taps_of(s, R, k), R, s.host["preserved_len"])]
         if info is not None:
             info.extend(inf)
         return out
@@ -1055,9 +1067,14 @@ class OraRtx:
         dyn = self._prefill_graphs and getattr(d, "dynamic_prefill", False)
         held = self.__dict__.setdefault("_obs_batch_g", {})
         warm = self.__dict__.setdefault("_obs_batch_warm", set())
+        if self.drafter is not None:
+            for s in sessions:                     # what a first use would otherwise make in a request: a session's
+                self._taps_of(s, R)                # feature rows, a batch position's pinned staging buffers
         for S in sizes:
             if S > len(sessions) or not self.observe_batch_ok(S):
                 continue
+            for k in range(S):
+                self._batch_frames(k)
             if self.batch_vision:
                 vb = self._vision_batch(S)
                 vb["run"]()
@@ -1162,22 +1179,33 @@ class OraRtx:
             return g
 
         first = sessions[:S]
-        # what a launch leaves unset in its parameters (padding; a vendor kernel's unused fields) is host stack:
-        # captured twice under two fills, those bytes are the ones that differ (GraphRebind's `unset`)
-        with hy.stack_filled(0xA5A5A5A5A5A5A5A5) as filled:
-            g = capture(first)
-        unset = None
-        if filled:
-            with hy.stack_filled(0x5A5A5A5A5A5A5A5A):
-                unset = capture(first)
-        rb = GraphRebind(g, [t for s in first for t in s.buffers()],
-                         set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None), unset=unset)
-        del unset
-        only = None
-        if len(sessions) > S:
-            rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])
-        else:                                        # nothing to check it against: it stays its own group's graph
-            only = tuple(s.index for s in first)
+        for attempt in range(self.group_template_tries):
+            # what a launch leaves unset in its parameters (padding; a vendor kernel's unused fields) is host stack:
+            # captured twice under two fills, those bytes are the ones that differ (GraphRebind's `unset`)
+            with hy.stack_filled(0xA5A5A5A5A5A5A5A5) as filled:
+                g = capture(first)
+            unset = None
+            if filled:
+                with hy.stack_filled(0x5A5A5A5A5A5A5A5A):
+                    unset = capture(first)
+            rb = GraphRebind(g, [t for s in first for t in s.buffers()],
+                             set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None), unset=unset)
+            del unset
+            only = None
+            if len(sessions) <= S:                   # nothing to check it against: it stays its own group's graph
+                only = tuple(s.index for s in first)
+                break
+            try:
+                rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])
+                break
+            except RuntimeError as e:
+                # A capture can carry, in a parameter the launch did not set this time, what an earlier launch left
+                # there: a B200 saw an attention kernel's key / value words of the check's capture hold the template
+                # sessions' addresses in two starts of five, and the same program pass the next start. Both graphs
+                # are made again; a difference that is the program's shows every time and is raised.
+                if "parameters differ" not in str(e) or attempt + 1 == self.group_template_tries:
+                    raise
+                print(f"ORA_GROUP_TEMPLATE {key[0]} of {S}: captured again ({str(e)[:160]})", flush=True)
         self.__dict__.setdefault("_group_g", {})[key] = (g, rb, only)
 
     def _group_replay(self, key, sessions) -> bool:
