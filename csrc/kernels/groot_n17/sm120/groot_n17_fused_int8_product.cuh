@@ -28,7 +28,7 @@ namespace groot_n17 {
 struct Int8Defaults {
     static constexpr int STAGE = 128;                         // K a stage holds
     static constexpr int SCALE_COLUMNS = 64;                  // K that shares a scale (32 or 64)
-    static constexpr int PARTS = 1;                           // blocks (grid z) a tile's K is divided over
+    static constexpr int PARTS = 1;                           // blocks (side by side in grid x) a tile's K is divided over
     static constexpr int OUT_BYTES = 2;                       // shared memory per output of the block
     static constexpr int BOXES = 0;                           // FP16 boxes of the output's place that are read, too
     static constexpr int FACTORS = 1;                         // product columns that become one output column
@@ -70,6 +70,7 @@ struct Int8Product {
     uint32_t tid, warp, lane, part, shared;
     bool copies, computes;                                    // this thread issues the copies; belongs to a computing warp
     uint32_t row0, col0;                                      // the tile's first output
+    uint32_t bx, gx;                                          // the tile's column, of how many; blocks that wait for each other are side by side
     uint32_t piece_row, piece_col;                            // this warp's first piece in the tile
     const TensorMap* box_of[S::BOXES + 1];                    // the boxes to send for
     // By tiles, for feed_by_tiles(): the words it waits for, the row sums it makes norms of
@@ -78,10 +79,11 @@ struct Int8Product {
     float sum[PIECES_M][PIECES_N][4];                         // of rows row(r, 0), row(r, 1) and columns column(c), + 1
 
     FUSED_FN Int8Product() {
-        tid = threadIdx.x; warp = tid >> 5; lane = tid & 31; part = S::PARTS > 1 ? blockIdx.z : 0;
+        tid = threadIdx.x; warp = tid >> 5; lane = tid & 31; part = S::PARTS > 1 ? blockIdx.x % S::PARTS : 0;
+        bx = blockIdx.x / S::PARTS; gx = gridDim.x / S::PARTS;
         shared = shared_address(stages);
         copies = tid == WARPS * 32; computes = warp < WARPS;
-        row0 = blockIdx.y * S::TILE_M; col0 = blockIdx.x * S::TILE_N;
+        row0 = blockIdx.y * S::TILE_M; col0 = bx * S::TILE_N;
         const uint32_t place = computes ? warp : 0;           // the copying warp goes along with warp 0 and stores nothing
         piece_row = place / S::WARPS_N * 16; piece_col = place % S::WARPS_N * (PIECES_N * 8);
     }
@@ -188,7 +190,7 @@ struct Int8Product {
             copies_out_wait();
             if constexpr (S::SETS_WORDS) {                    // the copies have only been sent off when the wait returns
                 stores_seen();
-                tile_done(words_out, tile_at(row0, blockIdx.x));     // row0: of the rows this part finishes
+                tile_done(words_out, tile_at(row0, bx));     // row0: of the rows this part finishes
             }
         }
         if constexpr (BY_TILES) wait_for_predecessor();       // so that this launch ends behind the one in front
@@ -465,7 +467,7 @@ private:
     static constexpr int GIVEN = OUT_PIECES * PIECES_N;
     static constexpr bool SHARED_OUT = PIECES_M % S::PARTS == 0;              // every warp finishes some of its pieces
     FUSED_FN uint32_t giver(uint32_t p) const {
-        return ((blockIdx.y * gridDim.x + blockIdx.x) * S::PARTS + p) * WARPS + warp;
+        return ((blockIdx.y * gx + bx) * S::PARTS + p) * WARPS + warp;
     }
     FUSED_FN char* given_at(char* partials, uint32_t p, uint32_t to) const {
         const uint32_t which = SHARED_OUT ? giver(p) * S::PARTS + to : giver(p);
