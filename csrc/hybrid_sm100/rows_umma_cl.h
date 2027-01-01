@@ -56,7 +56,7 @@ int frt_hy_rows_mx8_umma_cl(const void* w, const void* xq, const void* xsf, int 
 // Experiments: how the blocks of the following launches are laid out and paced. Only ISSUERS (and which kernel a call
 // takes: MIN_ROWS) changes a value.
 // The defaults come from the environment (FRT_HY_UMMA_CL_<name>), a call sets one for the process; returns the old value.
-#define FRT_HY_UMMA_CL_STAGES 0    // stages in flight per block at most (6)
+#define FRT_HY_UMMA_CL_STAGES 0    // stages in flight per block at most (4; 6 fit the TMEM)
 #define FRT_HY_UMMA_CL_PER_SM 1    // blocks that share an SM's shared memory (2)
 #define FRT_HY_UMMA_CL_SMEM 2      // percent of an SM's shared memory they take (100); 50 lets the next kernel's blocks in
 #define FRT_HY_UMMA_CL_EARLY 3     // before the wait for the previous kernel: 1 the first weight stages, 2 the TMEM allocation (3)
