@@ -194,7 +194,7 @@ def test_rows_are_independent_of_each_other_of_their_place_and_number(hy, N, K):
     gen = _gen(N + K)
     pw, x = _weight(hy, N, K, gen), _rows(16, K, gen)
     full = _run(hy, pw, x, 16, hy.EPI_F32)
-    for R in ROWS:
+    for R in ROWS + [2, 6]:                                          # (1 .. 4 and 3, 6, 9, 12: the shared passes)
         assert torch.equal(_run(hy, pw, x[:R].contiguous(), R, hy.EPI_F32), full[:R]), R
     for k in (1, 7, 8, 15):                                          # a row alone, and at place k of 16
         assert torch.equal(_run(hy, pw, x[k:k + 1].contiguous(), 1, hy.EPI_F32), full[k:k + 1]), k

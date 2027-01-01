@@ -14,10 +14,10 @@
 //
 // The cluster per 128-row output tile, the split of K over its blocks, the hand-over of the sums through distributed
 // shared memory and the epilogue are rows_umma_cl.cu's (its FP8 form); the operand is made here, stage by stage beside
-// the weight stream: TMA brings a stage's BF16 rows into the stage's buffer, a warp per eight rows splits them, and the
-// stage is full when the weight box and the halves are in.
+// the weight stream: TMA brings a stage's BF16 rows, a warp per stage splits them in place (the two halves take the bytes
+// the rows did). The operand has buffers of its own, more than the weight has, and so runs ahead of it: the time
+// a split takes is paid once a call, not in every weight box's round trip.
 #include <cuda.h>
-#include <cuda_fp16.h>
 
 #include <cstdlib>
 
@@ -88,27 +88,38 @@ __device__ __forceinline__ void sf_to_tmem(uint32_t tmem, uint32_t smem) {
   const uint64_t d = (uint64_t)((smem >> 4) & 0x3fff) | (8ull << 32) | (1ull << 46);
   asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(tmem), "l"(d));
 }
+// One lane of a warp that walks as a whole. The copies and the MMAs take uniform registers: under `if (lane == 0)` the
+// compiler wraps each of them in a loop over the lanes (25 instructions between two MMAs of a stage), behind this it does not.
+__device__ __forceinline__ bool elect() {
+  uint32_t r;
+  asm volatile("{\n .reg .pred p;\n .reg .b32 l;\n elect.sync l|p, 0xffffffff;\n selp.u32 %0, 1, 0, p;\n}\n" : "=r"(r));
+  return r != 0;
+}
 // the first four warps of a block: the others split rows and are gone when these finish
 __device__ __forceinline__ void sync_first() { asm volatile("barrier.cta.sync.aligned 1, 128;" ::: "memory"); }
 
-// A stage's buffer, NB rows of x: the weight box, the codes of the 2 NB rows of the MMA (NB upper halves, NB lower), the
-// BF16 rows. Multiples of 1024 (the swizzle follows the address).
+// The buffers of a stage: the weight box, and the operand of NB rows -- the BF16 rows as they arrive, then the codes of
+// the MMA's 2 NB rows in the same bytes: eight rows' upper halves, their lower halves, the next eight's. Multiples of
+// 1024 (the swizzle follows the address).
+constexpr int kWeight = 16384;
 template <int NB>
-struct Slot {
-  static constexpr int weight = 16384, codes = 2 * NB * 128, rows = NB * 256, bytes = weight + codes + rows;
-};
+constexpr int kOperand = NB * 256;
+constexpr int kMaxOperands = 8;
+constexpr int kKnobOperands = 6;       // the knob after FRT_HY_UMMA_CL_ISSUERS: operands in flight at most
+__device__ __forceinline__ constexpr int upper_of(int r) { return r + (r & ~7); }   // the MMA's row with row r's upper half; + 8: the lower
 
 // shared memory of a block (bytes from its 1024-aligned base) and its TMEM columns: the same in every block of a call
 struct Layout {
-  int S;                        // stages in flight
-  int o_sf;                     // the halves' scales, 512 B a stage in flight: 32 rows of 16 B
+  int S, X;                     // weight boxes and operands in flight, S <= X
+  int o_op;                     // the operands
+  int o_sf;                     // the halves' scales, 512 B an operand: 32 rows of 16 B
   int o_unit;                   // the weight's unit scales
   int o_recv;                   // the cluster's accumulators of this block's outputs [P][NB / 4][own][4 rows]
   int o_stat;                   // scales of this block's outputs [128]
   int o_norm;                   // the norm's warp sums [4][8], the rows' factors [4], its weight's columns of this block
-  int o_bars;                   // barriers full[S], empty[S], rows[S], done[2], received
+  int o_bars;                   // barriers full[S] (the weight), empty[S], rows[X], ready[X] (the halves), done[2], received
   int o_misc;                   // TMEM base
-  int tmem;                     // accumulators of the two issuers (2 NB columns each), unit scales (4), 4 per stage in flight
+  int tmem;                     // accumulators of the two issuers (2 NB columns each), unit scales (4), 4 per operand
 };
 
 struct Params {
@@ -138,8 +149,16 @@ __device__ __forceinline__ unsigned long long gtimer() {
   return t;
 }
 #define PROBE(i) if (threadIdx.x == 0 && p.probe) p.probe[(size_t)blockIdx.x * 16 + (i)] = (i) == 0 || (i) >= 9 ? gtimer() : (unsigned long long)clock64()
+// the clocks a warp spends in `what`, added up over the stages: words 11 (issuer 0: for the halves), 12 (for the weight),
+// 13 (the first splitting warp: for the rows), 14 (its work), 15 (the fence in it)
+#define WAITED(what) { const long long c_ = clock64(); what; waited += clock64() - c_; }
+#define WAITED_2(what) { const long long c_ = clock64(); what; waited2 += clock64() - c_; }
+#define STORE_WAITED(i, v) if (lane == 0 && p.probe) p.probe[(size_t)blockIdx.x * 16 + (i)] = (unsigned long long)(v)
 #else
 #define PROBE(i)
+#define WAITED(what) what
+#define WAITED_2(what) what
+#define STORE_WAITED(i, v)
 #endif
 // A build for finding races: every thread stops for a random time (0 .. 4 us) around the hand-overs between threads,
 // blocks and copies.
@@ -165,50 +184,49 @@ __device__ __forceinline__ float wscale(const Params& p, int row) {
   return s;
 }
 
-__device__ __forceinline__ uint32_t two_e4m3(half2 v) {        // {lo, hi} FP16 -> two E4M3 bytes, to nearest
-  uint16_t r;
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(*reinterpret_cast<uint32_t*>(&v)));
-  return r;
-}
-__device__ __forceinline__ half2 e4m3_half2(uint32_t two) {    // ... and back, exact
+// max(|a|, |b|) of each half, NaN if one is
+__device__ __forceinline__ uint32_t bf16x2_max_abs(uint32_t a, uint32_t b) {
   uint32_t r;
-  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"((uint16_t)two));
-  return *reinterpret_cast<half2*>(&r);
-}
-
-// the larger one, NaN if one is (fmaxf returns the other)
-__device__ __forceinline__ float max_nan(float a, float b) {
-  float r;
-  asm("max.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a & 0x7fff7fffu), "r"(b & 0x7fff7fffu));
   return r;
+}
+__device__ __forceinline__ uint32_t bf16x2_sub(uint32_t a, uint32_t b) {
+  const __nv_bfloat162 r = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&b));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+// E4M3 values times 2^-120 as BF16 (then a code's seven bits are bits 4 .. 10, subnormal values included), two a word ->
+// four codes
+__device__ __forceinline__ uint32_t codes_of(uint32_t a, uint32_t b) {
+  constexpr uint32_t C = 0x7f007f00u;      // the code over its sign, in the upper byte of each half
+  return prmt(((a << 4) & C) | (a & ~C), ((b << 4) & C) | (b & ~C), 0x7531u);
 }
 
 // 32 BF16 values (w: two a word) = hi * 2^(sh - 127) + lo * 2^(sl - 127): four codes a word, returns sh | sl << 8.
-// t = x scaled to |t| < 2^8: its upper half is t to the nearest E4M3 (four bits), the rest has four bits again and is an
-// E4M3 value 2^4 further down. Every step is exact in FP16 for t of 2^-16 and more.
+// u = x scaled to |x| < 2^8, times 2^-120: where E4M3 has three bits behind the first (its subnormals too), a BF16 has
+// seven. The upper half is u without its last four bits, the rest has four bits again and is an E4M3 value 2^4 further
+// down. Exact but for the scaling of an x below 2^-13 of the largest, which rounds it to the last bit of a BF16: half of
+// the lower half's.
 __device__ __forceinline__ uint32_t split32(const uint32_t* w, uint32_t* hi, uint32_t* lo) {
-  // The largest value's exponent. The low half of a word under its high one does not change that one's, but makes an Inf
-  // there a NaN.
-  float m = 0.f;
+  uint32_t m = w[0];
 #pragma unroll
-  for (int i = 0; i < 16; ++i) m = max_nan(m, max_nan(fabsf(__uint_as_float(w[i])), fabsf(__uint_as_float(w[i] << 16))));
-  const int e = (int)(__float_as_uint(m) >> 23), be = max(e, 11);      // (11: the lower scale's byte is not negative)
-  const float inv = __uint_as_float((uint32_t)(261 - be) << 23);       // 2^(7 - (be - 127))
-  const uint32_t inv2 = pack_bf16x2(inv, inv);
-  const half2 k16 = __float2half2_rn(16.f);
+  for (int i = 1; i < 16; ++i) m = bf16x2_max_abs(m, w[i]);
+  m = bf16x2_max_abs(m, m >> 16);
+  const int e = (int)((m >> 7) & 0xff), be = max(e, 11);               // (11: the lower scale's byte is not negative)
+  // 2^(7 - E) 2^-120 in two factors that a BF16 holds for every E
+  const float f1 = __uint_as_float((uint32_t)(260 - be) << 23);
+  const uint32_t by = pack_bf16x2(f1, f1), down = pack_bf16x2(0x1p-119f, 0x1p-119f), up4 = pack_bf16x2(16.f, 16.f);
   const uint32_t bad = e == 255 ? 0x7f7f7f7fu : 0u;   // an Inf or a NaN in the block: NaN codes (a NaN scale does not give NaN)
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     uint32_t h[2], l[2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-      const uint32_t s = bf16x2_mul(w[2 * i + j], inv2);
-      const half2 t = __floats2half2_rn(bf16lo(s), bf16hi(s));
-      h[j] = two_e4m3(t);
-      l[j] = two_e4m3(__hmul2(__hsub2(t, e4m3_half2(h[j])), k16));
+      const uint32_t u = bf16x2_mul(bf16x2_mul(w[2 * i + j], by), down);
+      h[j] = u & 0xfff0fff0u;
+      l[j] = bf16x2_mul(bf16x2_sub(u, h[j]), up4);
     }
-    hi[i] = h[0] | (h[1] << 16) | bad;
-    lo[i] = l[0] | (l[1] << 16);
+    hi[i] = codes_of(h[0], h[1]) | bad;
+    lo[i] = codes_of(l[0], l[1]);
   }
   return (uint32_t)(be - 7) | ((uint32_t)(be - 11) << 8);
 }
@@ -241,24 +259,27 @@ template <int NB, bool NORM>
 __global__ void __launch_bounds__(128 + 32 * kMakers, 2) rows_umma_cl_e4m3_kernel(const __grid_constant__ CUtensorMap tmW,
                                                                                   const __grid_constant__ CUtensorMap tmX,
                                                                                   const __grid_constant__ Params p) {
-  using Sl = Slot<NB>;
   // E4M3 x E4M3 with UE8M0 scales; K-major operands, FP32 sums, N = 2 NB, M = 128
   constexpr uint32_t kIdesc = (1u << 23) | ((uint32_t)(2 * NB / 8) << 17) | (8u << 24);
-  constexpr int kUnits = NB / 8;                       // units of eight rows a stage
+  constexpr int kUnits = NB / 8;                       // eights of rows
   extern __shared__ uint8_t raw[];
   uint8_t* base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw) + 1023) & ~uintptr_t(1023));
-  const int S = p.L.S, P = p.C, Q = p.Q;
+  const int S = p.L.S, X = p.L.X, P = p.C, Q = p.Q;
   const uint32_t sbase = smem_u32(base), bars = sbase + p.L.o_bars;
 #define BAR_FULL(i) (bars + 8 * (i))
 #define BAR_EMPTY(i) (bars + 8 * (S + (i)))
 #define BAR_ROWS(i) (bars + 8 * (2 * S + (i)))
-#define BAR_DONE(q) (bars + 8 * (3 * S + (q)))
-#define BAR_RECV (bars + 8 * (3 * S + 2))
+#define BAR_READY(i) (bars + 8 * (2 * S + X + (i)))
+#define BAR_DONE(q) (bars + 8 * (2 * S + 2 * X + (q)))
+#define BAR_RECV (bars + 8 * (2 * S + 2 * X + 2))
   uint32_t* tptr = reinterpret_cast<uint32_t*>(base + p.L.o_misc);
   float* wsc = reinterpret_cast<float*>(base + p.L.o_stat);
   float* red = reinterpret_cast<float*>(base + p.L.o_norm);          // [4][8], factors [4]
   const __nv_bfloat16* nws = reinterpret_cast<const __nv_bfloat16*>(red + 64);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+#ifdef FRT_HY_UMMA_PROBE
+  long long waited = 0, waited2 = 0;
+#endif
   // the cluster's tile, this block's stages of it, the outputs it owns
   const int rank = blockIdx.x % P, tile = blockIdx.x / P;
   const int s0 = rank * p.stages / P, n = (rank + 1) * p.stages / P - s0;
@@ -267,25 +288,27 @@ __global__ void __launch_bounds__(128 + 32 * kMakers, 2) rows_umma_cl_e4m3_kerne
 
   if (tid == 0) {
 #pragma unroll 1
-    for (int i = 0; i < 3 * S + 2; ++i) mbar_init(bars + 8 * i, i < S ? 1 + kUnits : 1);
+    for (int i = 0; i < 2 * S + 2 * X + 2; ++i) mbar_init(bars + 8 * i, 1);
     mbar_init(BAR_RECV, P * own);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   JITTER(1);
   if (P > 1) asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");   // this block's barriers are ready
-  // stage `it` of this block into its buffer: the weight, which can start before the wait, and the BF16 rows
-  auto weight = [&](int it) {
-    const int slot = it % S;
-    mbar_expect_tx(BAR_FULL(slot), Sl::weight);
-    tma_2d(sbase + slot * Sl::bytes, &tmW, (s0 + it) * 128, tile * 128, BAR_FULL(slot));
+  // stage `it` of this block into its buffers: the weight, which can start before the wait, and the BF16 rows. The buffer
+  // of a stage is it % S or it % X; every loop below counts it along (a division by S costs as much as an MMA).
+  auto weight = [&](int it, int slot) {
+    mbar_expect_tx(BAR_FULL(slot), kWeight);
+    tma_2d(sbase + slot * kWeight, &tmW, (s0 + it) * 128, tile * 128, BAR_FULL(slot));
   };
-  auto rows = [&](int it) {
-    const int slot = it % S;
-    mbar_expect_tx(BAR_ROWS(slot), Sl::rows);
-    tma_2d(sbase + slot * Sl::bytes + Sl::weight + Sl::codes, &tmX, (s0 + it) * 128, 0, BAR_ROWS(slot));
+  auto rows = [&](int it, int slot) {
+    mbar_expect_tx(BAR_ROWS(slot), kOperand<NB>);
+    tma_2d(sbase + p.L.o_op + slot * kOperand<NB>, &tmX, (s0 + it) * 128, 0, BAR_ROWS(slot));
   };
-  if ((p.early & 1) && tid == 0)
-    for (int it = 0; it < min(n, S); ++it) weight(it);
+  if ((p.early & 1) && warp == 0) {   // (the barriers are this warp's lane 0's: behind them for every lane)
+    __syncwarp();
+    if (elect())
+      for (int it = 0; it < min(n, S); ++it) weight(it, it);
+  }
   auto tmem_alloc = [&] {
     if (warp == 0) {
       asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(smem_u32(tptr)), "r"(p.L.tmem));
@@ -307,10 +330,10 @@ __global__ void __launch_bounds__(128 + 32 * kMakers, 2) rows_umma_cl_e4m3_kerne
   if (!(p.early & 2)) tmem_alloc();
 
   JITTER(2);
-  if (tid == 0) {
+  if (warp == 0 && elect()) {
     if (!(p.early & 1))
-      for (int it = 0; it < min(n, S); ++it) weight(it);
-    for (int it = 0; it < min(n, S); ++it) rows(it);
+      for (int it = 0; it < min(n, S); ++it) weight(it, it);
+    for (int it = 0; it < min(n, X); ++it) rows(it, it);
   }
   // The rows a residual epilogue adds to are read here (nothing writes them any more) and used at the end; an item of
   // this block's epilogue is four rows of one output, a block alone on its tile has all rows of an output per thread.
@@ -365,87 +388,110 @@ __global__ void __launch_bounds__(128 + 32 * kMakers, 2) rows_umma_cl_e4m3_kerne
   PROBE(4);
 
   if (warp >= 4) {
-    // ---------------------------------------------------------------- the two halves of the rows, eight rows a unit
-    // A buffer belongs to the same warps every time (a wait for a barrier's phase says nothing to a thread that did not
-    // wait for the phase before). A lane has one row's block of 32 columns.
+    // ---------------------------------------------------------------- the two halves of the rows, a stage a warp
+    // A buffer belongs to the same warp every time (a wait for a barrier's phase says nothing to a thread that did not
+    // wait for the phase before): X is a multiple of kMakers, or holds every stage (layout()). A lane has one block of 32
+    // columns of row j, and of row 8 + j.
     const int j = lane >> 2, b = lane & 3;
-    for (int it = 0; it < n; ++it) {
-      const int slot = it % S;
+#ifdef FRT_HY_UMMA_PROBE
+    const long long begun = clock64();
+#endif
+    for (int it = warp - 4, slot = it, phase = 0; it < n; it += kMakers) {
+      JITTER(8);
+      WAITED(mbar_wait(BAR_ROWS(slot), phase));
+      uint8_t* op = base + p.L.o_op + slot * kOperand<NB>;
+      uint32_t w[kUnits][16], hi[kUnits][8], lo[kUnits][8], sc[kUnits];
+#pragma unroll
+      for (int h = 0; h < kUnits; ++h)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const uint4 v = reinterpret_cast<const uint4*>(op + (8 * h + j) * 256 + b * 64)[i];
+          w[h][4 * i] = v.x; w[h][4 * i + 1] = v.y; w[h][4 * i + 2] = v.z; w[h][4 * i + 3] = v.w;
+        }
+      if constexpr (NORM) {                            // (at most four rows: NB is 8)
+        if (j < p.R) {
+          const uint4* nsrc = reinterpret_cast<const uint4*>(nws + it * 128 + b * 32);
+          const uint4 nv[4] = {nsrc[0], nsrc[1], nsrc[2], nsrc[3]};
+          const uint32_t* nw = reinterpret_cast<const uint32_t*>(nv);
+          const float f = red[32 + j];
+#pragma unroll
+          for (int i = 0; i < 16; ++i)
+            w[0][i] = pack_bf16x2(bf16lo(w[0][i]) * f * (p.offset + bf16lo(nw[i])), bf16hi(w[0][i]) * f * (p.offset + bf16hi(nw[i])));
+        }
+      }
+#pragma unroll
+      for (int h = 0; h < kUnits; ++h) sc[h] = split32(w[h], hi[h], lo[h]);
+      __syncwarp();                                    // every lane has read its piece of the stage's rows: the codes go there
+      uint8_t* sf = base + p.L.o_sf + slot * 512;      // byte b: the block of 32 columns the MMA b of the stage takes
 #pragma unroll
       for (int h = 0; h < kUnits; ++h) {
-        if ((slot * kUnits + h) % kMakers != warp - 4) continue;
-        JITTER(8);
-        mbar_wait(BAR_ROWS(slot), (it / S) & 1);
-        uint8_t* st = base + slot * Sl::bytes + Sl::weight;
-        const int r = 8 * h + j;
-        const uint4* src = reinterpret_cast<const uint4*>(st + Sl::codes + r * 256 + b * 64);
-        uint4 v[4] = {src[0], src[1], src[2], src[3]};
-        uint32_t* w = reinterpret_cast<uint32_t*>(v);
-        if constexpr (NORM) {
-          if (r < p.R) {
-            const uint4* nsrc = reinterpret_cast<const uint4*>(nws + it * 128 + b * 32);
-            const uint4 nv[4] = {nsrc[0], nsrc[1], nsrc[2], nsrc[3]};
-            const uint32_t* nw = reinterpret_cast<const uint32_t*>(nv);
-            const float f = red[32 + r];
-#pragma unroll
-            for (int i = 0; i < 16; ++i)
-              w[i] = pack_bf16x2(bf16lo(w[i]) * f * (p.offset + bf16lo(nw[i])), bf16hi(w[i]) * f * (p.offset + bf16hi(nw[i])));
-          }
-        }
-        uint32_t hi[8], lo[8];
-        const uint32_t sc = split32(w, hi, lo);
+        const int up = upper_of(8 * h + j);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-          const int at = ((2 * b + i) ^ j) << 4;       // (rows r and NB + r have r's last three bits)
-          *reinterpret_cast<uint4*>(st + r * 128 + at) = make_uint4(hi[4 * i], hi[4 * i + 1], hi[4 * i + 2], hi[4 * i + 3]);
-          *reinterpret_cast<uint4*>(st + (NB + r) * 128 + at) = make_uint4(lo[4 * i], lo[4 * i + 1], lo[4 * i + 2], lo[4 * i + 3]);
+          const int at = ((2 * b + i) ^ j) << 4;       // (rows up and up + 8 have j as their last three bits)
+          *reinterpret_cast<uint4*>(op + up * 128 + at) = make_uint4(hi[h][4 * i], hi[h][4 * i + 1], hi[h][4 * i + 2], hi[h][4 * i + 3]);
+          *reinterpret_cast<uint4*>(op + (up + 8) * 128 + at) = make_uint4(lo[h][4 * i], lo[h][4 * i + 1], lo[h][4 * i + 2], lo[h][4 * i + 3]);
         }
-        uint8_t* sf = base + p.L.o_sf + slot * 512;    // byte b: the block of 32 columns the MMA b of the stage takes
-        sf[16 * r + b] = (uint8_t)sc;
-        sf[16 * (NB + r) + b] = (uint8_t)(sc >> 8);
-        stores_for_tcgen05();
-        JITTER(9);
-        __syncwarp();                                  // the warp's stores (made of what it read), then its arrival
-        if (lane == 0) mbar_arrive(BAR_FULL(slot));
+        sf[16 * up + b] = (uint8_t)sc[h];
+        sf[16 * (up + 8) + b] = (uint8_t)(sc[h] >> 8);
       }
+      WAITED_2(stores_for_tcgen05());
+      JITTER(9);
+      __syncwarp();                                    // the warp's stores (made of what it read), then its arrival
+      if (lane == 0) mbar_arrive(BAR_READY(slot));
+      if ((slot += kMakers) >= X) { slot -= X; phase ^= 1; }
     }
+#ifdef FRT_HY_UMMA_PROBE
+    if (warp == 4) { STORE_WAITED(13, waited); STORE_WAITED(14, clock64() - begun - waited); STORE_WAITED(15, waited2); }
+#endif
     if (P > 1) asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
     return;
   }
   const uint32_t t0 = *tptr;
 
   // ------------------------------------------------------------------ the weight stream and the MMAs
-  if (tid == 0) {                                        // producer: the stages past the first S
-    for (int it = S; it < n; ++it) {
-      mbar_wait(BAR_EMPTY(it % S), (it / S - 1) & 1);
+  if (warp == 0) {                                       // producer: a stage that is done leaves its two buffers to the
+    for (int it = 0, slot = 0, phase = 0, xs = 0; it + S < n; ++it) {   // stages S and X further on
+      mbar_wait(BAR_EMPTY(slot), phase);
       JITTER(3);
-      weight(it);
-      rows(it);
+      if (elect()) {
+        weight(it + S, slot);
+        if (it + X < n) rows(it + X, xs);
+      }
+      if (++slot == S) { slot = 0; phase ^= 1; }
+      if (++xs == X) xs = 0;
     }
-  } else if (lane == 0 && warp <= Q) {
-    // Issuer q: the stages q, q + Q, ... into its own accumulators. S is a multiple of Q, so a buffer is one issuer's.
+  } else if (warp <= Q) {
+    // Issuer q: the stages q, q + Q, ... into its own accumulators. S and X are multiples of Q: a buffer is one issuer's.
     const int q = warp - 1;
     const uint32_t tD = t0 + 2 * NB * q, tUnit = t0 + 4 * NB;
-    sf_to_tmem(tUnit, sbase + p.L.o_unit);               // (two issuers: the same bytes twice)
-    for (int it = q; it < n; it += Q) {
-      const int slot = it % S;
-      const uint32_t st = sbase + slot * Sl::bytes;
+    if (elect()) sf_to_tmem(tUnit, sbase + p.L.o_unit);  // (two issuers: the same bytes twice)
+    for (int it = q, slot = q, phase = 0, xs = q, xphase = 0; it < n; it += Q) {
+      const uint32_t st = sbase + slot * kWeight, op = sbase + p.L.o_op + xs * kOperand<NB>, tSF = tUnit + 4 + 4 * xs;
       JITTER(4);
-      mbar_wait(BAR_FULL(slot), (it / S) & 1);
-      const uint32_t tSF = tUnit + 4 + 4 * slot;
-      sf_to_tmem(tSF, sbase + p.L.o_sf + slot * 512);
+      WAITED(mbar_wait(BAR_READY(xs), xphase));
+      WAITED_2(mbar_wait(BAR_FULL(slot), phase));
+      if (elect()) {
+        sf_to_tmem(tSF, sbase + p.L.o_sf + xs * 512);
 #pragma unroll
-      for (int b = 0; b < 4; ++b) {                      // 32 columns each; byte b of a scale word (the scale factor id)
-        const uint64_t da = desc_sw128(st + 32 * b), db = desc_sw128(st + Sl::weight + 32 * b);
-        const uint32_t acc = it == q && b == 0 ? 0u : 1u;   // the first MMA starts the accumulators
-        asm volatile("{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n"
-                     " tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%5], [%6], p;\n}\n"
-                     ::"r"(tD), "l"(da), "l"(db), "r"(kIdesc | ((uint32_t)b << 4)), "r"(acc), "r"(tUnit), "r"(tSF));
+        for (int b = 0; b < 4; ++b) {                    // 32 columns each; byte b of a scale word (the scale factor id)
+          const uint64_t da = desc_sw128(st + 32 * b), db = desc_sw128(op + 32 * b);
+          const uint32_t acc = it == q && b == 0 ? 0u : 1u;   // the first MMA starts the accumulators
+          asm volatile("{\n .reg .pred p;\n setp.ne.b32 p, %4, 0;\n"
+                       " tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%5], [%6], p;\n}\n"
+                       ::"r"(tD), "l"(da), "l"(db), "r"(kIdesc | ((uint32_t)b << 4)), "r"(acc), "r"(tUnit), "r"(tSF));
+        }
+        if (p.commit == 0 || it + S < n)
+          asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_EMPTY(slot)) : "memory");
       }
-      if (p.commit == 0 || it + S < n)
-        asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_EMPTY(slot)) : "memory");
+      if ((slot += Q) >= S) { slot -= S; phase ^= 1; }
+      if ((xs += Q) >= X) { xs -= X; xphase ^= 1; }
     }
-    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_DONE(q)) : "memory");
+    if (elect())
+      asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(BAR_DONE(q)) : "memory");
+#ifdef FRT_HY_UMMA_PROBE
+    if (q == 0) { STORE_WAITED(11, waited); STORE_WAITED(12, waited2); }
+#endif
   }
   PROBE(5);
   mbar_wait(BAR_DONE(0), 0);    // every MMA of this block is done
@@ -463,8 +509,9 @@ __global__ void __launch_bounds__(128 + 32 * kMakers, 2) rows_umma_cl_e4m3_kerne
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 #pragma unroll
     for (int r = 0; r < NB; ++r) {
-      acc[r] = __uint_as_float(d[0][r]) + __uint_as_float(d[0][NB + r]);
-      if (Q == 2) acc[r] += __uint_as_float(d[1][r]) + __uint_as_float(d[1][NB + r]);
+      const int up = upper_of(r);
+      acc[r] = __uint_as_float(d[0][up]) + __uint_as_float(d[0][up + 8]);
+      if (Q == 2) acc[r] += __uint_as_float(d[1][up]) + __uint_as_float(d[1][up + 8]);
     }
   }
   auto tmem_free = [&] {          // once every warp has read its rows
@@ -540,6 +587,7 @@ __global__ void __launch_bounds__(128 + 32 * kMakers, 2) rows_umma_cl_e4m3_kerne
 #undef BAR_FULL
 #undef BAR_EMPTY
 #undef BAR_ROWS
+#undef BAR_READY
 #undef BAR_DONE
 #undef BAR_RECV
 }
@@ -568,9 +616,10 @@ bool tensor_map(CUtensorMap* m, CUtensorMapDataType dt, const void* p, int elems
 
 int env_int(const char* name, int def) { const char* v = getenv(name); return v ? atoi(v) : def; }
 int* knobs() {
-  static int k[6] = {env_int("FRT_HY_UMMA_E4M3_STAGES", 4), env_int("FRT_HY_UMMA_E4M3_PER_SM", 2),
+  static int k[7] = {env_int("FRT_HY_UMMA_E4M3_STAGES", 4), env_int("FRT_HY_UMMA_E4M3_PER_SM", 2),
                      env_int("FRT_HY_UMMA_E4M3_SMEM", 100), env_int("FRT_HY_UMMA_E4M3_EARLY", 3),
-                     env_int("FRT_HY_UMMA_E4M3_COMMIT", 0), env_int("FRT_HY_UMMA_E4M3_ISSUERS", 0)};
+                     env_int("FRT_HY_UMMA_E4M3_COMMIT", 0), env_int("FRT_HY_UMMA_E4M3_ISSUERS", 0),
+                     env_int("FRT_HY_UMMA_E4M3_OPERANDS", kMaxOperands)};
   return k;
 }
 
@@ -579,25 +628,30 @@ unsigned long long* g_probe = nullptr;
 long long g_probe_left = 0;
 #endif
 
-// a block's shared memory: as many stages in flight as fit `budget` bytes, at most smax, a multiple of the issuers Q;
-// 0: none fits
+// a block's shared memory: as many weight boxes in flight as fit `budget` bytes, at most smax, then as many operands;
+// multiples of the issuers Q; X is a multiple of the splitting warps or takes every stage. 0: none fits
 template <int NB>
 int layout(int nmax, int P, int Q, bool norm, int smax, int budget, Layout* L) {
-  int S = nmax < smax ? nmax : smax;
-  if (S < Q) S = Q;
-  for (S = S < 6 ? S : 6; S >= 1; --S) {
+  const int all = (nmax + Q - 1) / Q * Q;
+  const int xmax = min(all, max(min(knobs()[kKnobOperands], kMaxOperands), 1));
+  int S = smax < 1 ? 1 : smax > 6 ? 6 : smax;
+  for (S = S < Q ? Q : S < all ? S : all; S >= 1; --S) {
     if (S % Q) continue;
-    L->S = S;
-    L->o_sf = S * Slot<NB>::bytes;
-    L->o_unit = L->o_sf + S * 512;
-    L->o_recv = L->o_unit + 512;
-    L->o_stat = L->o_recv + (P > 1 ? P * NB * ((127 + P) / P) * 4 : 0);
-    L->o_norm = L->o_stat + 128 * 4;
-    L->o_bars = L->o_norm + (norm ? 64 * 4 + nmax * 256 : 0);
-    L->o_misc = L->o_bars + 8 * (3 * S + 3);
-    L->tmem = 128;                             // 4 NB + 4 + 4 S
-    const int bytes = L->o_misc + 16 + 1024;   // + alignment to 1024
-    if (bytes <= budget) return bytes;
+    for (int X = min(all, max(max(xmax, S), kMakers)); X >= S; --X) {
+      if (X % Q || (X < all && X % kMakers)) continue;
+      L->S = S; L->X = X;
+      L->o_op = S * kWeight;
+      L->o_sf = L->o_op + X * kOperand<NB>;
+      L->o_unit = L->o_sf + X * 512;
+      L->o_recv = L->o_unit + 512;
+      L->o_stat = L->o_recv + (P > 1 ? P * NB * ((127 + P) / P) * 4 : 0);
+      L->o_norm = L->o_stat + 128 * 4;
+      L->o_bars = L->o_norm + (norm ? 64 * 4 + nmax * 256 : 0);
+      L->o_misc = L->o_bars + 8 * (2 * S + 2 * X + 3);
+      L->tmem = 128;                             // 4 NB + 4 + 4 X
+      const int bytes = L->o_misc + 16 + 1024;   // + alignment to 1024
+      if (bytes <= budget) return bytes;
+    }
   }
   return 0;
 }
@@ -635,7 +689,7 @@ extern "C" void frt_hy_umma_cl_e4m3_probe(unsigned long long* buf, long long wor
 #endif
 
 extern "C" int frt_hy_rows_umma_cl_e4m3_knob(int knob, int value) {
-  if (knob < 0 || knob > FRT_HY_UMMA_CL_ISSUERS) return -1;
+  if (knob < 0 || knob > kKnobOperands) return -1;
   const int old = knobs()[knob];
   knobs()[knob] = value;
   return old;
