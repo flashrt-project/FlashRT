@@ -72,6 +72,18 @@ EMBED_DEVICE = int(os.environ.get("FRT_SM100_EMBED_DEVICE", "0"))
 DRAFT_BEGIN = int(os.environ.get("FRT_SM100_DRAFT_BEGIN", "1"))
 
 
+# the long rows' state kernels made for this card's 148 SMs (DecoderOptions.long_umma; the same values): 1 all of them, or
+# a comma list of gdn, attn, gated; 0: Thor's
+LONG_KINDS = ("gdn", "attn", "gated")
+_LR = os.environ.get("FRT_SM100_LONG_ROWS", "0").strip()
+LONG_ROWS = (LONG_KINDS if _LR == "1" else ()) if _LR in ("", "0", "1") else tuple(_LR.split(","))
+if set(LONG_ROWS) - set(LONG_KINDS):
+    raise ValueError(f"FRT_SM100_LONG_ROWS={_LR}: 0, 1 or a comma list of {', '.join(LONG_KINDS)}")
+# "gdn": the state rows a block of the scan owns, 32 or 64 (speed only): for one session's run alone (128 blocks on the 148
+# SMs), and for the runs of several sessions side by side (64 blocks each)
+LONG_VB = tuple(int(v) for v in os.environ.get("FRT_SM100_LONG_VB", "32,64").split(","))
+
+
 class HybridDecoderSm100(HybridDecoderThor):
     ROWS_FP4 = True
     linear_cls = hybrid_sm100.Linear
@@ -86,6 +98,63 @@ class HybridDecoderSm100(HybridDecoderThor):
         hy.call("frt_hy_copy_rows", h.data_ptr(), h.stride(0), dst.data_ptr(), t.stride(0), rows, h.shape[1],
                 torch.cuda.current_stream().cuda_stream, 1)
 
+
+    # ---- long rows (DecoderOptions.long_umma)
+    def _long(self, kind: str, R: int) -> bool:
+        return kind in self.opt.long_umma and R > hy.Linear.ROWS_MAX
+
+    def _long_gdn(self, R: int) -> bool:
+        g = self.g
+        return (self._long("gdn", R) and self.gdn_wy_fn == "frt_hy_gdn_recur_wyf" and g.lin_v_heads == 2 * g.lin_k_heads
+                and g.lin_k_dim == g.lin_v_dim == 128)
+
+    _side_runs = 1      # sessions whose state kernels run side by side with the one being launched
+
+    def _fork_runs(self, s, n: int, body):
+        self._side_runs = n
+        try:
+            super()._fork_runs(s, n, body)
+        finally:
+            self._side_runs = 1
+
+    def _wy_run_bytes(self, R: int) -> int:
+        n = super()._wy_run_bytes(R)
+        if "gdn" in self.opt.long_umma and self.g.lin_v_heads == 2 * self.g.lin_k_heads:
+            n = max(n, (hybrid_sm100.gdn_long_umma_ws_bytes(R, self.g.lin_k_heads, self.g.lin_v_heads) + 255) // 256 * 256)
+        return n
+
+    def _gdn_conv_run(self, lin, R, *args):
+        """With the recurrence of the same rows (the next _gdn_wy on them): one call makes q, k and v where it uses them."""
+        if not self._long_gdn(R) or args[11] != hy.COMMIT:
+            return super()._gdn_conv_run(lin, R, *args)
+        x, ldx, w, state, qk = args[:5]
+        self.__dict__.setdefault("_conv_runs", {})[qk] = dict(x=x, ldx=ldx, rs=self._rs(lin, R), conv_w=w, conv_state=state)
+
+    def _gdn_wy(self, lin, R, ab_col, *args):
+        conv = self.__dict__.get("_conv_runs", {}).pop(args[0], None)
+        if conv is None:
+            return super()._gdn_wy(lin, R, ab_col, *args)
+        _, _, _, ab, lda, ab_lo, nea, dtb, rec, out, R_, kh, vh, ws, sh = args
+        hybrid_sm100.gdn_long_umma(sh, **conv, ab=ab, ldab=lda, ab_lo=ab_lo, neg_exp_a=nea, dt_bias=dtb, rec_state=rec,
+                                   ab_rs=self._rs(lin, R, ab_col) if self.ab_fused else None, out=out, ws=ws, R=R_, kh=kh, vh=vh,
+                                   vb=LONG_VB[self._side_runs > 1])
+
+    def _attn_prep(self, lin, R, *args):
+        if not self._long("attn", R) or (self.g.head_dim, self.g.rotary_dim) != (256, 64):
+            return super()._attn_prep(lin, R, *args)
+        hy.call("frt_hy_attn_prep_long", *args[:-1], self._rs(lin, R), args[-1], 1)
+
+    def _gated_norm(self, lin, R, z_col, *args, to=None):
+        if not self._long("gated", R):
+            return super()._gated_norm(lin, R, z_col, *args, to=to)
+        o, z, ldz, w, out, R_, heads, eps, sh = args
+        rs = self._rs(lin, R, z_col)
+        op = self._out_operand(to, R, heads * 128)
+        if op is not None:   # straight into the output projection's MXFP8 operand
+            hy.call("frt_hy_gated_norm_long_mx8", o, z, ldz, rs, w, R_, heads, eps, *op, sh, 1)
+            self._prequant = to
+        else:
+            hy.call("frt_hy_gated_norm_long", o, z, ldz, rs, w, out, R_, heads, eps, sh, 1)
 
     def _attn_decode(self, L, j, seq, qkv, R, out, part, pos3, sh) -> bool:
         if not 0 < self.opt.attn_tma <= R:
@@ -110,6 +179,7 @@ def ora_sm100_options():
     o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS),
                             seg_parallel=o.seg_parallel or bool(SEG_PARALLEL),
                             bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL), attn_tma=ATTN_TMA,
+                            long_umma=LONG_ROWS,
                             gdn_step=int(os.environ.get("FRT_ORA_GDN_STEP", "2")))   # (the same values; 0: the old kernels)
     ov = json.loads(os.environ.get("FRT_SM100_OPT", "{}"))
     lin = {k[7:]: v for k, v in ov.items() if k.startswith("linear.")}
