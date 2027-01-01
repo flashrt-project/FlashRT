@@ -626,7 +626,7 @@ cudaError_t go(const CUtensorMap& tw, const CUtensorMap& tsw, const CUtensorMap&
   attr[1].val.clusterDim.z = 1;
   cfg.attrs = attr;
   cfg.numAttrs = p.P > 1 ? 2 : 1;
-  return cudaLaunchKernelEx(&cfg, kern, tw, tsw, tx, p);
+  return frt_hybrid::launch_ex(cfg, kern, tw, tsw, tx, p);   // (the arguments' padding cleared: launch.cuh)
 }
 
 template <int FMT>

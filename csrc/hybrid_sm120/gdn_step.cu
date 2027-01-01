@@ -534,7 +534,7 @@ cudaError_t launch_cluster(void (*kern)(Arg), dim3 grid, dim3 block, dim3 cluste
   attr[1].val.clusterDim.z = cluster.z;
   cfg.attrs = attr;
   cfg.numAttrs = 2;
-  return cudaLaunchKernelEx(&cfg, kern, arg);
+  return frt_hybrid::launch_ex(cfg, kern, arg);   // (the argument's padding cleared: launch.cuh)
 }
 
 // Shared memory a block asks for beyond its own, so that an SM holds one block at a time where the device has room for
