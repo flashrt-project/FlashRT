@@ -126,3 +126,25 @@ def test_repeats(head):
     for _ in range(200):
         bad += (cert(x, 16) != ref).sum() + (cert.ub != ub0).sum()
     assert int(bad) == 0
+
+
+def test_released_rows_are_refused(sm100):
+    """The boxed copy replaces the row-major one: what reads the rows is refused afterwards, and the head goes on."""
+    hy = sm100.hy
+    V, K, n_text, extra = SHAPES["small"]
+    w = (torch.randn(V, K, device="cuda", generator=torch.Generator(device="cuda").manual_seed(6)) * 0.03).to(BF16)
+    pw = hy.PackedWeight(hy.BF16, hy._flat(w), None, V, K, [(V, 1.0)])
+    cert = hy.CertHead(pw, n_text, extra, opt=hy.LinearOptions(kb=1))
+    x = (torch.randn(16, K, device="cuda", generator=torch.Generator(device="cuda").manual_seed(8)) * 5).to(BF16)
+    ref = cert(x, 16).clone()
+    sm100.cert_head_tma(cert, int_products=True, boxed=True)
+    assert cert.q is None and not cert.args.q and torch.equal(cert(x, 16), ref)
+    new = cert.entry
+    cert.entry = hy.CertHead.entry
+    with pytest.raises(RuntimeError, match="released"):
+        cert(x, 16)
+    cert.entry = new
+    with pytest.raises(RuntimeError, match="released"):
+        sm100.cert_head_tma(cert, int_products=True)
+    sm100.cert_head_tma(cert, boxed=True)                # the other products on the same boxes
+    assert cert.entry != new and torch.equal(cert(x, 16), ref)
