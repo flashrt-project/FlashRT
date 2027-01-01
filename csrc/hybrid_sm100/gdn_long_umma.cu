@@ -109,9 +109,13 @@ __device__ __forceinline__ void split2(float x0, float x1, uint32_t& hi, uint32_
 // __syncthreads() of the 128 threads of one of two halves
 // (two fixed barriers: with the number in a register the compiler sets all sixteen aside, and an SM then holds one block)
 __device__ __forceinline__ void bar_half(int which) {
+  jitter();
   if (which) asm volatile("bar.sync 2, 128;" ::: "memory");
   else asm volatile("bar.sync 1, 128;" ::: "memory");
+  jitter();
 }
+__device__ __forceinline__ void bar_p() { jitter(); asm volatile("bar.sync 4, 64;" ::: "memory"); jitter(); }      // warps 4, 5
+__device__ __forceinline__ void bar_a() { jitter(); asm volatile("bar.sync 3, 192;" ::: "memory"); jitter(); }     // all but those
 __device__ __forceinline__ uint4 lds16(uint32_t a) {
   uint4 r;
   asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(a));
@@ -620,7 +624,7 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
     // ---- P of both value heads (their products are the same): rows 0 .. 31 and 32 .. 63, staged where the q rows were
     const int t = tid & 63;
     if (warp == 4) tma_store_read();   // q and k have left
-    asm volatile("bar.sync 4, 64;" ::: "memory");
+    bar_p();
 #pragma unroll 1
     for (int q = 0; q < 4; ++q) {
       float acc[16];
@@ -643,7 +647,7 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
       }
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    asm volatile("bar.sync 4, 64;" ::: "memory");
+    bar_p();
     if (warp == 4) {
       if (elect_one()) {
 #pragma unroll
@@ -672,7 +676,7 @@ __global__ void __launch_bounds__(256, 2) wy_prep_umma_kernel(const __grid_const
     scale_v(tid, 64, 0, kC * (kD / 8) / 64);
   }
   PREP_PROBE(6);
-  if (warp != 4 && warp != 5) asm volatile("bar.sync 3, 192;" ::: "memory");      // A is whole
+  if (warp != 4 && warp != 5) bar_a();      // A is whole
   if (warp >= 4) {
     if (warp >= 6) scale_v(1024 + (tid & 63), 64, 0, kC * (kD / 8) / 64);
     bar_half(1);                       // P has left
@@ -934,15 +938,15 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
     for (int g = 0; g < NG; ++g)
 #pragma unroll
       for (int i = 0; i < 16; ++i) S[g][i] = st[(16 * g + i) * kD];
+    mb_wait(full, 0);
+    float eC = __uint_as_float(lds4(sm + L::oG + 512));                 // e^gamma_last of the chunk
 #pragma unroll 1
     for (int c = 0; c < nc; ++c) {
       const int s = c & 1;
       const uint32_t slot = sm + s * L::slot;
       if (tid == 0) WY_PROBE(c, 0);
       jitter();
-      mb_wait(full + 8 * s, (c >> 1) & 1);
       if (tid == 0) WY_PROBE(c, 1);
-      const float eC = __uint_as_float(lds4(slot + L::oG + 512));
       // S0 in BF16 pairs, a row of shared memory per key column; e^gamma_last S0 is where the update starts
 #pragma unroll
       for (int g = 0; g < NG; ++g) {
@@ -960,8 +964,28 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
         tm_st16(mine + L::tS + 16 * g, S[g]);
       }
       to_tensor();
+      jitter();
       mb_arrive(readyS0);
       if (tid == 0) WY_PROBE(c, 2);
+      // while the product runs: this chunk's U (row t) and decay, the next chunk's arrival
+      auto load_u = [&](int g, float (&d)[16]) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const uint4 w = lds16(slot + L::oU + (g >> 1) * 8192 + unit_at(t, (g & 1) * 4 + q));
+          d[4 * q] = __uint_as_float(w.x); d[4 * q + 1] = __uint_as_float(w.y);
+          d[4 * q + 2] = __uint_as_float(w.z); d[4 * q + 3] = __uint_as_float(w.w);
+        }
+      };
+      float u[NG][16], dec = 0.f;
+      if (lane < 16) {
+        dec = __uint_as_float(lds4(slot + L::oG + 4 * t));
+#pragma unroll
+        for (int g = 0; g < (VB == 32 ? NG : 0); ++g) load_u(g, u[g]);      // (64 columns do not fit beside the rest)
+      }
+      if (c + 1 < nc) {
+        mb_wait(full + 8 * (s ^ 1), ((c + 1) >> 1) & 1);
+        eC = __uint_as_float(lds4(sm + (s ^ 1) * L::slot + L::oG + 512));
+      }
       jitter();
       mb_wait(doneW, c & 1);
       tm_after();
@@ -972,23 +996,16 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
       for (int g = 0; g < NG; ++g) tm_ld16(acc[g], mine + L::tW + 16 * g);   // (whole warps execute TMEM loads)
       tm_ld_wait();
       if (lane < 16) {
-        const float dec = __uint_as_float(lds4(slot + L::oG + 4 * t));
 #pragma unroll
         for (int g = 0; g < NG; ++g) {
-          float u[16];
-#pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            const uint4 w = lds16(slot + L::oU + (g >> 1) * 8192 + unit_at(t, (g & 1) * 4 + q));
-            u[4 * q] = __uint_as_float(w.x); u[4 * q + 1] = __uint_as_float(w.y);
-            u[4 * q + 2] = __uint_as_float(w.z); u[4 * q + 3] = __uint_as_float(w.w);
-          }
+          if (VB != 32) load_u(g, u[g]);
 #pragma unroll
           for (int un = 0; un < 2; ++un) {
             uint32_t dh[4], dl[4], vn[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
               const int e = 8 * un + 2 * i;
-              const float x0 = u[e] - acc[g][e], x1 = u[e + 1] - acc[g][e + 1];
+              const float x0 = u[g][e] - acc[g][e], x1 = u[g][e + 1] - acc[g][e + 1];
               split2(__fmul_rn(x0, dec), __fmul_rn(x1, dec), dh[i], dl[i]);
               vn[i] = pack_bf16x2(x0, x1);
             }
@@ -1000,6 +1017,7 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
         }
       }
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      jitter();
       mb_arrive(readyV);
       if (tid == 0) WY_PROBE(c, 4);
       jitter();
@@ -1037,6 +1055,7 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
       const uint32_t slot = sm + s * L::slot;
       mb_wait(full + 8 * s, (c >> 1) & 1);
       mb_wait(readyS0, c & 1);
+      jitter();
       tm_after();
       if (elect_one()) {
 #pragma unroll
@@ -1070,6 +1089,7 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
           umma(t0 + L::tP + s * VB, op_k(slot + L::oP + 32 * ks), op_mn<RB>(sm + L::oV + ks * 16 * RB), i64, ks > 0);
         umma_commit(doneP + 8 * s);
       }
+      jitter();
       mb_wait(doneP + 8 * s, (c >> 1) & 1);      // every product of this chunk is done: its slot is free
       if (c + 2 < nc && elect_one()) fetch(c + 2);
     }
@@ -1109,6 +1129,7 @@ __global__ void __launch_bounds__(Scan<VB>::threads, 1) wy_scan_umma_kernel(cons
       jitter();
       if (lane == 0) mb_arrive(outFree + 8 * s);
       // a warp's sixteen rows (those past R are cut off by the tensor's bounds), when the last chunk's have left
+      jitter();
       tma_store_read();
       const uint32_t so = sm + L::oO + w4 * 16 * RB;
       if (lane < 16) {
