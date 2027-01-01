@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -351,9 +352,11 @@ class OraRtx:
         """A fresh episode state, parked (sessions_rtx.OraSession). seed: its own random stream for action
         sampling (None: the process-wide generator). The action top-k is fixed from the first session on: every
         session's sampling buffers are sized for it and the shared action turns are built for it."""
-        from flash_rt.models.ora.sessions_rtx import OraSession
+        from flash_rt.models.ora.sessions_rtx import OraSession, reserve_drafter
         self.session_k = self.k_action
-        return OraSession(self, seed)
+        s = OraSession(self, seed)
+        reserve_drafter(self, s)
+        return s
 
     def activate(self, session):
         """Bind the model to session: the active session's state is parked, session's is loaded (device copies in
@@ -497,15 +500,33 @@ class OraRtx:
 
     # ------------------------------------------------------------------------------------------ capsules
     _CAPSULE_DEVICE = ("conv_state", "rec_state", "kv_len", "pos")
+    _CAPSULE_MODEL = ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok")
+
+    def _capsule_buffers(self) -> dict:
+        """The device buffers of a capsule: those of an earlier capsule that no one holds any more, else new ones. A
+        caller holds the capsule (the dict) for as long as it may restore it, so its buffers are taken again when
+        their tensors would have been freed -- and a turn boundary makes no device allocation (the recurrent state
+        alone is tens of MB: a block the allocator's cache often does not have, and then a call to the device in the
+        middle of serving)."""
+        pool = self.__dict__.setdefault("_capsules", [])
+        for c in pool:
+            if sys.getrefcount(c) == 3:              # the pool, this name, the call's argument: no holder
+                return c
+        c = {k: torch.empty_like(getattr(self.dec, k)) for k in self._CAPSULE_DEVICE}
+        c.update({k: torch.empty_like(getattr(self, k)) for k in self._CAPSULE_MODEL})
+        pool.append(c)
+        return c
 
     def capsule(self) -> dict:
         """The episode state at a turn boundary: recurrent / conv state, counters, sampling state (device copies,
         stream ordered) and host bookkeeping. K / V rows past the preserved prefix need no copy: restoring the
         counters makes them invisible."""
         d = self.dec
-        c = {k: getattr(d, k).clone() for k in self._CAPSULE_DEVICE}
-        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
-            c[k] = getattr(self, k).clone()
+        c = self._capsule_buffers()
+        for k in self._CAPSULE_DEVICE:
+            c[k].copy_(getattr(d, k))
+        for k in self._CAPSULE_MODEL:
+            c[k].copy_(getattr(self, k))
         c["host"] = (d.host_len, self.preserved_len, self.preserved_end, self.opening, getattr(self, "turn_rows", 0),
                      getattr(self, "decode_start", 0), self.t_base)
         # a session with its own random stream: the stream too, so undone work leaves no trace
@@ -517,7 +538,7 @@ class OraRtx:
         d = self.dec
         for k in self._CAPSULE_DEVICE:
             getattr(d, k).copy_(c[k])
-        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
+        for k in self._CAPSULE_MODEL:
             getattr(self, k).copy_(c[k])
         self._act_begun = None
         (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,

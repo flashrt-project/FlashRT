@@ -278,3 +278,27 @@ def test_missing_state_is_detected(model, solo, monkeypatch, left_out):
         assert left_out == "drafter" and "max_text_tokens" in str(e)
         return
     assert got != solo
+
+
+def test_sessions_and_capsules_ask_the_device_for_no_memory_while_they_run(model):
+    """What a server does between requests must not allocate on the device: a session has the buffers of its parked
+    drafter context from new_session() on (own_drafter() used to make them when the context was first parked: in the
+    middle of another session's text turn), and a capsule takes the buffers of one that was let go. After one warm run
+    of interleaved episodes with text turns, a second one leaves the allocator's count of device segments where it was."""
+    m = model
+    s = m.new_session(seed=7)
+    assert (s.draft is not None) == (m.drafter is not None)
+    a = m.capsule()
+    pa = a["rec_state"].data_ptr()
+    b = m.capsule()
+    assert b["rec_state"].data_ptr() != pa                # both are held: two sets of buffers
+    assert all(torch.equal(a[k], b[k]) for k in m._CAPSULE_DEVICE + m._CAPSULE_MODEL)
+    del a
+    c = m.capsule()
+    assert c["rec_state"].data_ptr() == pa                # the one let go gives its buffers
+    del b, c, s
+    _run(m, 5)                                            # (every kernel's own first-use memory, the sessions' buffers)
+    segments = torch.cuda.memory_stats()["segment.all.allocated"]
+    recs = _run(m, 5)
+    assert any(r[0] == "text" for rec in recs for r in rec)
+    assert torch.cuda.memory_stats()["segment.all.allocated"] == segments
