@@ -266,6 +266,7 @@ Environment variables that change Ora's paths (defaults: the measured faster for
 | `FRT_ORA_GDN_WY`, `FRT_ORA_PREFILL_ATTN`, `FRT_VISION_ATTN72` | 1 | Prefill DeltaNet, prefill attention and vision attention on this library's kernels |
 | `FRT_ORA_FUSED_SAMPLER`, `FRT_ORA_FUSED_ACCEPT`, `FRT_ORA_FAST_SELECT` | 1 | Sampler + guard, verify-round bookkeeping and the drafter's top-k walk as kernels |
 | `FRT_ORA_EMBED_CACHE` | 1 | Steady-turn embedding rows on the device (+34 MB); the table stays in pinned host memory |
+| `FRT_ORA_HOST_AHEAD` | 0 | The host's part of a robot turn beside the device's: `observe(act=True)` launches the action program as soon as it has read an action route, `act()` launches its bookkeeping behind the tail instead of after its wait (same values) |
 
 ## Tests
 
