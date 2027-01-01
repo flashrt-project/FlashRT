@@ -104,6 +104,10 @@ class DecoderOptions:
     # decode calls of this many rows or more (0: none): the attention with the queries, keys and values made in it, fed by
     # TMA where the target has the kernel (SM 10.0: frt_hy_attn_rows_tma, two launches instead of three; the same values)
     attn_tma: int = 0
+    # long rows: the state kernels made for a card of many SMs where the target has them (SM 10.0,
+    # csrc/hybrid_sm100/long_rows.h), the same values: "gdn" the conv run and the WY recurrence in two launches on tcgen05,
+    # "attn" the attention prep, "gated" the gated norm
+    long_umma: tuple = ()
 
 
 def _rp(t: torch.Tensor, r: int) -> int:

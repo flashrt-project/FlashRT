@@ -100,6 +100,20 @@ def _bind_sm100(lib):
     lib.frt_hy_df_topk_v3.argtypes = [P, I, I, I] + [P] * 8 + [I, ctypes.c_float, P, P, P, P, I]   # draft_select.cu
     lib.frt_hy_df_topk_v3.restype = I
     hy._PDL_LAST.update(("frt_hy_put_host_seq", "frt_hy_df_block_begin", "frt_hy_df_topk_v3"))
+    lib.frt_hy_gdn_long_umma.argtypes = [P, P]                 # csrc/hybrid_sm100/long_rows.h
+    lib.frt_hy_gdn_long_umma.restype = I
+    lib.frt_hy_gdn_long_umma_ws_bytes.argtypes = [I, I, I]
+    lib.frt_hy_gdn_long_umma_ws_bytes.restype = ctypes.c_size_t
+    F = ctypes.c_float
+    lib.frt_hy_attn_prep_long.argtypes = [P, I] + [P] * 9 + [I] * 5 + [F, P, P, I]
+    lib.frt_hy_attn_prep_long.restype = I
+    lib.frt_hy_gated_norm_long.argtypes = [P, P, I, P, P, P, I, I, F, P, I]
+    lib.frt_hy_gated_norm_long.restype = I
+    lib.frt_hy_gated_norm_long_mx8.argtypes = [P, P, I, P, P, I, I, F] + [P] * 5 + [P, I]
+    lib.frt_hy_gated_norm_long_mx8.restype = I
+    lib.frt_hy_silu_f32_mismatches.argtypes = [P, P]
+    lib.frt_hy_silu_f32_mismatches.restype = I
+    hy._PDL_LAST.update(("frt_hy_attn_prep_long", "frt_hy_gated_norm_long", "frt_hy_gated_norm_long_mx8"))
     # flash_rt/core/cuda_graph_rebind.py: a graph's kernel nodes set to new parameters in one call
     lib.frt_hy_graph_set_nodes.argtypes = [P, P, ctypes.c_size_t, P, P, ctypes.c_size_t]
     lib.frt_hy_graph_set_nodes.restype = I
@@ -122,6 +136,28 @@ class AttnRowsTmaArgs(ctypes.Structure):
                 ("rot", _I), ("eps", _F), ("out", _P), ("gate", _P), ("ldg", _I), ("o_part", _P), ("ml_part", _P),
                 ("R", _I), ("heads", _I), ("kv_heads", _I), ("D", _I), ("chunk", _I), ("max_splits", _I), ("scale", _F),
                 ("window", _I), ("causal", _I), ("pdl", _I)]
+
+
+class GdnLongUmmaArgs(ctypes.Structure):
+    """frt_hy_gdn_long_umma_args (csrc/hybrid_sm100/long_rows.h)."""
+    _P, _I = ctypes.c_void_p, ctypes.c_int
+    _fields_ = [("x", _P), ("ldx", _I), ("rs", _P), ("conv_w", _P), ("conv_state", _P), ("ab", _P), ("ldab", _I),
+                ("ab_lo", _I), ("ab_rs", _P), ("neg_exp_a", _P), ("dt_bias", _P), ("rec_state", _P), ("out", _P),
+                ("ws", _P), ("R", _I), ("kh", _I), ("vh", _I), ("vb", _I), ("stage", _I), ("pdl", _I)]
+
+
+def gdn_long_umma(stream: int, pdl: int = 1, **kw):
+    """R committed rows of a DeltaNet layer from the input projection's rows on, in two launches on tcgen05: the values
+    of frt_hy_gdn_conv_run_rs + frt_hy_gdn_recur_wyf, both states advanced. Fields as in GdnLongUmmaArgs, tensors by
+    their address; ws: gdn_long_umma_ws_bytes(R, kh, vh)."""
+    a = GdnLongUmmaArgs(pdl=pdl if hy.PDL else 0, **kw)
+    rc = hy.lib().frt_hy_gdn_long_umma(ctypes.byref(a), stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_gdn_long_umma failed ({rc})")
+
+
+def gdn_long_umma_ws_bytes(R: int, kh: int, vh: int) -> int:
+    return int(hy.lib().frt_hy_gdn_long_umma_ws_bytes(R, kh, vh))
 
 
 def cert_head_tma(cert, int_products: bool = False, boxed: bool = False, keep_rows: bool = False):
