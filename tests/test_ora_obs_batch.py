@@ -368,6 +368,50 @@ def test_tails_of_a_group_beyond_the_graph_table(model, sessions, solo, group, m
         _back(m, sessions, solo, group)
 
 
+class _StackFilled:
+    """The library's entries called with the host stack below them filled with a device address (frt_hy_stack_fill):
+    one of two scratch buffers' while under(i)."""
+
+    def __init__(self, hy, fill, dev):
+        self.hy, self.fill = hy, fill
+        self.scratch = [torch.zeros(4096, dtype=torch.uint8, device=dev) for _ in range(2)]
+
+    @classmethod
+    def of(cls, dev):
+        import ctypes
+        from flash_rt.hardware.blackwell import hybrid_sm120 as hy
+        fill = getattr(hy.lib(), "frt_hy_stack_fill", None)
+        if fill is None:
+            return None
+        fill.argtypes, fill.restype = [ctypes.c_uint64, ctypes.c_int], ctypes.c_int
+        return cls(hy, fill, dev)
+
+    def under(self, i: int):
+        import contextlib
+        word, real, fill = self.scratch[i].data_ptr() + 64, self.hy.lib, self.fill
+
+        class Lib:
+            def __getattr__(_, name):
+                f = getattr(real(), name)
+                if not name.startswith("frt_hy_"):
+                    return f
+
+                def entry(*a):
+                    fill(word, 64)
+                    return f(*a)
+                return entry
+
+        @contextlib.contextmanager
+        def cm():
+            lib = Lib()
+            self.hy.lib = lambda: lib
+            try:
+                yield
+            finally:
+                self.hy.lib = real
+        return cm()
+
+
 @pytest.mark.parametrize("kind", ["slots", "tail", "obs"])
 def test_one_graph_for_every_group(model, sessions, solo, kind):
     """OraRtx.group_rebind: the graph of a shared pass captured once per group size and pointed at a group's session
@@ -488,7 +532,20 @@ def test_one_graph_for_every_group(model, sessions, solo, kind):
                     assert "parameters differ" in str(e)
                     reported += 1
             assert reported >= 4             # the DeltaNet states, the K / V rows, the lengths: every pass's
-            del m._group_g[key], mine, other, chk
+            del mine, other, chk
+            # ... and the same check with the host stack under every launch of the library filled with a device
+            # address, another one for each capture: a launch that leaves host stack in its parameters (the padding
+            # of a structure passed by value) then differs between the two captures in what reads as an address
+            filled = _StackFilled.of(m.dev)
+            if filled is not None:
+                with filled.under(0):
+                    mine = capture(every[:S])
+                with filled.under(1):
+                    other = capture(every[-S:])
+                chk = GraphRebind(mine, bufs(every[:S]))
+                assert chk.check(other, bufs(every[-S:])) == rb.n_addresses
+                del mine, other, chk
+            del m._group_g[key]
     finally:
         restore()
         torch.cuda.synchronize()

@@ -13,7 +13,7 @@ namespace frt_hybrid {
 // when one graph is pointed at the buffers of another group, and two captures then differed in bytes that mean nothing.
 template <typename T>
 inline void clear_padding(T& a) {
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11 && !defined(FRT_HY_KEEP_PADDING)   // (the define: a tests' mutant)
   if constexpr (std::is_class_v<T>) __builtin_clear_padding(&a);
 #else
   (void)a;
