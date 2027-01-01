@@ -35,8 +35,11 @@ constexpr int kSmemSm = 232448;   // shared memory of an SM
 #define FRT_HY_UMMA_CL_SF_COPIES 2
 #endif
 constexpr int kSfCopies = FRT_HY_UMMA_CL_SF_COPIES;
-constexpr int kSlots = 296;       // the block slots a product's clusters fill (two per SM of a 148-SM card): a constant,
-                                  // so that the split of K, and with it a row's bits, is the shape's alone
+// The blocks a product is cut into at most. Measured on a B200 (148 SMs), calls back to back: about 192 blocks of two
+// issuing threads each are faster than 256 or 384 of one or two (the SMs with one block take a block of the next kernel
+// while it still waits). A constant, so that the split of K, and with it a row's bits, is the shape's alone.
+constexpr int kBlocks = 200;
+constexpr int kTwoIssuers = 222;  // ... and with fewer blocks than this a block has two issuing threads
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint32_t bar, int count) {
@@ -568,7 +571,7 @@ bool tensor_map(CUtensorMap* m, CUtensorMapDataType dt, int elem, const void* p,
 
 int env_int(const char* name, int def) { const char* v = getenv(name); return v ? atoi(v) : def; }
 int* knobs() {
-  static int k[7] = {env_int("FRT_HY_UMMA_CL_STAGES", 6),  env_int("FRT_HY_UMMA_CL_PER_SM", 2),
+  static int k[7] = {env_int("FRT_HY_UMMA_CL_STAGES", 4),  env_int("FRT_HY_UMMA_CL_PER_SM", 2),
                      env_int("FRT_HY_UMMA_CL_SMEM", 100),  env_int("FRT_HY_UMMA_CL_EARLY", 3),
                      env_int("FRT_HY_UMMA_CL_COMMIT", 0),  env_int("FRT_HY_UMMA_CL_ISSUERS", 0),
                      env_int("FRT_HY_UMMA_CL_MIN_ROWS", 1)};
@@ -641,12 +644,13 @@ int launch(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
   if (!swiglu && !a->y) return 1;
   const int* k = knobs();
   Params p = {};
-  // the blocks of a tile: as many as fill the block slots, more when a block's stages would not fit its shared memory
-  // (at 16 rows, whatever R is: the split is the shape's)
+  // the blocks of a tile: as many as kBlocks allows that share its stages evenly, more when a block's stages would not
+  // fit its shared memory (at 16 rows, whatever R is: the split is the shape's)
   const int cmax = swiglu ? 4 : 8;
-  int C = a->ctas ? a->ctas : kSlots / tiles;
+  int C = a->ctas ? a->ctas : kBlocks / tiles;
   C = C < 1 ? 1 : C > cmax ? cmax : C;
   if (C > stages) C = stages;
+  while (!a->ctas && stages % C) --C;
   if (swiglu && C == 3) C = 2;                       // an owner's outputs are whole blocks of 16
   Layout L;
   if (!a->ctas)
@@ -655,7 +659,7 @@ int launch(const frt_hy_rows_umma_cl_args* a, cudaStream_t s) {
   p.P = swiglu ? 2 * C : C;
   p.half = swiglu ? tiles / 2 : 0;
   const int blocks = tiles * C;
-  p.Q = k[FRT_HY_UMMA_CL_ISSUERS] ? k[FRT_HY_UMMA_CL_ISSUERS] : blocks * 4 < kSlots * 3 ? 2 : 1;   // SMs with one block
+  p.Q = k[FRT_HY_UMMA_CL_ISSUERS] ? k[FRT_HY_UMMA_CL_ISSUERS] : blocks < kTwoIssuers ? 2 : 1;
   if (p.Q > 2 || p.Q > stages / C) p.Q = stages / C < 2 ? 1 : 2;
   p.early = k[FRT_HY_UMMA_CL_EARLY]; p.commit = k[FRT_HY_UMMA_CL_COMMIT];
   p.xsf = (const uint8_t*)a->xsf; p.xgs = fp4 ? a->xgs : nullptr;
