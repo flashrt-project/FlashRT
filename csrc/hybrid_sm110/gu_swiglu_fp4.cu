@@ -36,6 +36,7 @@
 #include "cute/tensor.hpp"
 
 #include "hybrid_sm120/common.cuh"
+#include "hybrid_sm120/launch.cuh"
 #include "hybrid_sm110/fast_silu.cuh"
 
 namespace frt_hybrid {
@@ -534,6 +535,7 @@ extern "C" int frt_hy_gu_swiglu_fp4(const void* x, const void* x_sf, const void*
   if (st != cutlass::Status::kSuccess) return 0x100 | (int)st;
   if (Gemm::get_workspace_size(args) != 0) return 2;
   st = g.initialize(args, nullptr, s);
+  frt_hybrid::clear_params_padding(g);   // (a captured launch's parameters are compared byte for byte: launch.cuh)
   if (st != cutlass::Status::kSuccess) return 0x200 | (int)st;
   st = g.run(s, nullptr, pdl != 0);
   return st == cutlass::Status::kSuccess ? 0 : (0x300 | (int)st);

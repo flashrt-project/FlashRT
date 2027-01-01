@@ -20,6 +20,13 @@ inline void clear_padding(T& a) {
 #endif
 }
 
+// The parameters a CUTLASS device adapter launches its kernel with (it passes their address): cleared after
+// initialize(), before run().
+template <typename Adapter>
+inline void clear_params_padding(const Adapter& g) {
+  clear_padding(const_cast<std::remove_const_t<std::remove_reference_t<decltype(g.params())>>&>(g.params()));
+}
+
 // cudaLaunchKernelEx with the arguments converted to the kernel's own parameter types (as its C++ form does) and
 // their padding cleared.
 template <typename... Exp, typename... Act>

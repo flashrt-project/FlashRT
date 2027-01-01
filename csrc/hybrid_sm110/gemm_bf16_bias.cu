@@ -23,6 +23,8 @@
 #include "cutlass/util/packed_stride.hpp"
 #include "cute/tensor.hpp"
 
+#include "hybrid_sm120/launch.cuh"
+
 namespace frt_hybrid {
 namespace bf16_bias {
 
@@ -78,6 +80,7 @@ int run(const void* x, const void* w, const void* bias, void* y, int M, int N, i
   if (st != cutlass::Status::kSuccess) return 0x100 | (int)st;
   if (Gemm::get_workspace_size(args) != 0) return 2;
   st = g.initialize(args, nullptr, s);
+  frt_hybrid::clear_params_padding(g);   // (a captured launch's parameters are compared byte for byte: launch.cuh)
   if (st != cutlass::Status::kSuccess) return 0x200 | (int)st;
   st = g.run(s, nullptr, pdl != 0);
   return st == cutlass::Status::kSuccess ? 0 : (0x300 | (int)st);
