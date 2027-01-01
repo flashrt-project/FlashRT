@@ -124,12 +124,27 @@ class AttnRowsTmaArgs(ctypes.Structure):
                 ("window", _I), ("causal", _I), ("pdl", _I)]
 
 
-def cert_head_tma(cert, int_products: bool = False):
+def cert_head_tma(cert, int_products: bool = False, boxed: bool = False, keep_rows: bool = False):
     """hy.CertHead `cert` on this target's kernels (the int8 copy streamed by TMA; the same tokens): FP16 products
     (frt_hy_cert_argmax_tma) or integer ones with x in two int8 terms (frt_hy_cert_argmax_i8). Returns cert; one with an
-    int4 stage keeps its own entry."""
+    int4 stage keeps its own entry. boxed: the copy is stored in the order the kernel streams it (256 rows x 128 columns
+    at a time, contiguous); the row-major copy is released unless keep_rows (the shared entry reads that one)."""
     if cert is not None and cert.q4 is None:
         cert.entry = "frt_hy_cert_argmax_i8" if int_products else "frt_hy_cert_argmax_tma"
+        if boxed and getattr(cert, "q_boxes", None) is None:
+            q = cert.q
+            n, K = q.shape
+            tiles = (n + 255) // 256
+            cert.q_boxes = torch.zeros(tiles * 256 * K, dtype=torch.int8, device=q.device)
+            for a in range(0, tiles, 64):
+                part = q[a * 256:(a + 64) * 256]
+                t = (part.shape[0] + 255) // 256
+                full = torch.zeros(t * 256, K, dtype=torch.int8, device=q.device)
+                full[:part.shape[0]] = part
+                cert.q_boxes[a * 256 * K:(a + t) * 256 * K] = full.view(t, 256, K // 128, 128).transpose(1, 2).reshape(-1)
+            cert.args.s4 = cert.q_boxes.data_ptr()
+            if not keep_rows:
+                cert.q = None
     return cert
 
 
