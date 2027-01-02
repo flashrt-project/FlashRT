@@ -17,7 +17,7 @@ model.set_prompt(aux=aux)
 actions = model.infer(state_normalized, aux=aux, initial_noise=noise)
 ```
 
-Needs a `GPU_ARCH=120` build (the skinny NVFP4 family and the SM120
+Needs a `GPU_ARCH=120` build, on DGX Spark `121` (the skinny NVFP4 family and the SM120
 block-scaled GEMMs are built for it unconditionally).
 
 ## What runs where
@@ -80,7 +80,7 @@ The kernels are an option of the build, off by default; other builds do not
 compile them, and the frontend's error names the option when they are missing:
 
 ```bash
-cmake -B build -S . -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON
+cmake -B build -S . -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON   # DGX Spark: -DGPU_ARCH=121
 ```
 
 `flash_rt.load_model(..., use_fp4=True)` builds the same frontend when the

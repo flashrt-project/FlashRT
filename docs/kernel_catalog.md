@@ -268,7 +268,7 @@ The [Pi0.5 NVFP4 megakernel](pi05_mega_decoder.md) (`pi05_mega_*`) also
 requires `GPU_ARCH=120` and `-DFLASHRT_ENABLE_PI05_SKINNY=ON`. Select it
 explicitly on the Torch RTX frontend.
 
-### GR00T N1.7 fused pipeline kernels (`-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`, `GPU_ARCH=120`)
+### GR00T N1.7 fused pipeline kernels (`-DFLASHRT_ENABLE_GROOT_N17_FUSED=ON`, `GPU_ARCH=120` or `121`)
 
 50 model-shaped kernels in `flash_rt_kernels` (default OFF), in
 `csrc/kernels/groot_n17/sm120`, on templates in `csrc/kernels/fused_sm120`

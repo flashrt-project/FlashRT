@@ -6,7 +6,7 @@ them alone while they are read, and hands every launch of the vision tower the t
 table is the evaluation transform's; shapes the kernels are not made for are refused before anything is made; the option
 selects the frontend.
 
-On SM120 (built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON), with random weights made as they are read: the
+On SM120 and SM121 (built with that GPU_ARCH and -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON), with random weights made as they are read: the
 backbone's features, the cross layers' keys and values and the actions against an FP32 implementation written from the
 checkpoint's names, and the measures see what they should (a view that sees the other one, no causal mask, no DeepStack,
 another step's constants, a key too few); the picture entry equals the ``pixel_values`` one bit for bit, as do graph
@@ -643,17 +643,17 @@ def test_the_resize_table_is_the_evaluation_transform():
     assert abs(got - want).max() <= 1.01
 
 
-# ── on SM120, random weights ──
+# ── on SM120 and SM121, random weights ──
 
 _VOCABULARY, _PLACEHOLDER = 512, 511                      # the placeholder: the token id at the image positions
 
 
 def _fvk():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
-        pytest.skip("SM120 required")
+        pytest.skip("SM120 or SM121 required")
     fvk = pytest.importorskip("flash_rt.flash_rt_kernels")
     if not hasattr(fvk, "nvfp4_skinny_quantize_weight") or not hasattr(fvk, "groot_n17_fused_kernels"):
-        pytest.skip("built without -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON")
+        pytest.skip("built without -DGPU_ARCH=120 (or 121) -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON")
     return fvk
 
 

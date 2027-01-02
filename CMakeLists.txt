@@ -1043,18 +1043,18 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
   )
 endif()
 
-# ── GR00T N1.7 fused pipeline (sm_120a) ──
+# ── GR00T N1.7 fused pipeline (sm_120a / sm_121a) ──
 # A product with the norm, activation, residual and quantization around it in
 # one launch, for the shapes of this model only. Off by default: no other
 # model uses them. --fmad=false: a fused multiply-add is where the source
 # says fmaf.
-option(FLASHRT_ENABLE_GROOT_N17_FUSED "Build the fused GR00T N1.7 kernels (SM120)" OFF)
-if(FLASHRT_ENABLE_GROOT_N17_FUSED AND NOT GPU_ARCH STREQUAL "120")
+option(FLASHRT_ENABLE_GROOT_N17_FUSED "Build the fused GR00T N1.7 kernels (SM120, SM121)" OFF)
+if(FLASHRT_ENABLE_GROOT_N17_FUSED AND NOT (GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121"))
   message(FATAL_ERROR
-    "FLASHRT_ENABLE_GROOT_N17_FUSED requires GPU_ARCH=120 (current: ${GPU_ARCH})")
+    "FLASHRT_ENABLE_GROOT_N17_FUSED requires GPU_ARCH=120 or 121 (current: ${GPU_ARCH})")
 endif()
 if(FLASHRT_ENABLE_GROOT_N17_FUSED)
-  message(STATUS "GR00T N1.7 fused kernels: ENABLED (SM120)")
+  message(STATUS "GR00T N1.7 fused kernels: ENABLED (SM${GPU_ARCH})")
   add_library(groot_n17_fused_sm120_obj OBJECT
     csrc/kernels/groot_n17/sm120/groot_n17_fused_transfers.cu
     csrc/kernels/groot_n17/sm120/groot_n17_fused_vision.cu

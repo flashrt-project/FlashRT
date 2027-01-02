@@ -8,17 +8,22 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SHARED = ROOT / "csrc/kernels/fused_sm120"
-PIPELINES = {                                              # {option: (sources, names of files, name of the bindings, what)}
-    "GROOT_N17_FUSED": ("csrc/kernels/groot_n17/sm120", "groot_n17_fused", "groot_n17_fused_kernel", "fused GR00T N1.7 kernels"),
-    "PI05_FUSED_NVFP4": ("csrc/kernels/pi05/sm120", "pi05_fused", "pi05_fused_nvfp4_kernel", "fused NVFP4 Pi0.5 kernels")}
+PIPELINES = {                                              # {option: (sources, names of files, name of the bindings, what, chips)}
+    "GROOT_N17_FUSED": ("csrc/kernels/groot_n17/sm120", "groot_n17_fused", "groot_n17_fused_kernel", "fused GR00T N1.7 kernels",
+                        ("120", "121")),
+    "PI05_FUSED_NVFP4": ("csrc/kernels/pi05/sm120", "pi05_fused", "pi05_fused_nvfp4_kernel", "fused NVFP4 Pi0.5 kernels",
+                         ("120",))}
 
 
 @pytest.mark.parametrize("option", PIPELINES)
 def test_only_a_build_that_asks_for_them_compiles_the_kernels(option):
-    folder, names, bound, what = PIPELINES[option]
+    folder, names, bound, what, chips = PIPELINES[option]
     cmake = (ROOT / "CMakeLists.txt").read_text()
-    assert f'option(FLASHRT_ENABLE_{option} "Build the {what} (SM120)" OFF)' in cmake
-    assert re.search(rf"if\(FLASHRT_ENABLE_{option} AND NOT GPU_ARCH STREQUAL \"120\"\)\s+message\(FATAL_ERROR", cmake)
+    built_for = ", ".join(f"SM{chip}" for chip in chips)
+    assert f'option(FLASHRT_ENABLE_{option} "Build the {what} ({built_for})" OFF)' in cmake
+    asked = " OR ".join(f'GPU_ARCH STREQUAL "{chip}"' for chip in chips)
+    asked = f"({asked})" if len(chips) > 1 else asked
+    assert re.search(rf"if\(FLASHRT_ENABLE_{option} AND NOT {re.escape(asked)}\)\s+message\(FATAL_ERROR", cmake)
     depth, inside = 0, None                                # of if(), and where the option's block began
     for line in map(str.strip, cmake.splitlines()):
         depth -= line.startswith("endif(")

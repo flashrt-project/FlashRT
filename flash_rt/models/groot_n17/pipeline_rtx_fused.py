@@ -221,7 +221,7 @@ KERNELS = {
     "actions_to_host": ((1, 1, 1), 256, 0, {}),
     "actions_to_fp32": ((6, 1, 1), 256, 0, {}),
 }
-BUILD = "a flash_rt_kernels built with -DGPU_ARCH=120 -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON"
+BUILD = "a flash_rt_kernels built with -DGPU_ARCH=120 (DGX Spark: 121) -DFLASHRT_ENABLE_GROOT_N17_FUSED=ON"
 
 
 def load_kernels() -> dict:

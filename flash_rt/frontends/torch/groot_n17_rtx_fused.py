@@ -1,4 +1,4 @@
-"""GR00T N1.7 RTX frontend on fused kernels: camera pictures to actions in one graph (SM120).
+"""GR00T N1.7 RTX frontend on fused kernels: camera pictures to actions in one graph (SM120, SM121).
 
 ``GrootN17TorchFrontendRtxFused`` (``use_fp4=True`` on ``rtx_sm120`` with
 ``FLASHRT_GROOT_N17_KERNEL_MODE=fused``) runs the whole policy on the kernels of
