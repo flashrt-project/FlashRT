@@ -27,6 +27,7 @@ from flash_rt.hardware.thor.attn_backend_ora import ThorAttnBackendOra, make_ora
 from flash_rt.models.ora.image_rtx import CameraPrep, smart_resize
 from flash_rt.models.ora.image_thor import CameraPatchesThor
 from flash_rt.models.ora.program_rtx import OraRtx, TurnResult, ora_options  # noqa: F401  (TurnResult re-exported)
+from flash_rt.models.ora.vision_rtx import VisionTowerRtx
 from flash_rt.models.ora.vision_thor import VisionTowerThor
 from flash_rt.models.qwen3_5.pipeline_rtx import DecoderOptions
 from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
@@ -101,6 +102,11 @@ class OraThor(OraRtx):
     vision_fa4 = VISION_FA4          # FA4 forward options of the two attention sites (a subclass: its card's)
     prefill_fa4 = PREFILL_FA4
     decoder_cls = HybridDecoderThor
+    # the BF16 tower of the unquantized release with its attention on FA4 (models/ora/vision_thor_bf16.py); False:
+    # the RTX tower's own attention kernel
+    bf16_tower_fa4 = False
+    # ... its LayerNorms by rows (the same values); None: FRT_ORA_BF16_TOWER_NORM_ROWS, off
+    bf16_tower_norm_rows = None
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
@@ -155,9 +161,18 @@ class OraThor(OraRtx):
         for the images of `sessions` observations)."""
         L = self.L
         prep = CameraPrep(list(self._camera_shapes) * sessions, L.patch, L.merge, L.tpatch, self.dev)
-        attn = ThorAttnBackendOra(make_ora_attention_spec(vision_groups=image_groups(prep.grids), **self._spec_kw))
         patches = CameraPatchesThor(prep)
-        tower = VisionTowerThor(self.dir, prep.grids, self.dev, attn=attn)
+        if type(self.vision) is VisionTowerRtx:      # the BF16 tower (_make_vision)
+            tower = VisionTowerRtx(self.dir, prep.grids, self.dev, fp8=False)
+        elif not self.vision.use_fp8:                # ... with its attention on this target's backend
+            attn = ThorAttnBackendOra(make_ora_attention_spec(vision_groups=image_groups(prep.grids),
+                                                              **self._spec_kw))
+            kw = {"norm_rows": self.vision.norm_fn.endswith("_rows")} if hasattr(self.vision, "norm_fn") else {}
+            tower = type(self.vision)(self.dir, prep.grids, self.dev, attn=attn, **kw)
+        else:
+            attn = ThorAttnBackendOra(make_ora_attention_spec(vision_groups=image_groups(prep.grids),
+                                                              **self._spec_kw))
+            tower = VisionTowerThor(self.dir, prep.grids, self.dev, attn=attn)
         tower.inp = prep.patches
 
         def run():
@@ -173,6 +188,15 @@ class OraThor(OraRtx):
         if [tuple(x) for x in self.prep.grids] != [tuple(x) for x in self._grids]:
             raise RuntimeError(f"camera grids {self.prep.grids} != attention spec grids {self._grids}")
         self.patches = CameraPatchesThor(self.prep)   # frames -> patches in one kernel per camera
+        if self._bf16_tower(policy_dir):
+            # the unquantized release: the RTX tower in BF16 (this target's tower is the MXFP8 one). Its passes over
+            # several sessions' cameras have not been measured to give a session its own bits: a pass per session
+            self.batch_vision = False
+            if self.bf16_tower_fa4:   # the tower's attention on this target's backend (FA4)
+                from flash_rt.models.ora.vision_thor_bf16 import VisionTowerThorBf16
+                return VisionTowerThorBf16(policy_dir, self.prep.grids, device, attn=self.attn,
+                                           norm_rows=self.bf16_tower_norm_rows)
+            return VisionTowerRtx(policy_dir, self.prep.grids, device, fp8=False)
         v = VisionTowerThor(policy_dir, self.prep.grids, device, attn=self.attn)
         if [tuple(x) for x in v.groups] != [tuple(x) for x in image_groups(self._grids)]:
             raise RuntimeError("vision tower groups differ from the attention spec")

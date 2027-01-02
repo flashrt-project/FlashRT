@@ -103,6 +103,16 @@ def _bind_thor(lib):
     lib.frt_hy_gemm_bf16_bias.argtypes = [P, P, P, P, I, I, I, P, I]
     lib.frt_hy_gemm_bf16_bias.restype = I
     hy._PDL_LAST.add("frt_hy_gemm_bf16_bias")
+    for name, args in (("frt_hy_gemm_bf16_bias_tile", [P, P, P, P, I, I, I, I, I, P, I]),
+                       ("frt_hy_gemm_bf16_bias_gelu", [P, P, P, P, I, I, I, I, I, P, I]),
+                       ("frt_hy_gemm_bf16_bias_res", [P, P, P, P, I, P, I, I, I, I, I, P, I]),
+                       ("frt_hy_gemm_bf16_bias_rope", [P, P, P, P, P, P, I, I, I, I, I, I, I, P, I]),
+                       ("frt_hy_layernorm_res_rows", [P, I, P, I, P, P, P, I, I, I, F, P, I])):
+        getattr(lib, name).argtypes = args
+        getattr(lib, name).restype = I
+        hy._PDL_LAST.add(name)
+    lib.frt_hy_gelu_bf16_values.argtypes = [P, P]
+    lib.frt_hy_gelu_bf16_values.restype = I
     lib.frt_hy_bf16_addsub_mismatches.argtypes = [P, P]
     lib.frt_hy_bf16_addsub_mismatches.restype = I
     lib.frt_hy_silu_bf16_mismatches.argtypes = [P, P]

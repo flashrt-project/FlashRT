@@ -37,8 +37,10 @@ ATTN72 = int(os.environ.get("FRT_VISION_ATTN72", "1"))
 
 
 class VisionTowerRtx:
-    def __init__(self, ckpt_dir, grids: list, device="cuda", prefix="model.visual."):
+    def __init__(self, ckpt_dir, grids: list, device="cuda", prefix="model.visual.", fp8=None):
+        """fp8: the block GEMMs in MXFP8 (None: FRT_VISION_FP8, on by default); False: the BF16 tower."""
         from safetensors import safe_open
+        self.use_fp8 = bool(FP8) if fp8 is None else bool(fp8)
         cfg = json.loads((Path(ckpt_dir) / "config.json").read_text())["vision_config"]
         self.cfg = cfg
         self.dev = torch.device(device)
@@ -90,7 +92,7 @@ class VisionTowerRtx:
         self.result = torch.zeros(self.N // self.merge ** 2, self.out, dtype=BF16, device=self.dev)
         self.fp8 = None
         self.attn_out = torch.empty(self.N, self.H, dtype=BF16, device=self.dev)
-        if FP8:
+        if self.use_fp8:
             self.prepare_fp8()
 
     # ------------------------------------------------------------------------------------------ MXFP8 blocks
@@ -218,9 +220,9 @@ class VisionTowerRtx:
         x = F.linear(self.inp, self.patch_w, self.patch_b)
         x.add_(self.pos)
         y = torch.empty_like(x)
-        if FP8 and self.fp8 is None:
+        if self.use_fp8 and self.fp8 is None:
             self.prepare_fp8()
-        f8 = self.fp8 if FP8 else None
+        f8 = self.fp8 if self.use_fp8 else None
         for bi, blk in enumerate(self.blocks):
             b8 = f8["blocks"][bi] if f8 else None
             ln8 = b8 is not None   # LayerNorm straight into the MXFP8 operand of qkv / fc1 (same values)

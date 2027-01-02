@@ -8,6 +8,7 @@ Thor program (models/ora/pipeline_thor.py, ``OraThor``), built for sm_100a
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 
@@ -16,6 +17,7 @@ import torch
 from flash_rt.hardware.blackwell import hybrid_sm100
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.models.ora.pipeline_thor import OraThor, ora_thor_options
+from flash_rt.models.ora.program_rtx import LONG_STATE
 from flash_rt.models.qwen3_5.pipeline_thor import HybridDecoderThor
 
 # NVFP4 calls of this many rows or more (up to hybrid_sm100.UMMA_MAX_ROWS) run W4A4 on the tcgen05 rows GEMM
@@ -174,15 +176,30 @@ class HybridDecoderSm100(HybridDecoderThor):
         return True
 
 
-def ora_sm100_options():
+def ora_sm100_options(unquantized: bool = False):
     """The tcgen05 paths of the Thor program; FRT_SM100_OPT (JSON: DecoderOptions fields, "linear.<field>" for
-    LinearOptions) overrides fields for experiments."""
+    LinearOptions) overrides fields for experiments.
+    unquantized: the options of the unquantized (BF16) release, whose long rows and decode rows run the generic BF16
+    kernels: the long-row forms of the state kernels (a 1069-row prefill 17.1 -> 15.9 ms on a B200) and the activation
+    in the gate | up product's epilogue up to 4 rows (an action turn 15.6 -> 15.3 ms). The same values; the
+    variables of ora_options (FRT_ORA_LONG_STATE, FRT_ORA_ROWS_SWIGLU) still decide when they are set.
+    Its rows products of every row count take the rows kernel with a CTA cluster per output tile
+    (LinearOptions.bf16_cluster_rows; another order of the sums; a verification round 5.36 -> 4.72 ms, an action turn
+    14.30 -> 13.51 ms): a session's action turn and tails and the ones sessions share are on the one kernel, with the
+    activation of gate | up in its own epilogue. FRT_SM100_UMMA_CLUSTER, when it is set, decides in its place (its
+    BF16 bit and FRT_SM100_UMMA_CLUSTER_MIN_ROWS; 13: the verification rounds alone)."""
     o = ora_thor_options()
     o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, fp4_rows=FP4_ROWS, fp8_rows=FP8_ROWS),
                             seg_parallel=o.seg_parallel or bool(SEG_PARALLEL),
                             bound_parallel=o.bound_parallel or bool(BOUND_PARALLEL), attn_tma=ATTN_TMA,
                             long_umma=LONG_ROWS,
                             gdn_step=int(os.environ.get("FRT_ORA_GDN_STEP", "2")))   # (the same values; 0: the old kernels)
+    if unquantized and "FRT_ORA_LONG_STATE" not in os.environ:
+        o = dataclasses.replace(o, long_state=LONG_STATE)
+    if unquantized and "FRT_ORA_ROWS_SWIGLU" not in os.environ:
+        o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, rows_swiglu=4))
+    if unquantized and "FRT_SM100_UMMA_CLUSTER" not in os.environ:
+        o = dataclasses.replace(o, linear=dataclasses.replace(o.linear, bf16_cluster_rows=1))
     # the FP8 x BF16 kernel at every row count takes the action passes too, on the checkpoint's own FP8 weights: no NVFP4
     # images of them are made (FRT_ORA_DECODE_FP4, when it is set, decides)
     if hybrid_sm100.UMMA_E4M3 and hybrid_sm100.UMMA_E4M3_MIN_ROWS <= 1 and "FRT_ORA_DECODE_FP4" not in os.environ:
@@ -202,6 +219,16 @@ class OraSm100(OraThor):
     # vision: FA4's own tiles with two Q tiles per CTA (4.74 ms against 5.13 with Thor's 128 x 64 on a B200, the three
     # cameras of the real preset); prefill keeps 128 x 96 (9.79 against 9.88 ms)
     vision_fa4 = {"q_stage": 2}
+    # the unquantized release's BF16 tower with its attention on FA4 too (the three cameras of the real preset:
+    # 8.6 -> 5.3 ms; the RTX tower's attention kernel is built on mma.sync, 4.6 ms of the 8.6 here); 0: that kernel
+    bf16_tower_fa4 = bool(int(os.environ.get("FRT_SM100_BF16_TOWER_FA4", "1")))
+    # ... and its LayerNorms by rows (the same values; the three cameras of the real preset 5.55 -> 5.35 ms)
+    bf16_tower_norm_rows = bool(int(os.environ.get("FRT_ORA_BF16_TOWER_NORM_ROWS", "1")))
+    # the unquantized release's a | b projections in the qkv | z weight: one product a layer instead of two (an action
+    # turn 15.6 -> 15.0 ms, a verification round 6.28 -> 6.06). a and b take the wide product's partial sums: against
+    # the two weights, teacher-forced on 48 held-out turns, the action slots' top-1 agrees on 0.995 (a 2^-9
+    # perturbation of the tower's output: 0.927) and the text rows' on 0.9947 (0.9928); 0: the two weights
+    bf16_ab_packed = bool(int(os.environ.get("FRT_ORA_BF16_AB_PACKED", "1")))
     # a verify round's fold in one launch beside the drafter (5.00 -> 4.78 ms a round, same bytes)
     spec_side_fold = bool(int(os.environ.get("FRT_SM100_SIDE_FOLD", "1")))
     spec_side_context = bool(SPEC_CTX)
@@ -226,7 +253,21 @@ class OraSm100(OraThor):
     group_rebind = (bool(int(os.environ.get("FRT_SM100_GROUP_REBIND", "1")))
                     and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"))
 
+    # The unquantized release in a fleet shares its observations like the quantized ones (0: every robot's observation
+    # a pass of its own). What once ended in an illegal address under four clients was a session's K / V cache read
+    # past its rows while it still held what the allocator had left there (sessions_rtx.OraSession zeroes it now)
+    bf16_obs_batch = bool(int(os.environ.get("FRT_SM100_BF16_OBS_BATCH", "1")))
+
+    def observe_batch_ok(self, n: int) -> bool:
+        if self._checkpoint_bf16 and not self.bf16_obs_batch:
+            return False
+        return super().observe_batch_ok(n)
+
     def __init__(self, *args, **kwargs):
+        # the options are the pair's: the unquantized release takes some of its own (ora_sm100_options)
+        policy_dir = args[0] if args else kwargs["policy_dir"]
+        self._checkpoint_bf16 = self.unquantized(policy_dir)
+        self.options = functools.partial(ora_sm100_options, unquantized=self._checkpoint_bf16)
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported
         # FA4's general SM100 forward kernel at head dim 256 too (the one Thor runs; its dedicated two-CTA kernel
         # for 256 is not part of the vendored subset's forward entry)

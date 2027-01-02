@@ -199,7 +199,7 @@ class HybridDecoderThor(HybridDecoderRtx):
 
     def _gdn_conv_run(self, lin, R, *args):
         rs = self._rs(lin, R)
-        if rs is None:
+        if rs is None and not self._long_state("conv", R):
             return super()._gdn_conv_run(lin, R, *args)
         x, ldx, w, state, qk, qk_bf16, vb, ldv, R_, C, kh, mode, sh = args
         if qk_bf16 != 1 or mode != hy.COMMIT:
@@ -214,7 +214,7 @@ class HybridDecoderThor(HybridDecoderRtx):
 
     def _gated_norm(self, lin, R, z_col, *args, to=None):
         rs = self._rs(lin, R, z_col)
-        if rs is None:
+        if rs is None and not self._long_state("gated", R):   # (without row scales: the generic kernel's values)
             return super()._gated_norm(lin, R, z_col, *args, to=to)
         o, z, ldz, w, out, R_, heads, eps, sh = args
         op = self._out_operand(to, R, heads * 128)

@@ -2308,7 +2308,10 @@ if(FLASHRT_ENABLE_HYBRID_SM120)
     csrc/hybrid_sm120/rows_fp4.cu
     csrc/hybrid_sm120/rows_gemm.cu
     csrc/hybrid_sm120/rows_gemm_n.cu
+    csrc/hybrid_sm120/rows_gemm_silu.cu
+    csrc/hybrid_sm120/rows_gemm_swiglu.cu
     csrc/hybrid_sm120/rows_gu.cu
+    csrc/hybrid_sm120/rows_long.cu
     csrc/hybrid_sm120/rows_ops.cu
     csrc/hybrid_sm120/spec.cu
     csrc/hybrid_sm120/stack_fill.cu
