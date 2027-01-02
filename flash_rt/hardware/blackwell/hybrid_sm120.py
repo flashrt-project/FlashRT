@@ -5,11 +5,13 @@ the weight packing helpers and the scratch classes.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import ctypes
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -72,7 +74,49 @@ def claim(backend: str = "sm120"):
 def lib() -> ctypes.CDLL:
     if _LIB is None:
         load(library_path())
-    return _LIB
+    return _LIB if _FILL is None else _FILLED
+
+
+_FILL = None        # stack_filled(): (word, kilobytes)
+
+
+class _StackFilled:
+    """The bound library, every entry called with the host stack below it filled first (stack_filled)."""
+
+    def __getattr__(self, name):
+        f = getattr(_LIB, name)
+        if _FILL is None or not name.startswith("frt_hy_") or name == "frt_hy_stack_fill":
+            return f
+        fill = _LIB.frt_hy_stack_fill
+
+        def entry(*a):
+            if _FILL is not None:       # (an entry kept beyond stack_filled() is the plain one again)
+                fill(*_FILL)
+            return f(*a)
+        return entry
+
+
+_FILLED = _StackFilled()
+
+
+@contextlib.contextmanager
+def stack_filled(word: int, kilobytes: int = 64):
+    """While inside, every entry of the library reached through lib() runs with `kilobytes` of the host stack below
+    it holding `word` (frt_hy_stack_fill): what a launch leaves unset in its parameters -- the padding of a structure,
+    a vendor kernel's unused fields -- is then that word instead of whatever the stack held. Two captures of the same
+    work under two words differ exactly in those bytes (GraphRebind's `unset`). Yields whether the library has the
+    entry (False: nothing is filled)."""
+    global _FILL
+    fill = getattr(lib(), "frt_hy_stack_fill", None)
+    if fill is None:
+        yield False
+        return
+    fill.argtypes, fill.restype = [ctypes.c_uint64, ctypes.c_int], ctypes.c_int
+    prev, _FILL = _FILL, (int(word), int(kilobytes))
+    try:
+        yield True
+    finally:
+        _FILL = prev
 
 
 def load(path: str, backend: str = "sm120") -> ctypes.CDLL:
@@ -214,6 +258,30 @@ class RowsFp4Args(ctypes.Structure):
                 ("row_scale", ctypes.c_void_p)]
 
 
+class GdnStepArgs(ctypes.Structure):
+    """frt_hy_gdn_step_args (csrc/hybrid_sm120/gdn_step.cu)."""
+    _P, _I = ctypes.c_void_p, ctypes.c_int
+    _fields_ = [("x", _P), ("z", _P), ("ab", _P), ("ldx", _I), ("ldab", _I), ("ab_lo", _I), ("R", _I), ("kh", _I),
+                ("vh", _I), ("mode", _I), ("state_early", _I), ("conv_w", _P), ("conv_state", _P), ("rec_state", _P),
+                ("neg_exp_a", _P), ("dt_bias", _P), ("norm_w", _P), ("eps", ctypes.c_float), ("qk", _P), ("v", _P),
+                ("ldv", _I), ("mix", _P), ("gated", _P), ("operand", _I), ("op_row", _I), ("op_rows", _I), ("gs", _P),
+                ("xq", _P), ("xsf", _P), ("xgs", _P), ("pdl", _I)]
+
+
+def gdn_step(stream: int, **kw):
+    """The state step of a DeltaNet layer for R <= 16 rows (frt_hy_gdn_step: the bytes of frt_hy_gdn_conv,
+    frt_hy_gdn_recur and frt_hy_gated_norm in one launch; SM 9.0 and later). kw: GdnStepArgs' fields, tensors by
+    their address."""
+    if not PDL:
+        kw["pdl"] = 0
+    a = GdnStepArgs(**kw)
+    f = lib().frt_hy_gdn_step
+    f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int
+    rc = f(ctypes.byref(a), stream)
+    if rc:
+        raise RuntimeError(f"frt_hy_gdn_step failed ({rc})")
+
+
 class LtGemmArgs(ctypes.Structure):
     _fields_ = [("format", ctypes.c_int), ("w", ctypes.c_void_p), ("w_sf", ctypes.c_void_p), ("x", ctypes.c_void_p),
                 ("ldx", ctypes.c_int), ("x_sf", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("M", ctypes.c_int),
@@ -346,7 +414,9 @@ def make_units(pw: PackedWeight, w_linear_sf: torch.Tensor | None = None):
     pw.units_sf = torch.empty(pw.N * pw.K // 16, dtype=torch.uint8, device=pw.data.device)
     rc = lib().frt_hy_repack_fp4(pw.data.data_ptr(), sf.contiguous().data_ptr(), pw.units.data_ptr(),
                                  pw.units_sf.data_ptr(), pw.N, pw.K, torch.cuda.current_stream().cuda_stream)
-    if rc:
+    if rc == 3:   # a shape the bound target's rows FP4 kernel does not take: the weight stays on the weight-only rows GEMM
+        pw.units = pw.units_sf = None
+    elif rc:
         raise RuntimeError(f"frt_hy_repack_fp4 failed ({rc})")
     return pw
 
@@ -475,6 +545,9 @@ class LinearOptions:
     # NVFP4 at fp4_rows..16 rows: W4A4 on the rows FP4 GEMM (the weight gets its A-fragment copy, see make_units);
     # 0: off
     fp4_rows: int = 0
+    # FP8 at fp8_rows..16 rows: W8A8 with MXFP8 activations (frt_hy_quant_mx8, the long-row operand) on the bound
+    # target's tensor-core rows GEMM (frt_hy_rows_mx8_umma: SM 10.0); 0: off (the weight-only rows GEMM)
+    fp8_rows: int = 0
     # NVFP4 at this many rows or more: cuBLASLt W4A4 (17: beyond the rows path only)
     lt_nvfp4_from: int = 17
     # NVFP4 activations of the W4A4 paths: "static" takes the weight's calibrated act_scale when it has one (W4A4 as
@@ -636,6 +709,35 @@ class _Fp4Scratch:
 _FP4S: dict = {}
 
 
+class _Mx8Scratch:
+    """The MXFP8 operand of up to 16 rows of K (frt_hy_quant_mx8): codes [16][K], block scales 128 x 4 tiled."""
+
+    def __init__(self, k: int, device):
+        self.xq = torch.empty(16 * k, dtype=torch.uint8, device=device)
+        self.xsf = torch.zeros(128 * ((k // 16 + 3) // 4 * 4), dtype=torch.uint8, device=device)
+
+
+_MX8S: dict = {}
+
+
+def _mx8_scratch(K: int, device) -> _Mx8Scratch:
+    key = (str(device), K)
+    s = _MX8S.get(key)
+    if s is None:
+        s = _MX8S[key] = _Mx8Scratch(K, device)
+    return s
+
+
+class RowsOperand(NamedTuple):
+    """A rows call's activation operand for a producer to write (Linear.rows_operand): kind 1 MXFP8 (_Mx8Scratch), 2
+    NVFP4 on the static global scale gs (_Fp4Scratch) -- frt_hy_gdn_step_args.operand."""
+    kind: int
+    xq: torch.Tensor
+    xsf: torch.Tensor
+    gs: "torch.Tensor | None" = None
+    xgs: "torch.Tensor | None" = None
+
+
 def _fp4_scratch(K: int, device) -> _Fp4Scratch:
     key = (str(device), K)
     s = _FP4S.get(key)
@@ -732,13 +834,18 @@ class Linear:
         rows GEMM path (A16 weight-only), K <= 5120."""
         o = self.opt
         return o.rows_norm and R == 1 and all(
-            p.w.K <= 5120 and not self._fp4_rows(p.w, R) and not (p.w.fmt == NVFP4 and R >= o.lt_nvfp4_from)
-            for p in self.parts)
+            p.w.K <= 5120 and not self._fp4_rows(p.w, R) and not self._fp8_rows(p.w, R)
+            and not (p.w.fmt == NVFP4 and R >= o.lt_nvfp4_from) for p in self.parts)
 
     def _fp4_rows(self, pw: PackedWeight, R: int) -> bool:
         """This R-row call of pw runs W4A4 on the rows FP4 GEMM."""
         o = self.opt
         return bool(o.fp4_rows) and o.fp4_rows <= R <= self.ROWS_MAX and pw.fmt == NVFP4 and pw.units is not None
+
+    def _fp8_rows(self, pw: PackedWeight, R: int) -> bool:
+        """This R-row call of pw runs W8A8 (MXFP8 activations) on the tensor-core rows GEMM."""
+        o = self.opt
+        return bool(o.fp8_rows) and o.fp8_rows <= R <= self.ROWS_MAX and pw.fmt == FP8 and pw.K % 128 == 0
 
     def _static(self, pw: PackedWeight) -> bool:
         """pw's NVFP4 activations take its calibrated global scale."""
@@ -757,11 +864,17 @@ class Linear:
     def __call__(self, x: torch.Tensor, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
         s = stream or torch.cuda.current_stream()
         col = 0
-        quantized = None
+        quantized = mx8 = None
         for gm in self.parts:
             pw = gm.w
             yy = y[:, col:col + pw.N]
-            if self._fp4_rows(pw, R):
+            if self._fp8_rows(pw, R):
+                if mx8 is None:
+                    mx8 = _mx8_scratch(pw.K, x.device)
+                    call("frt_hy_quant_mx8", x.data_ptr(), x.stride(0), R, pw.K, mx8.xq.data_ptr(), mx8.xsf.data_ptr(),
+                         s.cuda_stream, 1)
+                _rows_mx8(pw, mx8, yy, R, epi, s)
+            elif self._fp4_rows(pw, R):
                 if quantized is None:
                     quantized = _fp4_scratch(pw.K, x.device)
                     if self._static(pw):     # W4A4 as exported (calibrated global)
@@ -794,6 +907,33 @@ class Linear:
         s = stream or torch.cuda.current_stream()
         pw = self.parts[0].w
         _rows_fp4(pw, _fp4_scratch(pw.K, y.device), y, R, epi, s)
+
+    def swiglu_fp4_ok(self, down: "Linear", R: int) -> bool:
+        """This [gate | up] writes the operand down.call_quantized reads itself (call_swiglu_fp4: a target's kernel)."""
+        return False
+
+    def rows_operand(self, R: int, device) -> "RowsOperand | None":
+        """Where a producer can write this R-row call's activation operand itself (then call_operand): the call is one
+        W8A8 rows GEMM, or one W4A4 rows GEMM on a static scale -- whether or not its kernel could also make the
+        operand from the rows; else None."""
+        pw = self.parts[0].w
+        if len(self.parts) != 1:
+            return None
+        if self._fp8_rows(pw, R):
+            q = _mx8_scratch(pw.K, device)
+            return RowsOperand(1, q.xq, q.xsf)
+        if self._fp4_rows(pw, R) and self._static(pw):
+            q = _fp4_scratch(pw.K, device)
+            return RowsOperand(2, q.xq, q.xsf, pw.act_scale, q.xgs)
+        return None
+
+    def call_operand(self, y: torch.Tensor, R: int, epi: int = EPI_BF16, stream=None):
+        """The rows GEMM on the operand a producer wrote into rows_operand(R)."""
+        pw = self.parts[0].w
+        if self._fp8_rows(pw, R):
+            _rows_mx8(pw, _mx8_scratch(pw.K, y.device), y, R, epi, stream or torch.cuda.current_stream())
+        else:
+            self.call_quantized(y, R, epi, stream)
 
     def mlp_down(self, gu: torch.Tensor, pqs: torch.Tensor, y: torch.Tensor, R: int, epi: int, stream=None) -> bool:
         """The down projection of R > 16 rows straight from the gate|up product gu: the activation
@@ -953,6 +1093,21 @@ class _Bf16View:
         self.dense_rows = None
 
 
+def _rows_mx8(pw: PackedWeight, q: _Mx8Scratch, y: torch.Tensor, R: int, epi: int, s):
+    rc = lib().frt_hy_rows_mx8_umma(
+        pw.data.data_ptr(), q.xq.data_ptr(), q.xsf.data_ptr(), R, pw.N, pw.K, y.data_ptr(), y.stride(0), epi,
+        (ctypes.c_int * 4)(*pw.seg_end), (ctypes.c_float * 4)(*pw.seg_scale),
+        pw.row_scale.data_ptr() if pw.row_scale is not None else None, s.cuda_stream, 1)
+    if rc:
+        raise RuntimeError(f"frt_hy_rows_mx8_umma failed ({rc})")
+
+
+# the certificate head's kernels as dependent launches (0: they start when the kernel before them has finished)
+CERT_PDL = 1
+# rows FP4 GEMMs on a given operand as dependent launches; a target whose kernel gains by it sets this when it binds
+ROWS_FP4_PDL = 0
+
+
 def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: int, s):
     a = RowsFp4Args()
     a.units, a.units_sf = pw.units.data_ptr(), pw.units_sf.data_ptr()
@@ -961,7 +1116,7 @@ def _rows_fp4(pw: PackedWeight, q: _Fp4Scratch, y: torch.Tensor, R: int, epi: in
     a.y, a.ldy, a.epilogue = y.data_ptr(), y.stride(0), epi
     for i, (e, sc) in enumerate(zip(pw.seg_end, pw.seg_scale)):
         a.seg_end[i], a.seg_scale[i] = e, sc
-    a.pdl = 0
+    a.pdl = ROWS_FP4_PDL if PDL else 0
     a.row_scale = pw.row_scale.data_ptr() if pw.row_scale is not None else None
     rc = lib().frt_hy_rows_fp4(ctypes.byref(a), s.cuda_stream)
     if rc:
@@ -1000,6 +1155,7 @@ class CertHead:
     lowest id, -0 == +0): bitwise the masked argmax of bf16(frt_hy_rows_gemm logits), reading an int8 copy of the
     allowed rows plus the BF16 rows of the candidates its error bound cannot exclude (frt_hy_cert_argmax).
     The copy (1 byte per weight) and the per-row bound constants are made here once, in FP64, rounded up."""
+    entry = "frt_hy_cert_argmax"   # the C entry of a call (a target may name its own: hybrid_sm100.cert_head_tma)
     G_REF = 2.0 ** -10   # the reference rows GEMM's FP32 accumulation bound (see cert_head.cu)
 
     def __init__(self, pw: PackedWeight, n_text: int, extra_id: int, device="cuda", exact_blocks: int = 0,
@@ -1064,7 +1220,7 @@ class CertHead:
         self.cst = c32.contiguous()
         self.w = pw
         self.x16 = torch.zeros(16, K, dtype=torch.float16, device=device)
-        self.nrm = torch.zeros(48, dtype=torch.float32, device=device)
+        self.nrm = torch.zeros(64, dtype=torch.float32, device=device)
         self.ub = torch.zeros(16, ncp, dtype=torch.float16, device=device)
         self.list = torch.zeros(ncp, dtype=torch.int32, device=device)
         self.state = torch.zeros(lib().frt_hy_cert_state_ints(), dtype=torch.int32, device=device)
@@ -1092,6 +1248,8 @@ class CertHead:
 
     def __call__(self, x: torch.Tensor, R: int, am: torch.Tensor | None = None, stream=None) -> torch.Tensor:
         out = self.am if am is None else am
-        call("frt_hy_cert_argmax", ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
-             stream_handle(stream), 1)
+        if not self.args.q and self.entry == CertHead.entry:
+            raise RuntimeError("CertHead: the row-major copy this entry reads was released (hybrid_sm100.cert_head_tma)")
+        call(self.entry, ctypes.addressof(self.args), x.data_ptr(), x.stride(0), R, out.data_ptr(),
+             stream_handle(stream), CERT_PDL)
         return out[:R]

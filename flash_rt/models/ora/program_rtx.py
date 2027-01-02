@@ -23,8 +23,10 @@ text row). Host mirrors: ``preserved_len`` / ``preserved_end``.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +35,7 @@ import numpy as np
 import torch
 
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
-from flash_rt.models.ora.fsq import FsqDecoder
+from flash_rt.models.ora.fsq import FsqDecoder, drop_blas_workspaces
 from flash_rt.models.ora.image_rtx import CameraPrep, smart_resize
 from flash_rt.models.ora.layout import OraLayout
 from flash_rt.models.ora.vision_rtx import VisionTowerRtx
@@ -60,6 +62,15 @@ CERT_HEAD = int(os.environ.get("FRT_ORA_CERT_HEAD", "1"))
 FUSED_ACCEPT = int(os.environ.get("FRT_ORA_FUSED_ACCEPT", "1"))
 # drafter: top-k + selector walk in the fast form (the same drafts, fewer serial steps)
 FAST_SELECT = int(os.environ.get("FRT_ORA_FAST_SELECT", "1"))
+# shared observations: the most groups of sessions that keep a CUDA graph of their own (further groups are launched)
+OBS_BATCH_GRAPHS = int(os.environ.get("FRT_ORA_OBS_BATCH_GRAPHS", "512"))
+# graphs captured while turns are served (a turn's first occurrence): only the capturing thread is held to the
+# capture's rules -- a server's other threads (decoding the next request's frames) go on using the device
+LAZY_CAPTURE = "thread_local"
+# shared observations: the sessions' cameras through the vision tower in one pass (0: a pass per session). Off on
+# SM 12.0: its tower's attention and split-K GEMMs give an image values that depend on how many images the pass holds
+# (6e-2 relative between one and two observations)
+BATCH_VISION = int(os.environ.get("FRT_ORA_BATCH_VISION", "0"))
 
 
 def ora_options() -> DecoderOptions:
@@ -77,7 +88,8 @@ def ora_options() -> DecoderOptions:
         linear=lin, gdn_long="wy" if on("FRT_ORA_GDN_WY") else "row", attn_target_splits=False, attn_chunk_small=32,
         prefill_attn=on("FRT_ORA_PREFILL_ATTN"), norm_quant=True, mlp_fused_quant=True,
         fp4_fused_ops=on("FRT_ORA_FP4_FUSED_OPS"), gu_norm=on("FRT_ORA_GU_NORM"), prefetch=False, rmsnorm="strided",
-        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"))
+        scratch_taps=8, gdn_conv1=on("FRT_ORA_GDN_CONV1"), gdn_step=int(env("FRT_ORA_GDN_STEP", "0")),
+        seg_parallel=bool(int(env("FRT_ORA_SEG_PARALLEL", "0"))), bound_parallel=bool(int(env("FRT_ORA_BOUND_PARALLEL", "0"))))
 
 
 @dataclass
@@ -107,6 +119,59 @@ class OraRtx:
     # the hardware parts: a program for another target subclasses OraRtx and makes its own (models/ora/pipeline_thor.py)
     options = staticmethod(ora_options)
     backend = "sm120"       # the hybrid library its kernels are bound to (one architecture per process: hy.claim)
+    # verify rounds: the DeltaNet states of the kept rows in one launch on a second stream, beside the drafter's
+    # context and next drafts (same bytes as the per-layer fold in line; joined before the round ends)
+    spec_side_fold = False
+    # verify rounds: the drafter's context over the round's rows on a stream of its own from the last tapped layer on,
+    # beside the layers after it and the text head (it reads the tapped rows and the cache length the round began with,
+    # nothing the acceptance decides); joined before the next drafts
+    spec_side_context = False
+    # where that stream is joined: before the text head (a head whose blocks take whole SMs and the context's last kernels
+    # would otherwise wait for each other), or only before the next drafts
+    spec_context_join_head = True
+    # verify rounds: the round's result to the host by a kernel's plain stores (frt_hy_put_host_seq), on the side
+    # stream where there is one, instead of a copy between the acceptance and the next drafts
+    spec_put_host = False
+    # verify rounds from the graph (with spec_put_host): think_round() returns when the round's result is on the host,
+    # while the device still folds the states and drafts the next block; the next round is launched behind them
+    spec_ahead = False
+    # reasoning turns: the work before the first verify round (the steady observation's rows into the drafter's context,
+    # the first drafts) and after the last one (the closing rows and their context) from CUDA graphs
+    text_ends_graph = False
+    # think_end() returns once the closing rows are launched: the turn's text is complete, and the cache length and the
+    # rope position they leave are counted on the host instead of read back
+    text_end_ahead = False
+    # turns whose route is known to be text before their rows are appended (an episode's opening turn, an operator chat
+    # reply that reasons first): the rows go into the drafter's context on a stream of their own as soon as the last
+    # tapped layer has run, beside the layers after it, the route head and the host's read of the route
+    context_early = False
+    drafter_linear_cls = None   # the drafter's Linear (None: hy.Linear); a target may route its rows calls
+    batch_vision = bool(BATCH_VISION)    # observe_batch: the sessions' cameras through the tower in one pass
+    # act_finish_batch gives each session the state its own tail leaves: the target's short-row kernels give a row
+    # the same bits in a call of 3 rows and in one of 3 rows per session. A target that has measured it says so
+    # (FRT_ORA_TAIL_BATCH=1: declared for an experiment)
+    tail_batch_exact = bool(int(os.environ.get("FRT_ORA_TAIL_BATCH", "0")))
+    # think() (serial text, no drafter): a token's kernels from a CUDA graph instead of launched one by one from the
+    # host (same values; the token still comes back to the host each step)
+    text_step_graph = bool(int(os.environ.get("FRT_ORA_TEXT_GRAPH", "0")))
+    # the shared passes' CUDA graphs (action slots, tails, observation rows): one per group size, pointed at the
+    # group's session buffers before a replay (core/cuda_graph_rebind.py), instead of one per group of sessions.
+    # Same values; every group has a graph, whatever the number of sessions. Off: one graph per group
+    group_rebind = bool(int(os.environ.get("FRT_ORA_GROUP_REBIND", "0")))
+    # the host's part of a robot turn while the device works, not between its stages: observe(act=True) launches the
+    # action program as soon as it has read an action route; act() launches the sampling state's update and the eviction
+    # behind the tail instead of after its wait, and the sampling state it reports comes with them (act_sampling). The
+    # same kernels in the same stream order: same values
+    host_ahead = bool(int(os.environ.get("FRT_ORA_HOST_AHEAD", "0")))
+
+    @property
+    def observe_batch_exact(self) -> bool:
+        """Does observe_batch give each session the bits of its own observe()? The program's structure does (every
+        state kernel runs per session on its own state); what remains is whether the long-row GEMMs and the tower
+        give a row the same bits whatever the row count. Here: only where the long rows take cuBLASLt's plain result
+        (lt_split_k 0: split-K's split follows the rows, and the other settings have not been measured) and the
+        tower runs per session. A target that has measured its own build says so on its class (OraSm100)."""
+        return not self.opt.linear.lt_split_k and not self.batch_vision
 
     def _make_decoder(self, w, max_seq: int, device):
         return HybridDecoderRtx(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
@@ -128,12 +193,27 @@ class OraRtx:
     def _make_vision(self, policy_dir, device):
         return VisionTowerRtx(policy_dir, self.prep.grids, device)
 
+    def _make_vision_batch(self, sessions: int):
+        """(camera preprocessing, tower, run()) for the cameras of `sessions` observations in one pass: the same
+        tower over their images (an image attends to itself only), built when a batch of that size first comes."""
+        L = self.L
+        prep = CameraPrep([tuple(f.shape[:2]) for f in self.prep.frames] * sessions, L.patch, L.merge, L.tpatch,
+                          self.dev)
+        tower = type(self.vision)(self.dir, prep.grids, self.dev)     # (the target's tower class)
+        tower.inp = prep.patches
+
+        def run():
+            prep.run()
+            return tower.forward()
+        return prep, tower, run
+
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
                  embed_on_host: bool = True, device="cuda", max_turn_rows: int | None = None):
         """max_turn_rows: rows one turn may hold (cameras, state, prompt); default turn_rows_for(camera_shapes)."""
         t0 = time.perf_counter()
         hy.claim(self.backend)
+        self._prefill_graphs, self._prefill_g = False, {}
         self.dir = Path(policy_dir)
         self.dev = torch.device(device)
         self.L = L = OraLayout(policy_dir)
@@ -179,6 +259,9 @@ class OraRtx:
         self.route_scores = torch.zeros(1, nr, dtype=F32, device=self.dev)
         self.action_scores = torch.zeros(1, L.n_action, dtype=F32, device=self.dev)
         self.batch_scores = torch.zeros(4, L.n_action, dtype=F32, device=self.dev)   # act_batch: a row per session
+        self.batch_route = torch.zeros(4, nr, dtype=F32, device=self.dev)            # observe_batch: likewise
+        self.host_route = torch.zeros(8, dtype=I64, pin_memory=True)    # route tokens, then the guard slots
+        self.host_btemp = torch.zeros(4, dtype=F32, pin_memory=True)
         self.batch_graphs = {}                       # (session indices) -> the captured batched action slots
         self.session_k = None                        # the action top-k the sessions were made for (fixed by them)
         self.fsq = FsqDecoder(self.dir / "action_tokenizer.pt", L.action0, device)
@@ -202,6 +285,8 @@ class OraRtx:
         self.host_tok = torch.zeros(L.horizon + 2, dtype=I64, pin_memory=True)
         self.host_chunk = torch.zeros(L.horizon, 20, dtype=F32, pin_memory=True)
         self.host_trig = torch.zeros((), dtype=torch.bool, pin_memory=True)
+        self.host_samp = (torch.zeros(2, dtype=F32, pin_memory=True), torch.zeros(2, dtype=I64, pin_memory=True))
+        self._act_begun = self._samp_ev = None     # host_ahead: an action turn launched by observe(); act_sampling's event
         self.max_text = max_text_tokens
         # text sampling: greedy unless set_text_sampling / a turn's options say otherwise; the device side of
         # frt_hy_text_sample is made on first use (_text_sampler)
@@ -209,6 +294,7 @@ class OraRtx:
         self._text = None
         self._vision_any = None            # the tower for uploaded media of any size (vision_embed), made on first use
         # text head mask (ids >= text_vocab except done)
+        self.text_host = torch.zeros(1, dtype=I64, pin_memory=True)       # think(): the step graph's token
         self.text_mask = torch.zeros(self.g.vocab, dtype=torch.bool, device=self.dev)
         self.text_mask[L.text_vocab:] = True
         self.text_mask[L.done] = False
@@ -223,9 +309,10 @@ class OraRtx:
             hp = self.w.head[0]
             head_bf16 = hp.data.view(BF16).view(hp.N, hp.K)[: self.g.vocab]
             self.drafter = DFlash2DrafterRtx(drafter_dir, self.w.embed, None, self.g.vocab, device=device,
-                                             scratch=self.dec.scratch, max_ctx_rows=self.dec.Rm, max_seq=max_seq,
+                                             scratch=self._drafter_scratch(), max_ctx_rows=self.dec.Rm, max_seq=max_seq,
                                              target_head=head_bf16, lin_opt=self.opt.linear,
-                                             fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm)
+                                             fast_select=bool(FAST_SELECT), rmsnorm=self.opt.rmsnorm,
+                                             linear_cls=self.drafter_linear_cls)
             B = self.drafter.B
             self.spec_B = B
             self.spec_stat = torch.zeros(4 + B, dtype=I64, device=self.dev)     # kept, accepted, finish, bonus, drafts
@@ -234,6 +321,12 @@ class OraRtx:
             self.old_len = torch.zeros(1, dtype=I64, device=self.dev)
             self.ar = torch.arange(B, device=self.dev, dtype=I64)
             self.feats = self.dec.taps_buf.view(self.dec.taps_buf.shape[0], -1)
+            self.spec_side = torch.cuda.Stream(device=self.dev) if self.spec_side_fold else None
+            self.spec_ctx = torch.cuda.Stream(device=self.dev) if self.spec_side_context else None
+            self.ctx_early = torch.cuda.Stream(device=self.dev) if self.context_early else None
+            self.ctx_pos = torch.zeros(1, dtype=I64, device=self.dev)            # the context rows' first position
+            self.spec_seq = torch.zeros(1, dtype=I64, device=self.dev)           # rounds put on the host (spec_put_host)
+            self.spec_host_seq = torch.zeros(4 + B + 1, dtype=I64, pin_memory=True)   # spec_stat, then that count
             self.cert = (hy.CertHead(hp, L.text_vocab, L.done, device=device, two_stage=CERT_HEAD == 2,
                                      opt=self.opt.linear) if CERT_HEAD else None)
         self.reset()
@@ -252,15 +345,18 @@ class OraRtx:
         self.triggered.zero_()
         self._think = None
         self._taps_fresh = False
+        self._act_begun = None
 
     # ------------------------------------------------------------------------------------------ sessions
     def new_session(self, seed: int | None = None):
         """A fresh episode state, parked (sessions_rtx.OraSession). seed: its own random stream for action
         sampling (None: the process-wide generator). The action top-k is fixed from the first session on: every
         session's sampling buffers are sized for it and the shared action turns are built for it."""
-        from flash_rt.models.ora.sessions_rtx import OraSession
+        from flash_rt.models.ora.sessions_rtx import OraSession, reserve_drafter
         self.session_k = self.k_action
-        return OraSession(self, seed)
+        s = OraSession(self, seed)
+        reserve_drafter(self, s)
+        return s
 
     def activate(self, session):
         """Bind the model to session: the active session's state is parked, session's is loaded (device copies in
@@ -273,6 +369,10 @@ class OraRtx:
         ss.load(self, session)
         self.active = session
         self._taps_fresh = False
+        held = getattr(session, "turn_taps", None)
+        if held:                                   # observe_batch left this session on a text route
+            self._turn_taps, session.turn_taps = held, None
+            self._taps_fresh = True
 
     def deactivate(self):
         """Park the active session: every session's state is then in its own buffers (act_batch runs on those)."""
@@ -289,6 +389,15 @@ class OraRtx:
         self.t_base = self.t_base0
         self.temp.fill_(self.t_base)
         ss.renew(self, self.active, seed)
+
+    def _drafter_scratch(self):
+        """The long-row scratch of the drafter's Linears: the decoder's, or its own where the context runs beside the
+        decoder's long rows."""
+        d = self.dec
+        if not self.context_early:
+            return d.scratch
+        return hy.PrefillScratch(max_rows=d.Rm, max_k=max(self.g.inter, max(len(self.taps), 1) * self.g.hidden),
+                                 max_rowscaled_n=max(self.g.inter * 2, 3 * self.g.hidden), device=self.dev)
 
     def _own_drafter(self):
         """The drafter's context (rings, anchor, drafts) belongs to the active session from here on."""
@@ -316,6 +425,13 @@ class OraRtx:
     def sampling_state(self) -> tuple:
         """(action temperature, repeat-guard slot) for the next action turn (host values; synchronizes)."""
         return float(self.temp.item()), int(self.repeat_slot.item())
+
+    def act_sampling(self) -> tuple:
+        """After act() with host_ahead: (the sampling state the turn used, the one it left), each as sampling_state();
+        waits for the turn's last rows."""
+        self._samp_ev.synchronize()
+        t, s = self.host_samp
+        return (float(t[0]), int(s[0])), (float(t[1]), int(s[1]))
 
     # ------------------------------------------------------------------------------------------ text sampling
     TEXT_ROWS = 16      # rows of one frt_hy_text_sample call (a verify block)
@@ -384,15 +500,33 @@ class OraRtx:
 
     # ------------------------------------------------------------------------------------------ capsules
     _CAPSULE_DEVICE = ("conv_state", "rec_state", "kv_len", "pos")
+    _CAPSULE_MODEL = ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok")
+
+    def _capsule_buffers(self) -> dict:
+        """The device buffers of a capsule: those of an earlier capsule that no one holds any more, else new ones. A
+        caller holds the capsule (the dict) for as long as it may restore it, so its buffers are taken again when
+        their tensors would have been freed -- and a turn boundary makes no device allocation (the recurrent state
+        alone is tens of MB: a block the allocator's cache often does not have, and then a call to the device in the
+        middle of serving)."""
+        pool = self.__dict__.setdefault("_capsules", [])
+        for c in pool:
+            if sys.getrefcount(c) == 3:              # the pool, this name, the call's argument: no holder
+                return c
+        c = {k: torch.empty_like(getattr(self.dec, k)) for k in self._CAPSULE_DEVICE}
+        c.update({k: torch.empty_like(getattr(self, k)) for k in self._CAPSULE_MODEL})
+        pool.append(c)
+        return c
 
     def capsule(self) -> dict:
         """The episode state at a turn boundary: recurrent / conv state, counters, sampling state (device copies,
         stream ordered) and host bookkeeping. K / V rows past the preserved prefix need no copy: restoring the
         counters makes them invisible."""
         d = self.dec
-        c = {k: getattr(d, k).clone() for k in self._CAPSULE_DEVICE}
-        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
-            c[k] = getattr(self, k).clone()
+        c = self._capsule_buffers()
+        for k in self._CAPSULE_DEVICE:
+            c[k].copy_(getattr(d, k))
+        for k in self._CAPSULE_MODEL:
+            c[k].copy_(getattr(self, k))
         c["host"] = (d.host_len, self.preserved_len, self.preserved_end, self.opening, getattr(self, "turn_rows", 0),
                      getattr(self, "decode_start", 0), self.t_base)
         # a session with its own random stream: the stream too, so undone work leaves no trace
@@ -404,8 +538,9 @@ class OraRtx:
         d = self.dec
         for k in self._CAPSULE_DEVICE:
             getattr(d, k).copy_(c[k])
-        for k in ("temp", "prev", "repeat_slot", "triggered", "tokens", "route_tok"):
+        for k in self._CAPSULE_MODEL:
             getattr(self, k).copy_(c[k])
+        self._act_begun = None
         (d.host_len, self.preserved_len, self.preserved_end, self.opening, self.turn_rows, self.decode_start,
          self.t_base) = c["host"]
         if c.get("rng") is not None:
@@ -431,6 +566,7 @@ class OraRtx:
         with torch.cuda.stream(s):
             self._vision()
             g = torch.cuda.CUDAGraph()
+            drop_blas_workspaces()                     # (the tower's torch products)
             with torch.cuda.graph(g, stream=s):
                 self._vision()
         torch.cuda.current_stream().wait_stream(s)
@@ -578,6 +714,25 @@ class OraRtx:
         bits of a 1-row call; the per-row sampler is the fused one act() runs.)"""
         return 2 <= n <= 4 and self._fused_sampler_ok()
 
+    def tail_batch_ok(self, n: int) -> bool:
+        """Can n sessions' tails after a shared action turn run in one pass? (2..4 sessions, three rows each.)"""
+        return 2 <= n <= 4
+
+    def _act_batch_tail(self, sessions):
+        """The tail rows [token 4, <|im_end|>, \\n] of several parked sessions in one pass (device only): the GEMMs
+        read their weights once for all the rows, the state kernels run per session over its three rows, as in
+        _action_tail."""
+        d = self.dec
+        refs = [s.refs for s in sessions]
+        for i, s in enumerate(sessions):
+            d.ids[3 * i:3 * i + 1].copy_(s.model["tokens"][-1:].to(I32))
+            d.ids[3 * i + 1:3 * i + 3].copy_(self.tail_ids)
+        self._embed(3 * len(sessions))
+        d.run(d.rows(3 * len(sessions), hy.COMMIT, bound=refs, run=3))
+        for b in refs:
+            b.kv_len.add_(3)
+            b.pos.add_(3)
+
     def _check_draws(self, sessions):
         """The sampler reads k draws per slot from each session's buffer: the buffers must be sized for the model's k."""
         for s in sessions:
@@ -587,7 +742,9 @@ class OraRtx:
 
     def capture_action_batches(self, sessions, sizes=(2, 3, 4)):
         """CUDA graphs of the batched action slots for every group of the given (fresh, parked) sessions; their
-        state is cleared afterwards. The graphs address the sessions' own buffers, so one per group."""
+        state is cleared afterwards. The graphs address the sessions' own buffers, so one per group -- or, with
+        group_rebind, one per group size (given more sessions than a group has, it then serves sessions made later
+        too)."""
         import itertools
         self._check_draws(sessions)
         self.deactivate()
@@ -595,11 +752,15 @@ class OraRtx:
         for n in sizes:
             if n > len(sessions) or not self.batch_ok(n):
                 continue
+            if self.group_rebind:                    # one graph for every group of n sessions
+                self._group_template(("slots", n), sessions, n, self._act_batch_slots)
+                continue
             for grp in itertools.combinations(sessions, n):
                 st = torch.cuda.Stream(device=self.dev)
                 st.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(st):
                     self._act_batch_slots(grp)
+                    self.dec.runs_idle()
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, stream=st):
                         self._act_batch_slots(grp)
@@ -633,7 +794,7 @@ class OraRtx:
         g = self.batch_graphs.get(tuple(s.index for s in order))
         if g is not None:
             g.replay()
-        else:
+        elif not self._group_replay(("slots", len(order)), order):
             self._act_batch_slots(order)
         ev[1].record()
         out = {}
@@ -666,6 +827,497 @@ class OraRtx:
         self.prev.copy_(self.tokens)
         self._finish(preserve=False)
 
+    # ------------------------------------------------------------------------------------------ shared observations
+    def observe_batch_ok(self, n: int) -> bool:
+        """Can n sessions' steady observation turns share their weight passes? (2..4 sessions whose rows fit the
+        prefill buffers together: a model made with max_turn_rows of n turns.)"""
+        d = self.dec
+        rows = len(self.L.turn(self.mgrids, None).ids)
+        return (2 <= n <= 4 and n * rows <= d.Rm and d.opt.gdn_long == "wy" and d.opt.norm_quant
+                and d.opt.prefill_attn and bool(FUSED_SAMPLER))
+
+    def _vision_batch(self, sessions: int):
+        held = self.__dict__.setdefault("_vision_b", {})
+        if sessions not in held:
+            prep, tower, run = self._make_vision_batch(sessions)
+            held[sessions] = dict(prep=prep, tower=tower, run=run, graph=None, warm=False)
+        return held[sessions]
+
+    def _taps_of(self, s, R: int, k: int | None = None):
+        """s's own buffer for the features of a turn of R rows (made once; capture_observe_batches makes it before
+        serving), filled with batch position k's rows when k is given: a turn on a text route keeps its rows'
+        features until think_begin(), and a clone per such turn was a device allocation in a request."""
+        buf = getattr(s, "taps_rows", None)
+        if buf is None or buf.shape[0] != R:
+            buf = s.taps_rows = torch.empty_like(self.feats[:R])
+        if k is not None:
+            buf.copy_(self.feats[k * R:(k + 1) * R])
+        return buf
+
+    def _batch_frames(self, k: int):
+        """Pinned staging buffers of batch position k's cameras (position 0: the solo turn's)."""
+        held = self.__dict__.setdefault("_frames_host_b", {0: self.frames_host})
+        if k not in held:
+            held[k] = [torch.empty_like(t).pin_memory() for t in self.frames_host]
+        return held[k]
+
+    def _observe_batch_rows(self, sessions, R: int, image_rows, cached):
+        """The kernels of len(sessions) observations of R rows each (device only): embeddings of dec.ids, each
+        session's tower output into its image rows, the rows committed -- the projections, norms and MLPs once over
+        all rows, the state kernels per session on its parked state -- then per session the cache length, the route
+        scores of its last row and its guarded route token."""
+        d, L, S = self.dec, self.L, len(sessions)
+        sh = torch.cuda.current_stream().cuda_stream
+        self._embed(S * R, L.image_pad)
+        for si, s in enumerate(sessions):
+            o = 0
+            for row, n in image_rows:
+                d.h[si * R + row:si * R + row + n].copy_(s.vision[o:o + n])
+                o += n
+        d.run(d.rows(S * R, hy.COMMIT, pos3=True, last_row_out=True,
+                     segs=[(s.refs, c) for s, c in zip(sessions, cached)]))
+        for s in sessions:
+            s.refs.kv_len.add_(R)
+        # route: the last rows are rows 0 .. S - 1 of dec.h (the norm is its own kernel from 2 rows: the same bits
+        # as inside the head), then per session the argmax and the slot-0 guard on its own state
+        Hd = self.g.hidden
+        hy.call(d.rms, _p(d.h), Hd, _p(self.w.final_norm), _p(d.hn), Hd, S, Hd, self.g.eps, 1.0, sh, 1)
+        self.route_head(d.hn, self.batch_route, S, hy.EPI_F32)
+        ld = self.batch_route.stride(0) * 4
+        for si, s in enumerate(sessions):
+            st = s.model
+            hy.call("frt_hy_route_guard", _p(self.batch_route) + si * ld, self.n_route, _p(self.route_ids_dev),
+                    L.n_action, _p(self.action_ids), int(L.action0), _p(st["prev"]), _p(st["repeat_slot"]),
+                    _p(st["triggered"]), _p(st["route_tok"]), _p(st["tokens"]), sh, 1)
+
+    def _observe_batch_run(self, sessions, R: int, image_rows, cached):
+        """_observe_batch_rows, from a CUDA graph where the decoder's long rows do not depend on host values
+        (dec.dynamic_prefill) and the program's graphs are in use: one graph per group of sessions (it addresses
+        their buffers), captured before serving (capture_observe_batches) or the second time a group size comes
+        (the first time its kernels are launched, which also makes every plan of that row count). Only a graph
+        captured before serving has the sessions' runs side by side (DecoderOptions.seg_parallel): next to a
+        server's other threads such a capture came out invalid, and launched kernel by kernel the stream switches
+        cost more than the overlap gives. Elsewhere the runs go one after another (the same values)."""
+        key = (tuple(s.index for s in sessions), R, tuple(image_rows))
+        held = self.__dict__.setdefault("_obs_batch_g", {})
+        warm = self.__dict__.setdefault("_obs_batch_warm", set())
+        g = held.get(key)
+        if g is None and self._group_replay(("obs", len(sessions), R, tuple(image_rows)), sessions):
+            return
+        if g is None and self._prefill_graphs and getattr(self.dec, "dynamic_prefill", False) \
+                and (len(sessions), R) in warm and len(held) < OBS_BATCH_GRAPHS:
+            self.dec.runs_idle()
+            st = torch.cuda.Stream(device=self.dev)
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st), self.dec.serial_runs():
+                # this occurrence is launched on the capture's stream, then the same kernels are recorded: a kernel
+                # may make a workspace at a stream's first launch, which a capture cannot be
+                self._observe_batch_rows(sessions, R, image_rows, cached)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
+                    self._observe_batch_rows(sessions, R, image_rows, cached)
+            torch.cuda.current_stream().wait_stream(st)
+            held[key] = g
+            return
+        if g is not None:
+            g.replay()
+        else:        # launched: its runs one after another (side by side they cost the host a stream switch each)
+            with self.dec.serial_runs():
+                self._observe_batch_rows(sessions, R, image_rows, cached)
+            warm.add((len(sessions), R))
+
+    @torch.no_grad()
+    def observe_batch(self, sessions, images, states, timing: dict | None = None, reuse=None,
+                      info: list | None = None) -> list:
+        """Steady observation turns of several sessions in shared weight passes: per session what observe(frames,
+        state) computes for a robot turn that is not its episode's first (no prompt, no operator text, the
+        program's cameras). The batch runs on the sessions' parked state (no session is active meanwhile). images:
+        per session the cameras' frames; states: per session its state; reuse: per session whether its frames are
+        the last encoded ones (the tower output is reused). Returns the route token per session (host ints). A
+        session whose route is the text route holds its rows' features for think_begin() (sessions_rtx.load).
+        info (a list): per session a dict of what a caller would read from the bound model after observe() --
+        sampling (action temperature, guard slot), preserved_len, turn_rows, t_base -- is appended."""
+        tm = timing if timing is not None else {}
+        S = len(sessions)
+        if not self.observe_batch_ok(S):
+            raise ValueError("observe_batch: 2..4 sessions whose turns fit the prefill buffers together")
+        d, L = self.dec, self.L
+        self.deactivate()                             # every session's state and host values are its parked ones
+        order = sorted(range(S), key=lambda i: sessions[i].index)
+        ss_ = [sessions[i] for i in order]
+        tpl = L.turn(self.mgrids, None, True, None, None)
+        ids = [L.turn_ids(tpl, states[i]) for i in order]
+        R = len(ids[0])
+        for s in ss_:
+            if s.host["opening"] or s.host["_think"] is not None:
+                raise ValueError("observe_batch: steady robot turns only (an episode's first turn goes alone)")
+        if any(len(x) != R for x in ids):
+            raise ValueError("observe_batch: turns of different lengths")
+        for s in ss_:
+            self._room(s.host["preserved_len"], R + 2 * L.horizon)
+        checked = [None if reuse is not None and reuse[i] else self.prep.check(images[i]) for i in order]
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+        ev[0].record()
+        together = self.batch_vision and not (reuse is not None and any(reuse))
+        if together:                                  # every session's cameras through the tower in one pass
+            vb, C = self._vision_batch(S), len(self.prep.frames)
+            for k, i in enumerate(order):
+                stage = self._batch_frames(k)
+                for c, im in enumerate(checked[k]):
+                    if torch.is_tensor(im):
+                        vb["prep"].frames[k * C + c].copy_(im, non_blocking=True)
+                    else:
+                        stage[c].numpy()[...] = im
+                        vb["prep"].frames[k * C + c].copy_(stage[c], non_blocking=True)
+            if vb["graph"] is None and vb["warm"] and "vision" in self.graphs:
+                st = torch.cuda.Stream(device=self.dev)
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st):
+                    vb["graph"] = torch.cuda.CUDAGraph()
+                    drop_blas_workspaces()
+                    with torch.cuda.graph(vb["graph"], stream=st, capture_error_mode=LAZY_CAPTURE):
+                        vb["run"]()
+                torch.cuda.current_stream().wait_stream(st)
+            if vb["graph"] is not None:
+                vb["graph"].replay()
+            else:
+                vb["run"]()
+                vb["warm"] = True
+            T = self.vision.result.shape[0]
+            for k, s in enumerate(ss_):
+                s.vision.copy_(vb["tower"].result[k * T:(k + 1) * T])
+        for k, i in enumerate(order):                 # ... or each session's through the tower, into its buffer
+            s = ss_[k]
+            if together or checked[k] is None:
+                continue
+            stage = self._batch_frames(k)             # a staging buffer of its own: the upload is asynchronous and
+            for c, im in enumerate(checked[k]):      # the next session's frames must not land in it meanwhile
+                if torch.is_tensor(im):
+                    self.prep.frames[c].copy_(im, non_blocking=True)
+                else:
+                    stage[c].numpy()[...] = im
+                    self.prep.frames[c].copy_(stage[c], non_blocking=True)
+            if "vision" in self.graphs:
+                self.graphs["vision"].replay()
+            else:
+                self._vision()
+            s.vision.copy_(self.vision.result)
+        ev[1].record()
+        cached = []
+        for k, s in enumerate(ss_):
+            h = s.host
+            d.ids[k * R:(k + 1) * R].copy_(torch.from_numpy(ids[k].astype(np.int32)), non_blocking=True)
+            d.pos3[k * R:(k + 1) * R].copy_(torch.from_numpy((tpl.pos3 + h["preserved_end"]).astype(np.int32)),
+                                            non_blocking=True)
+            s.refs.kv_len.fill_(h["preserved_len"])     # the last action turn's rows leave the cache
+            cached.append(h["preserved_len"])
+        self._observe_batch_run(ss_, R, tpl.image_rows, cached)
+        ev[2].record()
+        for k, s in enumerate(ss_):                   # the guard's draw, from each session's own stream
+            if getattr(self, "route_q", None) is None:
+                self.route_q = torch.empty(1, L.n_action, dtype=F32, device=self.dev)
+            if s.rng is not None:
+                torch.cuda.set_rng_state(s.rng, self.dev)
+            self.route_q.exponential_(1)
+            if s.rng is not None:
+                s.rng = torch.cuda.get_rng_state(self.dev)
+            h = s.host
+            s.host_len = s.rows = h["preserved_len"] + R
+            h["turn_rows"] = R
+            h["decode_start"] = h["preserved_end"] + tpl.span
+            s.refs.pos.fill_(h["decode_start"])
+            self.host_route[k:k + 1].copy_(s.model["route_tok"].view(1), non_blocking=True)
+            self.host_route[4 + k:5 + k].copy_(s.model["repeat_slot"].view(1), non_blocking=True)
+            self.host_btemp[k:k + 1].copy_(s.model["temp"].view(1), non_blocking=True)
+        ev[3].record()
+        torch.cuda.current_stream().synchronize()
+        tm["vision_ms"] = ev[0].elapsed_time(ev[1])
+        tm["prefill_ms"] = ev[1].elapsed_time(ev[2])
+        tm["route_ms"] = ev[2].elapsed_time(ev[3])
+        out, inf = [0] * S, [None] * S
+        for k, i in enumerate(order):
+            t = int(self.host_route[k])
+            out[i] = t
+            s = ss_[k]
+            inf[i] = dict(sampling=(float(self.host_btemp[k]), int(self.host_route[4 + k])),
+                          preserved_len=s.host["preserved_len"], turn_rows=R, t_base=s.host["t_base"])
+            s.turn_taps = None
+            if not L.is_action(t) and self.drafter is not None:      # a text turn: its rows' features, kept for it
+                s.turn_taps = [(self._taps_of(s, R, k), R, s.host["preserved_len"])]
+        if info is not None:
+            info.extend(inf)
+        return out
+
+    def capture_observe_batches(self, sessions, sizes=(2, 3, 4)):
+        """Before turns are served, for shared observations of the given (fresh, parked) sessions: what would
+        otherwise be made at a first use -- the tower over each group size's cameras and its graph, the long rows'
+        plans at each size, the graph of every group and of every group's tails in one pass (as long as
+        OBS_BATCH_GRAPHS allows: a further group is launched, its sessions' runs one after another; with
+        group_rebind one graph per group size, for every group), each session's tail graph. Every observation
+        launched here starts on cleared sessions -- the passes append to the sessions' caches, and a context that
+        holds one turn does not hold the turns of three group sizes -- and the sessions' state is cleared
+        afterwards."""
+        import itertools
+        self.deactivate()
+        d, L = self.dec, self.L
+        sessions = sorted(sessions, key=lambda s: s.index)
+        tpl = L.turn(self.mgrids, None, True, None, None)
+        R = len(tpl.ids)
+        dyn = self._prefill_graphs and getattr(d, "dynamic_prefill", False)
+        held = self.__dict__.setdefault("_obs_batch_g", {})
+        warm = self.__dict__.setdefault("_obs_batch_warm", set())
+        if self.drafter is not None:
+            for s in sessions:                     # what a first use would otherwise make in a request: a session's
+                self._taps_of(s, R)                # feature rows, a batch position's pinned staging buffers
+        for S in sizes:
+            if S > len(sessions) or not self.observe_batch_ok(S):
+                continue
+            for k in range(S):
+                self._batch_frames(k)
+            if self.batch_vision:
+                vb = self._vision_batch(S)
+                vb["run"]()
+                vb["warm"] = True
+                if vb["graph"] is None and "vision" in self.graphs:
+                    st = torch.cuda.Stream(device=self.dev)
+                    st.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(st):
+                        vb["graph"] = torch.cuda.CUDAGraph()
+                        drop_blas_workspaces()
+                        with torch.cuda.graph(vb["graph"], stream=st):
+                            vb["run"]()
+                    torch.cuda.current_stream().wait_stream(st)
+            for k in range(S):
+                d.ids[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.ids.astype(np.int32)))
+                d.pos3[k * R:(k + 1) * R].copy_(torch.from_numpy(tpl.pos3.astype(np.int32)))
+            self._room(R, 2 * (L.horizon - 1))     # a turn, its tail, and the tail launched once more for its graph
+            for s in sessions:
+                s.clear(self)
+            self._observe_batch_rows(sessions[:S], R, tpl.image_rows, [0] * S)     # launched once: every plan
+            warm.add((S, R))
+            if "tail" in self.graphs and self.tail_batch_exact and self.tail_batch_ok(S):
+                tb = self.__dict__.setdefault("_tail_batch_g", {})     # the groups' tails in one pass
+                self._act_batch_tail(sessions[:S])
+                self.__dict__.setdefault("_tail_batch_warm", set()).add(S)
+                if self.group_rebind:
+                    self._group_template(("tail", S), sessions, S, self._act_batch_tail)
+                for grp in itertools.combinations(sessions, S):
+                    if len(tb) >= OBS_BATCH_GRAPHS or self.group_rebind:
+                        break
+                    st = torch.cuda.Stream(device=self.dev)
+                    st.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(st):
+                        self._act_batch_tail(grp)      # (a kernel's per-stream workspace: before the capture)
+                        d.runs_idle()
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=st):
+                            self._act_batch_tail(grp)
+                    torch.cuda.current_stream().wait_stream(st)
+                    tb[tuple(s.index for s in grp)] = g
+            if not dyn:
+                continue
+            if self.group_rebind:
+                for s in sessions:     # (the template's launch is another observation: on fresh sessions again)
+                    s.clear(self)
+                self._group_template(("obs", S, R, tuple(tpl.image_rows)), sessions, S,
+                                     lambda grp: self._observe_batch_rows(grp, R, tpl.image_rows, [0] * len(grp)))
+                continue
+            for grp in itertools.combinations(sessions, S):
+                if len(held) >= OBS_BATCH_GRAPHS:
+                    break
+                d.runs_idle()
+                st = torch.cuda.Stream(device=self.dev)
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st):
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=st):
+                        self._observe_batch_rows(grp, R, tpl.image_rows, [0] * S)
+                torch.cuda.current_stream().wait_stream(st)
+                held[(tuple(s.index for s in grp), R, tuple(tpl.image_rows))] = g
+        if "tail" in self.graphs:
+            tails = self.__dict__.setdefault("_tail_parked", {})
+            for s in sessions:
+                st = torch.cuda.Stream(device=self.dev)
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st), self._on_session(s):
+                    self._action_tail()              # (a kernel's per-stream workspace: before the capture)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=st):
+                        self._action_tail()
+                torch.cuda.current_stream().wait_stream(st)
+                tails[s.index] = g
+        for s in sessions:
+            s.clear(self)
+        torch.cuda.synchronize()
+
+    def _group_template(self, key, sessions, S: int, body):
+        """One CUDA graph of body(group) for every group of S sessions (group_rebind): launched once and captured
+        on the first S of `sessions` -- its sessions' runs side by side where the options say so -- and pointed at
+        a group's buffers before a replay (_group_replay). Where there are more sessions it is checked against a capture on the last
+        S (GraphRebind.check): the two differ in the addresses of OraSession.buffers(), moved, and in nothing else
+        that a replay on other sessions would get wrong."""
+        from flash_rt.core.cuda_graph_rebind import GraphRebind
+
+        # one stream for a launch and both captures: a kernel may keep a workspace per stream -- it is made at the
+        # stream's first launch, which a capture cannot be, and its address is in the graph
+        st = torch.cuda.Stream(device=self.dev)
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            body(sessions[:S])
+        torch.cuda.current_stream().wait_stream(st)
+
+        def capture(grp):
+            self.dec.runs_idle()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                g = torch.cuda.CUDAGraph(keep_graph=True)
+                with torch.cuda.graph(g, stream=st):
+                    body(grp)
+                g.instantiate()
+            torch.cuda.current_stream().wait_stream(st)
+            return g
+
+        first = sessions[:S]
+        # what a launch leaves unset in its parameters (padding; a vendor kernel's unused fields) is host stack:
+        # captured twice under two fills, those bytes are the ones that differ (GraphRebind's `unset`)
+        with hy.stack_filled(0xA5A5A5A5A5A5A5A5) as filled:
+            g = capture(first)
+        unset = None
+        if filled:
+            with hy.stack_filled(0x5A5A5A5A5A5A5A5A):
+                unset = capture(first)
+        rb = GraphRebind(g, [t for s in first for t in s.buffers()],
+                         set_nodes=getattr(hy.lib(), "frt_hy_graph_set_nodes", None), unset=unset)
+        del unset
+        only = None
+        if len(sessions) > S:
+            rb.check(capture(sessions[-S:]), [t for s in sessions[-S:] for t in s.buffers()])
+        else:                                        # nothing to check it against: it stays its own group's graph
+            only = tuple(s.index for s in first)
+        self.__dict__.setdefault("_group_g", {})[key] = (g, rb, only)
+
+    def _group_replay(self, key, sessions) -> bool:
+        """The group's pass from the graph of its size (group_rebind), if there is one."""
+        held = self.__dict__.get("_group_g")
+        if not held or key not in held:
+            return False
+        g, rb, only = held[key]
+        if only is not None and tuple(s.index for s in sessions) != only:
+            return False
+        rb.apply([t for s in sessions for t in s.buffers()])
+        g.replay()
+        return True
+
+    def wait(self):
+        """Until the kernels launched so far have run (a caller that times a stage whose last launches return
+        at once: a parked session's tail)."""
+        torch.cuda.current_stream().synchronize()
+
+    @contextlib.contextmanager
+    def _on_session(self, s):
+        """The decoder's state names and the turn's tokens are the parked session's buffers while kernels are
+        launched or captured here: they then address that session's state, and nothing is copied."""
+        d, r = self.dec, s.refs
+        names = ("conv_state", "rec_state", "k_cache", "v_cache", "kv_len", "pos")
+        keep, tok = [getattr(d, k) for k in names], self.tokens
+        for k in names:
+            setattr(d, k, getattr(r, k))
+        self.tokens = s.model["tokens"]
+        try:
+            yield
+        finally:
+            for k, v in zip(names, keep):
+                setattr(d, k, v)
+            self.tokens = tok
+
+    @torch.no_grad()
+    def act_finish_parked(self, s):
+        """act_finish() for a parked session, after act_batch(): the turn's tail rows on the session's own buffers
+        (a CUDA graph per session where the action graphs are in use, captured the first time), its adaptive
+        temperature and guard slot, eviction. No session is bound, nothing is copied."""
+        if self.active is s:
+            raise ValueError("act_finish_parked: the session is the active one (act_finish())")
+        if "tail" in self.graphs:
+            held = self.__dict__.setdefault("_tail_parked", {})
+            g = held.get(s.index)
+            if g is None:
+                st = torch.cuda.Stream(device=self.dev)
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st), self._on_session(s):
+                    self._action_tail()              # launched on the capture's stream, then recorded
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
+                        self._action_tail()
+                torch.cuda.current_stream().wait_stream(st)
+                held[s.index] = g
+            else:
+                g.replay()
+        else:
+            with self._on_session(s):
+                self._action_tail()
+        self._finish_parked(s)
+
+    def _finish_parked(self, s):
+        """After a parked session's tail rows: its adaptive temperature and guard slot, eviction."""
+        m, h, H = s.model, s.host, self.L.horizon
+        m["temp"].copy_(torch.where(m["triggered"], (m["temp"] + 0.1).clamp(max=1.0),
+                                    (m["temp"] - 0.1).clamp(min=h["t_base"])))
+        m["repeat_slot"].copy_(torch.where(m["triggered"], (m["repeat_slot"] - 1).clamp(min=0),
+                                           (m["repeat_slot"] + 1).clamp(max=H - 1)))
+        m["prev"].copy_(m["tokens"])
+        s.refs.kv_len.fill_(h["preserved_len"])        # the action turn's rows leave the cache
+        s.host_len = s.rows = h["preserved_len"]
+
+    @torch.no_grad()
+    def act_finish_batch(self, sessions):
+        """act_finish_parked() for several sessions after their act_batch(): their tail rows in one pass
+        (_act_batch_tail; from the group's CUDA graph where the action graphs are in use: captured before serving,
+        capture_observe_batches, or the second time a group size comes -- as _observe_batch_run, with the sessions'
+        state kernels side by side only in a graph captured before serving), then each session's adaptive
+        temperature, guard slot and eviction. A group that finds the graph table full (OBS_BATCH_GRAPHS) takes
+        act_finish_parked() per session. No session is bound. Whether a session's state is bit for bit its own
+        tail's: tail_batch_exact."""
+        if not self.tail_batch_ok(len(sessions)):
+            raise ValueError("act_finish_batch: 2..4 sessions")
+        if any(self.active is s for s in sessions):
+            raise ValueError("act_finish_batch: a session is the active one (act_finish())")
+        order = sorted(sessions, key=lambda s: s.index)
+        key = tuple(s.index for s in order)
+        held = self.__dict__.setdefault("_tail_batch_g", {})
+        warm = self.__dict__.setdefault("_tail_batch_warm", set())
+        g = held.get(key)
+        room = len(held) < OBS_BATCH_GRAPHS
+        if g is None and self._group_replay(("tail", len(key)), order):
+            for s in order:
+                self._finish_parked(s)
+            return
+        if g is None and "tail" in self.graphs and len(key) in warm and room:
+            self.dec.runs_idle()
+            st = torch.cuda.Stream(device=self.dev)
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st), self.dec.serial_runs():
+                self._act_batch_tail(order)          # launched on the capture's stream, then recorded
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=st, capture_error_mode=LAZY_CAPTURE):
+                    self._act_batch_tail(order)
+            torch.cuda.current_stream().wait_stream(st)
+            held[key] = g
+        elif g is not None:
+            g.replay()
+        elif "tail" in self.graphs and not room:
+            # a group beyond the graph table: each session's tail from its own graph. Launched kernel by kernel the
+            # one pass is bound by the host: 6.5 ms for four sessions in a process of its own, 30 ms next to a
+            # server's other threads (their four graphs: 13 ms)
+            for s in order:
+                self.act_finish_parked(s)
+            return
+        else:
+            with self.dec.serial_runs():
+                self._act_batch_tail(order)
+            warm.add(len(key))
+        for s in order:
+            self._finish_parked(s)
+
     def capture_action(self):
         s = torch.cuda.Stream(device=self.dev)
         s.wait_stream(torch.cuda.current_stream())
@@ -686,15 +1338,67 @@ class OraRtx:
         self.fsq.capture()
 
     def capture_all(self):
-        """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), and the
-        DFlash 2 verify round (greedy, and with the text sampler). Device state is restored after each capture."""
+        """CUDA graphs of the fixed-shape programs: cameras + vision tower, action slots + tail (+ FSQ), the
+        DFlash 2 verify round (greedy, and with the text sampler) and, where text_step_graph is set, the serial text
+        step. Device state is restored after each capture."""
         torch.cuda.synchronize()
         self.capture_vision()
         self.capture_action()
         if self.drafter is not None:
             self.capture_spec()
             self.capture_spec(sample=True)
+            if self.text_ends_graph:
+                self.capture_text_ends()
+        if self.text_step_graph:
+            self.capture_text_step()
+            self.capture_text_step(sample=True)
+        self._prefill_graphs = True       # the steady observation's rows: captured when that turn first comes
         torch.cuda.synchronize()
+
+    def _prefill_rows(self, R: int, image_rows, early: bool = False):
+        """The kernels of an observation's R rows: embeddings (dec.ids), the tower's tokens into the image rows, the
+        committed rows, the cache length."""
+        d = self.dec
+        self._embed(R, self.L.image_pad)
+        tok, o = self.vision.result, 0
+        for row, n in image_rows:
+            d.h[row:row + n].copy_(tok[o:o + n])
+            o += n
+        layers = d.rows(R, hy.COMMIT, pos3=True, last_row_out=True)
+        if early:                                    # context_early: the tapped rows are complete here
+            k, st = max(d.taps) + 1, self.ctx_early
+            d.run(layers[:k])
+            layers = layers[k:]
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                self.ctx_pos.fill_(self.preserved_len)
+                self.drafter.context(self.feats, R, self.ctx_pos)
+        d.run(layers)
+        d.kv_len.add_(R)
+
+    def _prefill(self, R: int, image_rows, steady: bool, early: bool = False):
+        """_prefill_rows, as a CUDA graph for the steady robot turn (no prompt, no operator text: the same rows every
+        observation) where the decoder's long rows do not depend on host values (dec.dynamic_prefill) and the
+        program's graphs are in use (capture_all): captured at the turn's first occurrence, same values."""
+        key = (R, tuple(image_rows))
+        g = self._prefill_g.get(key)
+        if g is None and steady and self._prefill_graphs and getattr(self.dec, "dynamic_prefill", False):
+            s = torch.cuda.Stream(device=self.dev)
+            s.wait_stream(torch.cuda.current_stream())
+            snap = self._snapshot()
+            with torch.cuda.stream(s):
+                self._prefill_rows(R, image_rows)        # eager once (every kernel loaded), then the same rows again
+                self._restore(snap)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s, capture_error_mode=LAZY_CAPTURE):
+                    self._prefill_rows(R, image_rows)
+            torch.cuda.current_stream().wait_stream(s)
+            self._restore(snap)
+            self._prefill_g[key] = g
+        if g is not None:
+            g.replay()
+        else:
+            self._prefill_rows(R, image_rows, early)
 
     def _snapshot(self):
         d = self.dec
@@ -736,10 +1440,35 @@ class OraRtx:
             self.tokens[0] = self.route_tok
 
     # ------------------------------------------------------------------------------------------ turn
+    def _encode(self, images):
+        """The checked frames into the tower's buffers, and the tower."""
+        for i, im in enumerate(images):
+            if torch.is_tensor(im):
+                self.prep.frames[i].copy_(im, non_blocking=True)
+            else:
+                self.frames_host[i].numpy()[...] = im
+                self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
+        if "vision" in self.graphs:
+            self.graphs["vision"].replay()
+        else:
+            self._vision()
+
+    @torch.no_grad()
+    def encode_ahead(self, images) -> tuple:
+        """The cameras of the next observe() through the vision tower now, before the rest of that turn is prepared.
+        Touches nothing of the episode but the tower's output. -> what observe(ahead=) takes; an observation that does
+        not take it encodes its own frames (reuse_vision: these)."""
+        images = self.prep.check(images)
+        ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        ev[0].record()
+        self._encode(images)
+        ev[1].record()
+        return ev
+
     @torch.no_grad()
     def observe(self, images, state: np.ndarray | None, prompt: str | None = None, timing: dict | None = None,
                 reuse_vision: bool = False, text: str | None = None, reply: str | None = None,
-                other_cameras: bool = False):
+                other_cameras: bool = False, ahead: tuple | None = None, act: bool = False):
         """Append an observation turn and select the route token. images: one HWC uint8 array (or device tensor) per
         camera, of the camera's shape (CameraPrep.check: ValueError before anything is written). reuse_vision: the
         frames are byte-equal to the last encoded ones (the tower output is reused; the frames are not read).
@@ -752,6 +1481,9 @@ class OraRtx:
         text alone. reply "think": the text route is forced (the reply reasons first); "direct": the assistant turn
         opens with the template's empty reasoning block, whose last token is the route. reply None is a robot turn:
         the model's route, the opening turn reasoning first.
+        ahead: encode_ahead()'s of these same frames, the last ones given to the tower (they are not read here).
+        act: on an action route of a robot turn act() follows with the model's top-k: its device work is launched from
+        here, before this returns.
         Returns the route token id (host int)."""
         cams = images is not None
         if not cams and (state is not None or text is None or reuse_vision):
@@ -760,7 +1492,7 @@ class OraRtx:
             raise ValueError(f"reply {reply!r}")
         if cams and other_cameras and self._other_cameras(images):
             return self._observe_other(images, state, prompt, timing, text, reply)
-        if cams and not reuse_vision:
+        if cams and not reuse_vision and ahead is None:
             images = self.prep.check(images)
         tm = timing if timing is not None else {}
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
@@ -770,19 +1502,13 @@ class OraRtx:
         ids = L.turn_ids(tpl, state)
         R = len(ids)
         self._room(self.preserved_len, R + 2 * L.horizon)   # the turn and an action turn's rows
-        ev[0].record()
-        if cams and not reuse_vision:
-            for i, im in enumerate(images):
-                if torch.is_tensor(im):
-                    self.prep.frames[i].copy_(im, non_blocking=True)
-                else:
-                    self.frames_host[i].numpy()[...] = im
-                    self.prep.frames[i].copy_(self.frames_host[i], non_blocking=True)
-            if "vision" in self.graphs:
-                self.graphs["vision"].replay()
-            else:
-                self._vision()
-        ev[1].record()
+        if ahead is not None:
+            ev[:2] = ahead                    # the tower is on its way, or done
+        else:
+            ev[0].record()
+            if cams and not reuse_vision:
+                self._encode(images)
+            ev[1].record()
         if R > d.Rm:
             # more rows than the prefill buffer holds (a long task prompt or chat message): the turn is appended in
             # chunks (observe_prefix) with the tower's tokens; a larger max_turn_rows keeps such turns in one chunk
@@ -796,16 +1522,15 @@ class OraRtx:
             return self.observe_prefix(ids, tpl.pos3, None, media, forced=forced, timing=tm, route=reply is None)
         # rows: token embeddings (text rows only: the image rows come from the tower)
         d.ids[:R].copy_(torch.from_numpy(ids.astype(np.int32)), non_blocking=True)
-        self._embed(R, L.image_pad)
-        tok = self.vision.result
-        o = 0
-        for row, n in tpl.image_rows:
-            d.h[row:row + n].copy_(tok[o:o + n])
-            o += n
         d.pos3[:R].copy_(torch.from_numpy((tpl.pos3 + self.preserved_end).astype(np.int32)), non_blocking=True)
         self._set_len(self.preserved_len)
-        d.run(d.rows(R, hy.COMMIT, pos3=True, last_row_out=True))
-        d.kv_len.add_(R)
+        steady = prompt is None and text is None and reply is None
+        early = (self.drafter is not None and self.ctx_early is not None and not steady
+                 and (reply == "think" or (reply is None and self.opening)))
+        if early:
+            self._own_drafter()
+        self._prefill(R, tpl.image_rows, steady, early)
+        self._ctx_rows = R if early else 0           # rows already on their way into the drafter's context
         d.host_len += R
         self.turn_rows = R
         self._turn_taps = None
@@ -817,10 +1542,12 @@ class OraRtx:
         ev[3].record()
         self.host_tok[:1].copy_(self.route_tok.view(1), non_blocking=True)
         torch.cuda.current_stream().synchronize()
+        t = int(self.host_tok[0])
+        if act and self.host_ahead and steady and not self.opening and L.is_action(t):
+            self._act_begun = self._act_launch(self.k_action)
         tm["vision_ms"] = ev[0].elapsed_time(ev[1])
         tm["prefill_ms"] = ev[1].elapsed_time(ev[2])
         tm["route_ms"] = ev[2].elapsed_time(ev[3])
-        t = int(self.host_tok[0])
         if reply is not None:                       # operator chat: the text route, whatever the scores say
             t = L.think if reply == "think" else int(tpl.forced)
             self.route_tok.fill_(t)
@@ -831,17 +1558,11 @@ class OraRtx:
         self._taps_fresh = True
         return t
 
-    @torch.no_grad()
-    def act(self, timing: dict | None = None, top_k: int | None = None) -> TurnResult:
-        """After an action route: the remaining slots, FSQ decode, eviction. top_k: this turn's action top-k when it
-        is not the model's (0: the whole action vocabulary): the slots then run eagerly instead of from the captured
-        graph, which holds the model's top-k."""
-        tm = timing if timing is not None else {}
+    def _act_launch(self, k: int) -> list:
+        """act()'s device work: the slots, the FSQ decode, the copies to the host, the turn's tail rows; with host_ahead
+        what follows them on the device too. -> the events before, between and after the parts act() waits for."""
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         ev[0].record()
-        k = self.k_action if top_k is None else int(top_k)
-        if k < 0:
-            raise ValueError(f"action top-k {top_k!r}")
         if k != self.k_action:
             keep, self.k_action = self.k_action, k
             try:
@@ -855,29 +1576,56 @@ class OraRtx:
         ev[1].record()
         chunk = self.fsq.decode()
         self.host_tok[: self.L.horizon].copy_(self.tokens, non_blocking=True)
-        host_chunk = self.host_chunk
-        host_chunk.copy_(chunk, non_blocking=True)
-        trig = self.host_trig
-        trig.copy_(self.triggered, non_blocking=True)
+        self.host_chunk.copy_(chunk, non_blocking=True)
+        self.host_trig.copy_(self.triggered, non_blocking=True)
         ev[2].record()
         # the turn's tail rows run while the action is published (stream order keeps the next turn after them)
         if "tail" in self.graphs:
             self.graphs["tail"].replay()
         else:
             self._action_tail()
-        ev[2].synchronize()
-        tm["action_ms"] = ev[0].elapsed_time(ev[1])
-        tm["fsq_ms"] = ev[1].elapsed_time(ev[2])
-        toks = self.host_tok[: self.L.horizon].tolist()
-        actions = self.L.action_unnormalize(host_chunk.numpy())
-        repeated = bool(trig)
-        # adaptive temperature and guard slot for the next action turn; previous tokens
+        if self.host_ahead:
+            t, s = self.host_samp
+            t[0:1].copy_(self.temp.view(1), non_blocking=True)
+            s[0:1].copy_(self.repeat_slot.view(1), non_blocking=True)
+            self._act_close()
+            t[1:2].copy_(self.temp.view(1), non_blocking=True)
+            s[1:2].copy_(self.repeat_slot.view(1), non_blocking=True)
+            self._samp_ev = torch.cuda.Event()
+            self._samp_ev.record()
+        return ev
+
+    def _act_close(self):
+        """Adaptive temperature and guard slot for the next action turn, its previous tokens, eviction."""
         self.temp.copy_(torch.where(self.triggered, (self.temp + 0.1).clamp(max=1.0),
                                     (self.temp - 0.1).clamp(min=self.t_base)))
         self.repeat_slot.copy_(torch.where(self.triggered, (self.repeat_slot - 1).clamp(min=0),
                                            (self.repeat_slot + 1).clamp(max=self.L.horizon - 1)))
         self.prev.copy_(self.tokens)
         self._finish(preserve=False)
+
+    @torch.no_grad()
+    def act(self, timing: dict | None = None, top_k: int | None = None) -> TurnResult:
+        """After an action route: the remaining slots, FSQ decode, eviction. top_k: this turn's action top-k when it
+        is not the model's (0: the whole action vocabulary): the slots then run eagerly instead of from the captured
+        graph, which holds the model's top-k."""
+        tm = timing if timing is not None else {}
+        k = self.k_action if top_k is None else int(top_k)
+        if k < 0:
+            raise ValueError(f"action top-k {top_k!r}")
+        ev, self._act_begun = self._act_begun, None
+        if ev is None:
+            ev = self._act_launch(k)
+        elif k != self.k_action:
+            raise ValueError(f"this turn's slots were launched with top-k {self.k_action} (observe(act=True)), not {k}")
+        ev[2].synchronize()
+        tm["action_ms"] = ev[0].elapsed_time(ev[1])
+        tm["fsq_ms"] = ev[1].elapsed_time(ev[2])
+        toks = self.host_tok[: self.L.horizon].tolist()
+        actions = self.L.action_unnormalize(self.host_chunk.numpy())
+        repeated = bool(self.host_trig)
+        if not self.host_ahead:
+            self._act_close()
         return TurnResult("action", toks, actions, tm, repeated)
 
     # ------------------------------------------------------------------------------------------ uploaded media
@@ -1062,6 +1810,35 @@ class OraRtx:
         self._taps_fresh = False
         self._finish(preserve=True)
 
+    def _text_step(self, sample: bool = False):
+        """One serial text token (device only): the row of dec.ids[0] appended, the head, the token after it --
+        greedy: the masked argmax of the BF16-rounded scores; sample: frt_hy_text_sample on the device's settings and
+        uniforms (_text_set) -- written to dec.ids[0] for the next step and sent to text_host."""
+        d = self.dec
+        self._append_rows(1)
+        self._final_norm_row(0)
+        d.head(d.hn, d.logits, 1, hy.EPI_F32)
+        nxt = self._text_tokens(1)[:1] if sample else self._masked_argmax(1)
+        d.ids[:1].copy_(nxt.to(I32))
+        self.text_host.copy_(nxt, non_blocking=True)
+
+    def capture_text_step(self, sample: bool = False):
+        """Capture the serial text step (state restored afterwards): graph "text1", with the sampler "text1_s"."""
+        if sample:
+            self._text_sampler()
+        snap = self._snapshot()
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            self.dec.ids[:1].fill_(int(self.L.newline))
+            self._text_step(sample)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                self._text_step(sample)
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap)
+        self.graphs["text1_s" if sample else "text1"] = g
+
     @torch.no_grad()
     def think(self, on_tokens=None, timing: dict | None = None, temperature: float | None = None,
               top_k: int | None = None, keep_done: bool = True) -> TurnResult:
@@ -1075,19 +1852,30 @@ class OraRtx:
         out = [int(self.route_tok)]
         cur = out[0]
         n = d.host_len                   # cache rows (through this turn's observation)
+        step = self.graphs.get("text1" if mode is None else "text1_s") if self.text_step_graph else None
         while True:
             self._room(n, 1)
-            d.ids[:1].fill_(cur)
-            self._append_rows(1)
-            n += 1
-            self._final_norm_row(0)
-            d.head(d.hn, d.logits, 1, hy.EPI_F32)
-            if mode is None:
-                lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
-                nxt = int(lg.argmax())
+            if step is not None:         # the token's kernels from their graph (the previous token is in dec.ids[0])
+                if len(out) == 1:
+                    d.ids[:1].fill_(cur)
+                if mode is not None:
+                    self._text_set(mode)
+                step.replay()
+                n += 1
+                torch.cuda.current_stream().synchronize()
+                nxt = int(self.text_host[0])
             else:
-                self._text_set(mode)
-                nxt = int(self._text_tokens(1)[0])
+                d.ids[:1].fill_(cur)
+                self._append_rows(1)
+                n += 1
+                self._final_norm_row(0)
+                d.head(d.hn, d.logits, 1, hy.EPI_F32)
+                if mode is None:
+                    lg = d.logits[0, : self.g.vocab].to(BF16).float().masked_fill(self.text_mask, float("-inf"))
+                    nxt = int(lg.argmax())
+                else:
+                    self._text_set(mode)
+                    nxt = int(self._text_tokens(1)[0])
             out.append(nxt)
             if on_tokens:
                 on_tokens([nxt])
@@ -1130,7 +1918,18 @@ class OraRtx:
             drafts.copy_(torch.where(prev_end, torch.full_like(drafts, nl), drafts))  # \n forced after <|im_end|>
             d.ids[:B].copy_(torch.cat([D.anchor, drafts]).to(I32))
         self._embed(B)
-        d.run(d.rows(B, hy.PEEK))
+        layers, ctx = d.rows(B, hy.PEEK), self.spec_ctx if FUSED_ACCEPT else None
+        if ctx is not None:                                               # the taps are complete: the context beside the rest
+            k = max(d.taps) + 1
+            d.run(layers[:k])
+            layers = layers[k:]
+            ctx.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(ctx):
+                self.ctx_pos.copy_(d.kv_len)                              # (kv_len moves after the join below)
+                D.context(self.feats, B, self.ctx_pos)
+        d.run(layers)
+        if ctx is not None and self.spec_context_join_head:
+            torch.cuda.current_stream().wait_stream(ctx)
         if sample:                                                        # [B]: target token after row i
             d.run(d.head_rows(B, argmax=False))
             am = self._text_tokens(B, drafts)
@@ -1143,11 +1942,28 @@ class OraRtx:
         if FUSED_ACCEPT:
             hy.call("frt_hy_df_round_accept", _p(am), _p(drafts), B, im_end, done, _p(self.n_commit),
                     _p(self.spec_stat), _p(D.anchor), _p(d.kv_len), _p(self.old_len), sh, 1)
-            d.run(d.fold(self.n_commit))
-            D.context(self.feats, B, self.old_len)
+            side, cur = self.spec_side, torch.cuda.current_stream()
+            if side is not None:
+                side.wait_stream(cur)
+                with torch.cuda.stream(side):
+                    if self.spec_put_host:
+                        self._put_round()
+                    vh = d.g.lin_v_heads                     # two blocks a layer where the head count allows
+                    d.run(d.fold_layers(self.n_commit, hpb=vh // 2 if vh % 2 == 0 else vh))
+            else:
+                d.run(d.fold(self.n_commit))
+            if ctx is None:
+                D.context(self.feats, B, self.old_len)
+            elif not self.spec_context_join_head:
+                cur.wait_stream(ctx)
             hy.call("frt_hy_df_round_advance", _p(d.kv_len), _p(d.pos), _p(self.n_commit), _p(D.anchor_pos), sh, 1)
-            self.spec_host.copy_(self.spec_stat, non_blocking=True)
+            if not self.spec_put_host:
+                self.spec_host.copy_(self.spec_stat, non_blocking=True)
+            elif side is None:
+                self._put_round()
             D.draft()
+            if side is not None:
+                cur.wait_stream(side)
             return
         acc = torch.cumprod((drafts == am[: B - 1]).to(I64), 0)          # accepted drafts prefix
         a = acc.sum()
@@ -1182,6 +1998,10 @@ class OraRtx:
         self.spec_host.copy_(self.spec_stat, non_blocking=True)
         D.draft()
 
+    def _put_round(self):
+        hy.call("frt_hy_put_host_seq", _p(self.spec_stat), self.spec_host_seq.data_ptr(), self.spec_stat.numel(),
+                _p(self.spec_seq), torch.cuda.current_stream().cuda_stream, 1)
+
     def capture_spec(self, sample: bool = False):
         """Capture the verify round (state restored afterwards). sample: the round with the text sampler (graph
         "spec_s": text at a temperature, chat replies)."""
@@ -1195,6 +2015,8 @@ class OraRtx:
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             cycle()
+            if self.spec_ctx is not None:     # the capture takes the round's streams in: nothing may be in flight there
+                torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
                 cycle()
@@ -1220,6 +2042,51 @@ class OraRtx:
             self._ingest(rows, first)
         self._turn_taps = None
 
+    def _first_drafts(self):
+        """The first drafts of a text turn: the block after the route token, at the cache's end."""
+        d, D = self.dec, self.drafter
+        D.anchor.copy_(self.route_tok.view(1))
+        D.anchor_pos.copy_(d.kv_len.to(I64))
+        D.draft()
+
+    def _begin_rows(self, R: int):
+        """think_begin()'s device work for the R rows observe() appended (old_len: the first one's position)."""
+        self.drafter.context(self.feats, R, self.old_len)
+        self._first_drafts()
+
+    def _close_rows(self, n: int):
+        """think_end()'s: the last n of <|im_end|>, \\n appended, and their rows into the drafter's context."""
+        d = self.dec
+        d.ids[:n].copy_(self.tail_ids[2 - n:])
+        self.old_len.copy_(d.kv_len)
+        self._append_rows(n)
+        self.drafter.context(self.feats, n, self.old_len)
+
+    def capture_text_ends(self):
+        """Graphs "begin<R>" (R: the rows of the steady observation), "begin" (the first drafts alone: turns of other
+        lengths) and "close1" / "close2"; state restored after."""
+        D, L = self.drafter, self.L
+        R = len(L.turn(self.mgrids, None, True, None, None).ids)
+        bodies = {f"close{n}": (lambda n=n: self._close_rows(n)) for n in (1, 2)}
+        bodies["begin"] = self._first_drafts
+        if R <= self.dec.Rm:
+            bodies[f"begin{R}"] = lambda: self._begin_rows(R)
+        snap = self._snapshot() + [t.clone() for t in (D.anchor, D.anchor_pos, D.drafts)]
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for key, body in bodies.items():
+                self.old_len.zero_()
+                body()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s, capture_error_mode=LAZY_CAPTURE):
+                    body()
+                self.graphs[key] = g
+        torch.cuda.current_stream().wait_stream(s)
+        self._restore(snap[:9])
+        for dst, src in zip((D.anchor, D.anchor_pos, D.drafts), snap[9:]):
+            dst.copy_(src)
+
     @torch.no_grad()
     def think_begin(self, temperature: float | None = None, top_k: int | None = None, keep_done: bool = True):
         """Start a DFlash 2 text turn right after observe() returned a text route (before another session is
@@ -1232,12 +2099,23 @@ class OraRtx:
         d, D = self.dec, self.drafter
         t0 = time.perf_counter()
         self._own_drafter()
-        self._ingest_turn()                                             # this turn's observation rows
-        D.anchor.copy_(self.route_tok.view(1))
-        D.anchor_pos.copy_(d.kv_len.to(I64))
-        D.draft()
-        # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation)
-        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, t0=t0, mode=mode)
+        early = getattr(self, "_ctx_rows", 0) == self.turn_rows and self.ctx_early is not None
+        g = None if early or getattr(self, "_turn_taps", None) else self.graphs.get(f"begin{self.turn_rows}")
+        if g is not None:
+            self.old_len.fill_(self.preserved_len)
+            g.replay()
+        else:
+            if early:
+                torch.cuda.current_stream().wait_stream(self.ctx_early)
+            else:
+                self._ingest_turn()                                     # this turn's observation rows
+            if "begin" in self.graphs:
+                self.graphs["begin"].replay()
+            else:
+                self._first_drafts()
+        self._ctx_rows = 0
+        # host state of the turn: tokens so far, rounds, finish code, cache rows (through the observation; now)
+        self._think = dict(out=[int(self.route_tok)], cycles=0, finish=0, n=d.host_len, n0=d.host_len, t0=t0, mode=mode)
 
     @torch.no_grad()
     def think_round(self) -> list:
@@ -1249,15 +2127,23 @@ class OraRtx:
         if mode is not None:             # the turn's sampler settings and this round's uniforms
             self._text_set(mode)
         key = "spec" if mode is None else "spec_s"
+        put = self.spec_put_host and FUSED_ACCEPT
+        ahead = put and self.spec_ahead and key in self.graphs and th["cycles"] > 0
+        if put and not ahead:            # the count of this round: every round before it is on the host
+            torch.cuda.current_stream().synchronize()
+        want = int(self.spec_host_seq[-1]) + 1
         if key in self.graphs:
             self.graphs[key].replay()
         elif mode is None:
             self._spec_cycle()
         else:
             self._spec_cycle(True)
-        torch.cuda.current_stream().synchronize()
+        if ahead:
+            self._await_round(want)
+        else:
+            torch.cuda.current_stream().synchronize()
         th["cycles"] += 1
-        h = self.spec_host.tolist()
+        h = (self.spec_host_seq[:-1] if put else self.spec_host).tolist()
         kept, a, finish, bonus, drafts = h[0], h[1], h[2], h[3], h[4:]
         th["n"] += kept
         th["finish"] = finish
@@ -1273,6 +2159,17 @@ class OraRtx:
             raise RuntimeError("text turn exceeded max_text_tokens")
         return new
 
+    def _await_round(self, want: int):
+        """Until round number `want` is on the host (its last kernels may still run)."""
+        seen, t0, n = self.spec_host_seq.numpy(), time.perf_counter(), 0
+        while int(seen[-1]) != want:
+            n += 1
+            if n & 0x3FF == 0:
+                time.sleep(0)
+                if time.perf_counter() - t0 > 10.0:
+                    torch.cuda.current_stream().synchronize()     # raises what the device raised
+                    raise RuntimeError(f"verify round {want} did not report (count {int(seen[-1])})")
+
     def think_done(self) -> bool:
         return self._think["finish"] != 0
 
@@ -1286,11 +2183,23 @@ class OraRtx:
         tail = {2: [L.newline], 4: [L.im_end, L.newline]}.get(finish, [])
         if tail:                                                          # rows not committed by the round
             self._room(th["n"], len(tail))
-            n0 = int(d.kv_len.item())
-            d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
-            self._append_rows(len(tail))
-            self._ingest(len(tail), n0)
+            g = self.graphs.get(f"close{len(tail)}")
+            if g is not None:
+                g.replay()
+            else:
+                n0 = int(d.kv_len.item())
+                d.ids[: len(tail)].copy_(torch.tensor(tail, dtype=I32, device=self.dev))
+                self._append_rows(len(tail))
+                self._ingest(len(tail), n0)
             out.append(L.newline)
+        if self.text_end_ahead:
+            tm["text_ms"] = (time.perf_counter() - th["t0"]) * 1e3
+            tm["cycles"] = th["cycles"]
+            tm["tokens"] = len(out)
+            d.host_len = self.preserved_len = th["n"] + len(tail)
+            self.preserved_end = self.decode_start + d.host_len - th["n0"]
+            self._think = None
+            return TurnResult("done" if finish == 3 else "text", out, timing=tm)
         torch.cuda.current_stream().synchronize()
         tm["text_ms"] = (time.perf_counter() - th["t0"]) * 1e3
         tm["cycles"] = th["cycles"]

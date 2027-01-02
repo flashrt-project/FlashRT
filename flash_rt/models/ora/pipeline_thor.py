@@ -24,7 +24,7 @@ from pathlib import Path
 from flash_rt.hardware.blackwell import hybrid_sm120 as hy
 from flash_rt.hardware.thor import hybrid_sm110
 from flash_rt.hardware.thor.attn_backend_ora import ThorAttnBackendOra, make_ora_attention_spec
-from flash_rt.models.ora.image_rtx import smart_resize
+from flash_rt.models.ora.image_rtx import CameraPrep, smart_resize
 from flash_rt.models.ora.image_thor import CameraPatchesThor
 from flash_rt.models.ora.program_rtx import OraRtx, TurnResult, ora_options  # noqa: F401  (TurnResult re-exported)
 from flash_rt.models.ora.vision_thor import VisionTowerThor
@@ -98,6 +98,9 @@ def image_groups(grids) -> list:
 class OraThor(OraRtx):
     options = staticmethod(ora_thor_options)
     backend = hybrid_sm110.BACKEND   # the sm_110a hybrid library, bound in __init__ before anything else
+    vision_fa4 = VISION_FA4          # FA4 forward options of the two attention sites (a subclass: its card's)
+    prefill_fa4 = PREFILL_FA4
+    decoder_cls = HybridDecoderThor
 
     def __init__(self, policy_dir, drafter_dir=None, max_seq: int = 16384, camera_shapes=((450, 600),) * 3,
                  action_temperature: float = 0.05, action_top_k: int = 25, max_text_tokens: int = 2048,
@@ -137,11 +140,30 @@ class OraThor(OraRtx):
         spec = make_ora_attention_spec(
             vision_groups=image_groups(grids), vision_heads=heads, vision_head_dim=vcfg["hidden_size"] // heads,
             vision_layers=vcfg["depth"], heads=g.heads, kv_heads=g.kv_heads, head_dim=g.head_dim,
-            attn_layers=len(g.attn_layers), max_rows=self.turn_rows_max, max_seq=max_seq, vision_fa4=VISION_FA4,
-            prefill_fa4=PREFILL_FA4)
+            attn_layers=len(g.attn_layers), max_rows=self.turn_rows_max, max_seq=max_seq, vision_fa4=self.vision_fa4,
+            prefill_fa4=self.prefill_fa4)
         self.attn = ThorAttnBackendOra(spec)
-        return HybridDecoderThor(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
-                                 opt=self.opt, attn=self.attn)
+        self._spec_kw = dict(vision_heads=heads, vision_head_dim=vcfg["hidden_size"] // heads,
+                             vision_layers=vcfg["depth"], heads=g.heads, kv_heads=g.kv_heads, head_dim=g.head_dim,
+                             attn_layers=len(g.attn_layers), max_rows=self.turn_rows_max, max_seq=max_seq,
+                             vision_fa4=self.vision_fa4, prefill_fa4=self.prefill_fa4)
+        return self.decoder_cls(w, max_seq=max_seq, prefill_chunk=self.turn_rows_max, taps=self.taps, device=device,
+                                opt=self.opt, attn=self.attn)
+
+    def _make_vision_batch(self, sessions: int):
+        """OraRtx._make_vision_batch with this target's patches kernel and tower (an attention backend of its own
+        for the images of `sessions` observations)."""
+        L = self.L
+        prep = CameraPrep(list(self._camera_shapes) * sessions, L.patch, L.merge, L.tpatch, self.dev)
+        attn = ThorAttnBackendOra(make_ora_attention_spec(vision_groups=image_groups(prep.grids), **self._spec_kw))
+        patches = CameraPatchesThor(prep)
+        tower = VisionTowerThor(self.dir, prep.grids, self.dev, attn=attn)
+        tower.inp = prep.patches
+
+        def run():
+            patches.run()
+            return tower.forward()
+        return prep, tower, run
 
     def _vision(self):
         self.patches.run()

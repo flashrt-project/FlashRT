@@ -23,6 +23,9 @@ pytestmark = pytest.mark.skipif(
 
 N, TURNS = 3, 9
 PROMPTS = ("turn the mug right side up", "put exactly 1 object in the box", "hand the item to the other side")
+# the frames of the still episode (episode 0): a program whose values differ picks frames on which its actions repeat
+# within TURNS (tests/test_ora_sm100_sessions.py)
+STILL_FRAMES = 0
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +68,7 @@ def _episode(m, i, rec):
         m.set_action_sampling(1.0, None)
     state = np.zeros(20, np.float32)
     state[[3, 7, 13, 17]] = 1.0
-    frames, resend = _frames(100 * i), False
+    frames, resend = _frames(STILL_FRAMES if still else 100 * i), False
     for k in range(TURNS):
         if not resend and not still:
             frames = _frames(100 * i + k)
@@ -269,5 +272,33 @@ def test_missing_state_is_detected(model, solo, monkeypatch, left_out):
         monkeypatch.setattr(ss, "own_drafter", lambda m, s: setattr(m, "draft_owner", s))
     else:
         seeded = False                                # the sessions share the process-wide generator
-    got = _run(model, 1, seeded=seeded)
+    try:
+        got = _run(model, 1, seeded=seeded)
+    except RuntimeError as e:        # sampled text on another session's drafter context may not come to its end
+        assert left_out == "drafter" and "max_text_tokens" in str(e)
+        return
     assert got != solo
+
+
+def test_sessions_and_capsules_ask_the_device_for_no_memory_while_they_run(model):
+    """What a server does between requests must not allocate on the device: a session has the buffers of its parked
+    drafter context from new_session() on (own_drafter() used to make them when the context was first parked: in the
+    middle of another session's text turn), and a capsule takes the buffers of one that was let go. After one warm run
+    of interleaved episodes with text turns, a second one leaves the allocator's count of device segments where it was."""
+    m = model
+    s = m.new_session(seed=7)
+    assert (s.draft is not None) == (m.drafter is not None)
+    a = m.capsule()
+    pa = a["rec_state"].data_ptr()
+    b = m.capsule()
+    assert b["rec_state"].data_ptr() != pa                # both are held: two sets of buffers
+    assert all(torch.equal(a[k], b[k]) for k in m._CAPSULE_DEVICE + m._CAPSULE_MODEL)
+    del a
+    c = m.capsule()
+    assert c["rec_state"].data_ptr() == pa                # the one let go gives its buffers
+    del b, c, s
+    _run(m, 5)                                            # (every kernel's own first-use memory, the sessions' buffers)
+    segments = torch.cuda.memory_stats()["segment.all.allocated"]
+    recs = _run(m, 5)
+    assert any(r[0] == "text" for rec in recs for r in rec)
+    assert torch.cuda.memory_stats()["segment.all.allocated"] == segments

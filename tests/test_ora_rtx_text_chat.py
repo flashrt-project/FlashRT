@@ -1,5 +1,5 @@
-"""Ora's text at a temperature and the operator-chat turns, on the program of the card (SM 12.0, SM 11.0, SM 9.0,
-SM 8.0) with the real checkpoint: FRT_TEST_ORA_POLICY and FRT_TEST_ORA_DRAFTER as test_ora_rtx_model.py.
+"""Ora's text at a temperature and the operator-chat turns, on the program of the card (SM 12.0, SM 11.0, SM 10.0,
+SM 9.0, SM 8.0) with the real checkpoint: FRT_TEST_ORA_POLICY and FRT_TEST_ORA_DRAFTER as test_ora_rtx_model.py.
 
 - the verify round with the text sampler at temperature 0 gives the certified greedy round's text;
 - text at a temperature: the same generator state gives the same text (eager, and from the captured graph), another
@@ -19,8 +19,8 @@ POLICY = os.environ.get("FRT_TEST_ORA_POLICY", "")
 DRAFTER = os.environ.get("FRT_TEST_ORA_DRAFTER", "")
 CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 pytestmark = pytest.mark.skipif(
-    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (9, 0), (8, 0))),
-    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0, SM 9.0 or SM 8.0 GPU")
+    not (POLICY and DRAFTER and CAP in ((12, 0), (11, 0), (10, 0), (9, 0), (8, 0))),
+    reason="needs FRT_TEST_ORA_POLICY, FRT_TEST_ORA_DRAFTER and an SM 12.0, SM 11.0, SM 10.0, SM 9.0 or SM 8.0 GPU")
 
 PROMPT = "turn the mug right side up"
 
@@ -32,6 +32,8 @@ def _program():
         from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80 as Program
     elif CAP == (11, 0):
         from flash_rt.models.ora.pipeline_thor import OraThor as Program
+    elif CAP == (10, 0):
+        from flash_rt.models.ora.pipeline_sm100 import OraSm100 as Program
     else:
         from flash_rt.models.ora.program_rtx import OraRtx as Program
     return Program
@@ -131,6 +133,34 @@ def test_serial_text_at_a_temperature(model):
     greedy = m.think().tokens
     _opening(m, 1)
     assert m.think(temperature=0.0, top_k=25).tokens == greedy
+
+
+def test_serial_text_from_its_step_graph_is_the_launched_text(model):
+    """think() with a token's kernels from a CUDA graph (text_step_graph): the tokens and the state of the text
+    launched kernel by kernel, greedy and at a temperature."""
+    m = model
+    had = m.text_step_graph
+    out = {}
+    try:
+        for graph in (False, True):
+            m.text_step_graph = graph
+            if graph and "text1" not in m.graphs:
+                m.capture_text_step()
+                m.capture_text_step(sample=True)
+            for name, kw in (("greedy", {}), ("sampled", dict(temperature=0.7, top_k=10))):
+                _opening(m, 3)
+                r = m.think(**kw)
+                torch.cuda.synchronize()
+                d = m.dec
+                n = int(d.kv_len.item())
+                out[graph, name] = (list(r.tokens), d.rec_state.clone(), d.conv_state.clone(), n,
+                                    d.k_cache[:, :n].clone(), d.v_cache[:, :n].clone())
+    finally:
+        m.text_step_graph = had
+    for name in ("greedy", "sampled"):
+        a, b = out[False, name], out[True, name]
+        assert a[0] == b[0] and a[3] == b[3] and len(a[0]) > 3
+        assert all(torch.equal(x, y) for x, y in zip(a[1:3] + a[4:], b[1:3] + b[4:]))
 
 
 def test_text_options_are_checked(model):

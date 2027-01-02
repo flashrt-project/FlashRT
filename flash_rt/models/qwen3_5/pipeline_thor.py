@@ -31,11 +31,17 @@ from flash_rt.models.qwen3_5.weights_rtx import DecoderWeights
 
 
 class HybridDecoderThor(HybridDecoderRtx):
+    ROWS_FP4 = False   # a W4A4 rows GEMM on this target (SM 11.0: none; LinearOptions.fp4_rows must be 0)
+    # the long-row attention reads the cache length on the device (kv_len + R, self.attn_len) instead of taking the
+    # host's count at the launch: the long rows are then a fixed kernel sequence, which a CUDA graph can replay at any
+    # context length (OraRtx captures the observation's rows where this is set)
+    dynamic_prefill = False
+
     def __init__(self, w: DecoderWeights, max_seq: int, prefill_chunk: int = 1024, taps=(), device="cuda",
                  opt: DecoderOptions | None = None, attn=None):
         if opt is None or not opt.prefill_attn:
             raise ValueError("HybridDecoderThor: the long-row attention runs on the Thor backend (prefill_attn=True)")
-        if opt.linear.fp4_rows:
+        if opt.linear.fp4_rows and not self.ROWS_FP4:
             raise ValueError("HybridDecoderThor: no rows FP4 kernel on SM 11.0 (LinearOptions.fp4_rows must be 0)")
         if attn is None:
             raise ValueError("HybridDecoderThor needs the Thor attention backend (attn=ThorAttnBackendOra)")
@@ -45,11 +51,14 @@ class HybridDecoderThor(HybridDecoderRtx):
             raise ValueError("the long-row attention path covers heads == 4 kv_heads, head_dim 256")
         self.attn = attn
         attn.bind_prefill(self.q, self.k_cache, self.v_cache, self.mix, self.scale)
+        self.attn_len = torch.zeros(1, dtype=torch.int32, device=self.h.device)
         if opt.gdn_long == "wy":   # the two-kernel WY form (csrc/hybrid_sm110/gdn_wy_fused.cu): same values, no
             from flash_rt.hardware.blackwell import hybrid_sm120 as hy   # S0 / v_new round trip through DRAM
             if hy.lib().frt_hy_gdn_wyf_ws_bytes(self.Rm, g.lin_v_heads) > self.gdn_wy_ws.numel():
                 raise RuntimeError("gdn_wyf workspace exceeds the WY workspace")
             self.gdn_wy_fn = "frt_hy_gdn_recur_wyf"
+            if opt.seg_parallel and max(k * self._wy_run_bytes(self.Rm // k) for k in (2, 3, 4)) > self.gdn_wy_ws.numel():
+                raise RuntimeError("gdn_wyf workspaces of runs side by side exceed the WY workspace")
         self._defer_rowscale()
         if opt.silu_table:   # the long-row gated norms' SiLU by lookup (same values)
             from flash_rt.hardware.thor import hybrid_sm110
@@ -167,12 +176,20 @@ class HybridDecoderThor(HybridDecoderRtx):
             return None
         return lin.parts[0].w.row_scale.data_ptr() + 4 * col
 
-    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None):
+    def rows(self, R, mode, pos3=False, parity=0, pending=None, snaps=(), last_row_out=False, bound=None, segs=None,
+             run=1):
         if snaps and R > hy.Linear.ROWS_MAX and any(gm.get("qkvz") is not None and gm["qkvz"].defer_rowscale
                                                     for gm in self.gemms):
             raise ValueError("long rows with state snapshots read the projection outside the scaling readers")
         return super().rows(R, mode, pos3=pos3, parity=parity, pending=pending, snaps=snaps,
-                            last_row_out=last_row_out, bound=bound)
+                            last_row_out=last_row_out, bound=bound, segs=segs, run=run)
+
+    attn_runs_parallel = True      # FA4 and the rows prep keep no scratch between calls
+
+    def _wy_run_bytes(self, R: int) -> int:
+        if self.gdn_wy_fn != "frt_hy_gdn_recur_wyf":
+            return super()._wy_run_bytes(R)
+        return (int(hy.lib().frt_hy_gdn_wyf_ws_bytes(R, self.g.lin_v_heads)) + 255) // 256 * 256
 
     def _attn_prep(self, lin, R, *args):
         if R > hy.Linear.ROWS_MAX:
@@ -219,5 +236,23 @@ class HybridDecoderThor(HybridDecoderRtx):
         else:
             hy.call("frt_hy_attn_gate_rs", o, qg, ldq, rs, out, R_, heads, D, sh, 1)
 
-    def _prefill_attn(self, j, R, T, sh):
-        self.attn.run("prefill", j, R, kv_seq=T, stream=sh)
+    def _prefill_attn(self, j, R, T, sh, seg=None):
+        if seg is not None:                                   # a run of rows on its sequence's caches
+            r0, b, si = seg
+            rows = (r0, b.k_cache, b.v_cache)
+            if not self.dynamic_prefill:
+                self.attn.run("prefill", j, R, kv_seq=T, stream=sh, rows=rows)
+                return
+            lens = self.__dict__.setdefault("attn_lens", {})
+            if si not in lens:
+                lens[si] = torch.zeros(1, dtype=torch.int32, device=self.h.device)
+            if j == 0:
+                torch.add(b.kv_len, R, out=lens[si])
+            self.attn.run("prefill", j, R, stream=sh, seqused=lens[si], rows=rows)
+            return
+        if not self.dynamic_prefill:
+            self.attn.run("prefill", j, R, kv_seq=T, stream=sh)
+            return
+        if j == 0:
+            torch.add(self.kv_len, R, out=self.attn_len)      # the rows' keys: the cached ones and their own
+        self.attn.run("prefill", j, R, stream=sh, seqused=self.attn_len)

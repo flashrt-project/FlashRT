@@ -58,8 +58,11 @@ class OraSession:
         self.model["temp"].fill_(m.t_base0)
         self.model["prev"].fill_(-1)
         self.model["repeat_slot"].fill_(m.L.horizon - 1)
-        self.k = torch.empty_like(d.k_cache)        # rows [0, self.rows) are this episode's
-        self.v = torch.empty_like(d.v_cache)
+        # rows [0, self.rows) are this episode's. The rows past them are read too: the long-row attention of a shared
+        # observation runs on these buffers and loads keys and values in whole tiles, and a masked value still goes
+        # through 0 x value, which is NaN for one that is not finite
+        self.k = torch.zeros_like(d.k_cache)
+        self.v = torch.zeros_like(d.v_cache)
         self.rows = 0
         self.host_len = 0
         self.vision = torch.zeros_like(m.vision.result)
@@ -68,11 +71,17 @@ class OraSession:
         self.refs = _Refs(self)
         # the sample / guard draws of one action turn (OraRtx.act_batch draws them from this session's stream)
         self.q = torch.zeros(2 * (m.L.horizon - 1), 1, m.k_action, dtype=torch.float32, device=m.dev)
-        self.draft = None                           # parked drafter context (buffers, allocated on first use)
+        self.draft = None                           # parked drafter context (its buffers: reserve_drafter)
         self.draft_fresh = True                     # ... not yet written: the context starts empty
         self.rng = None
         self.dev = m.dev
         self.reseed(seed)
+
+    def buffers(self):
+        """The device buffers a kernel launched on this parked session may address, in a fixed order (what a CUDA
+        graph of a group of sessions is pointed at: OraRtx.group_rebind)."""
+        return ([self.dec[k] for k in _DEC] + [self.model[k] for k in _MODEL]
+                + [self.k, self.v, self.vision, self.q])
 
     def reseed(self, seed: int | None):
         """Its own random stream from seed (None: the process-wide device generator, shared)."""
@@ -149,13 +158,22 @@ def _fresh_drafter(D):
         getattr(D, k).zero_()
 
 
+def reserve_drafter(m, s: OraSession):
+    """The buffers of s's parked drafter context, made now. OraRtx.new_session() calls it: a session made before serving
+    then never asks the device for memory when its context is first parked -- in a server that allocation fell into a
+    request (another session's text turn), and a device allocation beside a loaded card was seen to hold every CUDA
+    call of the process for seconds."""
+    D = getattr(m, "drafter", None)
+    if D is not None and s.draft is None:
+        s.draft = {"rings": [torch.empty_like(t) for t in _rings(D)],
+                   **{k: torch.empty_like(getattr(D, k)) for k in _DRAFT}}
+
+
 def own_drafter(m, s: OraSession):
     """The drafter context becomes s's: the owner's is parked, s's is loaded (fresh when it has none)."""
     D, o = m.drafter, m.draft_owner
     if o is not None and o is not s:
-        if o.draft is None:
-            o.draft = {"rings": [torch.empty_like(t) for t in _rings(D)],
-                       **{k: torch.empty_like(getattr(D, k)) for k in _DRAFT}}
+        reserve_drafter(m, o)                       # (a session made by hand, without new_session())
         for dst, src in zip(o.draft["rings"], _rings(D)):
             dst.copy_(src)
         for k in _DRAFT:

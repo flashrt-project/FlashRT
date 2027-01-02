@@ -281,8 +281,8 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int pdl) {
   attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  return (g_rows_xp == 2 || (g_rows_xp == 1 && NT == 1)) ? cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB, true>, p)
-                   : cudaLaunchKernelEx(&cfg, rows_gemm_kernel<FMT, NT, TPB>, p);
+  return (g_rows_xp == 2 || (g_rows_xp == 1 && NT == 1)) ? frt_hybrid::launch_ex(cfg, rows_gemm_kernel<FMT, NT, TPB, true>, p)
+                   : frt_hybrid::launch_ex(cfg, rows_gemm_kernel<FMT, NT, TPB>, p);
 }
 
 template <int FMT>
