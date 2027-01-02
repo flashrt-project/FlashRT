@@ -259,14 +259,15 @@ class OraSm100(OraThor):
     bf16_obs_batch = bool(int(os.environ.get("FRT_SM100_BF16_OBS_BATCH", "1")))
 
     def observe_batch_ok(self, n: int) -> bool:
-        if self.unquantized(self.dir) and not self.bf16_obs_batch:
+        if self._checkpoint_bf16 and not self.bf16_obs_batch:
             return False
         return super().observe_batch_ok(n)
 
     def __init__(self, *args, **kwargs):
         # the options are the pair's: the unquantized release takes some of its own (ora_sm100_options)
         policy_dir = args[0] if args else kwargs["policy_dir"]
-        self.options = functools.partial(ora_sm100_options, unquantized=self.unquantized(policy_dir))
+        self._checkpoint_bf16 = self.unquantized(policy_dir)
+        self.options = functools.partial(ora_sm100_options, unquantized=self._checkpoint_bf16)
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")   # FA4's own target, before its runtime is imported
         # FA4's general SM100 forward kernel at head dim 256 too (the one Thor runs; its dedicated two-CTA kernel
         # for 256 is not part of the vendored subset's forward entry)

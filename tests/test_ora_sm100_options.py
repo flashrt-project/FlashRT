@@ -1,5 +1,6 @@
 """The SM 10.0 program's options by weight pair, and the packaged cuBLASLt algorithm tables (no GPU needed)."""
 import dataclasses
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,33 @@ def test_the_quantized_pairs_keep_their_options(no_env):
     o = S.ora_sm100_options()
     assert o.long_state == () and o.linear.rows_swiglu == 0 and o.linear.bf16_cluster_rows == 0
     assert S.ora_sm100_options(unquantized=False) == o
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8", "nvfp4", None])
+def test_observe_batch_uses_loaded_precision(tmp_path, monkeypatch, no_env, precision):
+    from flash_rt.models.ora import program_rtx
+
+    def init_cpu(self, policy_dir, **kwargs):
+        self.dir, self.opt, self.drafter = policy_dir, self.options(), None
+        self.mgrids = ()
+        self.L = SimpleNamespace(turn=lambda *_: SimpleNamespace(ids=[1, 2]))
+        self.dec = SimpleNamespace(Rm=6, opt=SimpleNamespace(gdn_long="wy", norm_quant=True, prefill_attn=True))
+
+    monkeypatch.setattr(S.OraThor, "__init__", init_cpu)
+    monkeypatch.setattr(S, "CERT_TMA", False)
+    monkeypatch.setattr(program_rtx, "FUSED_SAMPLER", True)
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    monkeypatch.delenv("FLASH_ATTENTION_ARCH", raising=False)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"ora_precision": precision} if precision else {}))
+    model = S.OraSm100(policy_dir=tmp_path)
+    assert model.opt == S.ora_sm100_options(unquantized=precision == "bf16")
+
+    config.unlink()
+    for enabled in (False, True, False):
+        model.bf16_obs_batch = enabled
+        allowed = enabled or precision != "bf16"
+        assert [model.observe_batch_ok(n) for n in (1, 2, 3, 4)] == [False, allowed, allowed, False]
 
 
 def test_the_unquantized_pair_differs_in_three_fields_only(no_env):
