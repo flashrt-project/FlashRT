@@ -59,6 +59,19 @@ def _registered():
     return found
 
 
+def _parts():
+    """{INT8 kernel: the blocks that divide the K of one of its tiles} from the sources."""
+    found = {}
+    for path in sorted(SOURCES.glob("*.cu")):
+        text, parts = path.read_text(), {"Int8Defaults": 1}
+        for shape, base, body in re.findall(r"^struct (\w+) : (\w+) \{(.*?)\};", text, re.S | re.M):
+            own = re.search(r"\bPARTS = (\d+)", body)
+            parts[shape] = int(own[1]) if own else parts.get(base, 1)
+        found.update((name, parts[shape]) for name, shape in
+                     re.findall(r"^FUSED_KERNEL\((\w+), Int8Product<(\w+)>::THREADS", text, re.M))
+    return found
+
+
 def _waiting_kernels():
     """The kernels that wait for the launch in front, themselves or in a function they call."""
     text = "\n".join(path.read_text() for path in (*sorted(SOURCES.glob("*.cu*")), *sorted(SHARED.glob("*.cuh"))))
@@ -87,12 +100,13 @@ def test_the_launch_table_has_every_kernel():
 def test_the_blocks_of_a_product_cover_its_outputs_and_rows():
     def cover(blocks, size, whole):                        # all of it, and no block too many
         return (blocks - 1) * size < whole <= blocks * size
-    products = 0
+    products, parts = 0, _parts()
     for name, (grid, _block, _shared, tensors) in P.KERNELS.items():
         if "weight" in tensors:                            # INT8: a block's box of the weight is its outputs, of the operand its rows
             launches = P.TAP_PIECES if name.startswith("tap_") else 1
             pictures = P.VIEWS if re.match("vit_(?!patch)|merger_", name) else 1
-            assert cover(grid[0] * launches, tensors["weight"].box[1], tensors["weight"].rows), name
+            assert grid[0] % parts[name] == 0, name
+            assert cover(grid[0] // parts[name] * launches, tensors["weight"].box[1], tensors["weight"].rows), name
             assert cover(grid[1] * pictures, tensors["input"].box[1], tensors["input"].rows), name
             products += 1
     text = (SOURCES / "groot_n17_fused_action.cu").read_text()                          # NVFP4: the shapes in the source
@@ -111,6 +125,14 @@ def test_the_blocks_of_a_product_cover_its_outputs_and_rows():
         assert block == s["WARPS"] * 32, name
         products += 1
     assert products == 19 + 8
+
+
+def test_blocks_that_wait_for_each_other_start_together():
+    """Those that divide a tile's K."""
+    divided = {name for name, parts in _parts().items() if parts > 1}
+    assert divided == {"vit_ffn_down", "llm_ffn_down", "llm_ffn_down_deepstack", "vlsa_ffn_down", "vlsa_ffn_down_last"}
+    for name in divided:
+        assert P.KERNELS[name][0][2] == 1, name
 
 
 def test_the_library_has_the_kernels_of_the_sources():

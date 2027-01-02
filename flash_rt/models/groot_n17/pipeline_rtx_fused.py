@@ -165,7 +165,7 @@ KERNELS = {
         **_product(_V, V_WIDTH, V_WIDTH, 64, 64), "residual": _v_residual, "output": _codes(V_WIDTH, _V, (64, 64))}),
     "vit_ffn_up": ((22, 4, 1), 416, 73728, {
         **_product(_V, V_WIDTH, V_FFN, 64, 192, stage=64), "output": _codes(V_FFN, _V, (192, 64))}),
-    "vit_ffn_down": ((8, 4, 2), 288, 88064, {
+    "vit_ffn_down": ((16, 4, 1), 288, 88064, {
         **_product(_V, V_FFN, V_WIDTH, 64, 128), "residual": _halves(V_WIDTH, _V, (32, 32)),
         "output": _codes(V_WIDTH, _V, (128, 32))}),
     "tap_norm": ((16, 1, 1), 1024, 0, {}),
@@ -188,9 +188,9 @@ KERNELS = {
     "llm_attention_output": ((32, 5, 1), 160, 59392, {**_product(_T, L_WIDTH, L_WIDTH, 32, 64), **_ffn_down_t}),
     "llm_ffn_up": ((64, 2, 1), 512, 72704, {
         **_product(_T, L_WIDTH, 2 * L_FFN, 80, 192), "output": _codes(L_FFN, _T, (96, 80))}),
-    "llm_ffn_down": ((32, 1, 5), 288, 101376, {
+    "llm_ffn_down": ((160, 1, 1), 288, 101376, {
         **_product(_T, L_FFN, L_WIDTH, 160, 64, scale_columns=32), **_ffn_down_t}),
-    "llm_ffn_down_deepstack": ((32, 1, 5), 288, 73728, {
+    "llm_ffn_down_deepstack": ((160, 1, 1), 288, 73728, {
         **_product(_T, L_FFN, L_WIDTH, 160, 64, scale_columns=32), **_ffn_down_t, "injected": _t_residual}),
     "vlsa_first_norm": ((80, 1, 1), 256, 0, {}),
     "vlsa_qkv": ((64, 2, 1), 160, 72704, {
@@ -200,8 +200,8 @@ KERNELS = {
         "output": _codes(L_WIDTH, _T, (64, 32))}),
     "vlsa_ffn_up": ((64, 2, 1), 352, 86016, {
         **_product(_T, L_WIDTH, S_FFN, 80, 128), "output": _codes(S_FFN, _T, (128, 80))}),
-    "vlsa_ffn_down": ((32, 1, 5), 288, 67584, {**_product(_T, S_FFN, L_WIDTH, 160, 64), **_ffn_down_t}),
-    "vlsa_ffn_down_last": ((32, 1, 5), 288, 67584, {
+    "vlsa_ffn_down": ((160, 1, 1), 288, 67584, {**_product(_T, S_FFN, L_WIDTH, 160, 64), **_ffn_down_t}),
+    "vlsa_ffn_down_last": ((160, 1, 1), 288, 67584, {
         **_product(_T, S_FFN, L_WIDTH, 160, 64), "residual": _t_residual}),
     "cross_text_rows": ((2, 1, 1), 256, 0, {}),                      # grid: 2 per row
     "cross_text_kv": ((32, 1, 1), 256, 0, {}),                       # of a layer

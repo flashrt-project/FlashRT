@@ -159,7 +159,7 @@ FUSED_FN void rms_qkv(TensorMap const& input, TensorMap const& input_scale, Tens
     const Angles<P, HEAD> angles(p, rope, (QUERY_HEADS + KEY_HEADS) * HEAD);
     FUSED_KEEP_ABOVE(angles.seen());
     p.wait(nullptr, input, input_scale);
-    const uint32_t which = (blockIdx.y * gridDim.x + blockIdx.x) * P::THREADS + p.tid;
+    const uint32_t which = (blockIdx.y * p.gx + p.bx) * P::THREADS + p.tid;
     if (which < (QUERY_HEADS + KEY_HEADS) * S::M / 2) store<longlong2>(clear_head_sums, which * 16, longlong2{0, 0});
     const BlockRms<P> norm(p, input_stats, eps);
     p.run(input, input_scale, weight);
@@ -267,9 +267,9 @@ FUSED_FN void add_to_residual(TensorMap const& input, TensorMap const& input_sca
     else p.wait(tiles_ready_in, input, input_scale, *out.from);
     if constexpr (P::BY_TILES) p.run(input, input_scale, weight);              // behind it every reader of the slot is through
     if constexpr (!LAST) {
-        if (blockIdx.x == 0 && p.part == 0 && p.tid < S::TILE_M && p.row0 + p.tid < S::M)
+        if (p.bx == 0 && p.part == 0 && p.tid < S::TILE_M && p.row0 + p.tid < S::M)
             clear_row_sums(out.clear_stats, p.row0 + p.tid);
-        if (out.clear_end_stats != nullptr && blockIdx.x == 1 && blockIdx.y == 0)
+        if (out.clear_end_stats != nullptr && p.bx == 1 && blockIdx.y == 0)
 #pragma unroll
             for (uint32_t row = p.tid; row < S::M; row += P::THREADS) clear_row_sums(out.clear_end_stats, row);
     }
